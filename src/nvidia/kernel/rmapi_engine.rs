@@ -12873,13 +12873,13 @@ impl Engine for LiveEngine {
     }
 
     fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
-        self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
+        matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107))
     }
 
     fn gp107_cuda_boost(
         &mut self, gpu: u32, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
     ) -> NvStatus {
-        if !self.uses_gp107_ramfc(gpu) || !self.has_gp107_graphics() {
+        if !self.present(gpu) || self.arch_mode != EngineArchMode::Pascal(ChipId::Gp107) || !self.has_gp107_graphics() {
             return NvStatus::NOT_SUPPORTED;
         }
         NvStatus(unsafe {
