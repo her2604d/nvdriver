@@ -47,6 +47,7 @@ struct nv_rs_gpu_owner {
     bool open_removing;
     bool registered,owns_pci;
     struct mutex runtime_lock;
+    struct mutex diagnostic_open_lock;
     struct completion runtime_ready;
     struct completion runtime_stop;
     struct completion runtime_stopped;
@@ -69,6 +70,7 @@ struct nv_rs_gpu_owner {
     bool runtime_pm_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
+    bool runtime_draining;
     bool aer_recovering;
     struct mutex runtime_gr_reset_lock;
     spinlock_t runtime_gr_reset_spin;
@@ -1790,14 +1792,7 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     mutex_lock(&owner->runtime_clock_lock);
     stopping = READ_ONCE(owner->runtime_stop_req);
-    if (stopping) {
-        owner->runtime_clock_available = false;
-        if (owner->runtime_clock_pending) {
-            WRITE_ONCE(owner->runtime_clock_pending, false);
-            owner->runtime_clock_status = 0x56; /* NV_ERR_NOT_SUPPORTED */
-            complete(&owner->runtime_clock_done);
-        }
-    } else if (owner->runtime_clock_pending) {
+    if (!stopping && owner->runtime_clock_pending) {
         WRITE_ONCE(owner->runtime_clock_pending, false);
         mutex_unlock(&owner->runtime_clock_lock);
         return 4;
@@ -2251,6 +2246,61 @@ const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner)
     return &owner->runtime_pm_parked;
 }
 
+static void request_runtime_stop(struct nv_rs_gpu_owner *owner)
+{
+    smp_store_release(&owner->runtime_stopping, true);
+    smp_store_release(&owner->runtime_started, false);
+    mutex_lock(&owner->runtime_clock_lock);
+    owner->runtime_clock_available = false;
+    WRITE_ONCE(owner->runtime_stop_req, true);
+    if (owner->runtime_clock_pending) {
+        /* A request already taken by the worker still completes there. */
+        WRITE_ONCE(owner->runtime_clock_pending, false);
+        owner->runtime_clock_status = 0x56; /* NV_ERR_NOT_SUPPORTED */
+        complete(&owner->runtime_clock_done);
+    }
+    mutex_unlock(&owner->runtime_clock_lock);
+    wake_up(&owner->runtime_wq);
+    complete(&owner->runtime_stop);
+}
+
+/* runtime_lock owns the task reference until kthread_stop() joins it. */
+static int stop_runtime_locked(struct nv_rs_gpu_owner *owner, unsigned long deadline,
+                               bool wait_forever, bool interruptible)
+{
+    struct task_struct *task = READ_ONCE(owner->runtime_task);
+    long stopped;
+    unsigned long remaining;
+
+    if (!task)
+        return 0;
+    request_runtime_stop(owner);
+    if (wait_forever) {
+        while (!wait_for_completion_timeout(&owner->runtime_stopped,
+                                            msecs_to_jiffies(10000)))
+            sched_show_task(task);
+    } else {
+        remaining = time_before(jiffies, deadline) ? deadline - jiffies : 0;
+        if (interruptible)
+            stopped = wait_for_completion_interruptible_timeout(&owner->runtime_stopped,
+                                                                 remaining);
+        else
+            stopped = wait_for_completion_timeout(&owner->runtime_stopped, remaining);
+        if (stopped < 0)
+            return stopped;
+        if (!stopped) {
+            sched_show_task(task);
+            return -ETIMEDOUT;
+        }
+    }
+    kthread_stop(task);
+    put_task_struct(task);
+    WRITE_ONCE(owner->runtime_task, NULL);
+    owner->runtime_parked = false;
+    smp_store_release(&owner->runtime_stopping, false);
+    return 0;
+}
+
 static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
                                               unsigned int timeout_ms, bool wait_forever,
                                               int *out_err)
@@ -2352,6 +2402,46 @@ bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *owner)
 {
     nv_rs_gpu_owner_runtime_stop(owner);
     return nv_rs_gpu_owner_gp107_runtime_retired(owner);
+}
+
+bool nv_rs_gpu_owner_is_gp107(struct nv_rs_gpu_owner *owner)
+{
+    return owner && owner->gp107;
+}
+
+int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner)
+{
+    int status;
+
+    if (!nv_rs_gpu_owner_is_gp107(owner))
+        return -EOPNOTSUPP;
+    if (!mutex_trylock(&owner->diagnostic_open_lock))
+        return -EBUSY;
+    if (!mutex_trylock(&owner->runtime_lock)) {
+        mutex_unlock(&owner->diagnostic_open_lock);
+        return -EBUSY;
+    }
+    /* Start and diagnostic open stay closed until a new driver bind.
+     * Firmware and DMA ownership stay in place if the caller is interrupted
+     * or the worker misses the deadline. A later preflight can retry. */
+    smp_store_release(&owner->runtime_draining, true);
+    status = stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, true);
+    if (!status && !nv_rs_gpu_owner_gp107_runtime_retired(owner))
+        status = -EIO;
+    mutex_unlock(&owner->runtime_lock);
+    mutex_unlock(&owner->diagnostic_open_lock);
+    return status;
+}
+
+void nv_rs_gpu_owner_begin_remove(struct nv_rs_gpu_owner *owner)
+{
+    if (owner->gp107) {
+        smp_store_release(&owner->runtime_draining, true);
+        if (owner->open_registered) {
+            misc_deregister(&owner->open_device);
+            owner->open_registered = false;
+        }
+    }
 }
 
 bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner)

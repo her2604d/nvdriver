@@ -14272,6 +14272,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
 #endif
+    bool retired, dma_quiesced = false;
     int minor;
     int stop_err = 0;
     bool dropped_wb_ho = false;
