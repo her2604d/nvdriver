@@ -1925,6 +1925,7 @@ pub struct Group {
     pub context: u32,
     pub graphics_context: u32,
     compute_preemption: ComputePreemptMode,
+    compute_preemption_unverified: bool,
     /// The two context shares `kchangrpapiSetLegacyMode_IMPL` made (SYNC, ASYNC), internal
     /// 0x9067 children of the group; 0 outside legacy mode.
     pub legacy_shares: [u32; 2],
@@ -2700,6 +2701,7 @@ impl<A: RmAlloc> Table<A> {
             in_use: false,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_unverified: false,
         });
         status::OK
     }
@@ -3418,6 +3420,12 @@ impl<A: RmAlloc> Table<A> {
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
+        if self
+            .group(client, channel.group)
+            .is_some_and(|group| group.compute_preemption_unverified)
+        {
+            return status::INVALID_STATE;
+        }
         if Self::is_graphics(engine, &channel) != Some(false) {
             // The runlist add `_nv028159rm` refuses a channel for which `_nv040004rm` is
             // false (0x40); that predicate was not read. A graphics channel cannot be
@@ -4641,6 +4649,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let mut result = status::OK;
         let mut restore_failed = false;
+        let mut mode_unverified = group.compute_preemption_unverified;
         let mode_applied = if has_main {
             let mut disabled = 0;
             if group.in_use {
@@ -4661,6 +4670,13 @@ impl<A: RmAlloc> Table<A> {
             }
             if result == status::OK {
                 result = engine.gp107_write_compute_preemption(gpu, group.id, mode);
+                // The write can reach MAIN before a flush or readback fails.
+                mode_unverified = result != status::OK
+                    && engine.gp107_write_compute_preemption(
+                        gpu,
+                        group.id,
+                        group.compute_preemption,
+                    ) != status::OK;
             }
             let mode_applied = result == status::OK;
             for channel in self
@@ -4675,6 +4691,11 @@ impl<A: RmAlloc> Table<A> {
                 })
                 .take(disabled)
             {
+                if mode_unverified {
+                    channel.enabled = false;
+                    channel.enable_staged = false;
+                    continue;
+                }
                 let restore = engine.enable(gpu, channel.id);
                 if restore != status::OK {
                     channel.enabled = false;
@@ -4688,13 +4709,15 @@ impl<A: RmAlloc> Table<A> {
             mode_applied
         } else {
             // Carry the requested mode into this TSG's first private clone.
+            mode_unverified = false;
             true
         };
         if let Some(group) = self.group_mut(client, group.handle) {
             if mode_applied {
                 group.compute_preemption = mode;
             }
-            group.schedule_pending |= restore_failed;
+            group.compute_preemption_unverified = mode_unverified;
+            group.schedule_pending |= restore_failed || mode_unverified;
         }
         result
     }
@@ -6491,6 +6514,7 @@ mod unit_tests {
                 in_use: false,
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_unverified: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -6818,6 +6842,7 @@ mod unit_tests {
             in_use: false,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_unverified: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -7274,6 +7299,7 @@ mod unit_tests {
                 in_use: true,
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_unverified: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -7521,6 +7547,7 @@ mod unit_tests {
             in_use: true,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_unverified: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -7895,6 +7922,7 @@ mod unit_tests {
             in_use: true,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_unverified: false,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
