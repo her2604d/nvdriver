@@ -12873,7 +12873,7 @@ impl Engine for LiveEngine {
     }
 
     fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
-        matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107))
+        matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107))
     }
 
     fn gp107_cuda_boost(
