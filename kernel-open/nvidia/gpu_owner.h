@@ -104,6 +104,7 @@ void nv_rs_hbm_clock_quiesce_abort_log(u32 gpu_id, u32 reason, u32 active_ndiv,
 u32 nv_rs_v100_hbm_ndiv_gen(void);
 u32 nv_rs_gp10x_mclk_p0(void);
 u32 nv_rs_gp10x_mclk_p0_gen(void);
+u32 nv_rs_gp10x_fan_pmu(void);
 u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);
