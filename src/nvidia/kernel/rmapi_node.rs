@@ -4206,6 +4206,27 @@ pub(crate) unsafe fn update_live_telemetry(
                 if let Some(khz) = read_nafll_khz(0x13_6658) {
                     f.live_nvd_khz = khz;
                 }
+            } else if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 2 && f.pci_device_id == 0x1b06 {
+                let mux_f0 = rd(0x13_73f0);
+                let ref_coeff = rd(0x13_2024);
+                let ref_sdm = rd(0x13_2034);
+                let dram_coeff = rd(0x13_2004);
+                if (mux_f0 >> 20) != 0xbad
+                    && (ref_coeff >> 20) != 0xbad
+                    && (ref_sdm >> 20) != 0xbad
+                    && (dram_coeff >> 20) != 0xbad
+                {
+                    if let Some(khz) = nv_rs_core::gpu::gp10x_mclk_p0::mclk_khz(
+                        mux_f0,
+                        ref_coeff,
+                        ref_sdm,
+                        dram_coeff,
+                    ) {
+                        if (200_000..=6_500_000).contains(&khz) {
+                            f.live_mclk_khz = khz;
+                        }
+                    }
+                }
             }
         }
         let mut mclk_state = nv_rs_core::gpu::telemetry_validity::State::Unread;
