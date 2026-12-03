@@ -4711,6 +4711,27 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.vbios_ina3221 =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
                 }
+                let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
+                if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06 {
+                    facts.fan_pwm_inverted =
+                        nv_rs_core::gpu::fan_cooler::dcb_fan_pwm_inverted_from_prom(&rd);
+                    #[cfg(not(test))]
+                    {
+                        unsafe extern "C" {
+                            fn nv_rs_bringup_note(
+                                pci: *mut core::ffi::c_void,
+                                code: u32,
+                                value: u32,
+                            );
+                        }
+                        nv_rs_bringup_note(pci, 0x4c47_0210, rd(0x10_eb10));
+                        nv_rs_bringup_note(pci, 0x4c47_0211, rd(0x10_eb20));
+                        nv_rs_bringup_note(pci, 0x4c47_0212, rd(0x10_eb24));
+                        nv_rs_bringup_note(pci, 0x4c47_0213, rd(0x00_e720));
+                        nv_rs_bringup_note(pci, 0x4c47_0214, rd(0x00_e728));
+                        nv_rs_bringup_note(pci, 0x4c47_0217, rd(0x10_eb14));
+                    }
+                }
             }
             if facts.vbios_volt3x_built == Some(false) && facts.volt_legacy_block.is_none() {
                 facts.volt_legacy_block =

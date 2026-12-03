@@ -882,6 +882,15 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
         if (channel == 0 && attr == hwmon_fan_input)
             return 0444;
         return 0;
+    case hwmon_pwm: {
+        const struct nv_rs_hwmon_slot *slot = drvdata;
+        if (attr == hwmon_pwm_input && slot && slot->dev && dev_is_pci(slot->dev)) {
+            struct pci_dev *pdev = to_pci_dev(slot->dev);
+            if (pdev->vendor == 0x10de && pdev->device == 0x1b06)
+                return 0444;
+        }
+        return 0;
+    }
     default:
         return 0;
     }
@@ -1167,6 +1176,15 @@ static int nv_rs_hwmon_read(struct device *dev,
     case hwmon_fan:
         if (channel == 0 && attr == hwmon_fan_input)
             return nv_rs_hwmon_read_fan(slot, NV_RS_HWMON_FAN_VALID_RPM, val);
+        return -EOPNOTSUPP;
+    case hwmon_pwm:
+        if (attr == hwmon_pwm_input) {
+            int pwm = atomic_read(&slot->fan_pwm);
+            if (pwm < 0)
+                return -ENODATA;
+            *val = pwm;
+            return 0;
+        }
         return -EOPNOTSUPP;
     default:
         return -EOPNOTSUPP;
@@ -1707,6 +1725,19 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
     nv_rs_hwmon_apply_sample(slot, &eff);
     spin_unlock_irqrestore(&slot->sample_lock, flags);
     nv_rs_hwmon_warn_pin_guard(gpu_id, &eff);
+}
+
+void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
+{
+    int i;
+    int clamped = pwm < 0 ? -1 : (pwm > 255 ? 255 : pwm);
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
+            atomic_set(&slot->fan_pwm, clamped);
+            return;
+        }
+    }
 }
 
 void nv_rs_hwmon_mark_polled(u32 gpu_id)
