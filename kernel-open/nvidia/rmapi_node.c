@@ -14376,6 +14376,8 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         }
         put_device(dev);
     }
+    if (dev)
+        put_device(dev);
     if (minor >= 0) {
 #ifdef CONFIG_PROC_FS
         if (nv_rs_rmapi_gpu_nodes[minor].proc_dir) {

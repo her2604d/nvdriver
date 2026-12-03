@@ -55,6 +55,7 @@ struct nv_rs_gpu_owner {
     wait_queue_head_t runtime_wq;
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
+    bool gp107;
     bool runtime_started;
     bool runtime_parked;
     bool runtime_pm_parked;
@@ -2206,6 +2207,13 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
             smp_store_release(&owner->runtime_stopping, false);
         }
     }
+    if (removing && owner->gp107 && READ_ONCE(owner->runtime_stopping)) {
+        /* PCI teardown drops the DMA context after ->remove returns. Keep
+         * that context available until the worker has finished teardown. */
+        wait_for_completion(&owner->runtime_stopped);
+        smp_store_release(&owner->runtime_stopping, false);
+    }
+    retired = nv_rs_gpu_owner_gp107_runtime_retired(owner);
     mutex_unlock(&owner->runtime_lock);
     if (out_err)
         *out_err = stop_err;
@@ -2222,6 +2230,19 @@ int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
     return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false, NULL);
+}
+
+bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *owner)
+{
+    nv_rs_gpu_owner_runtime_stop(owner);
+    return nv_rs_gpu_owner_gp107_runtime_retired(owner);
+}
+
+bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner)
+{
+    return owner && !READ_ONCE(owner->runtime_stopping) &&
+           !READ_ONCE(owner->runtime_task) &&
+           nv_rs_pci_quiesce_dma(owner->pci) == 0;
 }
 
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
@@ -2393,6 +2414,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
     owner->pci = pci;
+    owner->gp107 = ((info->boot0 >> 20) & 0x1ff) == 0x137;
     mutex_init(&owner->operation);
     mutex_init(&owner->diagnostic_open);
     init_waitqueue_head(&owner->diagnostic_wait);

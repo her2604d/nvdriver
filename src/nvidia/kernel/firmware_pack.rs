@@ -93,14 +93,14 @@ pub enum Error {
     Format(firmware_pack::Error),
 }
 
-pub struct LoadedPack {
+pub(crate) struct FirmwareBytes {
     handle: NonNull<c_void>,
     data: NonNull<u8>,
     size: usize,
 }
 
-impl LoadedPack {
-    /// Load and validate a named packed firmware container for this PCI function.
+impl FirmwareBytes {
+    /// Request one NUL-terminated firmware file through Linux.
     /// # Safety
     /// `pci` is the live adapter token of the calling owner, `path_cstr` is NUL-terminated,
     /// and the caller is in sleepable process context without spinlocks held.
@@ -113,10 +113,33 @@ impl LoadedPack {
         Ok(loaded)
     }
 
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // The loader keeps the buffer alive and unchanged until release.
+        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
+    }
+}
+
+impl Drop for FirmwareBytes {
+    fn drop(&mut self) {
+        unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
+    }
+}
+
+pub struct LoadedPack(FirmwareBytes);
+
+impl LoadedPack {
+    /// Load and validate a named packed firmware container for this PCI function.
+    /// # Safety
+    /// Same requirements as [`FirmwareBytes::request`].
+    pub unsafe fn request_named(pci: *mut c_void, path_cstr: &[u8]) -> Result<Self, Error> {
+        let loaded = Self(unsafe { FirmwareBytes::request(pci, path_cstr) }.map_err(Error::Request)?);
+        loaded.pack()?;
+        Ok(loaded)
+    }
+
     /// Load and validate the GV100 container for this PCI function.
     /// # Safety
-    /// `pci` is the live adapter token of the calling owner and the caller is
-    /// in sleepable process context without spinlocks held.
+    /// Same requirements as [`FirmwareBytes::request`].
     pub unsafe fn request_gv100(pci: *mut c_void) -> Result<Self, Error> {
         unsafe { Self::request_named(pci, GV100) }
     }
@@ -154,16 +177,10 @@ impl LoadedPack {
     }
 
     pub fn size(&self) -> usize {
-        self.size
+        self.0.size
     }
 
     pub fn pack(&self) -> Result<Pack<'_>, Error> {
-        Pack::parse(self.bytes()).map_err(Error::Format)
-    }
-}
-
-impl Drop for LoadedPack {
-    fn drop(&mut self) {
-        unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
+        Pack::parse(self.0.bytes()).map_err(Error::Format)
     }
 }
