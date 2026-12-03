@@ -3412,6 +3412,8 @@ pub struct LiveEngine {
     removing_pci: *mut c_void,
     uvm_lifetime: u64,
     pub active: bool,
+    gr_diag_last_ns: Option<u64>,
+    gr_diag_seen: u32,
     pub gpu_id: u32,
     pub pci: *mut c_void,
     pub arch_mode: EngineArchMode,
@@ -3717,6 +3719,8 @@ impl LiveEngine {
             removing_pci: core::ptr::null_mut(),
             uvm_lifetime: 0,
             active: false,
+            gr_diag_last_ns: None,
+            gr_diag_seen: 0,
             gpu_id: 0,
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
@@ -12179,6 +12183,48 @@ impl LiveEngine {
             reserved_epoch: 0,
         };
         service_pascal_mmu_faults_with_sink(&mut io, &mut outcome, &mut sink)
+    }
+
+    #[inline(never)]
+    fn log_gr_interrupt_state(&mut self, pending: u32) {
+        if !matches!(self.arch_mode, EngineArchMode::Pascal(LegacyChipId::Gp102)) || pending & !0x10 == 0 {
+            return;
+        }
+        let now = self.read_ptimer_ns();
+        if self
+            .gr_diag_last_ns
+            .is_none_or(|last| now.wrapping_sub(last) >= 1_000_000_000)
+        {
+            self.gr_diag_last_ns = Some(now);
+            self.gr_diag_seen = 0;
+        }
+        if pending & !0x10 & !self.gr_diag_seen == 0 {
+            return;
+        }
+        self.gr_diag_seen |= pending;
+        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0200, pending) };
+        // Read before either FIFO or GR acknowledgement; raw offsets identify each sample.
+        for reg in [
+            0x400100, 0x400108, 0x400110, 0x400118, 0x400700, 0x400704, 0x400708,
+            0x409b00, 0x409c18, 0x409400,
+            0x409800, 0x409804, 0x409808, 0x40980c, 0x409810, 0x409814, 0x409818, 0x40981c,
+            0x2100, 0x254c, 0x259c, 0x25a0, 0x2640, 0x100e60,
+            0x10a100, 0x10a008, 0x10a010, 0x10a01c,
+            0x10a4a0, 0x10a4a4, 0x10a4b0, 0x10a4b4, 0x10a4c8, 0x10a4cc,
+        ] {
+            let value = self.rd32(u64::from(reg));
+            unsafe { nv_rs_bringup_note(self.pci, reg, value) };
+        }
+        let faults = self.rd32(0x259c);
+        for unit in 0..32 {
+            if faults & (1 << unit) != 0 {
+                for word in 0..4 {
+                    let reg = 0x2800 + unit * 16 + word * 4;
+                    let value = self.rd32(u64::from(reg));
+                    unsafe { nv_rs_bringup_note(self.pci, reg, value) };
+                }
+            }
+        }
     }
 
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
