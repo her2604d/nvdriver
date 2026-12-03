@@ -118,6 +118,7 @@ pub mod gp107_sec2;
 pub mod gp107_voltage;
 pub mod gp107_wpr;
 pub mod gp10x_gr_buffers;
+pub mod gp10x_mclk_p0;
 pub mod gp10x_vpr_scrub;
 pub mod gr_fecs_start;
 pub mod gr_global_buffers;
