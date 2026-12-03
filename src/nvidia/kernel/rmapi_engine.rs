@@ -12660,6 +12660,10 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
+        self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
+    }
+
     fn ramfc_policy(&mut self, _gpu: u32) -> RamfcPolicy {
         RamfcPolicy {
             flag_3f9: false,
@@ -15808,6 +15812,10 @@ impl Engine for LiveEnginePool {
 
     fn engine_runlist(&mut self, gpu: u32, engine: u32) -> Option<u32> {
         self.by_gpu_mut(gpu)?.engine_runlist(gpu, engine)
+    }
+
+    fn uses_gp107_ramfc(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu).is_some_and(|engine| engine.uses_gp107_ramfc(gpu))
     }
 
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy {
