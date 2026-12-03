@@ -89,6 +89,10 @@ bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
 bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out);
 void nv_rs_rmapi_drop_revoked_dmabuf_pins(u32 gpu_id);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
+bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev);
+#ifdef NV_RS_PCI_TEST_EDU
+int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id);
+#endif
 void nv_rs_rmapi_file_post(u64 owner);
 bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
