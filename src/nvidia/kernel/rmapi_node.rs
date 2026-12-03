@@ -4206,7 +4206,11 @@ pub(crate) unsafe fn update_live_telemetry(
                 if let Some(khz) = read_nafll_khz(0x13_6658) {
                     f.live_nvd_khz = khz;
                 }
-            } else if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 2 && f.pci_device_id == 0x1b06 {
+            } else if boot_id.boot0_arch == 0x130
+                && boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06
+                && nv_rs_gp10x_mclk_p0() != 0
+            {
+                // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
                 let mux_f0 = rd(0x13_73f0);
                 let ref_coeff = rd(0x13_2024);
                 let ref_sdm = rd(0x13_2034);

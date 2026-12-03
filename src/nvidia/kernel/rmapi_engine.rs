@@ -12185,9 +12185,18 @@ impl LiveEngine {
         service_pascal_mmu_faults_with_sink(&mut io, &mut outcome, &mut sink)
     }
 
+    /// The pre-acknowledgement GR fault capture is a GP10x MCLK bring-up diagnostic:
+    /// Pascal engines only, and only while the `gp10x_mclk_p0` parameter is non-zero.
+    fn gr_diag_enabled(&self) -> bool {
+        unsafe extern "C" {
+            fn nv_rs_gp10x_mclk_p0() -> u32;
+        }
+        matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102)) && unsafe { nv_rs_gp10x_mclk_p0() } != 0
+    }
+
     #[inline(never)]
     fn log_gr_interrupt_state(&mut self, pending: u32) {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102)) || pending & !0x10 == 0 {
+        if pending & !0x10 == 0 || !self.gr_diag_enabled() {
             return;
         }
         let now = self.read_ptimer_ns();
