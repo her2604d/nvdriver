@@ -12187,7 +12187,7 @@ impl LiveEngine {
 
     #[inline(never)]
     fn log_gr_interrupt_state(&mut self, pending: u32) {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(LegacyChipId::Gp102)) || pending & !0x10 == 0 {
+        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102)) || pending & !0x10 == 0 {
             return;
         }
         let now = self.read_ptimer_ns();
