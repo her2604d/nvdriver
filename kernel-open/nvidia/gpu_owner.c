@@ -71,6 +71,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool runtime_draining;
+    bool reboot_retained;
     bool aer_recovering;
     struct mutex runtime_gr_reset_lock;
     spinlock_t runtime_gr_reset_spin;
@@ -2560,6 +2561,12 @@ static void unlock_operation(void *opaque)
     struct nv_rs_gpu_owner *owner=opaque;
     mutex_unlock(&owner->operation);
 }
+static void owner_cleanup_finished(void)
+{
+    if (atomic_dec_and_test(&pending_owners))
+        wake_up_all(&owner_wait);
+}
+
 static void destroy_owner(void *opaque)
 {
     struct nv_rs_gpu_owner *owner = opaque;
@@ -2568,7 +2575,8 @@ static void destroy_owner(void *opaque)
     /* Probe failures do not consume the caller's PCI lease. The DMA context
      * has its own retained PCI reference through any delayed cleanup. */
     if (owner->owns_pci) nv_rs_pci_put(owner->pci);
-    if (atomic_dec_and_test(&pending_owners)) wake_up_all(&owner_wait);
+    if (!owner->reboot_retained)
+        owner_cleanup_finished();
     kfree(owner);
 }
 static void schedule_retry(void *opaque)
@@ -2817,6 +2825,8 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
 
 void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner)
 {
+    bool quarantined;
+
     if (!owner)
         return;
     smp_store_release(&owner->open_removing, true);
@@ -2847,7 +2857,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
-    {
+    if (!quarantined) {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
         int gen2_rc = nv_rs_gpu_retry_pcie_gen2_restore(owner->gpu);
         int p0_rc = nv_rs_gpu_retry_gv100_p0_restore(owner->gpu);
