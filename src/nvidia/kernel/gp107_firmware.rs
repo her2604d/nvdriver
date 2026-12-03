@@ -2005,10 +2005,13 @@ pub(crate) struct RuntimeClockBoard(pmu::BoardGroups);
 pub(crate) fn prepare_runtime_clock(
     lease: &GpuLease,
     shadow: u64,
+    chip: ChipId,
 ) -> Result<(PreparedFirmware, RuntimeClockBoard), i32> {
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
-    let fuses = pmu::read_vin_fuses(&mut guard)?;
+    let gp102 = chip == ChipId::Gp102;
+    if gp102 && guard.read(0x0008_8000)? != 0x1b06_10de { return Err(-95); }
+    let fuses = pmu::read_vin_fuses(&mut guard, gp102)?;
     let debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
         pmu_hwcfg: guard.read(PMU + 0x108)?,
@@ -2017,8 +2020,15 @@ pub(crate) fn prepare_runtime_clock(
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
-    let board = unsafe { pmu::BoardGroups::from_acpi(pci, &fuses)? };
-    let firmware = unsafe { prepare_image(ChipId::Gp107, pci, shadow, protected, debug, Some(registers))? };
+    let board = match unsafe { pmu::BoardGroups::from_acpi(pci, &fuses, gp102) } {
+        Ok(board) => board,
+        Err(_) if gp102 => {
+            let mut guard = unsafe { lease.lock_register_io()? };
+            pmu::BoardGroups::from_prom(&mut guard, &fuses)?
+        }
+        Err(error) => return Err(error),
+    };
+    let firmware = unsafe { prepare_image(chip, pci, shadow, protected, debug, Some(registers))? };
     Ok((firmware, RuntimeClockBoard(board)))
 }
 
@@ -2148,7 +2158,7 @@ impl PreparedFirmware {
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
         let mut guard = unsafe { lease.lock_register_io() }.map_err(Fatal)?;
         let pmu_baseline = if board.is_some() {
-            Some(pmu::read_clock_state(&mut guard).map_err(|error| Fallback(pmu::errno(error)))?)
+            Some(pmu::read_clock_state(&mut guard, board.is_some_and(|board| board.0.is_gp102())).map_err(|error| Fallback(pmu::errno(error)))?)
         } else {
             None
         };
@@ -2251,7 +2261,7 @@ struct ActiveAcrCycle {
     pmu: Option<pmu::SessionStorage>,
     pmu_running: bool,
     clock: Option<pmu::RuntimeClock>,
-    pmu_baseline: Option<[u32; 10]>,
+    pmu_baseline: Option<pmu::ClockState>,
     _owner_lease: GpuLease,
 }
 
@@ -2303,7 +2313,7 @@ impl ActiveAcrCycle {
         shadow: u64,
         fb_bytes: u64,
         owner_lease: GpuLease,
-        pmu_baseline: Option<[u32; 10]>,
+        pmu_baseline: Option<pmu::ClockState>,
     ) -> Result<Self, Gp107ClockRunError> {
         let with_pmu = pmu_baseline.is_some();
         let region = if with_pmu {
