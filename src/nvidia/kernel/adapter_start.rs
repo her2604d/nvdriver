@@ -3042,6 +3042,17 @@ fn poll_legacy_ina3221(
                 override_rb,
                 retryable,
             }
+            if let Some(clock) = clock.as_deref_mut() {
+                // The node mutex also protects the PRAMIN window used by RM and UVM.
+                // An ioctl can hold it while waiting for its clock request, so a
+                // periodic tick must leave the deadline pending when the node is busy.
+                if nv_rs_rmapi_node_trylock() != 0 {
+                    if nv_rs_runtime_clock_tick_due(pci) {
+                        let _ = clock.service(None);
+                    }
+                    nv_rs_rmapi_node_unlock();
+                }
+            }
         }
     }
 }

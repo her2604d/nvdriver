@@ -12788,6 +12788,17 @@ impl Engine for LiveEngine {
         self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
     }
 
+    fn gp107_cuda_boost(
+        &mut self, gpu: u32, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
+    ) -> NvStatus {
+        if !self.uses_gp107_ramfc(gpu) || !self.has_gp107_graphics() {
+            return NvStatus::NOT_SUPPORTED;
+        }
+        NvStatus(unsafe {
+            nv_rs_runtime_request_clock(self.pci, client, handle, flags, duration, destroy)
+        })
+    }
+
     fn ramfc_policy(&mut self, _gpu: u32) -> RamfcPolicy {
         RamfcPolicy {
             flag_3f9: false,
@@ -15965,6 +15976,14 @@ impl Engine for LiveEnginePool {
             .map_or(status::INVALID_STATE, |engine| {
                 engine.gp107_write_compute_preemption(gpu, group, mode)
             })
+    }
+
+    fn gp107_cuda_boost(
+        &mut self, gpu: u32, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
+    ) -> NvStatus {
+        self.by_gpu_mut(gpu).map_or(NvStatus::NOT_SUPPORTED, |engine| {
+            engine.gp107_cuda_boost(gpu, client, handle, flags, duration, destroy)
+        })
     }
 
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy {
