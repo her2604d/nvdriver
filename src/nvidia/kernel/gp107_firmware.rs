@@ -978,6 +978,12 @@ fn wpr_bounds(guard: &mut LockedGpuRegisters) -> Result<[(u64, u64); 2], i32> {
             *lo = u64::from(guard.read(WPR_INDEX)? & 0xffff_ff00) << 8;
             guard.write(WPR_INDEX, selector + 1)?;
             *hi = u64::from(guard.read(WPR_INDEX)? & 0xffff_ff00) << 8;
+            // Stock RM treats an inverted range as disabled. Normalize it so
+            // the VBIOS and ACR unload can use different disabled bounds.
+            if *hi < *lo {
+                *lo = 0;
+                *hi = 0;
+            }
         }
         Ok(bounds)
     })();
