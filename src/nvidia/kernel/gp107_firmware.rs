@@ -725,6 +725,15 @@ fn reset_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
     Err(-110)
 }
 
+/// Reset the GP102 PMU Falcon via `NV_PPWR_FALCON_ENGINE` (`0x10a3c0`) and wait for
+/// IMEM/DMEM scrub (`0x10a10c` bits 2:1 clear), matching stock 580.178.04 GP102 cold
+/// POST observation and Nouveau `gp102_flcn_reset_eng`.
+#[inline(never)]
+pub(crate) fn reset_pmu_for_cold_post(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    guard.write(PMU + 0x014, u32::MAX)?;
+    reset_falcon(guard, PMU)
+}
+
 fn bind_falcon_instance(guard: &mut LockedGpuRegisters, instance: u64) -> Result<(), i32> {
     masked_write(guard, SEC2 + 0x048, 1, 1)?;
     masked_write(guard, SEC2 + 0x604, 7, 0)?;

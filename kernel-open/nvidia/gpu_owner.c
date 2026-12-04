@@ -3001,3 +3001,8 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
         nv_rs_gpu_release_driver(owner->gpu);
     }
 }
+
+static bool gp102_cold_post;
+module_param(gp102_cold_post, bool, 0400);
+MODULE_PARM_DESC(gp102_cold_post, "Opt-in: POST an un-POSTed GTX 1080 Ti (GP102, 10de:1b06) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load; default: 0)");
+bool nv_rs_gp102_cold_post(void) { return gp102_cold_post; }
