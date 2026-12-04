@@ -95,7 +95,7 @@ struct nv_rs_gpu_owner {
     int key, runtime_error, runtime_ready, runtime_stopped, runtime_exit_error;
     int runtime_lock, runtime_wq, runtime_stop, runtime_clock_lock, runtime_clock_done;
     int runtime_clock_status;
-    bool gp107, runtime_clock_available, runtime_clock_pending;
+    bool gp107, runtime_clock_available, runtime_clock_pending, runtime_fast_tick;
     void *pci, *runtime_task;
     bool runtime_parked, runtime_started, runtime_stopping, runtime_stop_req;
 };
