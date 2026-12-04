@@ -2682,6 +2682,21 @@ fn start_graphics(
     let channel = state.channel.as_ref().ok_or(-5)?;
     channel.configure_mmu(aperture.guard)?;
     channel.bind_userd_bar(aperture)?;
+    if graphics.chip() == ChipId::Gp102 && aperture.guard.read(0x88000)? == 0x1b0610de {
+        // On a cold-POSTed card (after firmware skip or PCIe SBR), BIF's BAR1 shadow
+        // (0x12d0) is still at its power-on default (0xc0000000) and a latched BAR1/HUB
+        // MMU fault (0x259c / 0x2100 bit 28) survives the PFIFO PMC_ENABLE pulse and
+        // stalls runlist submission. Mirror stock 580.178.04 init (initialize_bif_fifo_shadow
+        // + W1C clear 0x259c and 0x2100) before publishing the scratch runlist.
+        let bar1_lo = aperture.guard.read(0x8_8014)?;
+        let bar1_hi = aperture.guard.read(0x8_8018)?;
+        aperture.guard.write(0x12d0, (bar1_lo >> 26) | ((bar1_hi & 0xff) << 6))?;
+        let fault_id = aperture.guard.read(0x259c)?;
+        if fault_id != 0 {
+            aperture.guard.write(0x259c, fault_id)?;
+        }
+        aperture.guard.write(0x2100, u32::MAX)?;
+    }
     channel.publish(aperture.guard)?;
     let (floorsweeping, pes_masks, global_bytes) = graphics.initialize(aperture.guard)?;
     state.floorsweeping = Some(floorsweeping);
