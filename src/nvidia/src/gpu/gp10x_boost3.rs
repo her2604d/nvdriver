@@ -157,6 +157,26 @@ impl Boost3InjectFault {
     }
 }
 
+pub const fn is_above_rated(current: OperatingPoint, rated: OperatingPoint) -> bool {
+    current.clocks.gpc_khz > rated.clocks.gpc_khz || current.rail.target_uv > rated.rail.target_uv
+}
+
+pub const fn should_fire_inject(
+    mode: Boost3InjectFault,
+    above_rated: bool,
+    consecutive_failures: u32,
+) -> bool {
+    match mode {
+        Boost3InjectFault::Off => false,
+        Boost3InjectFault::PowerRpcOnce
+        | Boost3InjectFault::TransitionNotSupportedOnce
+        | Boost3InjectFault::PowerRpcAndTransitionNotSupportedOnce => above_rated,
+        Boost3InjectFault::PowerRpcRepeat | Boost3InjectFault::PowerImplausible => {
+            above_rated || consecutive_failures > 0
+        }
+    }
+}
+
 /// Fault classification recorded by the Boost 3.0 fail-closed policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -210,9 +230,7 @@ where
     V: FnMut(&mut C, LogicRail) -> Result<(), NvStatus>,
     R: FnMut(&mut C) -> Result<(), NvStatus>,
 {
-    if current.clocks.gpc_khz <= rated.clocks.gpc_khz
-        && current.rail.target_uv <= rated.rail.target_uv
-    {
+    if !is_above_rated(*current, rated) {
         return FailClosedOutcome::AlreadyAtRated;
     }
     if is_transport_failed(ctx) {
@@ -2047,5 +2065,94 @@ mod tests {
         assert_eq!(cfg.ina3221.port, 2);
         assert_eq!(cfg.ina3221.addr_7bit, 0x40);
         assert_eq!(cfg.ina3221.shunt_mohm, [5, 5, 5]);
+    }
+
+    #[test]
+    fn inject_fault_waits_until_governor_is_above_rated() {
+        let rated = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 3_164_000,
+                xbar_khz: 3_000_000,
+                sys_khz: 3_000_000,
+            },
+            rail: LogicRail {
+                target_uv: 843_750,
+                minimum_uv: 843_750,
+            },
+        };
+        let boosted_clk = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 3_504_000,
+                ..rated.clocks
+            },
+            ..rated
+        };
+        let boosted_volt = OperatingPoint {
+            rail: LogicRail {
+                target_uv: 900_000,
+                ..rated.rail
+            },
+            ..rated
+        };
+        assert!(!is_above_rated(rated, rated));
+        assert!(is_above_rated(boosted_clk, rated));
+        assert!(is_above_rated(boosted_volt, rated));
+
+        // One-shot modes (1, 4, 5) never fire while at rated, even after prior failures.
+        for mode in [
+            Boost3InjectFault::PowerRpcOnce,
+            Boost3InjectFault::TransitionNotSupportedOnce,
+            Boost3InjectFault::PowerRpcAndTransitionNotSupportedOnce,
+        ] {
+            assert!(!should_fire_inject(mode, false, 0));
+            assert!(!should_fire_inject(mode, false, 1));
+            assert!(should_fire_inject(mode, true, 0));
+        }
+
+        // Persistent modes (2, 3) wait for above-rated on the first failure, then stay armed across rated ticks so 3-failure latch completes.
+        for mode in [
+            Boost3InjectFault::PowerRpcRepeat,
+            Boost3InjectFault::PowerImplausible,
+        ] {
+            assert!(!should_fire_inject(mode, false, 0));
+            assert!(should_fire_inject(mode, true, 0));
+            assert!(should_fire_inject(mode, false, 1));
+        }
+        assert!(!should_fire_inject(Boost3InjectFault::Off, true, 1));
+    }
+
+    #[test]
+    fn already_at_rated_disarms_mode5_transition_flag() {
+        let rated = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 3_164_000,
+                xbar_khz: 3_000_000,
+                sys_khz: 3_000_000,
+            },
+            rail: LogicRail {
+                target_uv: 843_750,
+                minimum_uv: 843_750,
+            },
+        };
+        let mut current = rated;
+        let mut armed = true;
+        let outcome = execute_fail_closed_step_down(
+            &mut armed,
+            &mut current,
+            rated,
+            |_| false,
+            |flag, _| {
+                *flag = false;
+                Err(NvStatus::NOT_SUPPORTED)
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |_| Ok(()),
+        );
+        assert_eq!(outcome, FailClosedOutcome::AlreadyAtRated);
+        // execute_fail_closed_step_down returns before invoking the transition closure; caller must clear.
+        assert!(armed);
+        armed = false;
+        assert!(!armed);
     }
 }

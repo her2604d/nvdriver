@@ -1389,7 +1389,14 @@ impl Session {
 
         let mut status_buf = ImageBuffer::allocate(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_BYTES)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
-        match Self::query_pmgr_power_mw(io, transport, ina, &mut status_buf, false, None) {
+        match Self::query_pmgr_power_mw(
+            io,
+            transport,
+            ina,
+            &mut status_buf,
+            gp10x_boost3::Boost3InjectFault::Off,
+            None,
+        ) {
             Ok(Some(mw)) => Ok((status_buf, mw)),
             Ok(None) => {
                 let _ = Self::unload_pmgr_power(io, transport);
@@ -1421,39 +1428,35 @@ impl Session {
         transport: &mut pmu_fbq::Transport,
         ina: gp10x_boost3::Ina3221Config,
         status_buf: &mut ImageBuffer,
-        allow_inject: bool,
+        inject: gp10x_boost3::Boost3InjectFault,
         inject_56_out: Option<&mut bool>,
     ) -> Result<Option<u32>, NvStatus> {
         use pmu_fbq::{Io, Queue};
-        if allow_inject {
-            match gp10x_boost3::Boost3InjectFault::from_param(unsafe {
-                nv_rs_gp10x_boost3_inject_fault()
-            }) {
-                gp10x_boost3::Boost3InjectFault::PowerRpcOnce => {
-                    unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
-                    io.note(0x4c47_0274, pmu_fbq::GENERIC.0);
-                    io.note(0x4c47_0276, 0xfe);
-                    return Err(pmu_fbq::GENERIC);
-                }
-                gp10x_boost3::Boost3InjectFault::PowerRpcRepeat => {
-                    io.note(0x4c47_0274, pmu_fbq::GENERIC.0);
-                    io.note(0x4c47_0276, 0xfd);
-                    return Err(pmu_fbq::GENERIC);
-                }
-                gp10x_boost3::Boost3InjectFault::PowerImplausible => {
-                    return Ok(None);
-                }
-                gp10x_boost3::Boost3InjectFault::PowerRpcAndTransitionNotSupportedOnce => {
-                    unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
-                    if let Some(flag) = inject_56_out {
-                        *flag = true;
-                    }
-                    io.note(0x4c47_0274, pmu_fbq::GENERIC.0);
-                    io.note(0x4c47_0276, 0xfc);
-                    return Err(pmu_fbq::GENERIC);
-                }
-                _ => {}
+        match inject {
+            gp10x_boost3::Boost3InjectFault::PowerRpcOnce => {
+                unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
+                io.note(0x4c47_0274, pmu_fbq::GENERIC.0);
+                io.note(0x4c47_0276, 0xfe);
+                return Err(pmu_fbq::GENERIC);
             }
+            gp10x_boost3::Boost3InjectFault::PowerRpcRepeat => {
+                io.note(0x4c47_0274, pmu_fbq::GENERIC.0);
+                io.note(0x4c47_0276, 0xfd);
+                return Err(pmu_fbq::GENERIC);
+            }
+            gp10x_boost3::Boost3InjectFault::PowerImplausible => {
+                return Ok(None);
+            }
+            gp10x_boost3::Boost3InjectFault::PowerRpcAndTransitionNotSupportedOnce => {
+                unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
+                if let Some(flag) = inject_56_out {
+                    *flag = true;
+                }
+                io.note(0x4c47_0274, pmu_fbq::GENERIC.0);
+                io.note(0x4c47_0276, 0xfc);
+                return Err(pmu_fbq::GENERIC);
+            }
+            _ => {}
         }
         gp10x_boost3::init_pmgr_channel_status_request(ina, status_buf.bytes_mut())?;
         io.surface_write(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_OFFSET, status_buf.bytes())?;
@@ -2175,7 +2178,7 @@ impl ClockHardware {
                         transport_ref,
                         b3.cfg.ina3221,
                         &mut b3.pmgr_status,
-                        false,
+                        gp10x_boost3::Boost3InjectFault::Off,
                         None,
                     )
                     .ok()
@@ -2281,6 +2284,9 @@ impl ClockHardware {
         let pci = io.aperture.guard.pci_token();
         let rated_power_mw = self.boost3.as_ref().map_or(0, |b3| b3.cfg.rated_power_mw);
         if !self.raised {
+            if let Some(b3) = self.boost3.as_mut() {
+                b3.inject_transition_56 = false;
+            }
             crate::rmapi_node::gp10x_publish_power_volt(
                 pci,
                 self.current.rail.target_uv,
@@ -2322,6 +2328,9 @@ impl ClockHardware {
             |(hw, io, transport)| hw.restore(io, transport),
         );
         let (hw, io, transport) = ctx;
+        if let Some(b3) = hw.boost3.as_mut() {
+            b3.inject_transition_56 = false;
+        }
         match outcome {
             gp10x_boost3::FailClosedOutcome::AlreadyAtRated => {
                 crate::rmapi_node::gp10x_publish_power_volt(
@@ -2456,7 +2465,7 @@ impl ClockHardware {
         if self.mclk_restore_failed || self.thermal_guard.is_latched() || transport.has_failed() {
             return;
         }
-        let Some((cfg, last_step_ns, last_refresh_ns, faulted, latched, rated)) =
+        let Some((cfg, last_step_ns, last_refresh_ns, faulted, latched, rated, consec_failures)) =
             self.boost3.as_ref().map(|b3| {
                 (
                     b3.cfg,
@@ -2465,6 +2474,7 @@ impl ClockHardware {
                     b3.faulted,
                     b3.gov.is_latched(),
                     b3.rated_point,
+                    b3.gov.consecutive_failures(),
                 )
             })
         else {
@@ -2489,7 +2499,7 @@ impl ClockHardware {
                     transport,
                     cfg.ina3221,
                     &mut b3.pmgr_status,
-                    false,
+                    gp10x_boost3::Boost3InjectFault::Off,
                     None,
                 )
                 .ok()
@@ -2523,10 +2533,17 @@ impl ClockHardware {
             b3.last_step_ns = now;
         }
 
-        // Test-only one-shot transition 0x56 fault injection (mode 4).
-        if gp10x_boost3::Boost3InjectFault::from_param(unsafe { nv_rs_gp10x_boost3_inject_fault() })
-            == gp10x_boost3::Boost3InjectFault::TransitionNotSupportedOnce
-        {
+        let raw_inject = gp10x_boost3::Boost3InjectFault::from_param(unsafe {
+            nv_rs_gp10x_boost3_inject_fault()
+        });
+        let above_rated = gp10x_boost3::is_above_rated(self.current, rated);
+        let inject_mode = if gp10x_boost3::should_fire_inject(raw_inject, above_rated, consec_failures) {
+            raw_inject
+        } else {
+            gp10x_boost3::Boost3InjectFault::Off
+        };
+
+        if inject_mode == gp10x_boost3::Boost3InjectFault::TransitionNotSupportedOnce {
             unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
             io.note(0x4c47_026f, NvStatus::NOT_SUPPORTED.0);
             if let Some(b3) = self.boost3.as_mut() {
@@ -2554,7 +2571,7 @@ impl ClockHardware {
                 transport,
                 cfg.ina3221,
                 &mut b3.pmgr_status,
-                true,
+                inject_mode,
                 Some(&mut b3.inject_transition_56),
             ) {
                 Ok(Some(mw)) => Some(mw),
