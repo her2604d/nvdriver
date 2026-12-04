@@ -1,0 +1,72 @@
+# nvdriver: GTX 1080 Ti testing branch
+
+This branch, `gp102-1080ti`, collects everything that runs a **GeForce GTX 1080 Ti** (GP102, `10de:1b06`) on [nvdriver](https://github.com/nvdriver/nvdriver) at the speed of NVIDIA's own driver, in one place, while the pieces go through review upstream.
+
+**It is not a separate driver.** nvdriver is Eric Hartford's project, and the main repository is its home. Every change here is also an upstream pull request, and this branch shrinks to nothing as they merge. Please report problems on the [main repository's issues](https://github.com/nvdriver/nvdriver/issues), not here.
+
+It is an experimental research driver. Use a spare machine, not your daily one.
+
+## What you get
+
+All measured on an EVGA GTX 1080 Ti SC2 (Linux 7.3.6, NVIDIA 580.178.04 userspace), compared with NVIDIA's own driver on the same card:
+
+| | This branch | NVIDIA's driver |
+|---|---|---|
+| CUDA, cuDNN 9.5, PyTorch, llama.cpp | works | works |
+| Memory clock | 5505 MHz, 425 GB/s | 5505 MHz |
+| Core clock under load | up to ~1961 MHz | ~1961 MHz |
+| PCIe copies to / from the card | ~12.8 / 13.2 GB/s (Gen3) | 12.9 / 13.5 GB/s |
+| Qwen2.5-14B Q4_K_M, pp512 / tg128 | ~536 / ~30 tok/s | ~537 / ~29.5 tok/s |
+| Fan | the card's own curve | the card's own curve |
+
+A second board (ASUS, a different VBIOS) has confirmed the memory clock, fan curve, PCIe and correctness results. Boost reached the right clock there too. See [#483](https://github.com/nvdriver/nvdriver/pull/483), [#524](https://github.com/nvdriver/nvdriver/pull/524) and [#530](https://github.com/nvdriver/nvdriver/pull/530).
+
+## What's in it, and the switches
+
+The base is upstream PR #332 (the Pascal runtime) plus [#545](https://github.com/nvdriver/nvdriver/pull/545) (the GTX 1080 Ti on top of it). On top of that, each feature has its own module option. Everything except PCIe is **off by default**, and every option is limited to `10de:1b06`.
+
+| Option | What it does | Upstream |
+|---|---|---|
+| `gp10x_mclk_p0=3` | Full GDDR5X memory clock (P0) | #476 |
+| `gp10x_fan_pmu=1` | The card's own fan curve, plus a thermal safety net. `=2` is a dry run: it prints what it would send and sends nothing | #483 |
+| `gp10x_boost3=1` | GPU Boost 3.0 within the VBIOS voltage, power and thermal limits. It drops to the rated clock on any sensor or firmware error | #530 |
+| *(automatic)* | PCIe link retrained out of Gen1 at runtime start. `force_pcie_gen=1` pins Gen1; `force_pcie_gen_map=<BDF>=0` leaves a device untouched | #524 |
+| `gp102_cold_post=1` | Starts a card the system firmware never started (secondary GPUs, coreboot) | #488 |
+
+Boost only runs while CUDA work is running. An idle card sits at its idle clock.
+
+## Install
+
+1. Install NVIDIA's **580.178.04** userspace without its kernel modules (`--no-kernel-modules` on the `.run` installer), and keep NVIDIA's `nvidia` module from loading.
+2. Clone and check out this branch:
+   ```sh
+   git clone https://github.com/randomchaos7800-hub/nvdriver.git
+   cd nvdriver && git checkout gp102-1080ti
+   ```
+3. Install with the options you want. A safe first run is the fan dry run, at the default clocks:
+   ```sh
+   MODPROBE_ARGS="driver_version=580.178.04 gp10x_fan_pmu=2" ./install.sh
+   ```
+   For the full set, the way the test bench runs it:
+   ```sh
+   MODPROBE_ARGS="driver_version=580.178.04 gp10x_fan_pmu=1 gp10x_mclk_p0=3 gp10x_boost3=1" ./install.sh
+   ```
+   On Linux 7.3, the DRM part of the build fails until upstream [#541](https://github.com/nvdriver/nvdriver/pull/541) lands. If it does, build the compute driver alone with `make modules CONFIG_DRM=`.
+   If the installer's UVM bridge check fails on your kernel, `BUILD_BRIDGES=0` is how the test bench was first set up.
+4. Check that it's alive: `dmesg | grep nvidia_rs`, then `nvidia-smi`, then a small CUDA program. The test bench runs CUDA programs through `tools/rmapi_namespace_launcher.py` (see the main README); that's the tested path. Clocks, power, fan and temperature are in hwmon (`sensors`, or `/sys/class/hwmon/*/` with name `nvdriver`).
+
+`./uninstall.sh` removes it again.
+
+## Known limits
+
+- **Tested on the GTX 1080 Ti only** (two boards). Other Pascal cards need their own testing.
+- **Reboot after the first unload.** The first unload after a cold boot can lock the card until a reboot (an upstream check in #332, reported there). Later unloads are clean.
+- **Killing a CUDA program in the middle of a long kernel** (tens of milliseconds or more) leaves the next CUDA program unable to start until a reboot. Short kernels recover cleanly. The cause is in the shared teardown path and is being worked on.
+- **One card at a time.** Some boost readings are still shared across cards, so don't run boost on two cards at once yet.
+- **CUDA 12.x userspace.** The card runs NVIDIA's 580 userspace; CUDA 13 dropped Pascal as a build target.
+
+## Testing and reporting
+
+If you have a 1080 Ti and a spare Linux box, every board helps. Start with `gp10x_fan_pmu=2` and post the `dmesg` lines on #483. For anything else, open an issue on the [main repository](https://github.com/nvdriver/nvdriver/issues), with your board, VBIOS version (from `nvidia-smi -q`), kernel and the relevant `dmesg` lines.
+
+Credits: Eric Hartford (nvdriver), mstsirkin (#332, the Pascal runtime), festeraeb (#358, GP104/GP106), gdevenyi (second-board testing and stock recordings), dcr000 (P100 work and the regulator guard idea), Scottcjn (review). Bench and write-up: [Boundary Labs](https://boundarylabs.org/open-gpu-driver-1080ti.html).
