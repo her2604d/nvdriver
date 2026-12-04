@@ -107,6 +107,8 @@ unsafe extern "C" {
     );
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
     fn nv_rs_gp10x_boost3() -> u32;
+    fn nv_rs_gp10x_boost3_inject_fault() -> u32;
+    fn nv_rs_gp10x_boost3_clear_inject_fault();
     fn nv_rs_runtime_set_fast_tick(pci: *mut c_void, fast: bool);
     fn nv_rs_os_busy_us(microseconds: u32);
 }
@@ -292,9 +294,11 @@ struct Boost3Box {
 
 impl Boost3Box {
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cfg: gp10x_boost3::Boost3VbiosConfig,
         vrel_uv: u32,
+        rated_point: OperatingPoint,
         ladder: ImageBuffer,
         vf_status: ImageBuffer,
         vfe_get_buf: ImageBuffer,
@@ -308,6 +312,7 @@ impl Boost3Box {
         unsafe {
             core::ptr::addr_of_mut!((*ptr).cfg).write(cfg);
             core::ptr::addr_of_mut!((*ptr).vrel_uv).write(vrel_uv);
+            core::ptr::addr_of_mut!((*ptr).rated_point).write(rated_point);
             core::ptr::addr_of_mut!((*ptr).gov).write(gp10x_boost3::Boost3Governor::new());
             core::ptr::addr_of_mut!((*ptr).ladder).write(ladder);
             core::ptr::addr_of_mut!((*ptr).vf_status).write(vf_status);
@@ -318,6 +323,7 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).last_logged_khz).write(last_logged_khz);
             core::ptr::addr_of_mut!((*ptr).fast_tick_on).write(false);
             core::ptr::addr_of_mut!((*ptr).faulted).write(false);
+            core::ptr::addr_of_mut!((*ptr).inject_transition_56).write(false);
         }
         Ok(Self { storage })
     }
@@ -347,6 +353,7 @@ impl Drop for Boost3Box {
 struct Boost3State {
     cfg: gp10x_boost3::Boost3VbiosConfig,
     vrel_uv: u32,
+    rated_point: OperatingPoint,
     gov: gp10x_boost3::Boost3Governor,
     ladder: ImageBuffer,
     vf_status: ImageBuffer,
@@ -357,6 +364,7 @@ struct Boost3State {
     last_logged_khz: u32,
     fast_tick_on: bool,
     faulted: bool,
+    inject_transition_56: bool,
 }
 
 impl Boost3State {
@@ -825,7 +833,10 @@ impl BoardGroups {
     }
 
     fn set_fll_requests(io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, fll: &[u8], point: OperatingPoint, ascending: bool, packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES]) -> Result<(), NvStatus> {
-        Self::request_fll(io, transport, point, ascending, packet)?;
+        if let Err(status) = Self::request_fll(io, transport, point, ascending, packet) {
+            io.note(0x4c47_026c, (1u32 << 24) | (u32::from(packet[5]) << 16) | (status.0 & 0xffff));
+            return Err(status);
+        }
         Self::verify_fll(io, fll, point.clocks, true)
     }
 
@@ -873,6 +884,7 @@ impl BoardGroups {
                 return Ok(());
             }
             if io.clock.monotonic_ns().wrapping_sub(start) >= DEADLINE_NS {
+                if gp102 { io.note(0x4c47_026c, (4u32 << 24) | (pmu_ls_start::TIMEOUT.0 & 0xffff)); }
                 return match observed {
                     Ok(clocks) => {
                         io.note(0x4c47_01c0, expected.gpc_khz);
@@ -930,9 +942,10 @@ impl BoardGroups {
         vid: &gp107_voltage::ThermalVid,
         rail: LogicRail,
         packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
+        gp102: bool,
     ) -> Result<u32, NvStatus> {
         let duty = vid.expected_duty(rail.target_uv)?;
-        Self::set_logic_voltage(io, transport, rail, packet)?;
+        Self::set_logic_voltage(io, transport, rail, packet, gp102)?;
         Self::verify_voltage(io, transport, vid, duty, rail.target_uv)?;
         Ok(duty)
     }
@@ -958,13 +971,18 @@ impl BoardGroups {
         transport: &mut pmu_fbq::Transport,
         rail: LogicRail,
         packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
+        gp102: bool,
     ) -> Result<(), NvStatus> {
-        for action in [VoltageAction::Validate, VoltageAction::Set] {
+        for (step, action) in [(2u32, VoltageAction::Validate), (3u32, VoltageAction::Set)] {
             rail.voltage_request(action, packet)?;
             let status = transport
                 .execute(io, packet)
                 .inspect_err(|status| io.note(0x4c47_01ca, status.0))?;
             if status != NvStatus::OK {
+                if gp102 { io.note(
+                    0x4c47_026c,
+                    (step << 24) | (u32::from(packet[5]) << 16) | (status.0 & 0xffff),
+                ); }
                 return Err(status);
             }
         }
@@ -1374,7 +1392,7 @@ impl Session {
 
         let mut status_buf = ImageBuffer::allocate(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_BYTES)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
-        match Self::query_pmgr_power_mw(io, transport, ina, &mut status_buf) {
+        match Self::query_pmgr_power_mw(io, transport, ina, &mut status_buf, false, None) {
             Ok(Some(mw)) => Ok((status_buf, mw)),
             Ok(None) => {
                 let _ = Self::unload_pmgr_power(io, transport);
@@ -1406,8 +1424,40 @@ impl Session {
         transport: &mut pmu_fbq::Transport,
         ina: gp10x_boost3::Ina3221Config,
         status_buf: &mut ImageBuffer,
+        allow_inject: bool,
+        inject_56_out: Option<&mut bool>,
     ) -> Result<Option<u32>, NvStatus> {
         use pmu_fbq::{Io, Queue};
+        if allow_inject {
+            match gp10x_boost3::Boost3InjectFault::from_param(unsafe {
+                nv_rs_gp10x_boost3_inject_fault()
+            }) {
+                gp10x_boost3::Boost3InjectFault::PowerRpcOnce => {
+                    unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
+                    io.note(0x4c47_0274, pmu_fbq::GENERIC.0);
+                    io.note(0x4c47_0276, 0xfe);
+                    return Err(pmu_fbq::GENERIC);
+                }
+                gp10x_boost3::Boost3InjectFault::PowerRpcRepeat => {
+                    io.note(0x4c47_0274, pmu_fbq::GENERIC.0);
+                    io.note(0x4c47_0276, 0xfd);
+                    return Err(pmu_fbq::GENERIC);
+                }
+                gp10x_boost3::Boost3InjectFault::PowerImplausible => {
+                    return Ok(None);
+                }
+                gp10x_boost3::Boost3InjectFault::PowerRpcAndTransitionNotSupportedOnce => {
+                    unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
+                    if let Some(flag) = inject_56_out {
+                        *flag = true;
+                    }
+                    io.note(0x4c47_0274, pmu_fbq::GENERIC.0);
+                    io.note(0x4c47_0276, 0xfc);
+                    return Err(pmu_fbq::GENERIC);
+                }
+                _ => {}
+            }
+        }
         gp10x_boost3::init_pmgr_channel_status_request(ina, status_buf.bytes_mut())?;
         io.surface_write(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_OFFSET, status_buf.bytes())?;
         let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(gp10x_boost3::PMGR_CLASS_PWR_CHANNEL);
@@ -1421,6 +1471,10 @@ impl Session {
         )?;
         if status != NvStatus::OK {
             io.note(0x4c47_0274, status.0);
+            io.note(
+                0x4c47_0276,
+                u32::from(request[5]) | (u32::from(request[4]) << 8),
+            );
             return Err(status);
         }
         io.surface_read(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_OFFSET, status_buf.bytes_mut())?;
@@ -1523,10 +1577,12 @@ impl Session {
             initial_uv,
             idle_power_mw,
             cfg.rated_power_mw,
+            None,
         );
         Ok(Some(Boost3Box::new(
             cfg,
             vrel_uv,
+            rated_peak,
             ladder_buf,
             status,
             vfe_get_buf,
@@ -1586,6 +1642,8 @@ impl Session {
         if vid.expected_duty(initial_uv)? != duty {
             return Err(INVALID_STATE);
         }
+        let (vid_period, vid_base_uv, vid_scale_uv) = vid.calibration();
+        if board.gp102 { crate::rmapi_node::gp10x_publish_vid_calibration(vid_period, vid_base_uv, vid_scale_uv); }
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
         let boost3 = if board.gp102 { Self::try_init_boost3(io, transport, tables, status, point, initial_uv)? } else { None };
         RuntimeClock::allocate(tables.fll, tables.rom, vid, baseline, point, levels.highest_target(), board.gp102, boost3)
@@ -1610,7 +1668,8 @@ impl Session {
         }
         let latched_before = clock.data().hardware.mclk_restore_failed;
         let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
-        crate::rmapi_node::gp10x_publish_power_volt(io.aperture.guard.pci_token(), 0, 0, 0);
+        crate::rmapi_node::gp10x_publish_power_volt(io.aperture.guard.pci_token(), 0, 0, 0, None);
+        crate::rmapi_node::gp10x_clear_vid_calibration();
         if clock.data().hardware.boost3.is_some() && !self.transport.has_failed() {
             let _ = Self::unload_pmgr_power(&mut io, &mut self.transport);
         }
@@ -1948,6 +2007,7 @@ impl ClockHardware {
                 &self.vid,
                 self.peak.rail,
                 packet,
+                self.gp102,
             )?;
             io.note(0x4c47_01a7, raised);
             io.note(0x4c47_01aa, 1);
@@ -1972,7 +2032,9 @@ impl ClockHardware {
         self.current = self.peak;
         if let Some(b3) = self.boost3.as_mut() {
             if !b3.faulted {
+                b3.rated_point = self.peak;
                 b3.gov.reset();
+                b3.inject_transition_56 = false;
                 b3.last_step_ns = 0;
                 b3.last_refresh_ns = io.clock.monotonic_ns();
                 b3.last_logged_khz = self.peak.clocks.gpc_khz;
@@ -2044,7 +2106,7 @@ impl ClockHardware {
             let target = self.baseline.rail.target_uv;
             let duty = self.vid.expected_duty(target)?;
             if !self.voltage_restore_accepted {
-                BoardGroups::set_logic_voltage(io, transport, self.baseline.rail, packet)
+                BoardGroups::set_logic_voltage(io, transport, self.baseline.rail, packet, false)
                     .inspect_err(|status| io.note(0x4c47_01ba, status.0))?;
                 self.voltage_restore_accepted = true;
             }
@@ -2065,6 +2127,7 @@ impl ClockHardware {
         if let Some(b3) = self.boost3.as_mut() {
             b3.gov.reset();
             b3.fast_tick_on = false;
+            b3.inject_transition_56 = false;
         }
         let transport_failed = transport.has_failed();
         let mclk_p0_active = self.mclk_p0_active;
@@ -2100,7 +2163,7 @@ impl ClockHardware {
             |(io, transport, _, packet_buf, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                let duty = BoardGroups::set_verified_voltage(io, transport, vid, baseline.rail, packet)?;
+                let duty = BoardGroups::set_verified_voltage(io, transport, vid, baseline.rail, packet, true)?;
                 io.note(0x4c47_01a8, duty);
                 Ok(())
             },
@@ -2115,6 +2178,8 @@ impl ClockHardware {
                         transport_ref,
                         b3.cfg.ina3221,
                         &mut b3.pmgr_status,
+                        false,
+                        None,
                     )
                     .ok()
                     .flatten()
@@ -2127,6 +2192,7 @@ impl ClockHardware {
                     self.baseline.rail.target_uv,
                     idle_mw,
                     b3.cfg.rated_power_mw,
+                    Some(self.baseline.clocks.gpc_khz / 2000),
                 );
             }
         }
@@ -2138,7 +2204,11 @@ impl ClockHardware {
     }
 
     fn boost3_above_rated(&self) -> bool {
-        self.raised && self.current.clocks.gpc_khz > self.peak.clocks.gpc_khz
+        let rated_khz = self
+            .boost3
+            .as_ref()
+            .map_or(self.peak.clocks.gpc_khz, |b3| b3.rated_point.clocks.gpc_khz);
+        self.raised && self.current.clocks.gpc_khz > rated_khz
     }
 
     #[inline(never)]
@@ -2161,12 +2231,12 @@ impl ClockHardware {
             self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         if target.rail.target_uv > cur.rail.target_uv {
             // Raising: voltage first, then clocks (ascending).
-            let _ = BoardGroups::set_verified_voltage(io, transport, &self.vid, target.rail, packet)?;
+            let _ = BoardGroups::set_verified_voltage(io, transport, &self.vid, target.rail, packet, true)?;
             BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, true, packet)?;
         } else if target.rail.target_uv < cur.rail.target_uv {
             // Lowering: clocks first (descending), then voltage.
             BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, false, packet)?;
-            let _ = BoardGroups::set_verified_voltage(io, transport, &self.vid, target.rail, packet)?;
+            let _ = BoardGroups::set_verified_voltage(io, transport, &self.vid, target.rail, packet, true)?;
         } else {
             let ascending = target.clocks.gpc_khz >= cur.clocks.gpc_khz;
             BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, ascending, packet)?;
@@ -2176,25 +2246,208 @@ impl ClockHardware {
     }
 
     #[inline(never)]
+    fn emit_boost3_transition(
+        &mut self,
+        io: &PmuIo<'_, '_>,
+        point: OperatingPoint,
+        power_mw: Option<u32>,
+        force_note: bool,
+    ) {
+        let rated_power_mw = if let Some(b3) = self.boost3.as_mut() {
+            if force_note || point.clocks.gpc_khz != b3.last_logged_khz {
+                b3.last_logged_khz = point.clocks.gpc_khz;
+                io.note(0x4c47_0268, point.clocks.gpc_khz);
+                io.note(0x4c47_0269, point.rail.target_uv);
+                io.note(0x4c47_026a, power_mw.unwrap_or(0));
+            }
+            b3.cfg.rated_power_mw
+        } else {
+            0
+        };
+        crate::rmapi_node::gp10x_publish_power_volt(
+            io.aperture.guard.pci_token(),
+            point.rail.target_uv,
+            power_mw.unwrap_or(0),
+            rated_power_mw,
+            Some(point.clocks.gpc_khz / 2000),
+        );
+    }
+
+    #[inline(never)]
+    fn fail_closed_step_down(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        rated: OperatingPoint,
+        power_mw: Option<u32>,
+    ) {
+        let pci = io.aperture.guard.pci_token();
+        let rated_power_mw = self.boost3.as_ref().map_or(0, |b3| b3.cfg.rated_power_mw);
+        if !self.raised {
+            crate::rmapi_node::gp10x_publish_power_volt(
+                pci,
+                self.current.rail.target_uv,
+                power_mw.unwrap_or(0),
+                rated_power_mw,
+                None,
+            );
+            return;
+        }
+        let mut current = self.current;
+        let mut ctx = (self, io, transport);
+        let outcome = gp10x_boost3::execute_fail_closed_step_down(
+            &mut ctx,
+            &mut current,
+            rated,
+            |(_, _, transport)| transport.has_failed(),
+            |(hw, io, transport), target| {
+                let inject_56 = hw.boost3.as_mut().is_some_and(|b3| {
+                    let armed = b3.inject_transition_56;
+                    b3.inject_transition_56 = false;
+                    armed
+                });
+                if inject_56 {
+                    io.note(0x4c47_026c, (1u32 << 24) | (0xfeu32 << 16) | NvStatus::NOT_SUPPORTED.0);
+                    return Err(NvStatus::NOT_SUPPORTED);
+                }
+                hw.transition_operating_point(io, transport, target)
+            },
+            |(hw, io, transport), clocks_at_cur_rail| {
+                let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+                    hw.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+                BoardGroups::set_fll_requests(io, transport, hw.fll.bytes(), clocks_at_cur_rail, false, packet)
+            },
+            |(hw, io, transport), rated_rail| {
+                let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+                    hw.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+                BoardGroups::set_verified_voltage(io, transport, &hw.vid, rated_rail, packet, true).map(|_| ())
+            },
+            |(hw, io, transport)| hw.restore(io, transport),
+        );
+        let (hw, io, transport) = ctx;
+        match outcome {
+            gp10x_boost3::FailClosedOutcome::AlreadyAtRated => {
+                crate::rmapi_node::gp10x_publish_power_volt(
+                    pci,
+                    hw.current.rail.target_uv,
+                    power_mw.unwrap_or(0),
+                    rated_power_mw,
+                    Some(hw.current.clocks.gpc_khz / 2000),
+                );
+            }
+            gp10x_boost3::FailClosedOutcome::SteppedToRated => {
+                hw.current = current;
+                hw.emit_boost3_transition(io, current, power_mw, true);
+            }
+            gp10x_boost3::FailClosedOutcome::SteppedToRatedTwoPhase(err) => {
+                io.note(0x4c47_026f, err.0);
+                io.note(0x4c47_026b, 6u32 << 16 | 1);
+                hw.current = current;
+                if let Some(b3) = hw.boost3.as_mut() {
+                    b3.gov.record_transition_failure();
+                    b3.fast_tick_on = false;
+                }
+                unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
+                hw.emit_boost3_transition(io, current, None, true);
+            }
+            gp10x_boost3::FailClosedOutcome::RestoredToBaseline(err) => {
+                io.note(0x4c47_026f, err.0);
+                io.note(0x4c47_026b, 6u32 << 16 | 2);
+                if let Some(b3) = hw.boost3.as_mut() {
+                    b3.gov.record_transition_failure();
+                    b3.fast_tick_on = false;
+                }
+                unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
+            }
+            gp10x_boost3::FailClosedOutcome::Failed { err, clocks_lowered } => {
+                if clocks_lowered {
+                    hw.current.clocks = current.clocks;
+                }
+                io.note(0x4c47_026f, err.0);
+                if let Some(b3) = hw.boost3.as_mut() {
+                    b3.gov.record_transition_failure();
+                    b3.fast_tick_on = false;
+                    if transport.has_failed() {
+                        b3.faulted = true;
+                    }
+                }
+                unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
+                let volt_uv = if transport.has_failed() {
+                    0
+                } else {
+                    hw.current.rail.target_uv
+                };
+                let gpc_mhz = if transport.has_failed() {
+                    Some(0)
+                } else {
+                    Some(hw.current.clocks.gpc_khz / 2000)
+                };
+                crate::rmapi_node::gp10x_publish_power_volt(
+                    pci,
+                    volt_uv,
+                    0,
+                    rated_power_mw,
+                    gpc_mhz,
+                );
+            }
+        }
+    }
+
+    #[inline(never)]
     fn step_down_boost3_to_rated(
         &mut self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) {
-        if let Some(b3) = self.boost3.as_mut() {
+        let rated = if let Some(b3) = self.boost3.as_mut() {
             b3.gov.reset();
+            b3.rated_point
+        } else {
+            self.peak
+        };
+        if self.raised {
+            self.fail_closed_step_down(io, transport, rated, None);
         }
-        if self.raised && self.current != self.peak && !transport.has_failed() {
-            let rated = self.peak;
-            if let Err(err) = self.transition_operating_point(io, transport, rated) {
-                io.note(0x4c47_026f, err.0);
-                if let Some(b3) = self.boost3.as_mut() {
-                    b3.faulted = true;
-                    b3.fast_tick_on = false;
-                }
-                unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), false) };
+    }
+
+    #[inline(never)]
+    fn refresh_boost3_curve(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        now: u64,
+    ) -> Result<(), NvStatus> {
+        let rom = self.rom.as_ref().ok_or(INVALID_STATE)?.bytes();
+        let fll = self.fll.bytes();
+        let initial_peak = self.peak;
+        let Some(b3) = self.boost3.as_mut() else {
+            return Ok(());
+        };
+        b3.last_refresh_ns = now;
+        let vrel = match Session::query_vfe_vrel_uv(io, transport, &mut b3.vfe_get_buf) {
+            Ok(Some(uv)) => uv,
+            Ok(None) => return Err(INVALID_STATE),
+            Err(err) => return Err(err),
+        };
+        b3.vrel_uv = vrel;
+        BoardGroups::read_clock_curve_ex(io, transport, b3.vf_status.bytes_mut(), false)?;
+        let b3: &mut Boost3State = b3;
+        let vf_bytes = b3.vf_status.bytes();
+        // Refresh rated_point from live temperature-compensated VF curve so warm step-downs
+        // never request a stale cold-boot voltage below the live VF floor.
+        if let Ok(live_rated) = gp107_clock_transition::boost_operating_point(rom, fll, vf_bytes) {
+            if live_rated.clocks.gpc_khz <= initial_peak.clocks.gpc_khz
+                && live_rated.rail.target_uv <= gp10x_boost3::MAX_BOOST3_VOLTAGE_UV
+            {
+                b3.rated_point = live_rated;
             }
         }
+        let rated_point = b3.rated_point;
+        let delta = b3.cfg.factory_delta_khz;
+        let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
+        ladder
+            .populate_from_curve(rom, fll, vf_bytes, rated_point, delta, vrel)
+            .map(|_| ())
     }
 
     #[inline(never)]
@@ -2206,17 +2459,27 @@ impl ClockHardware {
         if self.mclk_restore_failed || self.thermal_guard.is_latched() || transport.has_failed() {
             return;
         }
-        let Some((cfg, last_step_ns, last_refresh_ns, faulted)) = self.boost3.as_ref().map(|b3| {
-            (b3.cfg, b3.last_step_ns, b3.last_refresh_ns, b3.faulted)
-        }) else {
+        let Some((cfg, last_step_ns, last_refresh_ns, faulted, latched, rated)) =
+            self.boost3.as_ref().map(|b3| {
+                (
+                    b3.cfg,
+                    b3.last_step_ns,
+                    b3.last_refresh_ns,
+                    b3.faulted,
+                    b3.gov.is_latched(),
+                    b3.rated_point,
+                )
+            })
+        else {
             return;
         };
         if faulted {
             return;
         }
+        let pci = io.aperture.guard.pci_token();
         let now = io.clock.monotonic_ns();
         if !self.raised {
-            // Keep hwmon power1_average live at 1 Hz while idle.
+            // Keep hwmon power1_average live at 1 Hz while idle; publish 0 (-ENODATA) on failure.
             if last_step_ns != 0
                 && now.wrapping_sub(last_step_ns) < gp10x_boost3::BOOST3_CURVE_REFRESH_NS
             {
@@ -2224,16 +2487,33 @@ impl ClockHardware {
             }
             if let Some(b3) = self.boost3.as_mut() {
                 b3.last_step_ns = now;
-                if let Ok(Some(mw)) =
-                    Session::query_pmgr_power_mw(io, transport, cfg.ina3221, &mut b3.pmgr_status)
-                {
-                    crate::rmapi_node::gp10x_publish_power_volt(
-                        io.aperture.guard.pci_token(),
-                        self.baseline.rail.target_uv,
-                        mw,
-                        cfg.rated_power_mw,
-                    );
-                }
+                let mw = Session::query_pmgr_power_mw(
+                    io,
+                    transport,
+                    cfg.ina3221,
+                    &mut b3.pmgr_status,
+                    false,
+                    None,
+                )
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+                crate::rmapi_node::gp10x_publish_power_volt(
+                    pci,
+                    self.baseline.rail.target_uv,
+                    mw,
+                    cfg.rated_power_mw,
+                    None,
+                );
+            }
+            return;
+        }
+        if latched {
+            // Context is latched at rated after repeated failures; ensure clocks are never boosted.
+            if self.current.clocks.gpc_khz > rated.clocks.gpc_khz
+                || self.current.rail.target_uv > rated.rail.target_uv
+            {
+                self.fail_closed_step_down(io, transport, rated, None);
             }
             return;
         }
@@ -2246,14 +2526,49 @@ impl ClockHardware {
             b3.last_step_ns = now;
         }
 
+        // Test-only one-shot transition 0x56 fault injection (mode 4).
+        if gp10x_boost3::Boost3InjectFault::from_param(unsafe { nv_rs_gp10x_boost3_inject_fault() })
+            == gp10x_boost3::Boost3InjectFault::TransitionNotSupportedOnce
+        {
+            unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
+            io.note(0x4c47_026f, NvStatus::NOT_SUPPORTED.0);
+            if let Some(b3) = self.boost3.as_mut() {
+                b3.gov.record_transition_failure();
+                b3.fast_tick_on = false;
+            }
+            unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
+            self.fail_closed_step_down(io, transport, rated, None);
+            return;
+        }
+
         let temp_c = io
             .register(gp10x_mclk_p0::GP100_THERM_SENSOR_REG)
             .ok()
             .and_then(gp10x_mclk_p0::decode_gp100_temp_c);
+        let mut fault = if temp_c.is_none() {
+            gp10x_boost3::Boost3FaultKind::TempUnavailable
+        } else {
+            gp10x_boost3::Boost3FaultKind::None
+        };
         let power_mw = if let Some(b3) = self.boost3.as_mut() {
-            match Session::query_pmgr_power_mw(io, transport, cfg.ina3221, &mut b3.pmgr_status) {
-                Ok(mw) => mw,
-                Err(_) => None,
+            let b3: &mut Boost3State = b3;
+            match Session::query_pmgr_power_mw(
+                io,
+                transport,
+                cfg.ina3221,
+                &mut b3.pmgr_status,
+                true,
+                Some(&mut b3.inject_transition_56),
+            ) {
+                Ok(Some(mw)) => Some(mw),
+                Ok(None) => {
+                    fault = gp10x_boost3::Boost3FaultKind::PowerImplausible;
+                    None
+                }
+                Err(_) => {
+                    fault = gp10x_boost3::Boost3FaultKind::PowerRpcError;
+                    None
+                }
             }
         } else {
             None
@@ -2263,104 +2578,93 @@ impl ClockHardware {
                 b3.faulted = true;
                 b3.fast_tick_on = false;
             }
-            unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), false) };
+            unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
+            crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, cfg.rated_power_mw, Some(0));
             io.note(0x4c47_026f, INVALID_STATE.0);
             return;
         }
 
-        crate::rmapi_node::gp10x_publish_power_volt(
-            io.aperture.guard.pci_token(),
-            self.current.rail.target_uv,
-            power_mw.unwrap_or(0),
-            cfg.rated_power_mw,
-        );
-
-        // Periodically refresh PMU VFE V_rel(T) and live temperature-compensated VF curve.
-        if now.wrapping_sub(last_refresh_ns) >= gp10x_boost3::BOOST3_CURVE_REFRESH_NS {
-            let rom = self.rom.as_ref().map_or(&[][..], |rom| rom.bytes());
-            let fll = self.fll.bytes();
-            let rated_peak = self.peak;
-            let mut refresh_failed = false;
-            if let Some(b3) = self.boost3.as_mut() {
-                b3.last_refresh_ns = now;
-                if let Ok(Some(vrel)) = Session::query_vfe_vrel_uv(io, transport, &mut b3.vfe_get_buf) {
-                    b3.vrel_uv = vrel;
-                } else {
-                    refresh_failed = true;
-                }
-                if !refresh_failed
-                    && BoardGroups::read_clock_curve_ex(io, transport, b3.vf_status.bytes_mut(), false)
-                        .is_ok()
-                {
-                    let vrel = b3.vrel_uv;
-                    let delta = b3.cfg.factory_delta_khz;
-                    let vf_bytes = b3.vf_status.bytes();
-                    let ladder = unsafe {
-                        &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>()
-                    };
-                    let _ = ladder.populate_from_curve(rom, fll, vf_bytes, rated_peak, delta, vrel);
-                } else if transport.has_failed() {
-                    refresh_failed = true;
-                }
+        if fault == gp10x_boost3::Boost3FaultKind::None
+            && now.wrapping_sub(last_refresh_ns) >= gp10x_boost3::BOOST3_CURVE_REFRESH_NS
+        {
+            if self.refresh_boost3_curve(io, transport, now).is_err() {
+                fault = gp10x_boost3::Boost3FaultKind::CurveRefreshError;
             }
-            if refresh_failed && transport.has_failed() {
+            if transport.has_failed() {
                 if let Some(b3) = self.boost3.as_mut() {
                     b3.faulted = true;
                     b3.fast_tick_on = false;
                 }
-                unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), false) };
+                unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
+                crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, cfg.rated_power_mw, Some(0));
                 io.note(0x4c47_026f, INVALID_STATE.0);
                 return;
             }
         }
 
-        let target = {
+        let (outcome, target, live_rated, consec, sess) = {
             let Some(b3) = self.boost3.as_mut() else {
                 return;
             };
             let len = b3.ladder().len();
             let cap_idx = b3.ladder().cap_index_for_voltage(b3.vrel_uv);
-            let idx = b3.gov.step(
+            let outcome = b3.gov.step_checked(
                 temp_c,
                 power_mw,
+                fault,
                 len,
                 cap_idx,
                 cfg.rated_power_mw,
                 cfg.thermal_target_c,
                 self.thermal_guard.p0_denied(),
             );
-            b3.ladder().get(idx).unwrap_or(self.peak)
+            let target = b3.ladder().get(outcome.target_idx).unwrap_or(b3.rated_point);
+            (
+                outcome,
+                target,
+                b3.rated_point,
+                b3.gov.consecutive_failures(),
+                b3.gov.session_failures(),
+            )
         };
+
+        if outcome.fail_closed {
+            io.note(0x4c47_026b, ((fault as u32) << 16) | (consec & 0xffff));
+            if outcome.newly_latched {
+                io.note(0x4c47_026b, (5u32 << 16) | (sess & 0xffff));
+                if let Some(b3) = self.boost3.as_mut() {
+                    b3.fast_tick_on = false;
+                }
+                unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
+            }
+            self.fail_closed_step_down(io, transport, live_rated, power_mw);
+            return;
+        }
+
+        if outcome.recovered {
+            io.note(0x4c47_026b, (7u32 << 16) | (sess & 0xffff));
+        }
+
+        crate::rmapi_node::gp10x_publish_power_volt(
+            pci,
+            self.current.rail.target_uv,
+            power_mw.unwrap_or(0),
+            cfg.rated_power_mw,
+            None,
+        );
 
         if target != self.current {
             if let Err(err) = self.transition_operating_point(io, transport, target) {
                 io.note(0x4c47_026f, err.0);
                 if let Some(b3) = self.boost3.as_mut() {
-                    b3.faulted = true;
+                    b3.gov.record_transition_failure();
                     b3.fast_tick_on = false;
-                    b3.gov.reset();
                 }
-                unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), false) };
-                if !transport.has_failed() {
-                    let rated = self.peak;
-                    let _ = self.transition_operating_point(io, transport, rated);
-                }
+                unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
+                self.fail_closed_step_down(io, transport, live_rated, None);
                 return;
             }
-            if let Some(b3) = self.boost3.as_mut() {
-                if target.clocks.gpc_khz != b3.last_logged_khz {
-                    b3.last_logged_khz = target.clocks.gpc_khz;
-                    io.note(0x4c47_0268, target.clocks.gpc_khz);
-                    io.note(0x4c47_0269, target.rail.target_uv);
-                    io.note(0x4c47_026a, power_mw.unwrap_or(0));
-                }
-            }
-            crate::rmapi_node::gp10x_publish_power_volt(
-                io.aperture.guard.pci_token(),
-                self.current.rail.target_uv,
-                power_mw.unwrap_or(0),
-                cfg.rated_power_mw,
-            );
+            self.emit_boost3_transition(io, target, power_mw, false);
         }
     }
 }
@@ -2422,7 +2726,7 @@ impl ClockHardware {
             |(io, transport, _, packet_buf, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                let duty = BoardGroups::set_verified_voltage(io, transport, vid, baseline.rail, packet)?;
+                let duty = BoardGroups::set_verified_voltage(io, transport, vid, baseline.rail, packet, true)?;
                 io.note(0x4c47_01a8, duty);
                 Ok(())
             },

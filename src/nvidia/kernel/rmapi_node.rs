@@ -4313,6 +4313,26 @@ pub(crate) unsafe fn update_live_telemetry(
             if let Some(uv) = vp.live_volt_uv(&rd) {
                 f.live_volt_uv = uv;
             }
+        } else if vid_period != 0 {
+            let base_uv = GP10X_VID_BASE_UV.load(core::sync::atomic::Ordering::Relaxed);
+            let scale_uv = GP10X_VID_SCALE_UV.load(core::sync::atomic::Ordering::Relaxed);
+            let raw_period = rd(u64::from(nv_rs_core::gpu::gp107_voltage::VID_PERIOD_REGISTER));
+            let raw_duty = rd(u64::from(nv_rs_core::gpu::gp107_voltage::VID_DUTY_REGISTER));
+            f.live_volt_uv = nv_rs_core::gpu::gp107_voltage::decode_vid_uv(
+                vid_period,
+                base_uv,
+                scale_uv,
+                raw_period,
+                raw_duty,
+            )
+            .unwrap_or(0);
+        } else if boost3_scope {
+            let cached_volt_uv = GP10X_BOOST3_VOLT_UV.load(core::sync::atomic::Ordering::Relaxed);
+            if (500_000..=1_200_000).contains(&cached_volt_uv) {
+                f.live_volt_uv = cached_volt_uv;
+            } else if GP10X_BOOST3_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+                f.live_volt_uv = 0;
+            }
         }
         let _util = if let Some((gpu_pct, mem_pct)) = hw_util {
             f.live_gpu_util_pct = gpu_pct.min(100);
