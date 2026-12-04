@@ -88,7 +88,9 @@ impl PcieSpeed {
 /// falling back to `fallback` when no upstream PCIe bridge is present (e.g. a virtualized root bus).
 #[inline]
 pub const fn resolve_upstream_max_speed(upstream_raw: u32, fallback: PcieSpeed) -> PcieSpeed {
-    if upstream_raw >= 1 && upstream_raw <= 5 {
+    if upstream_raw == 6 {
+        PcieSpeed::Gen5
+    } else if upstream_raw >= 1 && upstream_raw <= 5 {
         match PcieSpeed::from_raw(upstream_raw as u8) {
             Some(s) => s,
             None => fallback,
@@ -151,12 +153,11 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
         return Some((before, effective, before));
     }
     let prev_upstream = get_upstream_tls();
-    let set_rc = set_upstream_tls(effective as u32);
+    let _ = set_upstream_tls(effective as u32);
     match bif.force_link_speed_with_retrain(io, requested, upstream_max, delay_us) {
         Ok((before, after)) => Some((before, effective, after)),
         Err(_) => {
-            if set_rc == 0 && (1..=5).contains(&prev_upstream) && prev_upstream != effective as u32
-            {
+            if (1..=6).contains(&prev_upstream) && prev_upstream != effective as u32 {
                 let _ = set_upstream_tls(prev_upstream);
             }
             None
@@ -257,9 +258,14 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
     if req_gen > 5 {
         return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
     }
-    if req_gen == 0 && upstream_raw != 0 && PcieSpeed::from_u32(upstream_raw).is_none() {
-        return Ok(None);
+    if req_gen != 1 && upstream_raw != 0 && !(1..=6).contains(&upstream_raw) {
+        return if req_gen == 0 {
+            Ok(None)
+        } else {
+            Err(NvStatus(0x5b))
+        };
     }
+    let initial_cfg = wait_xp_idle(io, &mut delay_us)?;
     let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
     let xve_lnkcap = io.read32(NV_XVE_LINK_CAPABILITIES)?;
     let xve_lnkctl2 = io.read32(NV_XVE_LINK_CONTROL_STATUS_2)?;
@@ -287,7 +293,7 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
 
     let prev_upstream = get_upstream_tls();
     let target = if req_gen == 0 {
-        if prev_upstream != 0 && PcieSpeed::from_u32(prev_upstream).is_none() {
+        if prev_upstream != 0 && !(1..=6).contains(&prev_upstream) {
             return Ok(None);
         }
         let xve_tls = PcieSpeed::from_raw((xve_lnkctl2 & 0xf) as u8).unwrap_or(PcieSpeed::Gen1);
@@ -313,7 +319,7 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
     }
 
     let registers = [
-        wait_xp_idle(io, &mut delay_us)?,
+        initial_cfg,
         io.read32(NV_XVE_PRIV_XV_0)?,
         io.read32(NV_XP_DL_CYA_1)?,
     ];
@@ -332,12 +338,15 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
     *recovery = Some(saved);
     if req_gen != 0
         && before < target
-        && (1..=5).contains(&prev_upstream)
+        && (1..=6).contains(&prev_upstream)
         && prev_upstream < target as u32
     {
         saved.saved_upstream_tls = Some(prev_upstream);
         *recovery = Some(saved);
         if set_upstream_tls(target as u32) != 0 {
+            if set_upstream_tls(prev_upstream) == 0 {
+                *recovery = None;
+            }
             return Err(NvStatus(0x5b));
         }
     }
@@ -383,7 +392,13 @@ pub fn restore_xp_pcie_link_with_upstream<R: RegisterIo>(
         }
     }
     cleanup?;
-    res
+    let out = res?;
+    wait_xp_idle(io, &mut delay_us)?;
+    let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+    if lcs == u32::MAX || (lcs >> 16) & 0xf != saved.before as u32 {
+        return Err(NvStatus(0x65));
+    }
+    Ok(out)
 }
 
 fn write_xp_verified(io: &mut impl RegisterIo, reg: u32, value: u32) -> Result<(), NvStatus> {
@@ -609,6 +624,7 @@ impl PcieBifState {
             return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
         }
         let rate_bits = xp_rate_bits(target).ok_or(NvStatus(0x1f))?;
+        let initial_cfg = wait_xp_idle(io, &mut delay_us)?;
         let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
         if lcs == u32::MAX {
             return Err(NvStatus(0x5b)); // NV_ERR_OPERATING_SYSTEM
@@ -633,8 +649,6 @@ impl PcieBifState {
         if saved_xv0 == u32::MAX || saved_b8c0 == u32::MAX {
             return Err(NvStatus(0x5b));
         }
-
-        let initial_cfg = wait_xp_idle(io, &mut delay_us)?;
 
         let switch_res: Result<(PcieSpeed, u8), NvStatus> = (|| {
             io.write32(NV_XVE_PRIV_XV_0, saved_xv0 | XVE_PRIV_XV_0_CYA_ASPM_MASK)?;
@@ -1207,6 +1221,10 @@ mod tests {
     #[test]
     fn upstream_cap_clamps_target_and_per_bdf_map_overrides_global() {
         // Upstream root port advertising Gen2 clamps a Gen4 request safely to Gen2 (#168).
+        assert_eq!(
+            resolve_upstream_max_speed(6, PcieSpeed::Gen3),
+            PcieSpeed::Gen5
+        );
         let upstream = resolve_upstream_max_speed(2, PcieSpeed::Gen4);
         assert_eq!(upstream, PcieSpeed::Gen2);
         assert_eq!(
@@ -1468,6 +1486,17 @@ mod tests {
             if self.fail_read_after_write && self.writes >= 3 && offset == NV_XP_PL_LINK_CONFIG_0 {
                 self.fail_read_after_write = false;
                 return Err(NvStatus(0x5b));
+            }
+            if offset == NV_XP_PL_LINK_CONFIG_0 {
+                if let Some((remaining, speed)) = self.pending_completion {
+                    if remaining == 0 {
+                        self.link_cfg0 &= !XP_LINK_CONFIG_DIRECTIVE_MASK;
+                        self.lcs = (self.lcs & !(0xf << 16)) | (speed << 16);
+                        self.pending_completion = None;
+                    } else {
+                        self.pending_completion = Some((remaining - 1, speed));
+                    }
+                }
             }
             Ok(match offset {
                 NV_XVE_LINK_CAP_2_MIRROR => self.cap2,
@@ -1835,5 +1864,209 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(out.after, PcieSpeed::Gen3);
+    }
+    #[test]
+    fn gsp_timeout_restores_tls_even_when_setter_confirmation_failed() {
+        let mut regs = MockBifRegs {
+            lcs: LINK_STATUS_TRAINING_BIT | (1 << 16),
+            lcs2: 1,
+        };
+        let mut bridge_writes = [0; 2];
+        let mut write_count = 0;
+        assert_eq!(
+            apply_pcie_gen_override_with_upstream(
+                3,
+                PcieSpeed::Gen3,
+                3,
+                || 1,
+                |value| {
+                    bridge_writes[write_count] = value;
+                    write_count += 1;
+                    -1
+                },
+                &mut regs,
+                |_| {},
+            ),
+            None
+        );
+        assert_eq!(bridge_writes, [3, 1]);
+    }
+
+    #[test]
+    fn xp_explicit_requires_known_present_bridge_ceiling_except_gen1() {
+        for speed in [1, 3] {
+            for request in [2, 3] {
+                let mut regs = MockXpRegs::gp102_gen1_x16();
+                regs.lcs = (regs.lcs & !(0xf << 16)) | (speed << 16);
+                assert_eq!(
+                    apply_xp_pcie_gen_override_with_upstream(
+                        request,
+                        false,
+                        PcieSpeed::Gen3,
+                        u32::MAX,
+                        || 3,
+                        |_| panic!("bridge write"),
+                        &mut regs,
+                        |_| {},
+                        &mut None,
+                    ),
+                    Err(NvStatus(0x5b))
+                );
+                assert_eq!(regs.writes, 0);
+            }
+        }
+        for (request, cap, tls) in [(3, 0, 3), (3, 6, 3), (0, 6, 6)] {
+            let mut regs = MockXpRegs::gp102_gen1_x16();
+            let out = apply_xp_pcie_gen_override_with_upstream(
+                request,
+                true,
+                PcieSpeed::Gen3,
+                cap,
+                || tls,
+                |_| 0,
+                &mut regs,
+                |_| {},
+                &mut None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(out.after, PcieSpeed::Gen3);
+        }
+        let mut regs = MockXpRegs::gp102_gen1_x16();
+        regs.lcs = (regs.lcs & !(0xf << 16)) | (3 << 16);
+        let out = apply_xp_pcie_gen_override_with_upstream(
+            1,
+            false,
+            PcieSpeed::Gen3,
+            u32::MAX,
+            || 3,
+            |_| panic!("bridge write"),
+            &mut regs,
+            |_| {},
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.after, PcieSpeed::Gen1);
+    }
+
+    #[test]
+    fn xp_auto_selects_target_and_baseline_after_pending_directive() {
+        for (settled, expected, changed) in
+            [(1, PcieSpeed::Gen2, true), (3, PcieSpeed::Gen3, false)]
+        {
+            let mut regs = MockXpRegs::gp102_gen1_x16();
+            regs.link_cfg0 |= XP_LINK_CONFIG_DIRECTIVE_CHANGE_SPEED;
+            regs.pending_completion = Some((2, settled));
+            let mut recovery = None;
+            let out = apply_xp_pcie_gen_override_with_upstream(
+                0,
+                true,
+                PcieSpeed::Gen3,
+                2,
+                || 2,
+                |_| panic!("bridge write"),
+                &mut regs,
+                |_| {},
+                &mut recovery,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(out.after, expected);
+            assert_eq!(out.changed, changed);
+            assert_eq!(out.before as u32, settled);
+            assert_eq!(regs.triggers, usize::from(changed));
+        }
+    }
+
+    #[test]
+    fn xp_restore_waits_for_pending_upgrade_before_restoring_baseline() {
+        for completes in [false, true] {
+            let mut regs = MockXpRegs::gp102_gen1_x16();
+            let saved = XpLinkSwitchOutcome {
+                before: PcieSpeed::Gen1,
+                target: PcieSpeed::Gen3,
+                after: PcieSpeed::Gen1,
+                width: 16,
+                changed: true,
+                saved_upstream_tls: Some(1),
+                saved_registers: Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
+            };
+            regs.link_cfg0 |= XP_LINK_CONFIG_DIRECTIVE_CHANGE_SPEED;
+            if completes {
+                regs.pending_completion = Some((2, 3));
+            }
+            let mut bridge_tls = 3;
+            let result = restore_xp_pcie_link_with_upstream(
+                saved,
+                PcieSpeed::Gen3,
+                |v| {
+                    bridge_tls = v;
+                    0
+                },
+                &mut regs,
+                |_| {},
+            );
+            assert_eq!(bridge_tls, 1);
+            if completes {
+                assert_eq!(result.unwrap().after, PcieSpeed::Gen1);
+                assert_eq!((regs.lcs >> 16) & 0xf, 1);
+                assert_eq!(regs.triggers, 1);
+            } else {
+                assert_eq!(result, Err(NvStatus(0x65)));
+                assert_eq!(regs.triggers, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn xp_setter_failure_restores_tls_before_return_and_retains_failed_restore() {
+        for restore_fails in [false, true] {
+            let mut regs = MockXpRegs::gp102_gen1_x16();
+            let mut recovery = None;
+            let mut writes = [0; 2];
+            let mut write_count = 0;
+            let result = apply_xp_pcie_gen_override_with_upstream(
+                3,
+                false,
+                PcieSpeed::Gen3,
+                3,
+                || 1,
+                |v| {
+                    writes[write_count] = v;
+                    write_count += 1;
+                    if v == 3 || restore_fails {
+                        -1
+                    } else {
+                        0
+                    }
+                },
+                &mut regs,
+                |_| {},
+                &mut recovery,
+            );
+            assert_eq!(result, Err(NvStatus(0x5b)));
+            assert_eq!(writes, [3, 1]);
+            assert_eq!(recovery.is_some(), restore_fails);
+            assert_eq!(regs.writes, 0);
+        }
+    }
+    #[test]
+    fn xp_restore_propagates_final_speed_read_failure() {
+        let mut regs = MockXpRegs::gp102_gen1_x16();
+        let saved = XpLinkSwitchOutcome {
+            before: PcieSpeed::Gen1,
+            target: PcieSpeed::Gen3,
+            after: PcieSpeed::Gen1,
+            width: 16,
+            changed: true,
+            saved_upstream_tls: None,
+            saved_registers: Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
+        };
+        regs.fail_read_at = Some((NV_XVE_LINK_CONTROL_STATUS, 3));
+        assert_eq!(
+            restore_xp_pcie_link_with_upstream(saved, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {},),
+            Err(NvStatus(0x5b))
+        );
     }
 }

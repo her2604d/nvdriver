@@ -2275,7 +2275,7 @@ fn run_first_open_stages(
         None
     };
     #[cfg(not(nv_rs_edu_guest))]
-    let pcie_slot = xp_link_slot(lease.pci_token())?;
+    let pcie_slot = xp_link_slot(crate::gpu_registry::key_for(lease)?.generation())?;
     #[cfg(not(nv_rs_edu_guest))]
     let _pcie_reservation = XpLinkReservation(pcie_slot);
     #[cfg(not(nv_rs_edu_guest))]
@@ -3219,7 +3219,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
-    let pcie_slot = xp_link_slot(pci)?;
+    let recovery_key = crate::gpu_registry::key_for(lease)?.generation();
+    let pcie_slot = xp_link_slot(recovery_key)?;
     let _pcie_reservation = XpLinkReservation(pcie_slot);
     restore_xp_pcie_link(
         pci,
@@ -3397,9 +3398,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // `RETAINED_GDDR5X_BASELINES` (outliving this call) and MUST be restored before any
     // new tuning or ACR/FECS bring-up.
     if profile.id.is_pascal() {
-        if let Some(pending) = load_retained_gddr5x_baseline(pci) {
+        if let Some(pending) = load_retained_gddr5x_baseline(recovery_key) {
             if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &pending).is_ok() {
-                clear_retained_gddr5x_baseline(pci);
+                clear_retained_gddr5x_baseline(recovery_key);
             } else {
                 return Err(-5);
             }
@@ -3407,12 +3408,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         match apply_opt_in_gddr5x_timings(pci, &mut guard) {
             Gddr5xApplyOutcome::Unchanged => {}
             Gddr5xApplyOutcome::Applied(snap) => {
-                retain_gddr5x_baseline(pci, snap);
+                retain_gddr5x_baseline(recovery_key, snap);
             }
             Gddr5xApplyOutcome::RollbackFailed(snap) => {
-                retain_gddr5x_baseline(pci, snap);
+                retain_gddr5x_baseline(recovery_key, snap);
                 if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
-                    clear_retained_gddr5x_baseline(pci);
+                    clear_retained_gddr5x_baseline(recovery_key);
                 }
                 return Err(-5);
             }
@@ -3895,7 +3896,7 @@ fn apply_opt_in_gp100_hbm(
 }
 
 struct RetainedGddr5xBaseline {
-    bdf_key: core::sync::atomic::AtomicU64,
+    generation: core::sync::atomic::AtomicU64,
     boot0: core::sync::atomic::AtomicU32,
     config3: core::sync::atomic::AtomicU32,
     config4: core::sync::atomic::AtomicU32,
@@ -3903,7 +3904,7 @@ struct RetainedGddr5xBaseline {
 
 #[allow(clippy::declare_interior_mutable_const)]
 const EMPTY_RETAINED_GDDR5X: RetainedGddr5xBaseline = RetainedGddr5xBaseline {
-    bdf_key: core::sync::atomic::AtomicU64::new(0),
+    generation: core::sync::atomic::AtomicU64::new(0),
     boot0: core::sync::atomic::AtomicU32::new(0),
     config3: core::sync::atomic::AtomicU32::new(0),
     config4: core::sync::atomic::AtomicU32::new(0),
@@ -3911,37 +3912,17 @@ const EMPTY_RETAINED_GDDR5X: RetainedGddr5xBaseline = RetainedGddr5xBaseline {
 
 static RETAINED_GDDR5X_BASELINES: [RetainedGddr5xBaseline; 16] = [EMPTY_RETAINED_GDDR5X; 16];
 
-fn gddr5x_pci_key(pci: *mut core::ffi::c_void) -> u64 {
-    let mut dom = 0u16;
-    let mut bus = 0u8;
-    let mut dev = 0u8;
-    let mut func = 0u8;
-    if unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
-        (1u64 << 63)
-            | (u64::from(dom) << 16)
-            | (u64::from(bus) << 8)
-            | (u64::from(dev) << 3)
-            | u64::from(func)
-    } else {
-        (1u64 << 62) | (pci as usize as u64)
-    }
-}
-
-fn retain_gddr5x_baseline(
-    pci: *mut core::ffi::c_void,
-    snap: nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot,
-) {
+fn retain_gddr5x_baseline(key: u64, snap: nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot) {
     use core::sync::atomic::Ordering;
-    let key = gddr5x_pci_key(pci);
     for slot in RETAINED_GDDR5X_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
+        if slot.generation.load(Ordering::Acquire) == key {
             // Preserve the original factory snapshot if already retained.
             return;
         }
     }
     for slot in RETAINED_GDDR5X_BASELINES.iter() {
         if slot
-            .bdf_key
+            .generation
             .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
@@ -3954,12 +3935,11 @@ fn retain_gddr5x_baseline(
 }
 
 fn load_retained_gddr5x_baseline(
-    pci: *mut core::ffi::c_void,
+    key: u64,
 ) -> Option<nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot> {
     use core::sync::atomic::Ordering;
-    let key = gddr5x_pci_key(pci);
     for slot in RETAINED_GDDR5X_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
+        if slot.generation.load(Ordering::Acquire) == key {
             let boot0 = slot.boot0.load(Ordering::Acquire);
             if boot0 == 0 {
                 return None;
@@ -3979,15 +3959,14 @@ fn load_retained_gddr5x_baseline(
     None
 }
 
-fn clear_retained_gddr5x_baseline(pci: *mut core::ffi::c_void) {
+fn clear_retained_gddr5x_baseline(key: u64) {
     use core::sync::atomic::Ordering;
-    let key = gddr5x_pci_key(pci);
     for slot in RETAINED_GDDR5X_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
+        if slot.generation.load(Ordering::Acquire) == key {
             slot.boot0.store(0, Ordering::Release);
             slot.config3.store(0, Ordering::Release);
             slot.config4.store(0, Ordering::Release);
-            slot.bdf_key.store(0, Ordering::Release);
+            slot.generation.store(0, Ordering::Release);
             return;
         }
     }
