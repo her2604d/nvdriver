@@ -624,11 +624,11 @@ void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 }
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
-MODULE_PARM_DESC(force_pcie_gen, "PCIe link-speed override (0=auto max on Pascal / untouched elsewhere, 1=Gen1 2.5GT/s pin, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s, #168)");
+MODULE_PARM_DESC(force_pcie_gen, "PCIe link-speed override (0=auto max on Pascal / untouched elsewhere, 1=Gen1 2.5GT/s pin (including Volta), 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
 static char force_pcie_gen_map[256] = "";
 module_param_string(force_pcie_gen_map, force_pcie_gen_map, sizeof(force_pcie_gen_map), 0644);
-MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=1' (0=auto on Pascal / untouched elsewhere, 1=Gen1 pin, #168)");
+MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=1' (0=leave this device untouched, 1=Gen1 pin including Volta; absent entry uses global policy, #168)");
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
 {
     size_t n, i;
@@ -643,57 +643,70 @@ size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
     kernel_param_unlock(THIS_MODULE);
     return n;
 }
+/* Zero means no upstream bridge; ~0U means its cap could not be established. */
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
-    u32 lnkcap = 0;
+    u32 lnkcap = 0, gen;
     if (!device)
-        return 0;
+        return ~0U;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
+    if (!bridge)
         return 0;
-    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
-        return 0;
-    return lnkcap & PCI_EXP_LNKCAP_SLS;
+    if (!pci_is_pcie(bridge) ||
+        pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
+        return ~0U;
+    gen = lnkcap & PCI_EXP_LNKCAP_SLS;
+    return gen >= 1 && gen <= 5 ? gen : ~0U;
 }
 u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
     u16 lnkctl2 = 0;
+    u32 gen;
     if (!device)
-        return 0;
+        return ~0U;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
+    if (!bridge)
         return 0;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
-    return lnkctl2 & PCI_EXP_LNKCTL2_TLS;
+    if (!pci_is_pcie(bridge) ||
+        pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
+        return ~0U;
+    gen = lnkctl2 & PCI_EXP_LNKCTL2_TLS;
+    return gen >= 1 && gen <= 5 ? gen : ~0U;
 }
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
     u32 lnkcap = 0, max_gen;
-    u16 lnkctl2 = 0;
+    u16 lnkctl2 = 0, readback = 0;
+    int ret;
     if (!device || target_gen < 1 || target_gen > 5)
         return -EINVAL;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
-        return 0;
+        return -ENODEV;
     if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
-        return 0;
+        return -EIO;
     max_gen = lnkcap & PCI_EXP_LNKCAP_SLS;
-    if (max_gen == 0 || target_gen > max_gen)
+    if (max_gen == 0 || max_gen > 5 || target_gen > max_gen)
         return -EINVAL;
     if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
+        return -EIO;
     lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
-    return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
+    ret = pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
+    if (ret)
+        return ret;
+    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &readback) != 0 ||
+        (readback & PCI_EXP_LNKCTL2_TLS) != target_gen)
+        return -EIO;
+    return 0;
 }
 
 /* Opt-in PCIe Gen2 declaration unlock (#397): P106-090/P104-100 mining Pascal
