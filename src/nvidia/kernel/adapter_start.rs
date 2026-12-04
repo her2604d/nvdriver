@@ -2251,16 +2251,18 @@ fn run_first_open_stages(
     }
     // Opt-in PCIe link-speed override for Volta / CMP 100-210 & legacy hosts (#168).
     #[cfg(not(nv_rs_edu_guest))]
-    if level >= 1 {
+    let saved_pcie = if level >= 1 {
         let pci = lease.pci_token();
         if effective_force_pcie_gen(pci) >= 2 {
             let mut guard = unsafe { lease.lock_register_io() }?;
-            let _ = apply_opt_in_pcie_gen_override(
+            apply_xp_pcie_gen_override(
                 pci,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            );
+                false,
+            )
+        } else {
+            None
         }
     }
     // Level 4+ needs the firmware container (level 4 can run cold-POST Devinit
