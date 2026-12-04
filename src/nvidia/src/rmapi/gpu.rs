@@ -14688,6 +14688,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let stage = gpu.engine_stage();
                 let arch = gpu.arch();
                 let p2000_mobile = gpu.swept && gpu.is_quadro_p2000_mobile();
+                let gtx_1080_ti = gpu.swept
+                    && gpu.pci_device_id == 0x1b06_10de
+                    && matches!(gpu.arch(), [0x130, 2, _]);
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
@@ -14695,6 +14698,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 if p2000_mobile {
                     return kernel_ce::quadro_p2000_mobile_engines(params);
+                }
+                if gtx_1080_ti {
+                    return kernel_ce::gtx_1080_ti_engines(params);
                 }
                 match stage {
                     Some(stage) => kernel_ce::engines_for_arch(arch, stage, params),
