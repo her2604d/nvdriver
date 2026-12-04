@@ -14,6 +14,48 @@ pub const LUT_MIN_UV: u32 = 450_000;
 pub const LUT_STEP_UV: u32 = 10_000;
 pub const LUT_POINTS: u8 = (800_000 / LUT_STEP_UV) as u8;
 const MAX_COEFFICIENT: u16 = 0x1ff;
+pub const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
+
+// Inactive baselines match verbatim; active ones allow DEVINIT->PMU mode/flag shifts if ndiv and mode (1|3) stay valid.
+pub fn fll_request_matches(expected: u32, actual: u32) -> bool {
+    if expected == actual {
+        return true;
+    }
+    let expected_ndiv = (expected >> 4) & 0x1ff;
+    let actual_ndiv = (actual >> 4) & 0x1ff;
+    let expected_mode = (expected >> 2) & 3;
+    let actual_mode = (actual >> 2) & 3;
+    expected_ndiv != 0
+        && actual_ndiv == expected_ndiv
+        && matches!(expected_mode, 1 | 3)
+        && matches!(actual_mode, 1 | 3)
+}
+
+pub fn clock_state_matches(expected: &[u32; 18], observed: &[u32; 18], gp102: bool) -> bool {
+    if observed[0] != expected[0] || observed[1] != expected[1] {
+        return false;
+    }
+    let required = if gp102 { 1 } else { FLL_LOCK_ENABLED };
+    let pairs = if gp102 { 8 } else { 4 };
+    for index in 0..pairs {
+        let ctrl_index = 2 + index * 2;
+        let expected_ctrl = expected[ctrl_index];
+        let actual_ctrl = observed[ctrl_index];
+        if actual_ctrl != expected_ctrl {
+            return false;
+        }
+        let expected_req = expected[ctrl_index + 1];
+        let actual_req = observed[ctrl_index + 1];
+        if expected_ctrl & required == required {
+            if !fll_request_matches(expected_req, actual_req) {
+                return false;
+            }
+        } else if actual_req != expected_req {
+            return false;
+        }
+    }
+    true
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct FllScale {
@@ -283,5 +325,88 @@ mod tests {
         assert_eq!(decode_nafll_khz(gp102_boot0, 301 << 4), None);
         assert_eq!(decode_nafll_khz(gp102_boot0, 0xbadf_1100), None);
         assert_eq!(decode_nafll_khz(gp102_boot0, u32::MAX), None);
+    }
+
+    #[test]
+    fn fll_request_matches_devinit_to_pmu_restore_and_rejects_drift() {
+        // Observed GP102 DEVINIT -> first PMU restore (ndiv=0x30, mode 3 -> 1, bit 29 1 -> 0, bit 0 0 -> 1).
+        assert!(fll_request_matches(0x3020_030c, 0x1020_0305));
+        assert!(fll_request_matches(0x1020_0305, 0x1020_0305));
+        assert!(fll_request_matches(0x3020_030c, 0x3020_030c));
+
+        // Left-behind boosted clock (ndiv=0x7d vs 0x30) or off-by-one ndiv must fail.
+        assert!(!fll_request_matches(0x3020_030c, 0x1020_07d5));
+        assert!(!fll_request_matches(0x3020_030c, 0x1020_0315));
+
+        // Invalid/disabled FLL mode (0 or 2) must fail even with matching ndiv.
+        assert!(!fll_request_matches(0x3020_030c, 0x1020_0301));
+        assert!(!fll_request_matches(0x3020_030c, 0x1020_0309));
+
+        // Uninitialized baseline (ndiv=0 or non-active mode) must match verbatim.
+        assert!(fll_request_matches(0x0000_0000, 0x0000_0000));
+        assert!(!fll_request_matches(0x0000_0000, 0x0000_0005));
+        assert!(fll_request_matches(0x0000_0300, 0x0000_0300));
+        assert!(!fll_request_matches(0x0000_0300, 0x0000_0305));
+    }
+
+    #[test]
+    fn clock_state_matches_preserves_gp107_strictness_and_accepts_gp102_restore() {
+        let mut baseline = [0u32; 18];
+        baseline[0] = 0x0000_00a0;
+        baseline[1] = 0x0000_0040;
+        for i in 0..8 {
+            baseline[2 + i * 2] = 0x0000_0001;
+            baseline[2 + i * 2 + 1] = 0x3020_030c;
+        }
+        let mut restored = baseline;
+        for i in 0..8 {
+            restored[2 + i * 2 + 1] = 0x1020_0305;
+        }
+        assert!(clock_state_matches(&baseline, &restored, true));
+
+        // Any single GP102 FLL left at a higher ndiv (including GPC5 at index 7) must fail.
+        let mut left_boosted = restored;
+        left_boosted[2 + 7 * 2 + 1] = 0x1020_07d5;
+        assert!(!clock_state_matches(&baseline, &left_boosted, true));
+
+        // VID period or duty mismatch must fail.
+        let mut bad_vid = restored;
+        bad_vid[1] = 0x0000_0041;
+        assert!(!clock_state_matches(&baseline, &bad_vid, true));
+
+        // Control register mismatch must fail.
+        let mut bad_ctrl = restored;
+        bad_ctrl[2] = 0x0000_0000;
+        assert!(!clock_state_matches(&baseline, &bad_ctrl, true));
+
+        // GP107 requires FLL_LOCK_ENABLED (0x0001_0001) to treat a controller as active.
+        let mut gp107_base = [0u32; 18];
+        gp107_base[0] = 0x0000_00a0;
+        gp107_base[1] = 0x0000_0040;
+        for i in 0..4 {
+            gp107_base[2 + i * 2] = FLL_LOCK_ENABLED;
+            gp107_base[2 + i * 2 + 1] = 0x3020_030c;
+        }
+        let mut gp107_restored = gp107_base;
+        for i in 0..4 {
+            gp107_restored[2 + i * 2 + 1] = 0x1020_0305;
+        }
+        assert!(clock_state_matches(&gp107_base, &gp107_restored, false));
+
+        // On GP107, if lock bit is absent at baseline, raw request must match verbatim.
+        let mut gp107_unlocked = gp107_base;
+        gp107_unlocked[2] = 0x0000_0001;
+        let mut gp107_unlocked_restored = gp107_restored;
+        gp107_unlocked_restored[2] = 0x0000_0001;
+        assert!(!clock_state_matches(
+            &gp107_unlocked,
+            &gp107_unlocked_restored,
+            false
+        ));
+
+        // On GP107, losing lock bit at teardown fails even when ndiv matches.
+        let mut gp107_lost_lock = gp107_restored;
+        gp107_lost_lock[2] = 0x0000_0001;
+        assert!(!clock_state_matches(&gp107_base, &gp107_lost_lock, false));
     }
 }

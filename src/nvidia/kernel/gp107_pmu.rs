@@ -37,7 +37,7 @@ const BUS_FLUSH: u32 = 0x7_0000;
 const LTC_FLUSH: u32 = 0x7_0010;
 // Controller IDs 3 and 4 (GPC), 2 (XBAR), and 0 (SYS).
 const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
-const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
+const FLL_LOCK_ENABLED: u32 = gp107_clock_fll::FLL_LOCK_ENABLED;
 const LIVE_ROLLBACK_RETRIES: u8 = 2;
 
 const FLL_CONTROLLERS: [(u32, u8, u32); 8] = [
@@ -88,11 +88,8 @@ pub(super) fn verify_clock_state(
     state: &ClockState,
 ) -> Result<(), NvStatus> {
     let observed = read_clock_state(guard, state.gp102)?;
-    for (actual, expected) in observed.words.iter().zip(&state.words) {
-        // Compare individual words so LLVM does not emit a kernel GOT memcmp.
-        if unsafe { core::ptr::read_volatile(actual) } != *expected {
-            return Err(INVALID_STATE);
-        }
+    if !gp107_clock_fll::clock_state_matches(&state.words, &observed.words, state.gp102) {
+        return Err(INVALID_STATE);
     }
     Ok(())
 }
