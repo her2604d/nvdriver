@@ -486,7 +486,8 @@ const GPFIFO_BYTES: usize = 2 * PAGE as usize;
 const GOLDEN_BUFFER_OFFSET: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
 const SCRATCH_MAPPED_BYTES: usize = GOLDEN_BUFFER_OFFSET + GOLDEN_BUFFER_BYTES;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
-const GRAPHICS_INSTANCE_BYTES: usize = INSTANCE_BYTES + 4 * PAGE as usize; // 5 leaf page tables: the GP102 context area and golden buffer
+const GRAPHICS_INSTANCE_BYTES: usize = nv_rs_core::gpu::gp10x_gr_buffers::instance_bytes(SCRATCH_MAPPED_BYTES, GRAPHICS_VA);
+const GRAPHICS_LEAVES: u64 = (GRAPHICS_INSTANCE_BYTES / PAGE as usize - 5) as u64;
 const MMU_BUFFER_BYTES: usize = 0x20000;
 const USERD_CHANNELS: u32 = 4096;
 const USERD_POOL_BYTES: usize = USERD_CHANNELS as usize * USERD_STRIDE as usize;
@@ -827,7 +828,7 @@ fn instance_image(
     let offset = virtual_base % REGION;
     let leaves = (offset + bytes as u64).div_ceil(REGION);
     if (instance | data | virtual_base) & (PAGE - 1) != 0
-        || virtual_base >= 0x20000000 || bytes == 0 || leaves > 5
+        || virtual_base >= 0x20000000 || bytes == 0 || leaves > GRAPHICS_LEAVES
         || virtual_base / REGION + leaves > 256
         || image.len() != (5 + leaves as usize) * PAGE as usize
     {
@@ -2487,6 +2488,7 @@ impl ActiveAcrCycle {
             template: channel.data + CONTEXT_PREFIX as u64,
             template_bytes: self.state.context_bytes as u64,
             globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
+            global_bytes: self.state.global_bytes as u64,
             graphics_runlist: channel.runlist,
             floorsweeping: self.state.floorsweeping.ok_or(-5)?,
             pes_masks: self.state.pes_masks.ok_or(-5)?,
@@ -2563,6 +2565,7 @@ struct AcrState {
     channel: Option<ScratchChannel>,
     golden_image: Option<ImageBuffer>,
     context_bytes: usize,
+    global_bytes: usize,
     floorsweeping: Option<nv_rs_core::rmapi::gpu::GrFloorsweeping>,
     pes_masks: Option<nv_rs_core::gpu::pascal_sm_order::PesMasks>,
 }
@@ -2575,6 +2578,7 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) template: u64,
     pub(crate) template_bytes: u64,
     globals: u64,
+    global_bytes: u64,
     pub(crate) graphics_runlist: u32,
     pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
     pub(crate) pes_masks: nv_rs_core::gpu::pascal_sm_order::PesMasks,
@@ -2591,7 +2595,7 @@ impl Gp107RuntimeResources {
             (
                 va + bundle + pagepool,
                 self.globals + bundle + pagepool,
-                GOLDEN_BUFFER_BYTES as u64 - bundle - pagepool,
+                self.global_bytes - bundle - pagepool,
             ),
         ]
     }
@@ -2682,9 +2686,10 @@ fn start_graphics(
     channel.configure_mmu(aperture.guard)?;
     channel.bind_userd_bar(aperture)?;
     channel.publish(aperture.guard)?;
-    let (floorsweeping, pes_masks) = graphics.initialize(aperture.guard)?;
+    let (floorsweeping, pes_masks, global_bytes) = graphics.initialize(aperture.guard)?;
     state.floorsweeping = Some(floorsweeping);
     state.pes_masks = Some(pes_masks);
+    state.global_bytes = global_bytes;
     let main_bytes = if let Some(pmu) = pmu {
         pmu.start_graphics(aperture)?;
         start_graphics_falcons(aperture.guard)?
