@@ -12941,7 +12941,12 @@ impl Engine for LiveEngine {
     fn gp107_cuda_boost(
         &mut self, gpu: u32, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
     ) -> NvStatus {
-        if !self.present(gpu) || self.arch_mode != EngineArchMode::Pascal(ChipId::Gp107) || !self.has_gp107_graphics() {
+        if !self.present(gpu)
+            || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp107))
+            || !self.has_gp107_graphics()
+        {
+            // GP102 (GTX 1080 Ti) shares the signed-PMU CUDA boost path; its own scope guard
+            // (10de:1b06) is applied where the clock request is serviced.
             return NvStatus::NOT_SUPPORTED;
         }
         NvStatus(unsafe {

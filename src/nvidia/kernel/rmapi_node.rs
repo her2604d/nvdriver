@@ -4207,7 +4207,7 @@ pub(crate) unsafe fn update_live_telemetry(
                     f.live_nvd_khz = khz;
                 }
             } else if boot_id.boot0_arch == 0x130
-                && boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06
+                && boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06_10de
                 && nv_rs_gp10x_mclk_p0() != 0
             {
                 // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
@@ -4732,7 +4732,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
                 }
                 let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
-                if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06 {
+                if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06_10de {
                     facts.fan_pwm_inverted =
                         nv_rs_core::gpu::fan_cooler::dcb_fan_pwm_inverted_from_prom(&rd);
                     #[cfg(not(test))]
