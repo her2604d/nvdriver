@@ -1530,6 +1530,18 @@ pub mod pre_gsp_boot {
     pub const WPR_INFO_INDEX_WPR1_ADDR_LO: u32 = 2;
     pub const WPR_INFO_INDEX_WPR1_ADDR_HI: u32 = 3;
 
+    // PTOP devinit completion status (Nouveau gm200_devinit_post / open-gpu-doc NV_PTOP_SCRATCH0).
+    pub const NV_PTOP_SCRATCH0: u32 = 0x0002_240c;
+    pub const NV_PTOP_SCRATCH0_DEVINIT_COMPLETED: u32 = 0x0000_0002;
+
+    /// Returns true iff `NV_PTOP_SCRATCH0` (`0x2240c`) is valid and has bit 1
+    /// (`DEVINIT_COMPLETED`) set, rejecting all-ones and `0xbad.....` bus sentinels.
+    pub const fn is_pascal_devinit_completed(scratch0: u32) -> bool {
+        scratch0 != u32::MAX
+            && (scratch0 >> 20) != 0xbad
+            && (scratch0 & NV_PTOP_SCRATCH0_DEVINIT_COMPLETED) != 0
+    }
+
     // FECS / GPCCS golden context registers
     pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0: u32 = 0x0040_9040;
     pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_1: u32 = 0x0040_9044;
@@ -3063,6 +3075,13 @@ mod tests {
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x130), 0xc1b0);
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
         assert_eq!(VideoEngine::Nvdec0.base_for_arch(0x172), 0x0084_8000);
+
+        assert!(!pre_gsp_boot::is_pascal_devinit_completed(0));
+        assert!(!pre_gsp_boot::is_pascal_devinit_completed(1));
+        assert!(pre_gsp_boot::is_pascal_devinit_completed(2));
+        assert!(pre_gsp_boot::is_pascal_devinit_completed(0x0000_0003));
+        assert!(!pre_gsp_boot::is_pascal_devinit_completed(u32::MAX));
+        assert!(!pre_gsp_boot::is_pascal_devinit_completed(0xbadf_5602));
     }
 
     /// Stock `_nv040663rm` writes `0x100cbc` and then reads `0x100c80` until bit 15
