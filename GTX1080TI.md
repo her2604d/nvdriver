@@ -37,7 +37,7 @@ Boost only runs while CUDA work is running. An idle card sits at its idle clock.
 
 ## Install
 
-1. Install NVIDIA's **580.178.04** userspace without its kernel modules (`--no-kernel-modules` on the `.run` installer), and keep NVIDIA's `nvidia` module from loading.
+1. Install NVIDIA's **580.178.04** userspace (keep `driver_version=580.178.04` in the module options until upstream #553 lands) without its kernel modules (`--no-kernel-modules` on the `.run` installer), and keep NVIDIA's `nvidia` module from loading.
 2. Clone and check out this branch:
    ```sh
    git clone https://github.com/randomchaos7800-hub/nvdriver.git
@@ -57,10 +57,17 @@ Boost only runs while CUDA work is running. An idle card sits at its idle clock.
 
 `./uninstall.sh` removes it again.
 
+## Recent fixes (2026-12-04)
+
+- **CUDA starts in about 0.3 s instead of 8.5 s.** This adapts dcr000's GP100 interrupt fix (#488).
+- **The first unload after boot no longer locks the card.** This combines forkymcforkface's WPR fix (#549) with a fix to our own clock-state check.
+- **Two CUDA programs at once no longer hang.** CILP preemption now falls back to CTA.
+- **Boost 3.0 fails closed on a power-read error,** and no longer races a starting CUDA context.
+- **Tesla P40 BAR1 placement** (greg-a-atkinson). The 1080 Ti is unaffected.
+
 ## Known limits
 
 - **Tested on the GTX 1080 Ti only** (two boards). Other Pascal cards need their own testing.
-- **Reboot after the first unload.** The first unload after a cold boot can lock the card until a reboot (an upstream check in #332, reported there). Later unloads are clean.
 - **Killing a CUDA program in the middle of a long kernel** (tens of milliseconds or more) leaves the next CUDA program unable to start until a reboot. Short kernels recover cleanly. The cause is in the shared teardown path and is being worked on.
 - **One card at a time.** Some boost readings are still shared across cards, so don't run boost on two cards at once yet.
 - **CUDA 12.x userspace.** The card runs NVIDIA's 580 userspace; CUDA 13 dropped Pascal as a build target.
