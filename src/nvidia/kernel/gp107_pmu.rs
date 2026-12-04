@@ -101,6 +101,10 @@ unsafe extern "C" {
     fn nv_rs_gp10x_mclk_p0() -> u32;
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
     fn nv_rs_gp10x_fan_pmu() -> u32;
+    fn nv_rs_fan_dry_run_log(
+        pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
+        surface_offset: u32, data: *const u8, len: usize,
+    );
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
     fn nv_rs_os_busy_us(microseconds: u32);
 }
@@ -507,7 +511,7 @@ impl BoardGroups {
 
     #[inline(never)]
     fn try_load_fan(
-        io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, rom: &[u8],
+        io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, rom: &[u8], dry_run: bool,
     ) -> Result<bool, NvStatus> {
         let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
         let pwm_cfg0 = io.register(gp10x_fan::PWM_CONFIG_REG)?;
@@ -525,6 +529,26 @@ impl BoardGroups {
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         tables.serialize_cooler(cooler.bytes_mut())?;
         tables.serialize_policy(policy.bytes_mut())?;
+
+        if dry_run {
+            io.log_fan_dry_run(
+                pci_id,
+                pwm_cfg0,
+                therm_ref,
+                gp10x_fan::CLASS_COOLER,
+                gp10x_fan::COOLER_SURFACE_OFFSET,
+                cooler.bytes(),
+            );
+            io.log_fan_dry_run(
+                pci_id,
+                pwm_cfg0,
+                therm_ref,
+                gp10x_fan::CLASS_POLICY,
+                gp10x_fan::POLICY_SURFACE_OFFSET,
+                policy.bytes(),
+            );
+            return Ok(false);
+        }
 
         if let Err(status) = Self::upload_group(
             io,
@@ -618,8 +642,14 @@ impl BoardGroups {
                 0x4c47_019f + index as u32,
             )?;
         }
-        if self.gp102 && unsafe { nv_rs_gp10x_fan_pmu() } != 0 {
-            *fan_loaded = Self::try_load_fan(io, transport, clock.rom.bytes())?;
+        let fan_mode = if self.gp102 { gp10x_fan::FanPmuMode::from_param(unsafe { nv_rs_gp10x_fan_pmu() }) } else { gp10x_fan::FanPmuMode::Off };
+        if fan_mode != gp10x_fan::FanPmuMode::Off {
+            *fan_loaded = Self::try_load_fan(
+                io,
+                transport,
+                clock.rom.bytes(),
+                fan_mode == gp10x_fan::FanPmuMode::DryRun,
+            )?;
         }
         let mut fll = None;
         let mut vf_points = None;
@@ -2279,6 +2309,24 @@ struct PmuIo<'a, 'b> {
 impl PmuIo<'_, '_> {
     fn note(&self, stage: u32, value: u32) {
         unsafe { nv_rs_bringup_note(self.aperture.guard.pci_token(), stage, value) }
+    }
+
+    fn log_fan_dry_run(
+        &self, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8, surface_offset: u32,
+        bytes: &[u8],
+    ) {
+        unsafe {
+            nv_rs_fan_dry_run_log(
+                self.aperture.guard.pci_token(),
+                pci_id,
+                pwm_cfg0,
+                therm_ref,
+                class_id,
+                surface_offset,
+                bytes.as_ptr(),
+                bytes.len(),
+            );
+        }
     }
 
     fn register(&mut self, offset: u32) -> Result<u32, NvStatus> {
