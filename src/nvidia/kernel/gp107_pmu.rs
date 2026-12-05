@@ -1719,7 +1719,27 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        if clock.hardware.gp102 { clock.hardware.service_thermal_guard(&mut io, &mut self.transport); }
+        if clock.hardware.gp102 {
+            let clearing_owner = match request {
+                Some([client, handle, flags, _, destroy])
+                    if destroy != 0 || flags == gp107_boost::CLEAR_CUDA =>
+                {
+                    Some((client, handle))
+                }
+                _ => None,
+            };
+            let has_active_owner = clock.owners.iter().any(|slot| {
+                slot.as_ref().is_some_and(|owner| {
+                    !clearing_owner
+                        .is_some_and(|(c, h)| owner.client == c && owner.handle == h)
+                })
+            });
+            clock.hardware.service_thermal_guard(
+                &mut io,
+                &mut self.transport,
+                has_active_owner,
+            );
+        }
         if request.is_none() && clock.hardware.has_pending_rollback() {
             return clock.hardware.retry_rollback(&mut io, &mut self.transport);
         }
@@ -1777,6 +1797,9 @@ impl Session {
             let result = clock.boost.control(owner, &mut policy, flags, duration);
             if owner.is_empty() {
                 *slot = None;
+            }
+            if clock.owners.iter().all(Option::is_none) {
+                clock.hardware.thermal_guard.reset_context();
             }
             result
         } else {
@@ -1896,6 +1919,9 @@ impl RuntimeClock {
                 .boost
                 .destroy(&mut slot.as_mut().ok_or(INVALID_STATE)?.state)?;
             *slot = None;
+            if clock.owners.iter().all(Option::is_none) {
+                clock.hardware.thermal_guard.reset_context();
+            }
         }
         Ok(())
     }
@@ -2143,6 +2169,7 @@ impl ClockHardware {
 impl ClockHardware {
     fn restore_gp102(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
         unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), false) };
+        self.thermal_guard.reset_context();
         if let Some(b3) = self.boost3.as_mut() {
             b3.gov.reset();
             b3.fast_tick_on = false;
@@ -3171,6 +3198,7 @@ impl ClockHardware {
         &mut self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
+        has_active_owner: bool,
     ) {
         let pci = io.aperture.guard.pci_token();
         let active = crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0
@@ -3198,9 +3226,10 @@ impl ClockHardware {
             .ok()
             .and_then(gp10x_mclk_p0::decode_gp100_temp_c);
         let trip_override_c = unsafe { nv_rs_gp10x_thermal_trip_c() };
-        match self.thermal_guard.step(
+        match self.thermal_guard.step_context(
             temp_c,
-            self.mclk_p0_active || self.boost3_above_rated(),
+            self.mclk_p0_active,
+            self.boost3_above_rated(),
             trip_override_c,
         ) {
             gp10x_mclk_p0::ThermalAction::None => {}
@@ -3219,6 +3248,28 @@ impl ClockHardware {
             }
             gp10x_mclk_p0::ThermalAction::CooldownCleared => {
                 io.note(0x4c47_0241, temp_c.unwrap_or(0));
+                let reraise_check = gp10x_mclk_p0::MclkReraiseCheck {
+                    context_active: has_active_owner
+                        && self.raised
+                        && self.voltage_changed
+                        && self.clock_changed,
+                    mclk_p0_enabled: self.gp102
+                        && crate::adapter_start::effective_gp10x_mclk_p0(pci) == 3
+                        && self.mclk_scope_checked
+                        && self.mclk_supported,
+                    mclk_p0_active: self.mclk_p0_active,
+                    hardware_failed: self.mclk_restore_failed || transport.has_failed(),
+                };
+                if self.thermal_guard.should_reraise_mclk_p0(reraise_check) {
+                    // Re-raise GDDR5X MCLK back to P0 in place via the same path context start uses.
+                    io.note(0x4c47_0245, temp_c.unwrap_or(0));
+                    if self.raise_mclk_p0(io, transport).is_err() && self.mclk_restore_failed {
+                        if let Some(b3) = self.boost3.as_mut() {
+                            b3.fast_tick_on = false;
+                        }
+                        unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
+                    }
+                }
             }
         }
     }

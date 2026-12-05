@@ -1239,6 +1239,9 @@ pub const THERMAL_HARD_LATCH_C: u32 = 91;
 pub const THERMAL_STEPDOWN_SAMPLES: u32 = 3;
 pub const THERMAL_COOLDOWN_SAMPLES: u32 = 30;
 pub const THERMAL_SAMPLE_INTERVAL_NS: u64 = 1_000_000_000;
+/// After this many soft thermal trips in a single context, cooldown does not re-raise
+/// MCLK P0 in place (anti-oscillation; memory stays at P8 until the next context).
+pub const THERMAL_RERAISE_TRIP_LIMIT: u32 = 2;
 
 /// Decodes `0x020460` integer temperature in degrees C (`None` on bus error, cleared valid bit,
 /// or out-of-range value).
@@ -1262,10 +1265,28 @@ pub enum ThermalAction {
     CooldownCleared,
 }
 
+/// Runtime conditions checked when `ThermalAction::CooldownCleared` fires to decide
+/// whether GDDR5X MCLK should be re-raised to P0 inside the running CUDA context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MclkReraiseCheck {
+    /// A CUDA context still holds boost demand and core clocks / logic voltage
+    /// remain raised at the P0 operating point.
+    pub context_active: bool,
+    /// The mode that raised MCLK (`gp10x_mclk_p0=3`) is still in effect and the
+    /// board is within the validated MCLK scope.
+    pub mclk_p0_enabled: bool,
+    /// Memory clock is already at P0.
+    pub mclk_p0_active: bool,
+    /// A prior MCLK transition failed or the PMU transport is poisoned.
+    pub hardware_failed: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThermalGuard {
     over_limit_streak: u32,
     cooldown_streak: u32,
+    context_soft_trips: u32,
+    mclk_p0_before_trip: bool,
     p0_denied: bool,
     latched: bool,
 }
@@ -1281,6 +1302,8 @@ impl ThermalGuard {
         Self {
             over_limit_streak: 0,
             cooldown_streak: 0,
+            context_soft_trips: 0,
+            mclk_p0_before_trip: false,
             p0_denied: false,
             latched: false,
         }
@@ -1292,6 +1315,19 @@ impl ThermalGuard {
 
     pub const fn p0_denied(&self) -> bool {
         self.p0_denied || self.latched
+    }
+
+    pub const fn context_soft_trips(&self) -> u32 {
+        self.context_soft_trips
+    }
+
+    /// Resets per-context soft-trip tracking when all CUDA contexts close or the
+    /// boosted operating point is restored to baseline. Preserves `p0_denied`,
+    /// `cooldown_streak`, and `latched` so active thermal hysteresis and hard
+    /// latches stay in force across context boundaries.
+    pub fn reset_context(&mut self) {
+        self.context_soft_trips = 0;
+        self.mclk_p0_before_trip = false;
     }
 
     pub const fn thresholds(trip_override_c: u32) -> (u32, u32) {
@@ -1313,6 +1349,18 @@ impl ThermalGuard {
         mclk_p0_active: bool,
         trip_override_c: u32,
     ) -> ThermalAction {
+        self.step_context(temp_c, mclk_p0_active, false, trip_override_c)
+    }
+
+    /// Evaluates one 1-second thermal sample, distinguishing whether GDDR5X MCLK was
+    /// at P0 from a Boost 3.0-only excursion above rated core clocks.
+    pub fn step_context(
+        &mut self,
+        temp_c: Option<u32>,
+        mclk_p0_active: bool,
+        boost3_above_rated: bool,
+        trip_override_c: u32,
+    ) -> ThermalAction {
         if self.latched {
             return ThermalAction::None;
         }
@@ -1321,6 +1369,7 @@ impl ThermalGuard {
             self.p0_denied = true;
             self.over_limit_streak = 0;
             self.cooldown_streak = 0;
+            self.mclk_p0_before_trip = false;
             return ThermalAction::HardLatch;
         };
         if c >= THERMAL_HARD_LATCH_C {
@@ -1328,6 +1377,7 @@ impl ThermalGuard {
             self.p0_denied = true;
             self.over_limit_streak = 0;
             self.cooldown_streak = 0;
+            self.mclk_p0_before_trip = false;
             return ThermalAction::HardLatch;
         }
         let (stepdown_c, cooldown_c) = Self::thresholds(trip_override_c);
@@ -1344,18 +1394,40 @@ impl ThermalGuard {
             }
             return ThermalAction::None;
         }
-        if mclk_p0_active && c >= stepdown_c {
+        if (mclk_p0_active || boost3_above_rated) && c >= stepdown_c {
             self.over_limit_streak = self.over_limit_streak.saturating_add(1);
             if self.over_limit_streak >= THERMAL_STEPDOWN_SAMPLES {
                 self.over_limit_streak = 0;
                 self.cooldown_streak = 0;
                 self.p0_denied = true;
+                self.context_soft_trips = self.context_soft_trips.saturating_add(1);
+                self.mclk_p0_before_trip = mclk_p0_active;
                 return ThermalAction::StepDownMclkP8;
             }
         } else {
             self.over_limit_streak = 0;
         }
         ThermalAction::None
+    }
+
+    /// Consumes the pending trip record at `ThermalAction::CooldownCleared` and returns
+    /// `true` iff GDDR5X MCLK should be re-raised to P0 inside the running context.
+    ///
+    /// Fails closed (returns `false`, leaving DRAM at P8) when latched, still denied,
+    /// hardware/transport has failed, no context is active, memory was not at P0 before
+    /// the trip, `gp10x_mclk_p0=3` is no longer in effect, MCLK is already at P0, or
+    /// the context has already reached `THERMAL_RERAISE_TRIP_LIMIT` soft trips.
+    pub fn should_reraise_mclk_p0(&mut self, check: MclkReraiseCheck) -> bool {
+        let was_p0 = self.mclk_p0_before_trip;
+        self.mclk_p0_before_trip = false;
+        !self.latched
+            && !self.p0_denied
+            && was_p0
+            && self.context_soft_trips < THERMAL_RERAISE_TRIP_LIMIT
+            && check.context_active
+            && check.mclk_p0_enabled
+            && !check.mclk_p0_active
+            && !check.hardware_failed
     }
 }
 
@@ -2209,5 +2281,152 @@ mod tests {
         // 91 C hard latch still fires immediately under override.
         assert_eq!(g.step(Some(91), true, 60), ThermalAction::HardLatch);
         assert!(g.is_latched());
+    }
+
+    fn drive_soft_trip(g: &mut ThermalGuard, mclk_p0_active: bool, boost3_above_rated: bool) {
+        assert_eq!(
+            g.step_context(Some(90), mclk_p0_active, boost3_above_rated, 0),
+            ThermalAction::None
+        );
+        assert_eq!(
+            g.step_context(Some(90), mclk_p0_active, boost3_above_rated, 0),
+            ThermalAction::None
+        );
+        assert_eq!(
+            g.step_context(Some(90), mclk_p0_active, boost3_above_rated, 0),
+            ThermalAction::StepDownMclkP8
+        );
+    }
+
+    fn drive_cooldown(g: &mut ThermalGuard) {
+        for _ in 0..(THERMAL_COOLDOWN_SAMPLES - 1) {
+            assert_eq!(
+                g.step_context(Some(84), false, false, 0),
+                ThermalAction::None
+            );
+        }
+        assert_eq!(
+            g.step_context(Some(84), false, false, 0),
+            ThermalAction::CooldownCleared
+        );
+    }
+
+    const ACTIVE_P8_CHECK: MclkReraiseCheck = MclkReraiseCheck {
+        context_active: true,
+        mclk_p0_enabled: true,
+        mclk_p0_active: false,
+        hardware_failed: false,
+    };
+
+    #[test]
+    fn thermal_guard_reraise_once_per_context_and_resets_on_new_context() {
+        let mut g = ThermalGuard::new();
+
+        // 1st soft trip in context -> cooldown with active context re-raises P0 once.
+        drive_soft_trip(&mut g, true, false);
+        assert_eq!(g.context_soft_trips(), 1);
+        drive_cooldown(&mut g);
+        assert!(g.should_reraise_mclk_p0(ACTIVE_P8_CHECK));
+        // Decision is one-shot (never a retry loop).
+        assert!(!g.should_reraise_mclk_p0(ACTIVE_P8_CHECK));
+
+        // 2nd soft trip in the same context -> cooldown does not re-raise (anti-oscillation).
+        drive_soft_trip(&mut g, true, false);
+        assert_eq!(g.context_soft_trips(), 2);
+        drive_cooldown(&mut g);
+        assert!(!g.should_reraise_mclk_p0(ACTIVE_P8_CHECK));
+
+        // New context resets per-context trip count, allowing a re-raise again.
+        g.reset_context();
+        assert_eq!(g.context_soft_trips(), 0);
+        drive_soft_trip(&mut g, true, false);
+        assert_eq!(g.context_soft_trips(), 1);
+        drive_cooldown(&mut g);
+        assert!(g.should_reraise_mclk_p0(ACTIVE_P8_CHECK));
+    }
+
+    #[test]
+    fn thermal_guard_no_reraise_without_active_context_or_p0_mode() {
+        // Cooldown with no active context does not re-raise.
+        let mut g1 = ThermalGuard::new();
+        drive_soft_trip(&mut g1, true, false);
+        drive_cooldown(&mut g1);
+        assert!(!g1.should_reraise_mclk_p0(MclkReraiseCheck {
+            context_active: false,
+            ..ACTIVE_P8_CHECK
+        }));
+
+        // Cooldown after gp10x_mclk_p0=3 is disabled does not re-raise.
+        let mut g2 = ThermalGuard::new();
+        drive_soft_trip(&mut g2, true, false);
+        drive_cooldown(&mut g2);
+        assert!(!g2.should_reraise_mclk_p0(MclkReraiseCheck {
+            mclk_p0_enabled: false,
+            ..ACTIVE_P8_CHECK
+        }));
+
+        // Boost3-only trip (MCLK was not at P0 before the trip) does not raise MCLK.
+        let mut g3 = ThermalGuard::new();
+        drive_soft_trip(&mut g3, false, true);
+        drive_cooldown(&mut g3);
+        assert!(!g3.should_reraise_mclk_p0(ACTIVE_P8_CHECK));
+
+        // Already at P0 does not re-raise.
+        let mut g4 = ThermalGuard::new();
+        drive_soft_trip(&mut g4, true, false);
+        drive_cooldown(&mut g4);
+        assert!(!g4.should_reraise_mclk_p0(MclkReraiseCheck {
+            mclk_p0_active: true,
+            ..ACTIVE_P8_CHECK
+        }));
+    }
+
+    #[test]
+    fn thermal_guard_no_reraise_when_latched_failed_or_context_ended_during_cooldown() {
+        // Hardware/transport failure refuses re-raise.
+        let mut g1 = ThermalGuard::new();
+        drive_soft_trip(&mut g1, true, false);
+        drive_cooldown(&mut g1);
+        assert!(!g1.should_reraise_mclk_p0(MclkReraiseCheck {
+            hardware_failed: true,
+            ..ACTIVE_P8_CHECK
+        }));
+
+        // Hard latch during cooldown never clears and refuses re-raise, even after reset_context.
+        let mut g2 = ThermalGuard::new();
+        drive_soft_trip(&mut g2, true, false);
+        assert_eq!(
+            g2.step_context(Some(91), false, false, 0),
+            ThermalAction::HardLatch
+        );
+        g2.reset_context();
+        assert!(g2.is_latched() && g2.p0_denied());
+        assert!(!g2.should_reraise_mclk_p0(ACTIVE_P8_CHECK));
+
+        // Context ending mid-cooldown preserves p0_denied hysteresis and suppresses re-raise
+        // for any new context that started at P8 while cooldown was still active.
+        let mut g3 = ThermalGuard::new();
+        drive_soft_trip(&mut g3, true, false);
+        for _ in 0..10 {
+            assert_eq!(
+                g3.step_context(Some(84), false, false, 0),
+                ThermalAction::None
+            );
+        }
+        g3.reset_context();
+        assert!(g3.p0_denied());
+        assert_eq!(g3.context_soft_trips(), 0);
+        for _ in 0..19 {
+            assert_eq!(
+                g3.step_context(Some(84), false, false, 0),
+                ThermalAction::None
+            );
+        }
+        assert_eq!(
+            g3.step_context(Some(84), false, false, 0),
+            ThermalAction::CooldownCleared
+        );
+        assert!(!g3.p0_denied());
+        assert!(!g3.should_reraise_mclk_p0(ACTIVE_P8_CHECK));
     }
 }
