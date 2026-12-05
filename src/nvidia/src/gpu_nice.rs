@@ -993,6 +993,7 @@ pub struct GpuNiceTable {
     config: GlobalPolicyConfig,
     next_pid_seq: u64,
     drain_cursor: usize,
+    drain_remaining: usize,
 }
 
 impl Default for GpuNiceTable {
@@ -1034,6 +1035,7 @@ impl GpuNiceTable {
             config: GlobalPolicyConfig::default_enabled(),
             next_pid_seq: 1,
             drain_cursor: 0,
+            drain_remaining: 0,
         }
     }
 
@@ -1041,8 +1043,22 @@ impl GpuNiceTable {
         self.drain_cursor
     }
 
+    pub const fn drain_remaining(&self) -> usize {
+        if self.drain_remaining == 0 || self.drain_remaining > MAX_TRACKED_TSGS {
+            MAX_TRACKED_TSGS
+        } else {
+            self.drain_remaining
+        }
+    }
+
     pub fn set_drain_cursor(&mut self, cursor: usize) {
         self.drain_cursor = cursor % MAX_TRACKED_TSGS;
+        self.drain_remaining = 0;
+    }
+
+    pub fn set_drain_continuation(&mut self, cursor: usize, remaining: usize) {
+        self.drain_cursor = cursor % MAX_TRACKED_TSGS;
+        self.drain_remaining = remaining.min(MAX_TRACKED_TSGS);
     }
 
     fn alloc_pid_seq(&mut self) -> u64 {
@@ -2972,6 +2988,30 @@ impl GpuNiceTable {
             }
         }
         None
+    }
+
+    /// Returns `true` if any active TSG in the unvisited circular window
+    /// `[cursor, cursor + remaining) mod MAX_TRACKED_TSGS` still has `needs_sync` set
+    /// for a GPU satisfying `allow_gpu`.
+    ///
+    /// Restricting the check to the unvisited window avoids treating already-attempted
+    /// `UnchangedFailed` slots behind `cursor` as remaining batch work in the same pass.
+    pub fn has_pending_sync_in_window(
+        &self,
+        cursor: usize,
+        remaining: usize,
+        mut allow_gpu: impl FnMut(u32) -> bool,
+    ) -> bool {
+        let steps = remaining.min(MAX_TRACKED_TSGS);
+        let mut step = 0usize;
+        while step < steps {
+            let t = (cursor + step) % MAX_TRACKED_TSGS;
+            if self.tsgs[t].active && self.tsgs[t].needs_sync && allow_gpu(self.tsgs[t].gpu_id) {
+                return true;
+            }
+            step += 1;
+        }
+        false
     }
 
     /// Advances periodic backoff timers for TSGs whose `CMD_TSG_PREEMPT` timed out ambiguously.

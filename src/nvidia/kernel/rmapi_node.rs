@@ -2781,19 +2781,33 @@ fn sync_gpu_nice_interleave_fallbacks(node: &mut Node) {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
+pub(crate) fn drain_gpu_nice_sync_node_budget(node: &mut Node, max_actions: usize) -> bool {
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+    let limit = if max_actions == 0 {
+        usize::MAX
+    } else {
+        max_actions
+    };
     let mut cursor = node.gpu_nice.drain_cursor();
-    let mut remaining = nv_rs_core::gpu_nice::MAX_TRACKED_TSGS;
+    let mut remaining = if max_actions == 0 {
+        nv_rs_core::gpu_nice::MAX_TRACKED_TSGS
+    } else {
+        node.gpu_nice.drain_remaining()
+    };
     let mut timed_out_gpus = [0u32; nv_rs_core::rmapi::client::MAX_GPUS];
     let mut timed_out_count = 0usize;
     let mut next_cursor: Option<usize> = None;
-    while let Some((slot, mut action)) =
-        node.gpu_nice
-            .pop_next_sync_circular(&mut cursor, &mut remaining, |gid| {
-                !timed_out_gpus[..timed_out_count].contains(&gid)
-            })
-    {
+    let mut drained = 0usize;
+    while drained < limit {
+        let Some((slot, mut action)) =
+            node.gpu_nice
+                .pop_next_sync_circular(&mut cursor, &mut remaining, |gid| {
+                    !timed_out_gpus[..timed_out_count].contains(&gid)
+                })
+        else {
+            break;
+        };
+        drained += 1;
         let subdev_live = action.subdevice_handle != 0
             && (node
                 .classes
@@ -2914,8 +2928,28 @@ pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
             }
         }
     }
-    node.gpu_nice.set_drain_cursor(next_cursor.unwrap_or(0));
-    sync_gpu_nice_interleave_fallbacks(node);
+    let more_pending = drained >= limit
+        && remaining > 0
+        && node
+            .gpu_nice
+            .has_pending_sync_in_window(cursor, remaining, |gid| {
+                !timed_out_gpus[..timed_out_count].contains(&gid)
+            });
+    if more_pending {
+        node.gpu_nice.set_drain_continuation(cursor, remaining);
+    } else {
+        node.gpu_nice.set_drain_cursor(next_cursor.unwrap_or(0));
+    }
+    if drained > 0 {
+        sync_gpu_nice_interleave_fallbacks(node);
+    }
+    more_pending
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
+    let _ = drain_gpu_nice_sync_node_budget(node, 0);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -11775,23 +11809,37 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_sync_pid(
     }
 }
 
-/// Drains all pending `gpu_nice` TSG scheduling updates once with a shared per-GPU timeout filter,
-/// advancing ambiguous-preempt backoff counters only when called from the periodic worker
-/// (`tick_backoff == true`).
+/// Drains up to `max_actions` (`0` = unlimited) pending `gpu_nice` TSG scheduling updates with a
+/// shared per-GPU timeout filter, advancing ambiguous-preempt backoff counters only when called
+/// from the periodic worker (`tick_backoff == true`).
+///
+/// Returns `true` when `max_actions` was reached and additional unvisited TSGs remain dirty so the
+/// caller can release `nv_rs_rmapi_lock` and continue in a follow-up batch.
 ///
 /// # Safety
 /// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_nice_drain(node: *mut Node, tick_backoff: bool) {
+pub unsafe extern "C" fn nv_rs_gpu_nice_drain(
+    node: *mut Node,
+    tick_backoff: bool,
+    max_actions: u32,
+) -> bool {
     unsafe {
         if !valid(node) {
-            return;
+            return false;
         }
         if tick_backoff {
             (&mut *node).gpu_nice.tick_preempt_backoffs();
         }
         #[cfg(not(nv_rs_edu_guest))]
-        drain_gpu_nice_sync(node);
+        {
+            drain_gpu_nice_sync_node_budget(&mut *node, max_actions as usize)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = max_actions;
+            false
+        }
     }
 }
 

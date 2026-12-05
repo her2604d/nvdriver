@@ -260,7 +260,7 @@ extern int nv_rs_gpu_nice_set_pid(void *node, u32 pid, u64 start_time, u32 uid, 
 extern int nv_rs_gpu_nice_sync_pid(void *node, u32 pid, u64 start_time, u32 uid, s32 linux_nice,
                                    const u8 *comm, size_t comm_len, int has_desktop_cap,
                                    bool alive, bool drain);
-extern void nv_rs_gpu_nice_drain(void *node, bool tick_backoff);
+extern bool nv_rs_gpu_nice_drain(void *node, bool tick_backoff, u32 max_actions);
 extern int nv_rs_gpu_nice_desktop_comm(void *node, bool add, const u8 *name, size_t name_len);
 extern size_t nv_rs_gpu_nice_copy_custom_comms(void *node, u8 *out, size_t cap);
 extern int nv_rs_gpu_nice_drm_master(void *node, u32 gpu_id, u32 pid, u64 start_time);
@@ -481,6 +481,8 @@ void nv_rs_version_unlock(void)
 static void *nv_rs_rmapi_state;
 static DEFINE_SPINLOCK(nv_rs_gpu_nice_sched_lock);
 static atomic_t nv_rs_gpu_nice_stopping = ATOMIC_INIT(0);
+static struct workqueue_struct *nv_rs_gpu_nice_wq;
+static bool nv_rs_gpu_nice_continuing;
 static void nv_rs_gpu_nice_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_gpu_nice_work, nv_rs_gpu_nice_work_fn);
 
@@ -527,7 +529,7 @@ static void nv_rs_gpu_nice_apply_params_locked(bool drain)
                                     drain);
 }
 
-static void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
+static void nv_rs_gpu_nice_schedule_delay(bool has_tracked, unsigned long delay)
 {
     unsigned long flags;
 
@@ -537,6 +539,11 @@ static void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
     if (!atomic_read(&nv_rs_gpu_nice_stopping))
         queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_gpu_nice_work, msecs_to_jiffies(250));
     spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
+}
+
+static void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
+{
+    nv_rs_gpu_nice_schedule_delay(has_tracked, msecs_to_jiffies(NV_RS_GPU_NICE_POLL_MS));
 }
 
 static int nv_rs_gpu_nice_param_set(const char *val, const struct kernel_param *kp)
@@ -685,13 +692,13 @@ static void nv_rs_gpu_nice_reap_dead_locked(void)
     }
 }
 
-static void nv_rs_gpu_nice_sync_all_locked(bool tick_backoff)
+static bool nv_rs_gpu_nice_sync_all_locked(bool tick_backoff, u32 max_actions)
 {
     u32 pids[64];
     u32 count, i;
 
     if (!nv_rs_rmapi_state)
-        return;
+        return false;
     nv_rs_gpu_nice_apply_params_locked(false);
     count = nv_rs_gpu_nice_list_pids(nv_rs_rmapi_state, pids, ARRAY_SIZE(pids));
     for (i = 0; i < count; i++) {
@@ -708,23 +715,36 @@ static void nv_rs_gpu_nice_sync_all_locked(bool tick_backoff)
                                       (rc == 0) ? (trusted_cap ? 1 : 0) : -1,
                                       rc == 0, false);
     }
-    nv_rs_gpu_nice_drain(nv_rs_rmapi_state, tick_backoff);
+    if (max_actions == 0)
+        nv_rs_gpu_nice_continuing = false;
+    return nv_rs_gpu_nice_drain(nv_rs_rmapi_state, tick_backoff, max_actions);
 }
 
 static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
 {
     bool has_tracked = false;
+    bool more_pending = false;
     (void)work;
 
     if (atomic_read(&nv_rs_gpu_nice_stopping))
         return;
     nv_rs_rmapi_lock_acquire();
     if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
-        nv_rs_gpu_nice_sync_all_locked(true);
+        if (nv_rs_gpu_nice_continuing)
+            more_pending = nv_rs_gpu_nice_drain(nv_rs_rmapi_state, false,
+                                                NV_RS_GPU_NICE_WORK_BUDGET);
+        else
+            more_pending = nv_rs_gpu_nice_sync_all_locked(true, NV_RS_GPU_NICE_WORK_BUDGET);
+        nv_rs_gpu_nice_continuing = more_pending;
         has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+    } else {
+        nv_rs_gpu_nice_continuing = false;
     }
     mutex_unlock(&nv_rs_rmapi_lock);
-    nv_rs_gpu_nice_schedule_if_active(has_tracked);
+    if (more_pending)
+        nv_rs_gpu_nice_schedule_delay(has_tracked, msecs_to_jiffies(NV_RS_GPU_NICE_BATCH_MS));
+    else
+        nv_rs_gpu_nice_schedule_if_active(has_tracked);
 }
 
 /* Kernel-verified DRM Master hook invoked from nvidia_rs_drm -> nvidia_rs_modeset
@@ -2379,7 +2399,7 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
             return -EINVAL;
         if (nv_rs_rmapi_lock_acquire_interruptible())
             return -ERESTARTSYS;
-        nv_rs_gpu_nice_sync_all_locked(false);
+        (void)nv_rs_gpu_nice_sync_all_locked(false, 0);
         has_active = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
         mutex_unlock(&nv_rs_rmapi_lock);
         nv_rs_gpu_nice_schedule_if_active(has_active);
@@ -15647,6 +15667,8 @@ int nv_rs_rmapi_node_init(void)
 #endif
     result = nv_rs_rmapi_init(state);
     if (result) {
+        destroy_workqueue(nv_rs_gpu_nice_wq);
+        nv_rs_gpu_nice_wq = NULL;
         destroy_workqueue(nv_rs_ext_release_wq);
         nv_rs_ext_release_wq = NULL;
         kvfree(state);
@@ -15738,6 +15760,10 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
         nv_rs_ho_pool_exit(&nv_rs_pat_pool);
         nv_rs_rmapi_state = NULL;
+        if (nv_rs_gpu_nice_wq) {
+            destroy_workqueue(nv_rs_gpu_nice_wq);
+            nv_rs_gpu_nice_wq = NULL;
+        }
         if (nv_rs_ext_release_wq) {
             destroy_workqueue(nv_rs_ext_release_wq);
             nv_rs_ext_release_wq = NULL;
