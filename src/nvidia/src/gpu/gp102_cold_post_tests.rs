@@ -443,6 +443,39 @@ fn allowlist_blocks_fbpa_broadcast_window() {
 }
 
 #[test]
+fn two_simulated_adapters_isolate_cold_post_latches() {
+    let rom = gp102_rom(GP102_DEVICE_ID);
+    let mut card0 = FakeGp102::cold(rom.clone());
+    card0.post_cstatus = 0;
+    let mut card1 = FakeGp102::cold(rom.clone());
+    let mut latch0 = TestLatch::default();
+    let mut latch1 = TestLatch::default();
+    let mut buf0 = vec![0u8; rom.len()];
+    let mut buf1 = vec![0u8; rom.len()];
+
+    let err0 = post_if_cold(&mut card0, Some(&mut buf0), &mut latch0).unwrap_err();
+    assert_eq!(err0.code(), reason::CSTATUS);
+    assert_eq!(latch0.state, Some(false));
+    assert_eq!(latch1.state, None);
+
+    let ok1 = post_if_cold(&mut card1, Some(&mut buf1), &mut latch1).unwrap();
+    assert_eq!(
+        ok1,
+        Outcome::Posted {
+            waited_ms: 2,
+            cstatus: 0x0000_02c8,
+        }
+    );
+    assert_eq!(latch1.state, Some(true));
+    assert_eq!(
+        post_if_cold(&mut card0, Some(&mut buf0), &mut latch0)
+            .unwrap_err()
+            .class,
+        Class::Spent
+    );
+}
+
+#[test]
 #[ignore = "requires NV_RS_GP102_PROM pointing to a dumped GP102 PROM binary"]
 fn real_gp102_prom_parses_validates_and_runs_in_model() {
     let path = std::env::var("NV_RS_GP102_PROM").expect("set NV_RS_GP102_PROM");

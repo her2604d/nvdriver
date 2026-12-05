@@ -20,7 +20,7 @@ unsafe extern "C" {
 
 const REFUSED: i32 = -19;
 
-const SLOTS: usize = 16;
+const SLOTS: usize = crate::gpu_registry::MAX_GPUS;
 static KEYS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 static STATES: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
 const RUNNING: u32 = 1;

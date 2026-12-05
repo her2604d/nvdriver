@@ -289,7 +289,7 @@ static const struct kernel_param_ops gp10x_mclk_p0_ops = {
     .get = param_get_uint,
 };
 module_param_cb(gp10x_mclk_p0, &gp10x_mclk_p0_ops, &gp10x_mclk_p0, 0644);
-MODULE_PARM_DESC(gp10x_mclk_p0, "GP102 GDDR5X P8(405MHz)<->P0(5508MHz) MCLK switch (0=off/restore, 1=state dump (arms and restores the 0x132128 clock counter) + no-op/FB_STOP SEQ probe, 2=FBIO init+SEQ1 at 405MHz, 3=enable P0 5508MHz during CUDA boost)");
+MODULE_PARM_DESC(gp10x_mclk_p0, "GP102 GDDR5X P8(405MHz)<->P0(5508MHz) MCLK switch (0=off/restore, 1=state dump (arms and restores the 0x132128 clock counter) + no-op/FB_STOP SEQ probe, 2=FBIO init+SEQ1 at 405MHz, 3=enable P0 5508MHz during CUDA boost; overridable per-BDF via gp10x_mclk_p0_map)");
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)
 {
@@ -297,23 +297,138 @@ u32 nv_rs_gp10x_mclk_p0_gen(void)
     smp_rmb();
     return gen;
 }
+static char gp10x_mclk_p0_map[256] = "";
+static int gp10x_mclk_p0_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0) {
+        smp_wmb();
+        atomic_inc(&gp10x_mclk_p0_gen);
+    }
+    return ret;
+}
+static const struct kernel_param_ops gp10x_mclk_p0_map_ops = {
+    .set = gp10x_mclk_p0_map_set,
+    .get = param_get_string,
+};
+static struct kparam_string gp10x_mclk_p0_map_kps = {
+    .maxlen = sizeof(gp10x_mclk_p0_map),
+    .string = gp10x_mclk_p0_map,
+};
+module_param_cb(gp10x_mclk_p0_map, &gp10x_mclk_p0_map_ops, &gp10x_mclk_p0_map_kps, 0644);
+MODULE_PARM_DESC(gp10x_mclk_p0_map, "Optional per-PCI-BDF GP102 MCLK switch overrides, e.g. '0000:01:00.0=3,02:00.0=0' (absent entry uses gp10x_mclk_p0)");
+size_t nv_rs_gp10x_mclk_p0_map_copy(u8 *out, size_t cap)
+{
+    size_t n, i;
+    if (!out || cap == 0)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(gp10x_mclk_p0_map, sizeof(gp10x_mclk_p0_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++)
+        out[i] = (u8)gp10x_mclk_p0_map[i];
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
 static unsigned int gp10x_fan_pmu = 0;
 module_param(gp10x_fan_pmu, uint, 0644);
-MODULE_PARM_DESC(gp10x_fan_pmu, "GP102 PMU fan curve control via unit 0x12 (0=off, 1=upload and load, 2=dry-run: build and log payloads in hex without sending to unit 0x12)");
+MODULE_PARM_DESC(gp10x_fan_pmu, "GP102 PMU fan curve control via unit 0x12 (0=off, 1=upload and load, 2=dry-run: build and log payloads in hex without sending to unit 0x12; overridable per-BDF via gp10x_fan_pmu_map)");
 u32 nv_rs_gp10x_fan_pmu(void) { return READ_ONCE(gp10x_fan_pmu); }
+static char gp10x_fan_pmu_map[256] = "";
+module_param_string(gp10x_fan_pmu_map, gp10x_fan_pmu_map, sizeof(gp10x_fan_pmu_map), 0644);
+MODULE_PARM_DESC(gp10x_fan_pmu_map, "Optional per-PCI-BDF GP102 PMU fan curve overrides, e.g. '0000:01:00.0=1,02:00.0=2' (absent entry uses gp10x_fan_pmu)");
+size_t nv_rs_gp10x_fan_pmu_map_copy(u8 *out, size_t cap)
+{
+    size_t n, i;
+    if (!out || cap == 0)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(gp10x_fan_pmu_map, sizeof(gp10x_fan_pmu_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++)
+        out[i] = (u8)gp10x_fan_pmu_map[i];
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
 static unsigned int gp10x_thermal_trip_c = 0;
 module_param(gp10x_thermal_trip_c, uint, 0644);
-MODULE_PARM_DESC(gp10x_thermal_trip_c, "Override GP102 thermal safety-net soft MCLK P0->P8 trip threshold in C (0=default 90C; e.g. 60 for idle testing)");
+MODULE_PARM_DESC(gp10x_thermal_trip_c, "Global override for GP102 thermal safety-net soft MCLK P0->P8 trip threshold in C (0=default 90C; e.g. 60 for idle testing; applies to all GP102 cards)");
 u32 nv_rs_gp10x_thermal_trip_c(void) { return READ_ONCE(gp10x_thermal_trip_c); }
 static unsigned int gp10x_boost3 = 0;
 module_param(gp10x_boost3, uint, 0444);
-MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled)");
+MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled; overridable per-BDF via gp10x_boost3_map)");
 u32 nv_rs_gp10x_boost3(void) { return READ_ONCE(gp10x_boost3); }
+static char gp10x_boost3_map[256] = "";
+module_param_string(gp10x_boost3_map, gp10x_boost3_map, sizeof(gp10x_boost3_map), 0444);
+MODULE_PARM_DESC(gp10x_boost3_map, "Optional per-PCI-BDF GP102 Boost 3.0 overrides, e.g. '0000:01:00.0=1,02:00.0=0' (absent entry uses gp10x_boost3)");
+size_t nv_rs_gp10x_boost3_map_copy(u8 *out, size_t cap)
+{
+    size_t n, i;
+    if (!out || cap == 0)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(gp10x_boost3_map, sizeof(gp10x_boost3_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++)
+        out[i] = (u8)gp10x_boost3_map[i];
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
 static unsigned int gp10x_boost3_inject_fault = 0;
 module_param(gp10x_boost3_inject_fault, uint, 0644);
-MODULE_PARM_DESC(gp10x_boost3_inject_fault, "Test-only GP102 Boost 3.0 fault injection (0=off, 1=one-shot PMGR 0xffff, 2=persistent PMGR 0xffff, 3=implausible power, 4=one-shot transition 0x56, 5=one-shot PMGR 0xffff + step-down 0x56)");
+MODULE_PARM_DESC(gp10x_boost3_inject_fault, "Test-only GP102 Boost 3.0 fault injection (0=off, 1=one-shot PMGR 0xffff, 2=persistent PMGR 0xffff, 3=implausible power, 4=one-shot transition 0x56, 5=one-shot PMGR 0xffff + step-down 0x56; use gp10x_boost3_inject_fault_map to target one BDF)");
 u32 nv_rs_gp10x_boost3_inject_fault(void) { return READ_ONCE(gp10x_boost3_inject_fault); }
-void nv_rs_gp10x_boost3_clear_inject_fault(void) { WRITE_ONCE(gp10x_boost3_inject_fault, 0); }
+bool nv_rs_gp10x_boost3_consume_inject_fault(u32 expected)
+{
+    return cmpxchg(&gp10x_boost3_inject_fault, expected, 0u) == expected;
+}
+static char gp10x_boost3_inject_fault_map[256] = "";
+static atomic_t gp10x_boost3_inject_fault_map_gen = ATOMIC_INIT(0);
+static int gp10x_boost3_inject_fault_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0) {
+        smp_wmb();
+        atomic_inc(&gp10x_boost3_inject_fault_map_gen);
+    }
+    return ret;
+}
+static const struct kernel_param_ops gp10x_boost3_inject_fault_map_ops = {
+    .set = gp10x_boost3_inject_fault_map_set,
+    .get = param_get_string,
+};
+static struct kparam_string gp10x_boost3_inject_fault_map_kps = {
+    .maxlen = sizeof(gp10x_boost3_inject_fault_map),
+    .string = gp10x_boost3_inject_fault_map,
+};
+module_param_cb(gp10x_boost3_inject_fault_map, &gp10x_boost3_inject_fault_map_ops,
+                &gp10x_boost3_inject_fault_map_kps, 0644);
+MODULE_PARM_DESC(gp10x_boost3_inject_fault_map, "Optional per-PCI-BDF GP102 Boost 3.0 fault injection overrides, e.g. '0000:01:00.0=5,02:00.0=0' (one-shot modes fire once per write per matched BDF)");
+size_t nv_rs_gp10x_boost3_inject_fault_map_copy(u8 *out, size_t cap, u32 *gen_out)
+{
+    size_t n, i;
+    u32 gen;
+    if (!out || cap == 0) {
+        if (gen_out)
+            *gen_out = 0;
+        return 0;
+    }
+    kernel_param_lock(THIS_MODULE);
+    gen = (u32)atomic_read(&gp10x_boost3_inject_fault_map_gen);
+    smp_rmb();
+    n = strnlen(gp10x_boost3_inject_fault_map, sizeof(gp10x_boost3_inject_fault_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++)
+        out[i] = (u8)gp10x_boost3_inject_fault_map[i];
+    kernel_param_unlock(THIS_MODULE);
+    if (gen_out)
+        *gen_out = gen;
+    return n;
+}
 static char v100_hbm_ndiv_map[256] = "";
 static atomic_t v100_hbm_ndiv_map_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_map_set(const char *val, const struct kernel_param *kp)
@@ -3009,5 +3124,5 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 
 static bool gp102_cold_post;
 module_param(gp102_cold_post, bool, 0400);
-MODULE_PARM_DESC(gp102_cold_post, "Opt-in: POST an un-POSTed GTX 1080 Ti (GP102, 10de:1b06) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load; default: 0)");
+MODULE_PARM_DESC(gp102_cold_post, "Global opt-in: POST any un-POSTed GTX 1080 Ti (GP102, 10de:1b06) from its own VBIOS DEVINIT on the PMU before the runtime starts (no-op on already-POSTed cards; one attempt per PCI device per module load; default: 0)");
 bool nv_rs_gp102_cold_post(void) { return gp102_cold_post; }

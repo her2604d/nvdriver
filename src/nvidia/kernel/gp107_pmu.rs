@@ -95,17 +95,13 @@ pub(super) fn verify_clock_state(
 }
 
 unsafe extern "C" {
-    fn nv_rs_gp10x_mclk_p0() -> u32;
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
-    fn nv_rs_gp10x_fan_pmu() -> u32;
     fn nv_rs_fan_dry_run_log(
         pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
         surface_offset: u32, data: *const u8, len: usize,
     );
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
-    fn nv_rs_gp10x_boost3() -> u32;
-    fn nv_rs_gp10x_boost3_inject_fault() -> u32;
-    fn nv_rs_gp10x_boost3_clear_inject_fault();
+    fn nv_rs_gp10x_boost3_consume_inject_fault(expected: u32) -> bool;
     fn nv_rs_runtime_set_fast_tick(pci: *mut c_void, fast: bool);
     fn nv_rs_os_busy_us(microseconds: u32);
 }
@@ -321,6 +317,7 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).fast_tick_on).write(false);
             core::ptr::addr_of_mut!((*ptr).faulted).write(false);
             core::ptr::addr_of_mut!((*ptr).inject_transition_56).write(false);
+            core::ptr::addr_of_mut!((*ptr).consumed_inject_map_gen).write(None);
         }
         Ok(Self { storage })
     }
@@ -362,6 +359,7 @@ struct Boost3State {
     fast_tick_on: bool,
     faulted: bool,
     inject_transition_56: bool,
+    consumed_inject_map_gen: Option<u32>,
 }
 
 impl Boost3State {
@@ -516,8 +514,9 @@ impl BoardGroups {
             *dst = core::hint::black_box(src);
         }
         drop(assembled);
-        let boost3_delta_khz = if gp10x_boost3::Boost3Mode::from_param(unsafe { nv_rs_gp10x_boost3() })
-            == gp10x_boost3::Boost3Mode::Enable
+        let boost3_delta_khz = if gp10x_boost3::Boost3Mode::from_param(
+            crate::adapter_start::effective_gp10x_boost3(guard.pci_token()),
+        ) == gp10x_boost3::Boost3Mode::Enable
         {
             let boot0 = guard.read(0x0000_0000)?;
             let pci_id = guard.read(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
@@ -744,7 +743,12 @@ impl BoardGroups {
                 0x4c47_019f + index as u32,
             )?;
         }
-        let fan_mode = if self.gp102 { gp10x_fan::FanPmuMode::from_param(unsafe { nv_rs_gp10x_fan_pmu() }) } else { gp10x_fan::FanPmuMode::Off };
+        let pci = io.aperture.guard.pci_token();
+        let fan_mode = if self.gp102 {
+            gp10x_fan::FanPmuMode::from_param(crate::adapter_start::effective_gp10x_fan_pmu(pci))
+        } else {
+            gp10x_fan::FanPmuMode::Off
+        };
         if fan_mode != gp10x_fan::FanPmuMode::Off {
             *fan_loaded = Self::try_load_fan(
                 io,
@@ -770,8 +774,10 @@ impl BoardGroups {
             )?;
             if group.class == 5 {
                 Self::load_vin(io, transport)?;
-                if self.gp102 && gp10x_boost3::Boost3Mode::from_param(unsafe { nv_rs_gp10x_boost3() })
-                    == gp10x_boost3::Boost3Mode::Enable
+                if self.gp102
+                    && gp10x_boost3::Boost3Mode::from_param(
+                        crate::adapter_start::effective_gp10x_boost3(pci),
+                    ) == gp10x_boost3::Boost3Mode::Enable
                 {
                     let boot0 = io.register(0x0000_0000)?;
                     let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
@@ -1434,7 +1440,6 @@ impl Session {
         use pmu_fbq::{Io, Queue};
         match inject {
             gp10x_boost3::Boost3InjectFault::PowerRpcOnce => {
-                unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
                 io.note(0x4c47_0274, pmu_fbq::GENERIC.0);
                 io.note(0x4c47_0276, 0xfe);
                 return Err(pmu_fbq::GENERIC);
@@ -1448,7 +1453,6 @@ impl Session {
                 return Ok(None);
             }
             gp10x_boost3::Boost3InjectFault::PowerRpcAndTransitionNotSupportedOnce => {
-                unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
                 if let Some(flag) = inject_56_out {
                     *flag = true;
                 }
@@ -1490,8 +1494,9 @@ impl Session {
         rated_peak: OperatingPoint,
         initial_uv: u32,
     ) -> Result<Option<Boost3Box>, NvStatus> {
-        if gp10x_boost3::Boost3Mode::from_param(unsafe { nv_rs_gp10x_boost3() })
-            != gp10x_boost3::Boost3Mode::Enable
+        if gp10x_boost3::Boost3Mode::from_param(crate::adapter_start::effective_gp10x_boost3(
+            io.aperture.guard.pci_token(),
+        )) != gp10x_boost3::Boost3Mode::Enable
         {
             return Ok(None);
         }
@@ -1643,10 +1648,18 @@ impl Session {
             return Err(INVALID_STATE);
         }
         let (vid_period, vid_base_uv, vid_scale_uv) = vid.calibration();
-        if board.gp102 { crate::rmapi_node::gp10x_publish_vid_calibration(vid_period, vid_base_uv, vid_scale_uv); }
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
         let boost3 = if board.gp102 { Self::try_init_boost3(io, transport, tables, status, point, initial_uv)? } else { None };
-        RuntimeClock::allocate(tables.fll, tables.rom, vid, baseline, point, levels.highest_target(), board.gp102, boost3)
+        let clock = RuntimeClock::allocate(tables.fll, tables.rom, vid, baseline, point, levels.highest_target(), board.gp102, boost3);
+        if board.gp102 {
+            let pci = io.aperture.guard.pci_token();
+            if clock.is_ok() {
+                crate::rmapi_node::gp10x_publish_vid_calibration(pci, vid_period, vid_base_uv, vid_scale_uv);
+            } else {
+                crate::rmapi_node::gp10x_clear_vid_calibration(pci);
+            }
+        }
+        clock
     }
 
     #[inline(never)]
@@ -1668,8 +1681,9 @@ impl Session {
         }
         let latched_before = clock.data().hardware.mclk_restore_failed;
         let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
-        crate::rmapi_node::gp10x_publish_power_volt(io.aperture.guard.pci_token(), 0, 0, 0, None);
-        crate::rmapi_node::gp10x_clear_vid_calibration();
+        let pci = io.aperture.guard.pci_token();
+        crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, None);
+        crate::rmapi_node::gp10x_clear_vid_calibration(pci);
         if clock.data().hardware.boost3.is_some() && !self.transport.has_failed() {
             let _ = Self::unload_pmgr_power(&mut io, &mut self.transport);
         }
@@ -1716,7 +1730,9 @@ impl Session {
         };
         if let Some([client, handle, flags, duration, destroy]) = request {
             if policy.hardware.gp102 && (destroy != 0 || flags == gp107_boost::CLEAR_CUDA)
-                && unsafe { nv_rs_gp10x_mclk_p0() } != 0
+                && crate::adapter_start::effective_gp10x_mclk_p0(
+                    policy.io.aperture.guard.pci_token(),
+                ) != 0
             {
                 policy.io.note(0x4c47_0201, destroy);
                 policy.io.note(0x4c47_0202, client);
@@ -1791,7 +1807,9 @@ impl Session {
                 let mclk_gen = unsafe { nv_rs_gp10x_mclk_p0_gen() };
                 if mclk_gen != clock.hardware.mclk_gen {
                     clock.hardware.mclk_gen = mclk_gen;
-                    let mode = unsafe { nv_rs_gp10x_mclk_p0() };
+                    let mode = crate::adapter_start::effective_gp10x_mclk_p0(
+                        io.aperture.guard.pci_token(),
+                    );
                     let _ = clock.hardware.service_mclk_p0(&mut io, &mut self.transport, mode);
                 }
             }
@@ -1859,7 +1877,7 @@ impl Session {
 impl RuntimeClock {
     pub(super) fn destroy(&mut self, client: u32, handle: u32, pci: *mut c_void) -> Result<(), NvStatus> {
         let clock = self.data();
-        if clock.hardware.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } != 0 {
+        if clock.hardware.gp102 && crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0 {
             unsafe {
                 nv_rs_bringup_note(pci, 0x4c47_0201, 1);
                 nv_rs_bringup_note(pci, 0x4c47_0202, client);
@@ -1974,7 +1992,8 @@ impl ClockHardware {
         self.restore(io, transport)?;
         // Decide the MCLK scope from register reads alone, before the rail or any clock moves:
         // a board outside the observed scope boosts its core clocks and leaves DRAM at P8.
-        let mclk_p0 = self.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } == 3
+        let mclk_p0 = self.gp102
+            && crate::adapter_start::effective_gp10x_mclk_p0(io.aperture.guard.pci_token()) == 3
             && !self.thermal_guard.p0_denied()
             && self.mclk_in_scope(io)?;
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
@@ -2533,18 +2552,21 @@ impl ClockHardware {
             b3.last_step_ns = now;
         }
 
-        let raw_inject = gp10x_boost3::Boost3InjectFault::from_param(unsafe {
-            nv_rs_gp10x_boost3_inject_fault()
-        });
+        let inject_target = crate::adapter_start::effective_gp10x_boost3_inject(pci);
         let above_rated = gp10x_boost3::is_above_rated(self.current, rated);
-        let inject_mode = if gp10x_boost3::should_fire_inject(raw_inject, above_rated, consec_failures) {
-            raw_inject
+        let inject_mode = if let Some(b3) = self.boost3.as_mut() {
+            gp10x_boost3::select_and_consume_inject(
+                inject_target,
+                above_rated,
+                consec_failures,
+                &mut b3.consumed_inject_map_gen,
+                |expected| unsafe { nv_rs_gp10x_boost3_consume_inject_fault(expected) },
+            )
         } else {
             gp10x_boost3::Boost3InjectFault::Off
         };
 
         if inject_mode == gp10x_boost3::Boost3InjectFault::TransitionNotSupportedOnce {
-            unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
             io.note(0x4c47_026f, NvStatus::NOT_SUPPORTED.0);
             if let Some(b3) = self.boost3.as_mut() {
                 b3.gov.record_transition_failure();
@@ -3150,8 +3172,9 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) {
-        let active = unsafe { nv_rs_gp10x_mclk_p0() } != 0
-            || unsafe { nv_rs_gp10x_boost3() } != 0
+        let pci = io.aperture.guard.pci_token();
+        let active = crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0
+            || crate::adapter_start::effective_gp10x_boost3(pci) != 0
             || self.mclk_p0_active
             || self.boost3.is_some()
             || self.thermal_guard.p0_denied();

@@ -27,11 +27,13 @@ The base is upstream PR #332 (the Pascal runtime) plus [#545](https://github.com
 
 | Option | What it does | Upstream |
 |---|---|---|
-| `gp10x_mclk_p0=3` | Full GDDR5X memory clock (P0) | #476 |
-| `gp10x_fan_pmu=1` | The card's own fan curve, plus a thermal safety net. `=2` is a dry run: it prints what it would send and sends nothing | #483 |
-| `gp10x_boost3=1` | GPU Boost 3.0 within the VBIOS voltage, power and thermal limits. It drops to the rated clock on any sensor or firmware error | #530 |
+| `gp10x_mclk_p0=3` | Full GDDR5X memory clock (P0). Per-BDF map: `gp10x_mclk_p0_map=<BDF>=<mode>` | #476 |
+| `gp10x_fan_pmu=1` | The card's own fan curve, plus a thermal safety net. `=2` is a dry run: it prints what it would send and sends nothing. Per-BDF map: `gp10x_fan_pmu_map=<BDF>=<mode>` | #483 |
+| `gp10x_boost3=1` | GPU Boost 3.0 within the VBIOS voltage, power and thermal limits. It drops to the rated clock on any sensor or firmware error. Per-BDF map: `gp10x_boost3_map=<BDF>=<0\|1>` (and `gp10x_boost3_inject_fault_map=<BDF>=<mode>` for targeted fault injection) | #530 |
 | *(automatic)* | PCIe link retrained out of Gen1 at runtime start. `force_pcie_gen=1` pins Gen1; `force_pcie_gen_map=<BDF>=0` leaves a device untouched | #524 |
-| `gp102_cold_post=1` | Starts a card the system firmware never started (secondary GPUs, coreboot) | #488 |
+| `gp102_cold_post=1` | Global opt-in: starts any un-POSTed GP102 card the system firmware never started (no-op on already-POSTed cards; one attempt per PCI device per module load) | #488 |
+
+Global-only GP102 parameters that apply to every GP102 card: `gp102_cold_post`, `gp102_events` (default `3`), and `gp10x_thermal_trip_c` (debug override for the 90 °C safety net).
 
 Boost only runs while CUDA work is running. An idle card sits at its idle clock.
 
@@ -69,7 +71,7 @@ Boost only runs while CUDA work is running. An idle card sits at its idle clock.
 
 - **Tested on the GTX 1080 Ti only** (two boards). Other Pascal cards need their own testing.
 - **Killing a CUDA program in the middle of a long kernel** (tens of milliseconds or more) leaves the next CUDA program unable to start until a reboot. Short kernels recover cleanly. The cause is in the shared teardown path and is being worked on.
-- **One card at a time.** Some boost readings are still shared across cards, so don't run boost on two cards at once yet.
+- **Multi-GPU silicon validation pending.** Boost 3.0 telemetry/VID caches, fault injection, and per-BDF overrides are now isolated per GPU and unit-tested with two simulated adapters; live two-card silicon testing starts when the second GTX 1080 Ti arrives.
 - **CUDA 12.x userspace.** The card runs NVIDIA's 580 userspace; CUDA 13 dropped Pascal as a build target.
 
 ## Testing and reporting

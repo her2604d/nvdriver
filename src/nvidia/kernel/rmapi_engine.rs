@@ -12202,10 +12202,8 @@ impl LiveEngine {
     /// The pre-acknowledgement GR fault capture is a GP10x MCLK bring-up diagnostic:
     /// Pascal engines only, and only while the `gp10x_mclk_p0` parameter is non-zero.
     fn gr_diag_enabled(&self) -> bool {
-        unsafe extern "C" {
-            fn nv_rs_gp10x_mclk_p0() -> u32;
-        }
-        matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102)) && unsafe { nv_rs_gp10x_mclk_p0() } != 0
+        matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102))
+            && crate::adapter_start::effective_gp10x_mclk_p0(self.pci) != 0
     }
 
     #[inline(never)]

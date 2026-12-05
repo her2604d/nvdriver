@@ -34,8 +34,10 @@ use super::{
     },
     gp107_voltage,
     gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
+    hbm_clock::parse_bdf_clock_override_bytes,
     rom_bit,
 };
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const UNIT_CLK: u8 = 0x0d;
@@ -153,6 +155,260 @@ impl Boost3InjectFault {
             4 => Self::TransitionNotSupportedOnce,
             5 => Self::PowerRpcAndTransitionNotSupportedOnce,
             _ => Self::Off,
+        }
+    }
+
+    pub const fn is_one_shot(self) -> bool {
+        matches!(
+            self,
+            Self::PowerRpcOnce
+                | Self::TransitionNotSupportedOnce
+                | Self::PowerRpcAndTransitionNotSupportedOnce
+        )
+    }
+}
+
+/// Resolved fault-injection source for one PCI adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boost3InjectTarget {
+    None,
+    Global(Boost3InjectFault),
+    PerBdf {
+        mode: Boost3InjectFault,
+        map_gen: u32,
+    },
+}
+
+/// Resolve an optional per-BDF override map (`<BDF>=<val>,...`) over a global GP10x parameter.
+pub fn effective_gp10x_param_for_bdf(
+    global_raw: u32,
+    map_spec: &[u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> u32 {
+    parse_bdf_clock_override_bytes(map_spec, domain, bus, dev, func).unwrap_or(global_raw)
+}
+
+/// Resolve Boost 3.0 fault injection for a specific BDF. An explicit BDF entry of `0`
+/// exempts that adapter even when the global `gp10x_boost3_inject_fault` parameter is non-zero.
+pub fn resolve_boost3_inject_for_bdf(
+    global_raw: u32,
+    map_spec: &[u8],
+    map_gen: u32,
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> Boost3InjectTarget {
+    if let Some(val) = parse_bdf_clock_override_bytes(map_spec, domain, bus, dev, func) {
+        let mode = Boost3InjectFault::from_param(val);
+        if mode == Boost3InjectFault::Off {
+            Boost3InjectTarget::None
+        } else {
+            Boost3InjectTarget::PerBdf { mode, map_gen }
+        }
+    } else {
+        let mode = Boost3InjectFault::from_param(global_raw);
+        if mode == Boost3InjectFault::Off {
+            Boost3InjectTarget::None
+        } else {
+            Boost3InjectTarget::Global(mode)
+        }
+    }
+}
+
+/// Decide whether a resolved fault-injection target should fire on this adapter's tick and
+/// consume one-shot modes without cross-talk across adapters.
+pub fn select_and_consume_inject(
+    target: Boost3InjectTarget,
+    above_rated: bool,
+    consecutive_failures: u32,
+    consumed_map_gen: &mut Option<u32>,
+    consume_global: impl FnOnce(u32) -> bool,
+) -> Boost3InjectFault {
+    match target {
+        Boost3InjectTarget::None => Boost3InjectFault::Off,
+        Boost3InjectTarget::PerBdf { mode, map_gen } => {
+            if mode.is_one_shot() && *consumed_map_gen == Some(map_gen) {
+                return Boost3InjectFault::Off;
+            }
+            if !should_fire_inject(mode, above_rated, consecutive_failures) {
+                return Boost3InjectFault::Off;
+            }
+            if mode.is_one_shot() {
+                *consumed_map_gen = Some(map_gen);
+            }
+            mode
+        }
+        Boost3InjectTarget::Global(mode) => {
+            if !should_fire_inject(mode, above_rated, consecutive_failures) {
+                return Boost3InjectFault::Off;
+            }
+            if mode.is_one_shot() && !consume_global(mode as u32) {
+                return Boost3InjectFault::Off;
+            }
+            mode
+        }
+    }
+}
+
+pub const MAX_GP10X_TELEMETRY_GPUS: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Gp10xTelemetrySnapshot {
+    pub power_mw: u32,
+    pub volt_uv: u32,
+    pub boost3_active: bool,
+    pub vid_period: u32,
+    pub vid_base_uv: u32,
+    pub vid_scale_uv: u32,
+}
+
+struct Gp10xTelemetrySlot {
+    gpu_id: AtomicU32,
+    power_mw: AtomicU32,
+    volt_uv: AtomicU32,
+    boost3_active: AtomicBool,
+    vid_period: AtomicU32,
+    vid_base_uv: AtomicU32,
+    vid_scale_uv: AtomicU32,
+}
+
+impl Gp10xTelemetrySlot {
+    const fn empty() -> Self {
+        Self {
+            gpu_id: AtomicU32::new(u32::MAX),
+            power_mw: AtomicU32::new(0),
+            volt_uv: AtomicU32::new(0),
+            boost3_active: AtomicBool::new(false),
+            vid_period: AtomicU32::new(0),
+            vid_base_uv: AtomicU32::new(0),
+            vid_scale_uv: AtomicU32::new(0),
+        }
+    }
+}
+
+/// Per-GPU live Boost 3.0 and VID calibration telemetry cache (isolated by `gpu_id`).
+pub struct Gp10xTelemetryTable {
+    slots: [Gp10xTelemetrySlot; MAX_GP10X_TELEMETRY_GPUS],
+}
+
+impl Default for Gp10xTelemetryTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Gp10xTelemetryTable {
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { Gp10xTelemetrySlot::empty() }; MAX_GP10X_TELEMETRY_GPUS],
+        }
+    }
+
+    fn find(&self, gpu_id: u32) -> Option<&Gp10xTelemetrySlot> {
+        if gpu_id == u32::MAX {
+            return None;
+        }
+        self.slots
+            .iter()
+            .find(|slot| slot.gpu_id.load(Ordering::Acquire) == gpu_id)
+    }
+
+    fn find_or_claim(&self, gpu_id: u32) -> Option<&Gp10xTelemetrySlot> {
+        if let Some(slot) = self.find(gpu_id) {
+            return Some(slot);
+        }
+        if gpu_id == u32::MAX {
+            return None;
+        }
+        for slot in &self.slots {
+            match slot.gpu_id.compare_exchange(
+                u32::MAX,
+                gpu_id,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(slot),
+                Err(existing) if existing == gpu_id => return Some(slot),
+                Err(_) => {}
+            }
+        }
+        None
+    }
+
+    pub fn publish_vid_calibration(
+        &self,
+        gpu_id: u32,
+        period: u32,
+        base_uv: u32,
+        scale_uv: u32,
+    ) -> bool {
+        let Some(slot) = self.find_or_claim(gpu_id) else {
+            return false;
+        };
+        // Clear period first so concurrent readers never observe mismatched base/scale.
+        slot.vid_period.store(0, Ordering::Release);
+        slot.vid_base_uv.store(base_uv, Ordering::Relaxed);
+        slot.vid_scale_uv.store(scale_uv, Ordering::Relaxed);
+        slot.vid_period.store(period, Ordering::Release);
+        true
+    }
+
+    pub fn publish_power_volt(
+        &self,
+        gpu_id: u32,
+        volt_uv: u32,
+        power_mw: u32,
+        power_cap_mw: u32,
+    ) -> bool {
+        let Some(slot) = self.find_or_claim(gpu_id) else {
+            return false;
+        };
+        slot.power_mw.store(power_mw, Ordering::Relaxed);
+        slot.volt_uv.store(volt_uv, Ordering::Relaxed);
+        if power_cap_mw != 0 {
+            slot.boost3_active.store(true, Ordering::Release);
+        }
+        true
+    }
+
+    pub fn clear(&self, gpu_id: u32) {
+        let Some(slot) = self.find(gpu_id) else {
+            return;
+        };
+        slot.vid_period.store(0, Ordering::Release);
+        slot.power_mw.store(0, Ordering::Relaxed);
+        slot.volt_uv.store(0, Ordering::Relaxed);
+        slot.boost3_active.store(false, Ordering::Release);
+    }
+
+    pub fn snapshot(&self, gpu_id: u32) -> Gp10xTelemetrySnapshot {
+        let Some(slot) = self.find(gpu_id) else {
+            return Gp10xTelemetrySnapshot::default();
+        };
+        let period_before = slot.vid_period.load(Ordering::Acquire);
+        let (vid_period, vid_base_uv, vid_scale_uv) = if period_before != 0 {
+            let base = slot.vid_base_uv.load(Ordering::Relaxed);
+            let scale = slot.vid_scale_uv.load(Ordering::Relaxed);
+            let period_after = slot.vid_period.load(Ordering::Acquire);
+            if period_after == period_before {
+                (period_before, base, scale)
+            } else {
+                (0, 0, 0)
+            }
+        } else {
+            (0, 0, 0)
+        };
+        Gp10xTelemetrySnapshot {
+            power_mw: slot.power_mw.load(Ordering::Relaxed),
+            volt_uv: slot.volt_uv.load(Ordering::Relaxed),
+            boost3_active: slot.boost3_active.load(Ordering::Acquire),
+            vid_period,
+            vid_base_uv,
+            vid_scale_uv,
         }
     }
 }
@@ -2154,5 +2410,215 @@ mod tests {
         assert!(armed);
         armed = false;
         assert!(!armed);
+    }
+
+    #[test]
+    fn two_simulated_adapters_isolate_telemetry_and_vid_calibration() {
+        let table = Gp10xTelemetryTable::new();
+        let gpu0 = 0x0000_0100; // 0000:01:00.0
+        let gpu1 = 0x0000_0200; // 0000:02:00.0
+
+        assert!(table.publish_vid_calibration(gpu0, 113, 450_000, 625_000));
+        assert!(table.publish_vid_calibration(gpu1, 120, 500_000, 700_000));
+        assert!(table.publish_power_volt(gpu0, 1_062_500, 248_000, 250_000));
+        assert!(table.publish_power_volt(gpu1, 843_750, 95_000, 0));
+
+        let s0 = table.snapshot(gpu0);
+        let s1 = table.snapshot(gpu1);
+        assert_eq!(
+            s0,
+            Gp10xTelemetrySnapshot {
+                power_mw: 248_000,
+                volt_uv: 1_062_500,
+                boost3_active: true,
+                vid_period: 113,
+                vid_base_uv: 450_000,
+                vid_scale_uv: 625_000,
+            }
+        );
+        assert_eq!(
+            s1,
+            Gp10xTelemetrySnapshot {
+                power_mw: 95_000,
+                volt_uv: 843_750,
+                boost3_active: false,
+                vid_period: 120,
+                vid_base_uv: 500_000,
+                vid_scale_uv: 700_000,
+            }
+        );
+
+        // Clearing gpu0 (runtime stop/unbind) must not disturb gpu1.
+        table.clear(gpu0);
+        assert_eq!(table.snapshot(gpu0), Gp10xTelemetrySnapshot::default());
+        assert_eq!(table.snapshot(gpu1), s1);
+
+        // Updating gpu0 again after clear reuses its slot without disturbing gpu1.
+        assert!(table.publish_power_volt(gpu0, 900_000, 120_000, 250_000));
+        assert_eq!(table.snapshot(gpu0).power_mw, 120_000);
+        assert_eq!(table.snapshot(gpu1), s1);
+        assert_eq!(table.snapshot(u32::MAX), Gp10xTelemetrySnapshot::default());
+    }
+
+    #[test]
+    fn two_simulated_adapters_isolate_fault_injection_and_bdf_maps() {
+        // Per-BDF overrides for mclk/fan/boost3 leave the sibling card at global defaults.
+        let mclk_map = b"0000:01:00.0=3,02:00.0=0";
+        assert_eq!(effective_gp10x_param_for_bdf(0, mclk_map, 0, 1, 0, 0), 3);
+        assert_eq!(effective_gp10x_param_for_bdf(3, mclk_map, 0, 2, 0, 0), 0);
+        assert_eq!(effective_gp10x_param_for_bdf(3, mclk_map, 0, 3, 0, 0), 3);
+
+        let fan_map = b"02:00.0=2";
+        assert_eq!(effective_gp10x_param_for_bdf(1, fan_map, 0, 1, 0, 0), 1);
+        assert_eq!(effective_gp10x_param_for_bdf(1, fan_map, 0, 2, 0, 0), 2);
+
+        // Targeted per-BDF one-shot injection fires once on card 0 and never on card 1.
+        let mut consumed0 = None;
+        let mut consumed1 = None;
+        let map = b"01:00.0=5";
+        let t0 = resolve_boost3_inject_for_bdf(0, map, 1, 0, 1, 0, 0);
+        let t1 = resolve_boost3_inject_for_bdf(0, map, 1, 0, 2, 0, 0);
+        assert_eq!(
+            select_and_consume_inject(t1, true, 0, &mut consumed1, |_| true),
+            Boost3InjectFault::Off
+        );
+        // Does not fire while at rated; fires once above rated.
+        assert_eq!(
+            select_and_consume_inject(t0, false, 0, &mut consumed0, |_| true),
+            Boost3InjectFault::Off
+        );
+        assert_eq!(consumed0, None);
+        assert_eq!(
+            select_and_consume_inject(t0, true, 0, &mut consumed0, |_| true),
+            Boost3InjectFault::PowerRpcAndTransitionNotSupportedOnce
+        );
+        assert_eq!(consumed0, Some(1));
+        assert_eq!(
+            select_and_consume_inject(t0, true, 0, &mut consumed0, |_| true),
+            Boost3InjectFault::Off
+        );
+        // New write increments generation -> fires once again on card 0 only.
+        let t0_gen2 = resolve_boost3_inject_for_bdf(0, map, 2, 0, 1, 0, 0);
+        assert_eq!(
+            select_and_consume_inject(t0_gen2, true, 0, &mut consumed0, |_| true),
+            Boost3InjectFault::PowerRpcAndTransitionNotSupportedOnce
+        );
+        assert_eq!(consumed1, None);
+
+        // Explicit BDF=0 exempts card 0 even when global injection is set.
+        let exempt_map = b"01:00.0=0";
+        let global_param = AtomicU32::new(5);
+        let consume = |expected: u32| {
+            global_param
+                .compare_exchange(expected, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        };
+        let t0_ex = resolve_boost3_inject_for_bdf(
+            global_param.load(Ordering::Acquire),
+            exempt_map,
+            3,
+            0,
+            1,
+            0,
+            0,
+        );
+        let t1_ex = resolve_boost3_inject_for_bdf(
+            global_param.load(Ordering::Acquire),
+            exempt_map,
+            3,
+            0,
+            2,
+            0,
+            0,
+        );
+        assert_eq!(
+            select_and_consume_inject(t0_ex, true, 0, &mut consumed0, consume),
+            Boost3InjectFault::Off
+        );
+        assert_eq!(global_param.load(Ordering::Acquire), 5);
+        assert_eq!(
+            select_and_consume_inject(t1_ex, true, 0, &mut consumed1, consume),
+            Boost3InjectFault::PowerRpcAndTransitionNotSupportedOnce
+        );
+        assert_eq!(global_param.load(Ordering::Acquire), 0);
+
+        // Global one-shot contention: only the first adapter to consume fires.
+        global_param.store(1, Ordering::Release);
+        let g0 = resolve_boost3_inject_for_bdf(1, b"", 0, 0, 1, 0, 0);
+        let g1 = resolve_boost3_inject_for_bdf(1, b"", 0, 0, 2, 0, 0);
+        assert_eq!(
+            select_and_consume_inject(g0, true, 0, &mut consumed0, consume),
+            Boost3InjectFault::PowerRpcOnce
+        );
+        assert_eq!(
+            select_and_consume_inject(g1, true, 0, &mut consumed1, consume),
+            Boost3InjectFault::Off
+        );
+    }
+
+    #[test]
+    fn two_simulated_adapters_run_independent_governors_and_thermal_guards() {
+        let mut gov0 = Boost3Governor::new();
+        let mut gov1 = Boost3Governor::new();
+        let mut therm0 = super::super::gp10x_mclk_p0::ThermalGuard::new();
+        let mut therm1 = super::super::gp10x_mclk_p0::ThermalGuard::new();
+
+        // Ramp both cards up under normal load.
+        for _ in 0..4 {
+            let o0 = gov0.step_checked(
+                Some(60),
+                Some(180_000),
+                Boost3FaultKind::None,
+                23,
+                22,
+                250_000,
+                84,
+                false,
+            );
+            let o1 = gov1.step_checked(
+                Some(62),
+                Some(175_000),
+                Boost3FaultKind::None,
+                23,
+                22,
+                250_000,
+                84,
+                false,
+            );
+            assert!(!o0.fail_closed && !o1.fail_closed);
+            assert!(o0.target_idx > 0 && o1.target_idx > 0);
+        }
+
+        // Trip card 0 thermally and latch its governor on repeated power RPC errors; card 1 keeps climbing.
+        for _ in 0..3 {
+            let _ = therm0.step(Some(92), true, 0);
+            let _ = therm1.step(Some(65), true, 0);
+            let _ = gov0.step_checked(
+                Some(70),
+                None,
+                Boost3FaultKind::PowerRpcError,
+                23,
+                22,
+                250_000,
+                84,
+                false,
+            );
+            let o1 = gov1.step_checked(
+                Some(65),
+                Some(180_000),
+                Boost3FaultKind::None,
+                23,
+                22,
+                250_000,
+                84,
+                therm1.p0_denied(),
+            );
+            assert!(!o1.fail_closed);
+            assert!(o1.target_idx >= 4);
+        }
+        assert!(therm0.p0_denied());
+        assert!(!therm1.p0_denied());
+        assert!(gov0.is_latched());
+        assert!(!gov1.is_latched());
     }
 }

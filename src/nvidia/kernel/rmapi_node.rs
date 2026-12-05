@@ -4208,7 +4208,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 }
             } else if boot_id.boot0_arch == 0x130
                 && boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06_10de
-                && nv_rs_gp10x_mclk_p0() != 0
+                && crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0
             {
                 // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
                 let mux_f0 = rd(0x13_73f0);
@@ -4313,24 +4313,21 @@ pub(crate) unsafe fn update_live_telemetry(
             if let Some(uv) = vp.live_volt_uv(&rd) {
                 f.live_volt_uv = uv;
             }
-        } else if vid_period != 0 {
-            let base_uv = GP10X_VID_BASE_UV.load(core::sync::atomic::Ordering::Relaxed);
-            let scale_uv = GP10X_VID_SCALE_UV.load(core::sync::atomic::Ordering::Relaxed);
+        } else if cached.vid_period != 0 {
             let raw_period = rd(u64::from(nv_rs_core::gpu::gp107_voltage::VID_PERIOD_REGISTER));
             let raw_duty = rd(u64::from(nv_rs_core::gpu::gp107_voltage::VID_DUTY_REGISTER));
             f.live_volt_uv = nv_rs_core::gpu::gp107_voltage::decode_vid_uv(
-                vid_period,
-                base_uv,
-                scale_uv,
+                cached.vid_period,
+                cached.vid_base_uv,
+                cached.vid_scale_uv,
                 raw_period,
                 raw_duty,
             )
             .unwrap_or(0);
         } else if boost3_scope {
-            let cached_volt_uv = GP10X_BOOST3_VOLT_UV.load(core::sync::atomic::Ordering::Relaxed);
-            if (500_000..=1_200_000).contains(&cached_volt_uv) {
-                f.live_volt_uv = cached_volt_uv;
-            } else if GP10X_BOOST3_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+            if (500_000..=1_200_000).contains(&cached.volt_uv) {
+                f.live_volt_uv = cached.volt_uv;
+            } else if cached.boost3_active {
                 f.live_volt_uv = 0;
             }
         }
