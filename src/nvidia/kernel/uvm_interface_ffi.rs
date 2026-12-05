@@ -3238,6 +3238,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
         let (page_size, total_ptes, to_write) =
             page_counts(mapping_page_size, size, pte_buf.is_null(), pte_buf_bytes);
         #[cfg(not(nv_rs_edu_guest))]
+        let mut evict_gpu: Option<u32> = None;
+        #[cfg(not(nv_rs_edu_guest))]
         if to_write > 0 {
             use nv_rs_core::uvm::mmu_v2;
             let Some(_node) = NodeTryGuard::acquire() else {
@@ -3322,6 +3324,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
         }
         *num_written_out = to_write;
         *num_remaining_out = total_ptes.saturating_sub(to_write);
+        drop(_guard);
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(gpu_id) = evict_gpu {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_node_lock();
+                fn nv_rs_rmapi_node_unlock();
+            }
+            nv_rs_rmapi_node_lock();
+            let _ = crate::rmapi_node::flush_gpu_l2_sysmem(gpu_id);
+            nv_rs_rmapi_node_unlock();
+        }
         NvStatus::OK.0
     }
 }

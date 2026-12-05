@@ -2214,6 +2214,14 @@ pub trait OsMemory {
     /// Hardware: the three cache operations the original issues when GPU-cacheable system
     /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
     fn flush_gpu_cache(&mut self, gpu: u32);
+    /// Hardware: explicit GPU L2 cache flush/invalidate (`NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE`,
+    /// `op_mask` from [`crate::mmu::l2_flush`]). Propagates timeout or lost-GPU errors.
+    fn flush_gpu_cache_op(&mut self, gpu: u32, op_mask: u32) -> NvStatus {
+        if op_mask != 0 {
+            self.flush_gpu_cache(gpu);
+        }
+        status::OK
+    }
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {

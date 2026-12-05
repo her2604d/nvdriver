@@ -5105,6 +5105,29 @@ pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool
     }
 }
 
+/// Evicts GPU-cacheable system memory lines from the L2 cache on `gpu_id` (or all live GPUs
+/// when `gpu_id == 0`): `0x70000` (`FB_FLUSH`) -> `0x70010` (`L2_FLUSH_DIRTY`) -> `0x70004`
+/// (`L2_SYSMEM_INVALIDATE`), bounded poll per register. Caller must hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn flush_gpu_l2_sysmem(gpu_id: u32) -> nv_rs_abi::NvStatus {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_os_flush_gpu_cache(gpu_id: u32, op_mask: u32) -> i32;
+    }
+    match unsafe {
+        nv_rs_rmapi_os_flush_gpu_cache(gpu_id, nv_rs_core::mmu::l2_flush::OP_EVICT_SYSMEM)
+    } {
+        0 => nv_rs_core::rmapi::status::OK,
+        -19 => nv_rs_core::rmapi::status::GPU_IS_LOST,
+        -110 => nv_rs_core::rmapi::status::TIMEOUT,
+        _ => nv_rs_core::rmapi::status::INVALID_STATE,
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn flush_gpu_l2_sysmem(_gpu_id: u32) -> nv_rs_abi::NvStatus {
+    nv_rs_core::rmapi::status::OK
+}
+
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
 /// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy or the flush

@@ -848,6 +848,13 @@ static struct rw_semaphore *nv_rs_uvm_vma_prot_read_lock(struct vm_area_struct *
     return lock;
 }
 
+u64 nv_rs_uvm_read64(void *cpu_ptr, u32 offset)
+{
+    if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u64))
+        return READ_ONCE(*(u64 *)((u8 *)cpu_ptr + offset));
+    return 0;
+}
+
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
 {
     struct vm_area_struct *vma = vma_ptr;

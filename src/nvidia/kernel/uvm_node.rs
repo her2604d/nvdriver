@@ -418,6 +418,7 @@ impl SysmemPageTree {
             v3: false,
             gsp_backed: false,
             globals_mapped: false,
+            has_cached_sysmem: false,
             hold: TreeHold::Normal,
             token: 0,
             rm_space_id: 0,
@@ -915,6 +916,7 @@ impl SysmemPageTree {
         self.root_phys = 0;
         self.active = false;
         self.globals_mapped = false;
+        self.has_cached_sysmem = false;
         self.hold = TreeHold::Normal;
         // A range held for this tree can stay pending past it (behind another kept tree), and
         // the slot's next tree belongs to another file: it must not carry this retirement id.
@@ -2237,6 +2239,7 @@ impl SysmemPageTree {
                 *word_ptr &= !mask;
             }
         }
+        had_cached_sysmem
     }
 
     fn clear_all_pending_splits(&mut self) {
