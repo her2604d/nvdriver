@@ -2643,6 +2643,24 @@ int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
     mutex_unlock(&p->access);
     return error;
 }
+int nv_rs_pci_bar0_write32_buf(struct nv_rs_pci *p, u64 offset, const u32 *words, u32 count)
+{
+    u32 i;
+    int error = 0;
+    if (!p || (!words && count) || (offset & 3)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (offset > p->length || (u64)count * 4 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = (char __iomem *)p->bar0 + offset;
+        for (i = 0; i < count; i++)
+            writel(words[i], dst + 4 * i);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
 int nv_rs_pci_bar0_write_vram_ptes(struct nv_rs_pci *p, u64 offset, u64 phys_start,
                                    u64 step_bytes, u64 flags, u32 count)
 {

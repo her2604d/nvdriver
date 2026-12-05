@@ -58,6 +58,12 @@ unsafe extern "C" {
     fn nv_rs_pci_pramin_lock(pci: *mut c_void);
     fn nv_rs_pci_pramin_unlock(pci: *mut c_void);
     fn nv_rs_pci_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
+    fn nv_rs_pci_bar0_write32_buf(
+        pci: *mut c_void,
+        offset: u64,
+        words: *const u32,
+        count: u32,
+    ) -> i32;
     fn nv_rs_rmapi_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_rmapi_kvfree(ptr: *mut c_void);
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -9519,6 +9525,271 @@ impl LiveEngine {
         }
     }
 
+    #[inline]
+    fn unmap_scrub_ce_bar1(&mut self) {
+        if self.scrub_ce.bar1_mapped {
+            if !self.pci.is_null() {
+                unsafe { nv_rs_pci_bar1_unmap(self.pci) };
+            }
+            self.scrub_ce.bar1_mapped = false;
+        }
+    }
+
+    /// Discovers an unstubbed async Copy Engine runlist on Pascal from PTOP + `PCE2LCE_CONFIG`.
+    #[inline(never)]
+    fn discover_pascal_scrub_ce_runlist(&self, chip: ChipId) -> Option<u32> {
+        use nv_rs_core::rmapi::providers::kernel_ce::{self, CeMapping};
+
+        let ptop_words = (0..64).map(|index| {
+            let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
+            let mut word = 0u32;
+            if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut word) } == 0 {
+                word
+            } else {
+                u32::MAX
+            }
+        });
+        let copy_runlists = legacy_fifo::pascal_copy_runlists(ptop_words)?;
+        let mut ce_regs = [0u32; kernel_ce::REGISTERS.len()];
+        for (dst, &reg) in ce_regs.iter_mut().zip(kernel_ce::REGISTERS.iter()) {
+            let mut word = 0u32;
+            *dst = if unsafe { nv_rs_pci_read32(self.pci, u64::from(reg), &mut word) } == 0 {
+                word
+            } else {
+                u32::MAX
+            };
+        }
+        let impl_id = match chip {
+            ChipId::Gp100 => 0,
+            ChipId::Gp102 => 2,
+            ChipId::Gp104 => 4,
+            ChipId::Gp106 => 6,
+            ChipId::Gp107 => 7,
+            ChipId::Gp108 => 8,
+            _ => return None,
+        };
+        let stubbed = CeMapping::from_registers_for_arch([0x130, impl_id, 0], &ce_regs)?.stubbed();
+        nv_rs_core::gpu::gv100_ce_scrub::select_pascal_scrub_ce_runlist(
+            copy_runlists,
+            stubbed,
+            MAX_RUNLISTS,
+        )
+    }
+
+    /// Initializes an internal Pascal Copy Engine (`0xC0B5` on GP100, `0xC1B5` on GP102..107)
+    /// channel on a dedicated async CE runlist (reserved top TSG/ChID `0xffe`) using the
+    /// live BAR1-mapped Pascal USERD pool for its doorbell. Runs a two-stage self-test
+    /// (`SET_OBJECT` + semaphore, then a 16-byte physical `LOCAL_FB -> LOCAL_FB` copy with
+    /// readback verification) and falls back cleanly to PRAMIN on any refusal or timeout.
+    #[inline(never)]
+    fn init_pascal_scrub_ce(&mut self, runlists: &dyn RunlistOwner) {
+        use mmu_v2_pascal::Bar1VramSpan as Span;
+        use nv_rs_core::gpu::gv100_ce_scrub::{
+            encode_init_push_class, encode_memcopy_push, CLASS_PASCAL_DMA_COPY_A,
+            CLASS_PASCAL_DMA_COPY_B,
+        };
+
+        self.unmap_scrub_ce_bar1();
+        self.scrub_ce = ScrubCeState::empty();
+        let chip = match self.arch_mode {
+            EngineArchMode::Pascal(
+                c @ (ChipId::Gp100
+                | ChipId::Gp102
+                | ChipId::Gp104
+                | ChipId::Gp106
+                | ChipId::Gp107),
+            ) => c,
+            _ => return,
+        };
+        if !self.active || self.pci.is_null() || !self.has_gp107_graphics() {
+            return;
+        }
+        let Some(userd_bar1) = self.live_pascal_userd() else {
+            return;
+        };
+        let userd_slot_off = u64::from(SCRUB_CHID) * (nv_rs_core::fifo::USERD_BYTES as u64);
+        if u32::from(SCRUB_CHID) >= self.num_channels
+            || userd_slot_off + (nv_rs_core::fifo::USERD_BYTES as u64) > userd_bar1.bytes
+        {
+            return;
+        }
+        let Some(runlist) = self.discover_pascal_scrub_ce_runlist(chip) else {
+            return;
+        };
+        let ce_class = if chip == ChipId::Gp100 {
+            CLASS_PASCAL_DMA_COPY_A
+        } else {
+            CLASS_PASCAL_DMA_COPY_B
+        };
+
+        let Some((pde3, pde0)) = self.uvm_create_vas() else {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 1) };
+            return;
+        };
+        let Some(ring_vram) = self.alloc_vram(0x3000, 0x1000) else {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 2) };
+            return;
+        };
+        let Some(inst_vram) = self.alloc_vram(0x1000, 0x1000) else {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 4) };
+            return;
+        };
+        let userd_vram = userd_bar1.data + userd_slot_off;
+        self.pramin_zero(ring_vram, 0x3000);
+        self.pramin_zero(inst_vram, 0x1000);
+        if self
+            .pramin_zero_pascal_checked(userd_vram, nv_rs_core::fifo::USERD_BYTES as u64)
+            .is_err()
+        {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 3) };
+            return;
+        }
+        if self
+            .map_v2_range_in_pde0(pde0, SCRUB_GPFIFO_VA, ring_vram, 0x3000)
+            .is_none()
+        {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 6) };
+            return;
+        }
+
+        // Program Pascal V2 PDB + privileged RAMFC (matching `gp107_ramfc` + `fifo::userd_words`).
+        let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
+        let pdb_hi = (pde3 >> 32) as u32;
+        let userd_lo = userd_vram as u32; // Aperture::Video = 0
+        let userd_hi = ((userd_vram >> 32) as u32) & 0xff;
+        let gpfifo_hi = (((SCRUB_GPFIFO_VA >> 32) as u32) & 0xff)
+            | (SCRUB_GPFIFO_ENTRIES.trailing_zeros() << 16);
+        let words = [
+            (0x08u32, userd_lo),
+            (0x0c, userd_hi),
+            (0x10, 0x0000_face),
+            (0x30, 0x7fff_f902),
+            (0x48, SCRUB_GPFIFO_VA as u32),
+            (0x4c, gpfifo_hi),
+            (0x84, 0x2040_0000),
+            (0x94, 0x3000_0001),
+            (0x9c, 0x100),
+            (0xe4, 0x20),
+            (0xe8, u32::from(SCRUB_CHID)),
+            (0xf4, 0x100),
+            (0xf8, 0x1000_3080),
+            (0x200, pdb_lo),
+            (0x204, pdb_hi),
+            (0x208, 0xffff_ffff),
+            (0x20c, 0x0001_ffff),
+        ];
+        let _ = self.instance_write(
+            self.gpu_id,
+            Instance {
+                address: inst_vram,
+                aperture: Aperture::Video,
+            },
+            &words,
+        );
+        self.flush_bus();
+        if !self.flush_tlb(pde3) {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 8) };
+            return;
+        }
+
+        let bar1_page_va = Span::VA + (userd_slot_off & !(Span::PAGE - 1));
+        let bar1_put_off = (userd_slot_off & (Span::PAGE - 1)) + nv_rs_core::fifo::USERD_GP_PUT;
+        if unsafe { nv_rs_pci_bar1_map(self.pci, bar1_page_va, Span::PAGE) } != 0 {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 10) };
+            return;
+        }
+
+        let Ok(bind_word) = nv_rs_core::fifo::ccsr_binding(inst_vram, Aperture::Video) else {
+            unsafe { nv_rs_pci_bar1_unmap(self.pci) };
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 7) };
+            return;
+        };
+        // Ensure this CE runlist is unblocked in `NV_PFIFO_SCHED_DISABLE` (`0x2630`).
+        let sched = self.rd32(SCHED_DISABLE_REG);
+        if sched != u32::MAX && (sched & (1u32 << runlist)) != 0 {
+            self.wr32(SCHED_DISABLE_REG, sched & !(1u32 << runlist));
+            let _ = self.rd32(SCHED_DISABLE_REG);
+        }
+        let gpu_id = self.gpu_id;
+        let _ = self.bind(gpu_id, u32::from(SCRUB_CHID), bind_word);
+        let _ = self.enable(gpu_id, u32::from(SCRUB_CHID));
+
+        self.scrub_ce = ScrubCeState {
+            active: true,
+            retire_pending: false,
+            runlist,
+            pascal_bar1_doorbell: true,
+            bar1_mapped: true,
+            bar1_put_off,
+            inst_vram,
+            userd_vram,
+            gpfifo_vram: ring_vram,
+            pb_vram: ring_vram + 0x1000,
+            sem_vram: ring_vram + 0x2000,
+            gp_put: 0,
+            seq: 0,
+        };
+
+        if runlists.submit_runlist(self, gpu_id, runlist) != status::OK {
+            if self.stop_scrub_ce(runlists) {
+                self.scrub_ce.retire_pending = false;
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 8) };
+            }
+            return;
+        }
+
+        // Self-test stage 1: SET_OBJECT(ce_class) + 1-word semaphore release (seq=1).
+        let dwords1 = unsafe {
+            let scratch = &mut *core::ptr::addr_of_mut!(SCRUB_PB_SCRATCH);
+            encode_init_push_class(ce_class, SCRUB_SEM_VA, 1, scratch)
+        };
+        let Some(n1) = dwords1.filter(|&n| n > 0) else {
+            let _ = self.stop_scrub_ce(runlists);
+            self.scrub_ce.active = false;
+            self.scrub_ce.retire_pending = false;
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 9) };
+            return;
+        };
+        if self.scrub_ce_submit(n1, 1, 100_000, runlists) != ScrubCeOutcome::Done {
+            self.scrub_ce.active = false;
+            return;
+        }
+        self.scrub_ce.seq = 1;
+
+        // Self-test stage 2: 16-byte physical LOCAL_FB -> LOCAL_FB copy inside `sem_vram`
+        // (proving physical CE DMA + L2/SYS flush end-to-end before cloning any golden context).
+        const PROBE_MARKER: u32 = 0x5343_5242;
+        let probe_src = self.scrub_ce.sem_vram + 0x100;
+        let probe_dst = self.scrub_ce.sem_vram + 0x200;
+        self.pramin_write32(probe_src, PROBE_MARKER);
+        self.pramin_write32(probe_dst, 0);
+        self.flush_bus();
+        let dwords2 = unsafe {
+            let scratch = &mut *core::ptr::addr_of_mut!(SCRUB_PB_SCRATCH);
+            encode_memcopy_push(probe_dst, probe_src, 16, SCRUB_SEM_VA, 2, scratch)
+        };
+        let Some((n2, 16)) = dwords2.filter(|&(n, _)| n > 0) else {
+            let _ = self.stop_scrub_ce(runlists);
+            self.scrub_ce.active = false;
+            self.scrub_ce.retire_pending = false;
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 11) };
+            return;
+        };
+        if self.scrub_ce_submit(n2, 2, 100_000, runlists) != ScrubCeOutcome::Done {
+            self.scrub_ce.active = false;
+            return;
+        }
+        self.scrub_ce.seq = 2;
+        if self.pramin_read32(probe_dst) != PROBE_MARKER {
+            if self.stop_scrub_ce(runlists) {
+                self.scrub_ce.retire_pending = false;
+            }
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 12) };
+            return;
+        }
+        unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, (runlist << 16) | (ce_class & 0xffff)) };
+    }
+
     /// Reads GV100 PTIMER (`TIMER_HI_REG`/`TIMER_LO_REG`) as a monotonic 64-bit nanosecond clock.
     fn read_ptimer_ns(&self) -> u64 {
         for _ in 0..8 {
@@ -9809,9 +10080,23 @@ impl LiveEngine {
         self.pramin_write32(gp_off, gp[0]);
         self.pramin_write32(gp_off + 4, gp[1]);
         let next_put = (self.scrub_ce.gp_put + 1) & (SCRUB_GPFIFO_ENTRIES - 1);
-        self.pramin_write32(self.scrub_ce.userd_vram + 0x8c, next_put);
-        self.flush_bus();
-        self.wr32(USERMODE_DOORBELL_REG, u32::from(SCRUB_CHID));
+        if self.scrub_ce.pascal_bar1_doorbell {
+            self.flush_bus();
+            let rc = unsafe {
+                nv_rs_pci_bar1_write32(self.pci, self.scrub_ce.bar1_put_off, next_put)
+            };
+            if rc != 0 {
+                if self.stop_scrub_ce(runlists) {
+                    unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0005) };
+                    return ScrubCeOutcome::Unavailable;
+                }
+                return ScrubCeOutcome::RetirePending;
+            }
+        } else {
+            self.pramin_write32(self.scrub_ce.userd_vram + 0x8c, next_put);
+            self.flush_bus();
+            self.wr32(USERMODE_DOORBELL_REG, u32::from(SCRUB_CHID));
+        }
         self.scrub_ce.gp_put = next_put;
 
         let sem_vram = self.scrub_ce.sem_vram;
@@ -9976,7 +10261,15 @@ impl LiveEngine {
         compute_preemption: Option<ComputePreemptMode>,
     ) -> bool {
         if let Some(mode) = compute_preemption {
-            if self.copy_gp107_pramin(address, self.gr_ctx_vram, image_bytes).is_err() {
+            let copied = match self.scrub_ce_copy(address, self.gr_ctx_vram, image_bytes, runlists)
+            {
+                ScrubCeOutcome::Done => true,
+                ScrubCeOutcome::Unavailable => self
+                    .copy_gp107_pramin(address, self.gr_ctx_vram, image_bytes)
+                    .is_ok(),
+                ScrubCeOutcome::RetirePending => false,
+            };
+            if !copied {
                 return false;
             }
             for &(offset, value) in &crate::gp107_firmware::CLONED_CONTEXT_HEADER {
@@ -10948,6 +11241,17 @@ impl LiveEngine {
         }
     }
 
+    fn write_pascal_bar0_buf(&self, reg: u64, words: &[u32]) -> Result<(), i32> {
+        if self.pci.is_null() {
+            return Err(-19);
+        }
+        let count = u32::try_from(words.len()).map_err(|_| -22)?;
+        match unsafe { nv_rs_pci_bar0_write32_buf(self.pci, reg, words.as_ptr(), count) } {
+            0 => Ok(()),
+            error => Err(error),
+        }
+    }
+
     fn flush_pascal_bar1(&self) -> Result<(), i32> {
         self.write_pascal_register(BUS_FLUSH_REG, 1)?;
         for _ in 0..10_000 {
@@ -11026,12 +11330,10 @@ impl LiveEngine {
                         word_count,
                     } => {
                         let base = PRAMIN_BASE + u64::from(win_offset);
-                        for (index, &word) in words[start_word..start_word + word_count as usize]
-                            .iter()
-                            .enumerate()
-                        {
-                            self.write_pascal_register(base + (index as u64) * 4, word)?;
-                        }
+                        self.write_pascal_bar0_buf(
+                            base,
+                            &words[start_word..start_word + word_count as usize],
+                        )?;
                     }
                 }
             }
@@ -14428,6 +14730,14 @@ impl LiveEnginePool {
             .find(|e| e.available())
             .ok_or(-28)?;
         engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
+    }
+
+    /// Initializes the optional Pascal internal Copy Engine channel after `activate_legacy`.
+    #[inline(never)]
+    pub fn init_pascal_scrub_ce(&mut self, gpu_id: u32, runlists: &dyn RunlistOwner) {
+        if let Some(eng) = self.by_gpu_mut(gpu_id) {
+            eng.init_pascal_scrub_ce(runlists);
+        }
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.

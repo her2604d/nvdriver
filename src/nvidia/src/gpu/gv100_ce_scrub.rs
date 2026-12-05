@@ -10,6 +10,12 @@ use crate::fifo::init::clear_pending_pbdma_interrupts;
 /// Fixed hardware subchannel for Copy Engine (`NVA06F_SUBCHANNEL_COPY_ENGINE`, `cla06fsubch.h:30`).
 pub const SUBCH_CE: u32 = 4;
 
+/// Pascal Copy Engine classes (`PASCAL_DMA_COPY_A` on GP100, `PASCAL_DMA_COPY_B` on GP102..GP108).
+/// Share the exact `SET_SEMAPHORE_*`, `SET_*_PHYS_MODE`, `OFFSET_*`, `LINE_LENGTH_IN`,
+/// `LAUNCH_DMA`, and `SET_REMAP_*` method offsets and physical-copy flags with `0xC3B5`.
+pub const CLASS_PASCAL_DMA_COPY_A: u32 = 0xc0b5;
+pub const CLASS_PASCAL_DMA_COPY_B: u32 = 0xc1b5;
+
 /// Volta Copy Engine class (`VOLTA_DMA_COPY_A`).
 pub const CLASS_VOLTA_DMA_COPY_A: u32 = 0xc3b5;
 
