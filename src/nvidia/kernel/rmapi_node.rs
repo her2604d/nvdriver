@@ -4241,10 +4241,12 @@ pub(crate) unsafe fn update_live_telemetry(
                     f.live_nvd_khz = khz;
                 }
             } else if boot_id.boot0_arch == 0x130
-                && boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06_10de
+                && ((boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06_10de)
+                    || (boot_id.boot0_impl == 0x4 && f.pci_device_id == 0x1b82_10de))
                 && crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0
             {
-                // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
+                // GP102/GP104 REFMPLL/DRAMPLL decode (same registers in both traces), sampled
+                // only while the MCLK switch is opted in.
                 let mux_f0 = rd(0x13_73f0);
                 let ref_coeff = rd(0x13_2024);
                 let ref_sdm = rd(0x13_2034);
