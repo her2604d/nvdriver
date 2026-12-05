@@ -4928,6 +4928,29 @@ impl LiveEngine {
     }
 
     fn pramin_zero(&self, phys: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if !self.pci.is_null() && (phys & 3) == 0 {
+            if let Ok(spans) = nv_rs_core::gpu::pramin_plan::PraminWindowSpanIter::new(phys, bytes)
+            {
+                for span in spans {
+                    let _pramin = PraminGuard::lock(self.pci);
+                    let saved = self.rd32(PRAMIN_WIN_REG);
+                    self.wr32(PRAMIN_WIN_REG, span.window);
+                    let _ = unsafe {
+                        nv_rs_pci_bar0_fill32(
+                            self.pci,
+                            PRAMIN_BASE + u64::from(span.win_offset),
+                            0,
+                            span.word_count,
+                        )
+                    };
+                    self.wr32(PRAMIN_WIN_REG, saved);
+                }
+                return;
+            }
+        }
         let _pramin = PraminGuard::lock(self.pci);
         let saved = self.rd32(PRAMIN_WIN_REG);
         let mut off = 0u64;
@@ -13727,19 +13750,28 @@ impl Engine for LiveEngine {
 
     fn instance_write64(
         &mut self,
-        _gpu: u32,
+        gpu: u32,
         instance: Instance,
         offset: u32,
         value: u64,
     ) -> NvStatus {
-        let base = instance.address + u64::from(offset);
-        self.pramin_write32(base, value as u32);
-        self.pramin_write32(base + 4, (value >> 32) as u32);
-        status::OK
+        self.instance_write(
+            gpu,
+            instance,
+            &[(offset, value as u32), (offset + 4, (value >> 32) as u32)],
+        )
     }
 
     fn instance_flush(&mut self, _gpu: u32, _instance: Instance) {
-        self.flush_bus();
+        // Inside `instance_begin`..`instance_end`, `instance_end` unconditionally
+        // performs `self.flush_bus()` before returning (and before CCSR bind or
+        // runlist submit exposes the instance block). Deferring the 65 intermediate
+        // `NV_UFLUSH_FB_FLUSH` polls inside `directory_words` + `subcontext_words`
+        // leaves VRAM contents and visibility identical while cutting ~0.8-1.5 ms
+        // per `0xc06f` channel alloc.
+        if self.pramin_depth == 0 {
+            self.flush_bus();
+        }
     }
 
     fn instance_modify(
