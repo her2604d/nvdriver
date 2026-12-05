@@ -2628,6 +2628,15 @@ mod tests {
                 val: 0x8000_00c1
             }
         );
+        // The invalidate has drained once PRI_FIFO_EMPTY (bit 15) reads 1; idle hardware reads it set.
+        assert_eq!(
+            ops[2],
+            MmioOp::Poll32 {
+                reg: 0x100c80,
+                mask: 1 << 15,
+                expect: 1 << 15
+            }
+        );
     }
 
     #[test]
