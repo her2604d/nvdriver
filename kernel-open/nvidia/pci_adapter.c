@@ -237,6 +237,7 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
+    struct mutex pramin_lock;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t fifo_context_irq;

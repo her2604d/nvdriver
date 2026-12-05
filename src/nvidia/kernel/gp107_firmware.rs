@@ -37,6 +37,8 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
+    fn nv_rs_pci_pramin_lock(pci: *mut c_void);
+    fn nv_rs_pci_pramin_unlock(pci: *mut c_void);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_schedule_tick();
     fn nv_rs_rom_buffer_alloc(bytes: usize) -> *mut c_void;
@@ -597,10 +599,33 @@ impl ContextFlushPage {
     }
 }
 
+struct PraminLockGuard(*mut c_void);
+
+impl PraminLockGuard {
+    #[inline]
+    fn lock(pci: *mut c_void) -> Self {
+        if !pci.is_null() {
+            unsafe { nv_rs_pci_pramin_lock(pci) };
+        }
+        Self(pci)
+    }
+}
+
+impl Drop for PraminLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { nv_rs_pci_pramin_unlock(self.0) };
+        }
+    }
+}
+
 struct Aperture<'a> {
     guard: &'a mut LockedGpuRegisters,
     original: u32,
     window: Option<u32>,
+    shared: bool,
+    restore_failed: bool,
 }
 
 impl<'a> Aperture<'a> {
@@ -610,7 +635,44 @@ impl<'a> Aperture<'a> {
             guard,
             original,
             window: None,
+            shared: false,
+            restore_failed: false,
         })
+    }
+
+    /// Runtime-shared aperture: does not hold `PRAMIN_WINDOW` across PMU waits.
+    /// Instead each PRAMIN transaction acquires `pci->pramin_lock`, saves/selects/restores
+    /// `PRAMIN_WINDOW`, and releases `pramin_lock`, allowing concurrent RM/UVM ioctls.
+    fn open_shared(guard: &'a mut LockedGpuRegisters) -> Self {
+        Self {
+            guard,
+            original: 0,
+            window: None,
+            shared: true,
+            restore_failed: false,
+        }
+    }
+
+    fn with_pramin<T>(&mut self, f: impl FnOnce(&mut Aperture<'_>) -> Result<T, i32>) -> Result<T, i32> {
+        if !self.shared {
+            return f(self);
+        }
+        let pci = self.guard.pci_token();
+        let _lock = PraminLockGuard::lock(pci);
+        let original = read_pri_status(self.guard, PRAMIN_WINDOW)?;
+        let mut inner = Aperture {
+            guard: self.guard,
+            original,
+            window: None,
+            shared: false,
+            restore_failed: false,
+        };
+        let res = f(&mut inner);
+        let restored = inner.close();
+        if restored.is_err() {
+            self.restore_failed = true;
+        }
+        res.and_then(|val| restored.map(|()| val))
     }
 
     fn register(&mut self, address: u64) -> Result<u32, i32> {
@@ -627,16 +689,23 @@ impl<'a> Aperture<'a> {
     }
 
     fn read(&mut self, address: u64) -> Result<u32, i32> {
-        let register = self.register(address)?;
-        self.guard.read(register)
+        self.with_pramin(|ap| {
+            let register = ap.register(address)?;
+            ap.guard.read(register)
+        })
     }
 
     fn write(&mut self, address: u64, value: u32) -> Result<(), i32> {
-        let register = self.register(address)?;
-        self.guard.write(register, value)
+        self.with_pramin(|ap| {
+            let register = ap.register(address)?;
+            ap.guard.write(register, value)
+        })
     }
 
     fn close(self) -> Result<(), i32> {
+        if self.shared {
+            return if self.restore_failed { Err(-5) } else { Ok(()) };
+        }
         self.guard.write(PRAMIN_WINDOW, self.original)?;
         if self.guard.read(PRAMIN_WINDOW)? != self.original {
             return Err(-5);
@@ -650,17 +719,21 @@ fn get_word(bytes: &[u8]) -> u32 {
 }
 
 fn read_snapshot(aperture: &mut Aperture<'_>, address: u64, bytes: &mut [u8]) -> Result<(), i32> {
-    for (index, word) in bytes.chunks_exact_mut(4).enumerate() {
-        word.copy_from_slice(&aperture.read(address + index as u64 * 4)?.to_le_bytes());
-    }
-    Ok(())
+    aperture.with_pramin(|ap| {
+        for (index, word) in bytes.chunks_exact_mut(4).enumerate() {
+            word.copy_from_slice(&ap.read(address + index as u64 * 4)?.to_le_bytes());
+        }
+        Ok(())
+    })
 }
 
 fn write_image(aperture: &mut Aperture<'_>, address: u64, bytes: &[u8]) -> Result<(), i32> {
-    for (index, word) in bytes.chunks_exact(4).enumerate() {
-        aperture.write(address + index as u64 * 4, get_word(word))?;
-    }
-    Ok(())
+    aperture.with_pramin(|ap| {
+        for (index, word) in bytes.chunks_exact(4).enumerate() {
+            ap.write(address + index as u64 * 4, get_word(word))?;
+        }
+        Ok(())
+    })
 }
 
 fn check_image(aperture: &mut Aperture<'_>, address: u64, bytes: &[u8]) -> Result<(), i32> {
@@ -2053,6 +2126,10 @@ pub(crate) struct RuntimeClockControl<'lease, 'runtime> {
 }
 
 impl RuntimeClockControl<'_, '_> {
+    pub(crate) fn is_blocked(&mut self) -> bool {
+        self.aperture_lost || self.clock.has_pending_rollback()
+    }
+
     pub(crate) fn service(&mut self, request: Option<[u32; 5]>) -> u32 {
         if let Some([client, handle, _, _, destroy]) = request {
             if destroy != 0 {
@@ -2074,13 +2151,7 @@ impl RuntimeClockControl<'_, '_> {
                 return 0x40;
             }
         };
-        let mut aperture = match Aperture::open(&mut guard) {
-            Ok(aperture) => aperture,
-            Err(error) => {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c9, error as u32) };
-                return 0xffff;
-            }
-        };
+        let mut aperture = Aperture::open_shared(&mut guard);
         let result = self
             .session
             .service_runtime_clock(&mut aperture, self.clock, request);

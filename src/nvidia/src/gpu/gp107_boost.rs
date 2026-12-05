@@ -21,6 +21,20 @@ const CUDA_LIMIT: u32 = 0x13;
 const MAX_FINITE_SECONDS: u32 = 3600;
 const REFERENCE_ERROR: NvStatus = NvStatus(0xffff);
 
+/// Pure, hardware-free validation for `NV2080_CTRL_CMD_PERF_BOOST` (`0x2080200a`).
+///
+/// Matches [`State::control`] so an asynchronous caller can reject invalid or
+/// unsupported `(flags, duration)` pairs synchronously before waking the
+/// runtime clock thread.
+pub const fn validate_control(flags: u32, duration: u32) -> Result<(), NvStatus> {
+    match (flags, duration) {
+        (ACQUIRE_CUDA, PERMANENT) | (CLEAR_CUDA, 0) => Ok(()),
+        (ACQUIRE_CUDA, value) if value > MAX_FINITE_SECONDS => Err(NvStatus::INVALID_ARGUMENT),
+        (0x11, _) | (0x13, _) => Err(NvStatus::INVALID_ARGUMENT),
+        _ => Err(NvStatus::NOT_SUPPORTED),
+    }
+}
+
 #[derive(Debug)]
 pub struct Admission {
     /// Perf+0x8aa28 in NVIDIA's driver. A value other than 0x13 selects CUDA slot 1.
@@ -388,5 +402,35 @@ mod tests {
         policy.fail_update = false;
         assert_eq!(state.tick(&mut policy).unwrap().highest_target, Some(4));
         assert_eq!(state.tick(&mut policy).unwrap().highest_target, None);
+    }
+
+    #[test]
+    fn validate_control_matches_state_control_synchronously() {
+        assert_eq!(validate_control(ACQUIRE_CUDA, PERMANENT), Ok(()));
+        assert_eq!(validate_control(CLEAR_CUDA, 0), Ok(()));
+        for (flags, duration, expected) in [
+            (0x11, 0, NvStatus::INVALID_ARGUMENT),
+            (0x11, PERMANENT, NvStatus::INVALID_ARGUMENT),
+            (0x13, 0, NvStatus::INVALID_ARGUMENT),
+            (0x13, 42, NvStatus::INVALID_ARGUMENT),
+            (ACQUIRE_CUDA, 3601, NvStatus::INVALID_ARGUMENT),
+            (ACQUIRE_CUDA, u32::MAX - 1, NvStatus::INVALID_ARGUMENT),
+            (ACQUIRE_CUDA, 0, NvStatus::NOT_SUPPORTED),
+            (ACQUIRE_CUDA, 3600, NvStatus::NOT_SUPPORTED),
+            (CLEAR_CUDA, 1, NvStatus::NOT_SUPPORTED),
+            (CLEAR_CUDA, PERMANENT, NvStatus::NOT_SUPPORTED),
+            (0x00, 0, NvStatus::NOT_SUPPORTED),
+            (0x02, PERMANENT, NvStatus::NOT_SUPPORTED),
+            (0x100 | ACQUIRE_CUDA, PERMANENT, NvStatus::NOT_SUPPORTED),
+        ] {
+            assert_eq!(validate_control(flags, duration), Err(expected));
+            let mut state = State::default();
+            let mut owner = Owner::default();
+            let mut policy = Model::default();
+            assert_eq!(
+                state.control(&mut owner, &mut policy, flags, duration),
+                Err(expected)
+            );
+        }
     }
 }

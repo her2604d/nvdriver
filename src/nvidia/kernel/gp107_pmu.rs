@@ -3828,12 +3828,22 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
         {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        self.surface_write(offset, header)?;
-        self.surface_write(offset + header.len() as u32, request)?;
-        for remaining in (length as u32..pmu_fbq::COMMAND_ELEMENT).step_by(4) {
-            let address = self.framebuffer.surface + u64::from(offset + remaining);
-            self.aperture.write(address, 0).map_err(|_| IO_ERROR)?;
-        }
+        let surface_base = self.framebuffer.surface;
+        self.aperture
+            .with_pramin(|ap| {
+                write_image(ap, surface_base + u64::from(offset), header)?;
+                write_image(
+                    ap,
+                    surface_base + u64::from(offset) + header.len() as u64,
+                    request,
+                )?;
+                for remaining in (length as u32..pmu_fbq::COMMAND_ELEMENT).step_by(4) {
+                    let address = surface_base + u64::from(offset + remaining);
+                    ap.write(address, 0)?;
+                }
+                Ok(())
+            })
+            .map_err(|_| IO_ERROR)?;
         Ok(())
     }
 

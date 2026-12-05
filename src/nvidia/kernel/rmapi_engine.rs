@@ -55,6 +55,8 @@ use nv_rs_core::uvm::replayable_faults::{
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_pramin_lock(pci: *mut c_void);
+    fn nv_rs_pci_pramin_unlock(pci: *mut c_void);
     fn nv_rs_pci_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_rmapi_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_rmapi_kvfree(ptr: *mut c_void);
@@ -3409,6 +3411,32 @@ static GR_DIAG_REGISTERS: [u32; 34] = [
     0x10a4a0, 0x10a4a4, 0x10a4b0, 0x10a4b4, 0x10a4c8, 0x10a4cc,
 ];
 
+/// RAII guard for the per-PCI PRAMIN window (`0x1700` / `0x700000`) mutex.
+/// Serializes PRAMIN window save/select/restore across RM/UVM ioctls and the
+/// async runtime clock kthread without holding `nv_rs_rmapi_lock` across PMU waits.
+struct PraminGuard(*mut c_void);
+
+impl PraminGuard {
+    #[inline]
+    fn lock(pci: *mut c_void) -> Self {
+        #[cfg(not(test))]
+        if !pci.is_null() {
+            unsafe { nv_rs_pci_pramin_lock(pci) };
+        }
+        Self(pci)
+    }
+}
+
+impl Drop for PraminGuard {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        if !self.0.is_null() {
+            unsafe { nv_rs_pci_pramin_unlock(self.0) };
+        }
+    }
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
@@ -3469,8 +3497,7 @@ pub struct LiveEngine {
     pub runlist_active: u32,
     pub runlist_write_pos: u32,
     pub runlist_entries: u32,
-    /// Active PRAMIN window saved value during `instance_begin`..`instance_end`.
-    pub saved_pramin: u32,
+    /// Nesting depth of active `instance_begin`..`instance_end` phases.
     pub pramin_depth: u32,
     /// FECS-queried context buffer sizes (MAIN, PATCH, PM, etc.).
     pub gr_ctx_sizes: [ContextBuffer; CONTEXT_BUFFERS],
@@ -3758,7 +3785,6 @@ impl LiveEngine {
             runlist_active: 0,
             runlist_write_pos: 0,
             runlist_entries: 0,
-            saved_pramin: 0,
             pramin_depth: 0,
             gr_ctx_sizes: [ContextBuffer {
                 size: 0,
@@ -4868,6 +4894,7 @@ impl LiveEngine {
     }
 
     fn pramin_write32(&self, phys: u64, val: u32) {
+        let _pramin = PraminGuard::lock(self.pci);
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
         self.wr32(PRAMIN_BASE + (phys & 0xffff), val);
@@ -4886,6 +4913,7 @@ impl LiveEngine {
     }
 
     fn pramin_read32(&self, phys: u64) -> u32 {
+        let _pramin = PraminGuard::lock(self.pci);
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
         let val = self.rd32(PRAMIN_BASE + (phys & 0xffff));
@@ -4894,6 +4922,7 @@ impl LiveEngine {
     }
 
     fn pramin_zero(&self, phys: u64, bytes: u64) {
+        let _pramin = PraminGuard::lock(self.pci);
         let saved = self.rd32(PRAMIN_WIN_REG);
         let mut off = 0u64;
         let mut cur_win = u32::MAX;
@@ -4919,11 +4948,12 @@ impl LiveEngine {
     /// window in 256-byte chunks to minimize window switches while keeping stack tiny.
     #[inline(never)]
     fn pramin_copy(&self, dst: u64, src: u64, bytes: u64) {
-        let saved = self.rd32(PRAMIN_WIN_REG);
         let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
         let mut off = 0u64;
         while off < bytes {
             let chunk = ((bytes - off) / 4).min(64) as usize;
+            let _pramin = PraminGuard::lock(self.pci);
+            let saved = self.rd32(PRAMIN_WIN_REG);
             let mut cur_win = u32::MAX;
             for (i, slot) in buf.iter_mut().take(chunk).enumerate() {
                 let addr = src + off + (i as u64) * 4;
@@ -4944,9 +4974,9 @@ impl LiveEngine {
                 }
                 self.wr32(PRAMIN_BASE + (addr & 0xffff), unsafe { slot.assume_init() });
             }
+            self.wr32(PRAMIN_WIN_REG, saved);
             off += (chunk as u64) * 4;
         }
-        self.wr32(PRAMIN_WIN_REG, saved);
     }
 
     /// Maps a contiguous VRAM range `[phys_base, phys_base + bytes)` at `va_base`
@@ -9950,6 +9980,7 @@ impl LiveEngine {
                 return false;
             }
             for &(offset, value) in &crate::gp107_firmware::CLONED_CONTEXT_HEADER {
+                let _pramin = PraminGuard::lock(self.pci);
                 if !write_pramin_word_verified(
                     address + offset as u64,
                     value,
@@ -10944,6 +10975,7 @@ impl LiveEngine {
             ComputePreemptMode::Cilp => ComputePreemptMode::Cta,
             other => other,
         };
+        let _pramin = PraminGuard::lock(self.pci);
         write_pramin_word_verified(
             main + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET,
             effective as u32,
@@ -10958,11 +10990,25 @@ impl LiveEngine {
         use nv_rs_core::gpu::pramin_plan::{PraminWriteOp, PraminWritePlanner};
 
         let planner = PraminWritePlanner::new(dst, words).map_err(|_| -22)?;
-        let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
+        let mut active: Option<(PraminGuard, u32)> = None;
+        let restore_window = |slot: &mut Option<(PraminGuard, u32)>| -> Result<(), i32> {
+            let Some((_guard, saved)) = slot.take() else {
+                return Ok(());
+            };
+            self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
+            if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+                return Err(-5);
+            }
+            Ok(())
+        };
         let result = (|| {
             for op in planner {
                 match op {
                     PraminWriteOp::SelectWindow(window) => {
+                        restore_window(&mut active)?;
+                        let guard = PraminGuard::lock(self.pci);
+                        let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
+                        active = Some((guard, saved));
                         self.write_pascal_register(PRAMIN_WIN_REG, window)?;
                         if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(window) {
                             return Err(-5);
@@ -10991,10 +11037,7 @@ impl LiveEngine {
             }
             Ok(())
         })();
-        self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
-        if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(saved) {
-            return Err(-5);
-        }
+        restore_window(&mut active)?;
         result
     }
 
@@ -11008,7 +11051,6 @@ impl LiveEngine {
                 return self.copy_gp107_pramin_from_shadow(dst, words);
             }
         }
-        let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
         let select = |address: u64| -> Result<u64, i32> {
             let window = u32::try_from(address >> 16).map_err(|_| -22)?;
             self.write_pascal_register(PRAMIN_WIN_REG, window)?;
@@ -11017,17 +11059,19 @@ impl LiveEngine {
             }
             Ok(PRAMIN_BASE + (address & 0xffff))
         };
-        let result = (|| {
-            let mut buffer = [core::mem::MaybeUninit::<u32>::uninit(); 64];
-            let mut offset = 0;
-            while offset < bytes {
-                let source = src + offset;
-                let target = dst + offset;
-                let span = (bytes - offset)
-                    .min(0x1_0000 - (source & 0xffff))
-                    .min(0x1_0000 - (target & 0xffff))
-                    .min((buffer.len() * 4) as u64);
-                let words = &mut buffer[..(span / 4) as usize];
+        let mut buffer = [core::mem::MaybeUninit::<u32>::uninit(); 64];
+        let mut offset = 0;
+        while offset < bytes {
+            let source = src + offset;
+            let target = dst + offset;
+            let span = (bytes - offset)
+                .min(0x1_0000 - (source & 0xffff))
+                .min(0x1_0000 - (target & 0xffff))
+                .min((buffer.len() * 4) as u64);
+            let words = &mut buffer[..(span / 4) as usize];
+            let _pramin = PraminGuard::lock(self.pci);
+            let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
+            let step: Result<(), i32> = (|| {
                 let source_reg = select(source)?;
                 for (index, word) in words.iter_mut().enumerate() {
                     word.write(self.read_pci_checked(source_reg + index as u64 * 4).ok_or(-5)?);
@@ -11039,15 +11083,16 @@ impl LiveEngine {
                         unsafe { word.assume_init() },
                     )?;
                 }
-                offset += span;
+                Ok(())
+            })();
+            self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
+            if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+                return Err(-5);
             }
-            Ok(())
-        })();
-        self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
-        if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(saved) {
-            return Err(-5);
+            step?;
+            offset += span;
         }
-        result
+        Ok(())
     }
 
     #[inline(never)]
@@ -11069,7 +11114,11 @@ impl LiveEngine {
                     PRAMIN_BASE + u64::from(span.win_offset),
                     0,
                     span.word_count,
-                )?;
+                )
+            })();
+            self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
+            if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+                return Err(-5);
             }
             Ok(())
         })();
@@ -11077,11 +11126,12 @@ impl LiveEngine {
         if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(saved) {
             return Err(-5);
         }
-        result
+        Ok(())
     }
 
     #[inline(never)]
     fn pramin_verify_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        let _pramin = PraminGuard::lock(self.pci);
         nv_rs_core::gpu::pramin_plan::verify_zero_pascal_with(
             phys,
             bytes,
@@ -12947,6 +12997,11 @@ impl Engine for LiveEngine {
             // (10de:1b06) is applied where the clock request is serviced.
             return NvStatus::NOT_SUPPORTED;
         }
+        if !destroy {
+            if let Err(status) = nv_rs_core::gpu::gp107_boost::validate_control(flags, duration) {
+                return status;
+            }
+        }
         NvStatus(unsafe {
             nv_rs_runtime_request_clock(self.pci, client, handle, flags, duration, destroy)
         })
@@ -13328,9 +13383,6 @@ impl Engine for LiveEngine {
     }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
-        if self.pramin_depth == 0 {
-            self.saved_pramin = self.rd32(PRAMIN_WIN_REG);
-        }
         self.pramin_depth += 1;
         status::OK
     }
@@ -13338,9 +13390,6 @@ impl Engine for LiveEngine {
     fn instance_end(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) {
         self.flush_bus();
         self.pramin_depth = self.pramin_depth.saturating_sub(1);
-        if self.pramin_depth == 0 {
-            self.wr32(PRAMIN_WIN_REG, self.saved_pramin);
-        }
     }
 
     fn instance_zero(
@@ -13358,6 +13407,7 @@ impl Engine for LiveEngine {
         if words.is_empty() {
             return status::OK;
         }
+        let _pramin = PraminGuard::lock(self.pci);
         let saved = self.rd32(PRAMIN_WIN_REG);
         let mut cur_win: Option<u32> = None;
         for &(offset, val) in words {

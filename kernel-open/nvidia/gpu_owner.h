@@ -158,6 +158,7 @@ bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci);
 bool nv_rs_gp107_pmu_runtime_clock_control(void);
 unsigned int nv_rs_gp102_events(void);
 void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available);
+void nv_rs_runtime_set_clock_blocked(struct nv_rs_pci *pci, bool blocked);
 bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci);
 bool nv_rs_runtime_get_clock_request(struct nv_rs_pci *pci, u32 *args);
 void nv_rs_runtime_complete_clock_request(struct nv_rs_pci *pci, u32 status);
