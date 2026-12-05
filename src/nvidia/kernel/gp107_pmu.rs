@@ -2766,7 +2766,7 @@ impl ClockHardware {
         latched_before: bool,
     ) -> gp10x_mclk_p0::TeardownOutcome {
         let transport_failed = transport.has_failed();
-        let retry_mclk = latched_before && self.mclk_p0_active;
+        let retry_mclk = gp10x_mclk_p0::teardown_retries_mclk(latched_before, self.mclk_p0_active, self.mclk_active_subp0);
         let fll = self.fll.bytes();
         let vid = &self.vid;
         let baseline = self.baseline;

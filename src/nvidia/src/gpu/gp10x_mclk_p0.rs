@@ -1189,6 +1189,18 @@ pub struct TeardownFlags<'a> {
 ///    (`gp107_clock_transition::restore_clock_and_voltage`).
 ///
 /// The rail is therefore never lowered while the memory clock may be above P8.
+/// Whether a latched teardown replays the P0 -> P8 scripts. GP102 retries as before. The GP104
+/// down path (`gp104_mclk::DOWN_P0_TO_P8`) was recorded only from a completed P0, and a failed
+/// earlier step-down can leave DRAM between phases, so GP104 keeps the fail-closed quarantine
+/// instead of replaying it; the rail still moves only on a positive P8 readback.
+pub const fn teardown_retries_mclk(
+    latched_before: bool,
+    mclk_p0_active: bool,
+    active_subp0: u8,
+) -> bool {
+    latched_before && mclk_p0_active && active_subp0 != super::gp104_mclk::SCOPE_TAG
+}
+
 pub fn teardown_last_resort<Ctx, RestoreMclk, MclkAtP8, RestoreClock, RestoreVoltage>(
     ctx: &mut Ctx,
     flags: TeardownFlags<'_>,
@@ -1810,6 +1822,18 @@ mod tests {
         assert!(!mclk_reads_p8(0xbadf_1301, 0x0004_3b01, 0x0667_1000));
         assert!(!mclk_reads_p8(1, 0xbadf_3b01, 0x0667_1000));
         assert!(!mclk_reads_p8(1, 0x0004_3b01, 0xbadf_1000));
+    }
+
+    #[test]
+    fn gp104_teardown_never_replays_its_down_script() {
+        let gp104 = super::super::gp104_mclk::SCOPE_TAG;
+        // GP102 (any non-GP104 active subpartition tag) retries a latched P0 exactly as before.
+        assert!(teardown_retries_mclk(true, true, 0x01));
+        assert!(!teardown_retries_mclk(false, true, 0x01));
+        assert!(!teardown_retries_mclk(true, false, 0x01));
+        // GP104 stays quarantined: no replay from a possibly intermediate DRAM state.
+        assert!(!teardown_retries_mclk(true, true, gp104));
+        assert!(!teardown_retries_mclk(false, true, gp104));
     }
 
     /// Runs the teardown last resort and returns the outcome with the steps it took.
