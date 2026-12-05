@@ -1274,8 +1274,11 @@ static inline void nv_rs_rmapi_fast_nonstall_reset(void) {}
 static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
 static unsigned long nv_rs_rmapi_gpu_cache_flushes;
 static unsigned long nv_rs_rmapi_gpu_cache_flush_errors;
+static unsigned long nv_rs_rmapi_gpu_cache_flush_skips;
 module_param_named(gpu_cache_flushes, nv_rs_rmapi_gpu_cache_flushes, ulong, 0444);
-MODULE_PARM_DESC(gpu_cache_flushes, "Count of completed GPU L2 cache flush/evict requests");
+MODULE_PARM_DESC(gpu_cache_flushes, "Count of completed GPU L2 cache flush/evict requests (every requested register polled clear on at least one GPU, none failed)");
+module_param_named(gpu_cache_flush_skips, nv_rs_rmapi_gpu_cache_flush_skips, ulong, 0444);
+MODULE_PARM_DESC(gpu_cache_flush_skips, "Count of GPU L2 cache flush/evict requests that touched no register (empty mask, or no matching GPU with BAR0 access)");
 module_param_named(gpu_cache_flush_errors, nv_rs_rmapi_gpu_cache_flush_errors, ulong, 0444);
 MODULE_PARM_DESC(gpu_cache_flush_errors, "Count of failed or timed-out GPU L2 cache flush/evict requests");
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
@@ -11025,9 +11028,10 @@ void nv_rs_current_comm(u8 *out, size_t len)
 /* Hardware L2 cache flush / sysmem eviction via BAR0 NV_UFLUSH_* registers
  * (0x70000 FB_FLUSH, 0x70010 L2_FLUSH_DIRTY, 0x70004 L2_SYSMEM_INVALIDATE,
  * 0x70008 L2_PEERMEM_INVALIDATE, 0x7000c L2_CLEAN_COMPTAGS).
- * Caller holds nv_rs_rmapi_lock. Returns 0 on success (or if no BAR0 writer
- * is attached), -ENODEV on bus/I/O loss (0xffffffff or error), -ETIMEDOUT on
- * bounded poll timeout (~100 ms per register). */
+ * Caller holds nv_rs_rmapi_lock. Returns 1 when every requested register was
+ * written and polled clear, 0 if no BAR0 accessor is attached (nothing done),
+ * -ENODEV on bus/I/O loss (0xffffffff or error), -ETIMEDOUT on bounded poll
+ * timeout (~100 ms per register). */
 static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_mask)
 {
     static const struct {
@@ -11085,16 +11089,18 @@ static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_m
             return -ETIMEDOUT;
         }
     }
-    return 0;
+    return 1;
 }
 
 int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask)
 {
     int i, first_err = 0;
+    bool completed = false;
 
-    nv_rs_rmapi_gpu_cache_flushes++;
-    if (!op_mask)
+    if (!(op_mask & 0x1fu)) {
+        nv_rs_rmapi_gpu_cache_flush_skips++;
         return 0;
+    }
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
         int err;
@@ -11104,12 +11110,20 @@ int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask)
         if (gpu_id != 0 && node->gpu_id != gpu_id)
             continue;
         err = nv_rs_rmapi_flush_one_gpu(node, op_mask);
-        if (err && !first_err)
+        if (err > 0)
+            completed = true;
+        else if (err < 0 && !first_err)
             first_err = err;
         if (gpu_id != 0)
             break;
     }
-    return first_err;
+    if (first_err)
+        return first_err;
+    if (completed)
+        nv_rs_rmapi_gpu_cache_flushes++;
+    else
+        nv_rs_rmapi_gpu_cache_flush_skips++;
+    return 0;
 }
 
 /* Resolves a POSIX fd belonging to the calling process to the `owner` token of the
