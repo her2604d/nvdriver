@@ -418,7 +418,7 @@ impl SysmemPageTree {
             v3: false,
             gsp_backed: false,
             globals_mapped: false,
-            has_cached_sysmem: false,
+            cached_sysmem: CachedSysmemPteCount::new(),
             hold: TreeHold::Normal,
             token: 0,
             rm_space_id: 0,
@@ -916,7 +916,7 @@ impl SysmemPageTree {
         self.root_phys = 0;
         self.active = false;
         self.globals_mapped = false;
-        self.has_cached_sysmem = false;
+        self.cached_sysmem.reset();
         self.hold = TreeHold::Normal;
         // A range held for this tree can stay pending past it (behind another kept tree), and
         // the slot's next tree belongs to another file: it must not carry this retirement id.
@@ -4435,7 +4435,11 @@ impl Backend for KernelUvmBackend {
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             for i in 0..(size / PAGE_4K) {
-                tree.unmap_page_4k(va + i * PAGE_4K);
+                had_cached_sysmem |= tree.unmap_page_4k(va + i * PAGE_4K);
+            }
+            if had_cached_sysmem {
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
             }
         }
         Ok(())
