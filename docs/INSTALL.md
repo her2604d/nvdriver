@@ -430,6 +430,9 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   Run both commands again after an update that adds records to a pack. `install.sh` extracts only the packs that are missing, so it keeps an older file. `gp100.fw` has 24 records; the older one had 10 and no graphics firmware.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
 
+GP107 CUDA bring-up does not initialize NVENC. Encoder allocations are
+rejected before scheduling work.
+
 A GP107 bring-up note `4c470026` reports the usable VRAM in MiB when
 initialization stops for insufficient memory. A zero value can indicate that
 the platform firmware did not initialize the GPU.
