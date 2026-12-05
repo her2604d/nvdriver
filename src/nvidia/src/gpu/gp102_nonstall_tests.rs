@@ -231,3 +231,12 @@ fn packing() {
     );
     assert_eq!(pack_seen(0b1011, 70_000), 0xffff_000b);
 }
+
+#[test]
+fn serves_gp102_and_gp104_only() {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    assert!(serves_chip(ChipId::Gp102));
+    assert!(serves_chip(ChipId::Gp104));
+    assert!(!serves_chip(ChipId::Gp106));
+    assert!(!serves_chip(ChipId::Gp107));
+}
