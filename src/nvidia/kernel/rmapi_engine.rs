@@ -55,6 +55,9 @@ use nv_rs_core::uvm::replayable_faults::{
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
+    fn nv_rs_rmapi_kvzalloc(size: usize) -> *mut c_void;
+    fn nv_rs_rmapi_kvfree(ptr: *mut c_void);
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
@@ -3462,6 +3465,8 @@ pub struct LiveEngine {
     pub gr_ctx_count: usize,
     /// Backing VRAM physical address of the immutable FECS-saved golden GR context image.
     pub gr_ctx_vram: u64,
+    /// Host-RAM shadow of the immutable Pascal FECS-saved golden GR context image.
+    golden_shadow: GoldenShadow,
     gp107_graphics: Option<crate::gp107_firmware::Gp107RuntimeResources>,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
@@ -3747,6 +3752,7 @@ impl LiveEngine {
             }; CONTEXT_BUFFERS],
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
+            golden_shadow: GoldenShadow::empty(),
             gp107_graphics: None,
             tsg_gr_ctxs: KernelVec::new(),
             free_blocks: KernelVec::new(),
@@ -8811,6 +8817,7 @@ impl LiveEngine {
         self.disarm_pgraph_irq();
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.used_runlists = 0;
+        self.golden_shadow.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         self.free_pt_4k.clear_and_free();
@@ -10287,6 +10294,7 @@ impl LiveEngine {
                 }
             }
             if verified && !drained {
+                self.golden_shadow.clear_and_free();
                 self.active = false;
                 return Err(-5);
             }
@@ -10885,6 +10893,16 @@ impl LiveEngine {
         }
     }
 
+    fn fill_pascal_bar0(&self, reg: u64, value: u32, count: u32) -> Result<(), i32> {
+        if self.pci.is_null() {
+            return Err(-19);
+        }
+        match unsafe { nv_rs_pci_bar0_fill32(self.pci, reg, value, count) } {
+            0 => Ok(()),
+            error => Err(error),
+        }
+    }
+
     fn flush_pascal_bar1(&self) -> Result<(), i32> {
         self.write_pascal_register(BUS_FLUSH_REG, 1)?;
         for _ in 0..10_000 {
@@ -10918,9 +10936,59 @@ impl LiveEngine {
     }
 
     #[inline(never)]
+    fn copy_gp107_pramin_from_shadow(&self, dst: u64, words: &[u32]) -> Result<(), i32> {
+        use nv_rs_core::gpu::pramin_plan::{PraminWriteOp, PraminWritePlanner};
+
+        let planner = PraminWritePlanner::new(dst, words).map_err(|_| -22)?;
+        let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
+        let result = (|| {
+            for op in planner {
+                match op {
+                    PraminWriteOp::SelectWindow(window) => {
+                        self.write_pascal_register(PRAMIN_WIN_REG, window)?;
+                        if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(window) {
+                            return Err(-5);
+                        }
+                    }
+                    PraminWriteOp::ZeroRun {
+                        win_offset,
+                        word_count,
+                    } => {
+                        self.fill_pascal_bar0(PRAMIN_BASE + u64::from(win_offset), 0, word_count)?;
+                    }
+                    PraminWriteOp::WriteRun {
+                        win_offset,
+                        start_word,
+                        word_count,
+                    } => {
+                        let base = PRAMIN_BASE + u64::from(win_offset);
+                        for (index, &word) in words[start_word..start_word + word_count as usize]
+                            .iter()
+                            .enumerate()
+                        {
+                            self.write_pascal_register(base + (index as u64) * 4, word)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
+        if self.read_pascal_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+            return Err(-5);
+        }
+        result
+    }
+
+    #[inline(never)]
     fn copy_gp107_pramin(&self, dst: u64, src: u64, bytes: u64) -> Result<(), i32> {
         if (dst | src | bytes) & 3 != 0 {
             return Err(-22);
+        }
+        if self.has_gp107_graphics() && self.gr_ctx_vram != 0 && src == self.gr_ctx_vram {
+            if let Some(words) = self.golden_shadow.words_for(src, bytes) {
+                return self.copy_gp107_pramin_from_shadow(dst, words);
+            }
         }
         let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
         let select = |address: u64| -> Result<u64, i32> {
@@ -10979,7 +11047,11 @@ impl LiveEngine {
                     }
                     selected = Some(window);
                 }
-                self.write_pascal_register(PRAMIN_BASE + (address & 0xffff), 0)?;
+                self.fill_pascal_bar0(
+                    PRAMIN_BASE + u64::from(span.win_offset),
+                    0,
+                    span.word_count,
+                )?;
             }
             Ok(())
         })();
@@ -11304,6 +11376,7 @@ impl LiveEngine {
     /// `retire_removed_pci` after DMA drain / external hardware restoration) before retrying
     /// `activate_legacy`.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub fn activate_legacy(
         &mut self,
         gpu_id: u32,
@@ -11313,6 +11386,7 @@ impl LiveEngine {
         vram_bytes: u64,
         vram_probed: bool,
         graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+        golden_image: Option<&[u8]>,
     ) -> Result<(), i32> {
         if profile.id.is_kepler() {
             // The 470 Kepler FIFO/MMU/GR HAL is not ported; never enter the
@@ -14169,6 +14243,7 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub fn activate_legacy(
         &mut self,
         gpu_id: u32,
@@ -14178,6 +14253,7 @@ impl LiveEnginePool {
         vram_bytes: u64,
         vram_probed: bool,
         graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+        golden_image: Option<&[u8]>,
     ) -> Result<(), i32> {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
