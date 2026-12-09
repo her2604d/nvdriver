@@ -2102,13 +2102,15 @@ pub(crate) fn prepare_runtime_clock(
     // GP104 (GTX 1070 Ti only) runs the GP102 board path: six VIN fuse words, PROM
     // fallback, GP102 FLL restore and MCLK hooks. Its GPC FLL count is read from PMC_BOOT_0.
     let gp102 = matches!(chip, ChipId::Gp102 | ChipId::Gp104);
-    let board_id = match chip {
-        ChipId::Gp102 => Some(0x1b06_10de),
-        ChipId::Gp104 => Some(0x1b82_10de),
-        _ => None,
+    // GP104: GTX 1070 Ti (10de:1b82, verified by the #554 author) and GTX 1080 (10de:1b80).
+    let board_ids: &[u32] = match chip {
+        ChipId::Gp102 => &[0x1b06_10de],
+        ChipId::Gp104 => &[0x1b82_10de, 0x1b80_10de],
+        _ => &[],
     };
-    if let Some(id) = board_id {
-        if guard.read(0x0008_8000)? != id { return Err(-95); }
+    if !board_ids.is_empty() {
+        let id = guard.read(0x0008_8000)?;
+        if !board_ids.contains(&id) { return Err(-95); }
     }
     let fuses = pmu::read_vin_fuses(&mut guard, gp102)?;
     let debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
