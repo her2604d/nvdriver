@@ -79,6 +79,12 @@ pub enum Step {
     WriteIf(u32, u32, u32),
     /// Program the training pattern RAM (`PATTERN_A`, `PATTERN_B`).
     TrainingPatterns,
+    /// Like `Seq`, but the four pad-calibration words (`PAD_CAL_REGS`) in its write lists keep
+    /// their traced upper 16 bits and take the lower 16 bits from the register's current value,
+    /// as the stock driver does (`patch_pad_cal`).
+    SeqPad(&'static [u32], u32),
+    /// GDDR5X training pattern RAM in the GP102 ten-write order: `(pattern byte, word)` per entry.
+    TrainingPatternsX(&'static [(u32, u32)]),
 }
 
 const W137300: Step = Step::Write(0x0013_7300, 0x2000_0103);
@@ -262,8 +268,16 @@ pub fn training_clean(mut read: impl FnMut(u32) -> Option<u32>) -> bool {
 /// it wrote (already applied); anything else is an unrecorded state, and the cold switch is
 /// refused rather than trained from it with the write skipped. `read` returns `None` on a
 /// failed read.
-pub fn cold_prewrite_state_ok(mut read: impl FnMut(u32) -> Option<u32>) -> bool {
-    for step in &UP_COLD_P8_TO_P0 {
+pub fn cold_prewrite_state_ok(read: impl FnMut(u32) -> Option<u32>) -> bool {
+    cold_prewrite_state_ok_for(&UP_COLD_P8_TO_P0, read)
+}
+
+/// `cold_prewrite_state_ok` for any board's cold step list (its leading `WriteIf` steps).
+pub fn cold_prewrite_state_ok_for(
+    steps: &[Step],
+    mut read: impl FnMut(u32) -> Option<u32>,
+) -> bool {
+    for step in steps {
         let Step::WriteIf(reg, expected, value) = *step else {
             return true;
         };
@@ -991,7 +1005,8 @@ mod tests {
 // the per-FBP `0x900050` speed field is the GP102 one (`0x44` / `0x50`), not the 1070 Ti one.
 // P8 entry state read by the stock driver before its P8 -> P0 switch: `0x132000 = 0x98010002`,
 // `0x132024 = 0x00043b01` (same as the 1070 Ti `P8_ENTRY_*`). Strap `0x101000 = 0x00400080`,
-// 4 FBPs, `0x21c00 = 0`.
+// 4 FBPs, `0x21c00 = 0`. A second capture of the stock driver's first load after a reboot (no
+// stock load before it) gives the cold path; every script keeps the live pad calibration.
 // ---------------------------------------------------------------------------------------------
 
 pub const PCI_ID_GTX_1080: u32 = 0x1b80_10de;
@@ -1012,7 +1027,7 @@ pub const UP_P8_TO_P0_GTX_1080: [Step; 16] = [
     Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
     Step::Write(0x0013_2000, 0x9801_0000),
     W137300,
-    Step::Seq(&SEQ_1080_P8_TO_P0_A, 0x51),
+    Step::SeqPad(&SEQ_1080_P8_TO_P0_A, 0x51),
     Step::CheckTraining,
     Step::Pairs(&FBPA_04XX_P0_GTX_1080),
     Step::Write(0x0013_7270, 0x8710_0003),
@@ -1020,7 +1035,7 @@ pub const UP_P8_TO_P0_GTX_1080: [Step; 16] = [
     Step::Fbpa050(false),
     Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
     W137300,
-    Step::Seq(&SEQ_1080_P8_TO_P0_B, 0x52),
+    Step::SeqPad(&SEQ_1080_P8_TO_P0_B, 0x52),
     Step::CheckTraining,
     Step::Pairs(&FBPA_04XX_P0_GTX_1080),
     Step::Fbpa050(true),
@@ -1031,7 +1046,7 @@ pub const DOWN_P0_TO_P8_GTX_1080: [Step; 16] = [
     Step::Fbpa050(false),
     Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
     W137300,
-    Step::Seq(&SEQ_1080_P0_TO_P5, 0x53),
+    Step::SeqPad(&SEQ_1080_P0_TO_P5, 0x53),
     Step::CheckTraining,
     Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
     Step::Pairs(&FBPA_04XX_P5_GTX_1080),
@@ -1039,11 +1054,86 @@ pub const DOWN_P0_TO_P8_GTX_1080: [Step; 16] = [
     Step::Fbpa050(false),
     Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
     W137300,
-    Step::Seq(&SEQ_1080_P5_TO_P8, 0x54),
+    Step::SeqPad(&SEQ_1080_P5_TO_P8, 0x54),
     Step::CheckTraining,
     Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
     Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
     Step::Fbpa050(false),
+];
+
+/// Pad-calibration registers whose lower 16 bits the stock driver carries over from the current
+/// value when it builds a GTX 1080 script (every traced script: upper 16 bits `0x3333` at P0,
+/// `0x5555` at P5/P8, lower 16 bits equal to the value it read just before).
+pub const PAD_CAL_REGS: [u32; 4] = [0x009a_0b04, 0x009a_0b08, 0x009a_0b14, 0x009a_0b18];
+
+/// Rewrites the `PAD_CAL_REGS` values in the write lists of a headless SEQ script:
+/// `(current & 0xffff) | (traced & 0xffff_0000)`. `None` if the script is malformed or a read fails.
+pub fn patch_pad_cal(words: &mut [u32], mut read: impl FnMut(u32) -> Option<u32>) -> Option<()> {
+    let mut current = [0u32; 4];
+    for (slot, &reg) in current.iter_mut().zip(PAD_CAL_REGS.iter()) {
+        *slot = read(reg)?;
+        if *slot == u32::MAX || (*slot >> 20) == 0xbad {
+            return None;
+        }
+    }
+    let mut i = 0usize;
+    while i < words.len() {
+        let header = words[i];
+        let n = (header >> 16) as usize;
+        if n == 0 || i + n > words.len() {
+            return None;
+        }
+        if header & 0xffff == 0x0021 {
+            let mut k = i + 1;
+            while k + 1 < i + n {
+                if let Some(pos) = PAD_CAL_REGS.iter().position(|&r| r == words[k]) {
+                    words[k + 1] = (current[pos] & 0xffff) | (words[k + 1] & 0xffff_0000);
+                }
+                k += 2;
+            }
+        }
+        i += n;
+    }
+    Some(())
+}
+
+/// Cold P8 -> P0 on the GTX 1080 (stock driver's first load after power-on, cold trace lines
+/// 3079661-3519644), then step B of the warm switch so the card ends in the same P0 state the
+/// warm path and `DOWN_P0_TO_P8_GTX_1080` start from.
+pub const UP_COLD_P8_TO_P0_GTX_1080: [Step; 33] = [
+    Step::WriteIf(0x0013_71c8, 0x0000_0002, 0x0000_0000),
+    Step::WriteIf(0x0013_7c00, 0x0000_0104, 0x0000_00c4),
+    Step::WriteIf(0x0013_7450, 0x8000_032a, 0x0000_032a),
+    Step::WriteIf(0x0013_7434, 0x0000_0000, 0x0000_0001),
+    Step::Pairs(&COLD_FB_INIT_GTX_1080),
+    Step::WriteIf(0x009a_0160, 0x0000_0003, 0x0000_0013),
+    Step::Fbpa050(false),
+    Step::Write(0x0013_7270, 0x8710_0006),
+    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
+    Step::TrainingPatternsX(&PATTERN_GTX_1080),
+    W137300,
+    Step::SeqPad(&SEQ_1080_COLD_INIT, 0x55),
+    Step::CheckTraining,
+    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
+    Step::WriteIf(0x0013_71d0, 0x8710_0001, 0x8710_0202),
+    Step::WriteIf(0x0013_71d8, 0x8710_0001, 0x8710_0202),
+    Step::Fbpa050(false),
+    Step::Fbpa050(false),
+    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
+    Step::Write(0x0013_2000, 0x1801_0000),
+    W137300,
+    Step::SeqPad(&SEQ_1080_COLD_P8_TO_P0, 0x56),
+    Step::CheckTraining,
+    Step::Pairs(&FBPA_04XX_P0_GTX_1080),
+    Step::Write(0x0013_7270, 0x8710_0003),
+    Step::Fbpa050(true),
+    Step::Fbpa050(false),
+    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
+    W137300,
+    Step::SeqPad(&SEQ_1080_P8_TO_P0_B, 0x52),
+    Step::CheckTraining,
+    Step::Pairs(&FBPA_04XX_P0_GTX_1080),
+    Step::Fbpa050(true),
 ];
 
 /// One traced GP104 board: its `0x900050` speed field and its recorded step lists.
@@ -1083,7 +1173,7 @@ pub const BOARDS: [Board; 2] = [
         mclk_p0_khz: MCLK_P0_KHZ_GTX_1080,
         up: &UP_P8_TO_P0_GTX_1080,
         down: &DOWN_P0_TO_P8_GTX_1080,
-        cold_up: None,
+        cold_up: Some(&UP_COLD_P8_TO_P0_GTX_1080),
     },
 ];
 
@@ -1227,3 +1317,362 @@ pub const SEQ_1080_P5_TO_P8: [u32; 190] = [
     0x00000000, 0x00030021, 0x009a0200, 0x028f9802, 0x00020016, 0x00000000,
 ];
 
+/// Cold FB init the stock driver ran at its first load after power-on (GTX 1080 cold trace
+/// lines 3081447-3081715; interrupt, timer and display writes dropped). Unlike the 1070 Ti it
+/// trains both FBIO shadow banks (`0x22222222` then `0x44444444`).
+pub const COLD_FB_INIT_GTX_1080: [(u32, u32); 84] = [
+    (0x00100d10, 0x0000c242),
+    (0x00100d30, 0x0000c242),
+    (0x00100d3c, 0x00000242),
+    (0x00100d48, 0x0000c242),
+    (0x00100c98, 0x00004242),
+    (0x009a0000, 0x00000043),
+    (0x0017e030, 0x00000044),
+    (0x0017e040, 0x00000044),
+    (0x0017e3e0, 0x00000044),
+    (0x0017e3c8, 0x00000044),
+    (0x00100d14, 0x00000000),
+    (0x00100c9c, 0x00000000),
+    (0x0017e050, 0x00000000),
+    (0x0017e35c, 0x00000000),
+    (0x009a0280, 0x00000000),
+    (0x0013c824, 0x00000000),
+    (0x0013dc08, 0x00000000),
+    (0x0013c924, 0x00000000),
+    (0x0013cbe4, 0x00000000),
+    (0x0017e2bc, 0x090d0a07),
+    (0x00984d98, 0x22222222),
+    (0x00984d9c, 0x22222222),
+    (0x00984da0, 0x22222222),
+    (0x00984da4, 0x22222222),
+    (0x00984da8, 0x22222222),
+    (0x00984dac, 0x22222222),
+    (0x00984d70, 0x00000000),
+    (0x00984d74, 0x00000000),
+    (0x00984d78, 0x00000000),
+    (0x00984d7c, 0x00000000),
+    (0x00984d80, 0x00000000),
+    (0x00984d84, 0x00000000),
+    (0x00984d88, 0x00000000),
+    (0x00984d8c, 0x00000000),
+    (0x00984d90, 0x00000000),
+    (0x00984d94, 0x00000000),
+    (0x009a08e0, 0x00000010),
+    (0x00984d98, 0x44444444),
+    (0x00984d9c, 0x44444444),
+    (0x00984da0, 0x44444444),
+    (0x00984da4, 0x44444444),
+    (0x00984da8, 0x44444444),
+    (0x00984dac, 0x44444444),
+    (0x00984d70, 0x00000000),
+    (0x00984d74, 0x00000000),
+    (0x00984d78, 0x00000000),
+    (0x00984d7c, 0x00000000),
+    (0x00984d80, 0x00000000),
+    (0x00984d84, 0x00000000),
+    (0x00984d88, 0x00000000),
+    (0x00984d8c, 0x00000000),
+    (0x00984d90, 0x00000000),
+    (0x00984d94, 0x00000000),
+    (0x009a08e0, 0x00000000),
+    (0x009a065c, 0x00000010),
+    (0x0098467c, 0xfff10000),
+    (0x00984708, 0x00030002),
+    (0x009a070c, 0x00004848),
+    (0x009006a0, 0x12121212),
+    (0x009006a4, 0x12121212),
+    (0x009046a0, 0x12121212),
+    (0x009046a4, 0x12121212),
+    (0x009086a0, 0x12121212),
+    (0x009086a4, 0x12121212),
+    (0x0090c6a0, 0x12121212),
+    (0x0090c6a4, 0x12121212),
+    (0x009846a8, 0x0f0f0f0f),
+    (0x009846ac, 0x0f0f0f0f),
+    (0x009a065c, 0x00000020),
+    (0x0098467c, 0xffff0000),
+    (0x00984708, 0x00030550),
+    (0x009a070c, 0x00005353),
+    (0x009006a0, 0x03030303),
+    (0x009006a4, 0x03030303),
+    (0x009046a0, 0x03030303),
+    (0x009046a4, 0x03030303),
+    (0x009086a0, 0x03030303),
+    (0x009086a4, 0x03030303),
+    (0x0090c6a0, 0x03030303),
+    (0x0090c6a4, 0x03030303),
+    (0x009846a8, 0x03030303),
+    (0x009846ac, 0x03030303),
+    (0x009a065c, 0x00000000),
+    (0x009a0584, 0x04004000),
+];
+
+/// GDDR5X training pattern RAM (cold trace lines 3510508-3511467): `(pattern byte, word)` per
+/// entry, written in the GP102 ten-write order (`gp10x_mclk_p0::pattern_ram_writes`).
+pub const PATTERN_GTX_1080: [(u32, u32); 96] = [
+    (0x00, 0x00000000),
+    (0xff, 0xffffffff),
+    (0xff, 0x55555555),
+    (0x00, 0xaaaaaaaa),
+    (0xff, 0x33333333),
+    (0x00, 0xcccccccc),
+    (0x00, 0xf0f0f0f0),
+    (0xff, 0x0f0f0f0f),
+    (0xff, 0x00ff00ff),
+    (0x00, 0xff00ff00),
+    (0xff, 0x0000ffff),
+    (0x00, 0xffff0000),
+    (0x00, 0x00000000),
+    (0xff, 0xffffffff),
+    (0xff, 0x55555555),
+    (0x00, 0xaaaaaaaa),
+    (0xff, 0x33333333),
+    (0x00, 0xcccccccc),
+    (0x00, 0xf0f0f0f0),
+    (0xff, 0x0f0f0f0f),
+    (0xff, 0x00ff00ff),
+    (0x00, 0xff00ff00),
+    (0xff, 0x0000ffff),
+    (0x00, 0xffff0000),
+    (0x00, 0x00000000),
+    (0xff, 0xffffffff),
+    (0xff, 0x55555555),
+    (0x00, 0xaaaaaaaa),
+    (0xff, 0x33333333),
+    (0x00, 0xcccccccc),
+    (0x00, 0xf0f0f0f0),
+    (0xff, 0x0f0f0f0f),
+    (0xff, 0x00ff00ff),
+    (0x00, 0xff00ff00),
+    (0xff, 0x0000ffff),
+    (0x00, 0xffff0000),
+    (0x00, 0x00000000),
+    (0xff, 0xffffffff),
+    (0xff, 0x55555555),
+    (0x00, 0xaaaaaaaa),
+    (0xff, 0x33333333),
+    (0x00, 0xcccccccc),
+    (0x00, 0xf0f0f0f0),
+    (0xff, 0x0f0f0f0f),
+    (0xff, 0x00ff00ff),
+    (0x00, 0xff00ff00),
+    (0xff, 0x0000ffff),
+    (0x00, 0xffff0000),
+    (0x00, 0x00000000),
+    (0xff, 0xffffffff),
+    (0xff, 0x55555555),
+    (0x00, 0xaaaaaaaa),
+    (0xff, 0x33333333),
+    (0x00, 0xcccccccc),
+    (0x00, 0xf0f0f0f0),
+    (0xff, 0x0f0f0f0f),
+    (0xff, 0x00ff00ff),
+    (0x00, 0xff00ff00),
+    (0x00, 0x0000ffff),
+    (0xff, 0xffff0000),
+    (0x00, 0x00000000),
+    (0xff, 0xffffffff),
+    (0xff, 0x55555555),
+    (0x00, 0xaaaaaaaa),
+    (0xff, 0x33333333),
+    (0x00, 0xcccccccc),
+    (0x00, 0xf0f0f0f0),
+    (0xff, 0x0f0f0f0f),
+    (0xff, 0x00ff00ff),
+    (0x00, 0xff00ff00),
+    (0xff, 0x0000ffff),
+    (0x00, 0xffff0000),
+    (0x00, 0x00000000),
+    (0xff, 0xffffffff),
+    (0xff, 0x55555555),
+    (0x00, 0xaaaaaaaa),
+    (0xff, 0x33333333),
+    (0x00, 0xcccccccc),
+    (0x00, 0xf0f0f0f0),
+    (0xff, 0x0f0f0f0f),
+    (0xff, 0x00ff00ff),
+    (0x00, 0xff00ff00),
+    (0xff, 0x0000ffff),
+    (0x00, 0xffff0000),
+    (0x00, 0x00000000),
+    (0xff, 0xffffffff),
+    (0xff, 0x55555555),
+    (0x00, 0xaaaaaaaa),
+    (0xff, 0x33333333),
+    (0x00, 0xcccccccc),
+    (0x00, 0xf0f0f0f0),
+    (0xff, 0x0f0f0f0f),
+    (0xff, 0x00ff00ff),
+    (0x00, 0xff00ff00),
+    (0xff, 0x0000ffff),
+    (0x00, 0xffff0000),
+];
+
+/// Headless cold-load P8 training at 405 MHz (cold trace lines 3510438-3512949).
+pub const SEQ_1080_COLD_INIT: [u32; 168] = [
+    0x00030020, 0x00000001, 0x00000000, 0x00090021, 0x009a0200, 0x028f9000, 0x009a0910, 0x000c0000,
+    0x009a0914, 0x000c0000, 0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021, 0x009a0310,
+    0x00000001, 0x0002002e, 0x000003e8, 0x000d0021, 0x009a035c, 0x00e00000, 0x009a0200, 0x828f9000,
+    0x009a0314, 0x00000001, 0x009a0200, 0x028f9000, 0x009a0090, 0x00000061, 0x009a0090, 0xc000007f,
+    0x0002002e, 0x000003e8, 0x002f0021, 0x009a0698, 0x00000000, 0x009a069c, 0x00000000, 0x009a0824,
+    0x40878fe7, 0x009a1f38, 0x00010000, 0x009a1f34, 0x00010000, 0x009a0d34, 0x00000000, 0x009a0824,
+    0xc08f8fe7, 0x009a0824, 0x40878fe7, 0x001373f4, 0x00010011, 0x001373f4, 0x00010010, 0x001373f4,
+    0x00010000, 0x00132000, 0x18010000, 0x00132000, 0x18010002, 0x001373f4, 0x00010100, 0x001373f4,
+    0x00010110, 0x001373ec, 0x00010000, 0x001373f4, 0x00010111, 0x001373f4, 0x00000111, 0x009a065c,
+    0x00000000, 0x009a0698, 0x06060606, 0x009a069c, 0x06060606, 0x009a0694, 0x060c060c, 0x009a0824,
+    0x40848fe7, 0x00020013, 0x0000012c, 0x000f0021, 0x009a0200, 0x028f9002, 0x009a1f30, 0x002c1603,
+    0x009a08e0, 0x00000000, 0x009a0390, 0x0000092a, 0x009a0394, 0x00003041, 0x009a0b00, 0x22222206,
+    0x009a0090, 0x4000007e, 0x0002002e, 0x000007d0, 0x000d0021, 0x009a0314, 0x00000001, 0x009a0310,
+    0x00000001, 0x009a0210, 0x80000000, 0x009a0390, 0x0000092a, 0x009a0338, 0x00300023, 0x009a0300,
+    0x00000025, 0x0002002e, 0x000003e8, 0x00070021, 0x009a0200, 0x828f9002, 0x009a0318, 0x00000001,
+    0x009a0200, 0x028f9002, 0x0002002e, 0x000003e8, 0x00090021, 0x009a0978, 0x887a3e0f, 0x009a0830,
+    0x00271091, 0x009a0910, 0x880a0000, 0x009a0914, 0x880a0000, 0x00020000, 0x00000000, 0x00020001,
+    0x00900974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x00904974, 0x00030015, 0x0000000f,
+    0x0007a120, 0x00020001, 0x00908974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x0090c974,
+    0x00030015, 0x0000000f, 0x0007a120, 0x00050021, 0x009a0830, 0x01271091, 0x009a0830, 0x00271091,
+    0x00030020, 0x00000000, 0x00000000, 0x00030021, 0x009a0200, 0x028f9802, 0x00020016, 0x00000000,
+];
+
+/// Headless cold P8 -> P0 5005 MHz from the power-on PLL state (cold trace 3517362-3519644).
+pub const SEQ_1080_COLD_P8_TO_P0: [u32; 283] = [
+    0x00030020, 0x00000001, 0x00000000, 0x00070021, 0x009a0330, 0x00100014, 0x0000d638, 0x00006000,
+    0x0000d604, 0x00000001, 0x0002002e, 0x00004e20, 0x00090021, 0x009a0200, 0x028f9002, 0x009a0910,
+    0x080c0000, 0x009a0914, 0x080c0000, 0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021,
+    0x009a0310, 0x00000001, 0x0002002e, 0x000003e8, 0x000b0021, 0x009a0200, 0x828f9002, 0x009a0314,
+    0x00000001, 0x009a0200, 0x028f9002, 0x009a0090, 0x00000061, 0x009a0090, 0xc000007f, 0x0002002e,
+    0x000003e8, 0x00250021, 0x009a0698, 0x00000000, 0x009a069c, 0x00000000, 0x009a0824, 0xf78c8fe7,
+    0x009a0d40, 0x0001e020, 0x009a0800, 0x00000000, 0x001373f0, 0x00000003, 0x009a0830, 0x00679090,
+    0x001373f4, 0x00010111, 0x001373f4, 0x00010110, 0x001373f4, 0x00010100, 0x00132020, 0x20030000,
+    0x00137320, 0x00000000, 0x00132030, 0x00000002, 0x00132034, 0xfcb50000, 0x00132024, 0x00053301,
+    0x0013202c, 0x00000100, 0x00132028, 0x10080010, 0x00132020, 0x20030001, 0x00020000, 0x00020000,
+    0x00020001, 0x00137390, 0x00030015, 0x00020000, 0x0000fa00, 0x000d0021, 0x0013202c, 0x00000300,
+    0x00132028, 0x10040010, 0x001373f4, 0x00000100, 0x00132000, 0x98010000, 0x00132004, 0x00011201,
+    0x00132000, 0x98010001, 0x00020000, 0x00000002, 0x00020001, 0x00137390, 0x00030015, 0x00000002,
+    0x0000fa00, 0x001d0021, 0x001373f4, 0x00001100, 0x001373f4, 0x00001110, 0x001373ec, 0x00030000,
+    0x001373f0, 0x00000002, 0x001373f4, 0x00001112, 0x001373f4, 0x00000012, 0x009a0808, 0x48080070,
+    0x009a0200, 0x028f1002, 0x009a0824, 0xf78c8fe5, 0x009a0808, 0x4aa80070, 0x009a0824, 0xf78c8f85,
+    0x009a1f38, 0x00010000, 0x009a1f34, 0x00010000, 0x009a0d34, 0x00000000, 0x00020013, 0x0000012c,
+    0x00030021, 0x009a065c, 0x00000022, 0x00020013, 0x0000012c, 0x003b0021, 0x009a082c, 0x00050000,
+    0x009a0830, 0x0067a090, 0x009a0248, 0x19144444, 0x009a0290, 0x13408a33, 0x009a0294, 0x30f54391,
+    0x009a0298, 0x55140700, 0x009a029c, 0x2200294a, 0x009a02a0, 0x6d830032, 0x009a02a4, 0x747270a2,
+    0x009a02a8, 0x51000608, 0x009a02cc, 0x0a053400, 0x009a02e8, 0x00000007, 0x009a0200, 0x02871003,
+    0x009a0614, 0x60066e77, 0x009a0610, 0x60066e77, 0x00100778, 0x82000666, 0x009a024c, 0x190405ea,
+    0x009a1f30, 0x002c1803, 0x009a0590, 0x0b020f08, 0x009a08e0, 0x00000011, 0x009a0390, 0x2a80052a,
+    0x009a0508, 0x80000001, 0x009a082c, 0x00058000, 0x009a0b04, 0x33330000, 0x009a0b14, 0x33330000,
+    0x009a0b08, 0x33330000, 0x009a0b18, 0x33330000, 0x009a08d0, 0x000f000f, 0x009a0090, 0x4000007e,
+    0x0002002e, 0x000007d0, 0x000f0021, 0x009a0314, 0x00000001, 0x009a0310, 0x00000001, 0x009a0210,
+    0x80000000, 0x009a0390, 0x2a80052b, 0x009a0338, 0x00300103, 0x009a0300, 0x00000067, 0x009a0354,
+    0x00800622, 0x0002002e, 0x000003e8, 0x00030021, 0x009a0330, 0x00100094, 0x00020013, 0x000007d0,
+    0x000b0021, 0x009a0340, 0x00500800, 0x009a0348, 0x00700000, 0x009a0200, 0x82871003, 0x009a0318,
+    0x00000001, 0x009a0200, 0x02871003, 0x0002002e, 0x000003e8, 0x00070021, 0x009a0978, 0x887e1e0f,
+    0x009a0910, 0xa40e0000, 0x009a0914, 0xa40e0000, 0x00020000, 0x00000000, 0x00020001, 0x00900974,
+    0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x00904974, 0x00030015, 0x0000000f, 0x0007a120,
+    0x00020001, 0x00908974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x0090c974, 0x00030015,
+    0x0000000f, 0x0007a120, 0x0002002e, 0x000003e8, 0x00070021, 0x009a0800, 0x00000004, 0x009a0910,
+    0x250c0000, 0x009a0914, 0x250c0000, 0x00030020, 0x00000000, 0x00000000, 0x00030021, 0x0017e298,
+    0x15511554, 0x00020016, 0x00000000,
+];
+
+#[cfg(test)]
+mod gtx1080_tests {
+    use super::*;
+
+    fn well_formed(words: &[u32]) -> bool {
+        let mut i = 0usize;
+        let mut last = 0u32;
+        while i < words.len() {
+            let n = (words[i] >> 16) as usize;
+            if n == 0 || i + n > words.len() {
+                return false;
+            }
+            last = words[i] & 0xffff;
+            i += n;
+        }
+        i == words.len() && last == 0x0016
+    }
+
+    #[test]
+    fn gtx_1080_scripts_are_headless_and_fit_the_seq_surface() {
+        for script in [
+            &SEQ_1080_P8_TO_P0_A[..],
+            &SEQ_1080_P8_TO_P0_B[..],
+            &SEQ_1080_P0_TO_P5[..],
+            &SEQ_1080_P5_TO_P8[..],
+            &SEQ_1080_COLD_INIT[..],
+            &SEQ_1080_COLD_P8_TO_P0[..],
+        ] {
+            assert!(well_formed(script));
+            assert_eq!(&script[..3], &[0x0003_0020, 1, 0]);
+            assert!(script.len() <= super::super::gp10x_mclk_p0::SEQ_MAX_WORDS);
+            assert!(!script.iter().any(|&w| w & 0xffff == 0x0034 && w >> 16 == 2));
+        }
+    }
+
+    #[test]
+    fn board_table_selects_per_pci_id() {
+        assert_eq!(board_for(PCI_ID_GTX_1070_TI).map(|b| b.gddr5x), Some(false));
+        assert_eq!(board_for(PCI_ID_GTX_1080).map(|b| b.gddr5x), Some(true));
+        assert!(board_for(0x1b81_10de).is_none());
+        let b = board_for(PCI_ID_GTX_1080).unwrap();
+        assert_eq!(b.fbpa_050_rmw(0xff10_50fd, false), 0xff10_44fd);
+        assert_eq!(b.fbpa_050_rmw(0xff10_44fd, true), 0xff10_50fd);
+        let t = board_for(PCI_ID_GTX_1070_TI).unwrap();
+        assert_eq!(t.fbpa_050_rmw(0xff10_10fd, false), 0xff10_04fd);
+    }
+
+    #[test]
+    fn gtx_1080_scope_matches_the_traced_board() {
+        let probe = ScopeProbe {
+            boot0: 0x1340_00a1,
+            pci_id: PCI_ID_GTX_1080,
+            strap: 0x0040_0080,
+            fbp_count: 4,
+            fuse_subp0: 0,
+        };
+        assert!(gp104_gddr5_scope(&probe));
+        assert!(!gp104_gddr5_scope(&ScopeProbe {
+            fbp_count: 3,
+            ..probe
+        }));
+    }
+
+    #[test]
+    fn pad_cal_keeps_the_live_lower_half() {
+        // Traced: read 0x55552ac6 / 0x55559db4 / 0x5555fefe x2, script wrote 0x3333 + the same lows.
+        let mut s = SEQ_1080_P8_TO_P0_A;
+        let live = [0x5555_2ac6u32, 0x5555_9db4, 0x5555_fefe, 0x5555_fefe];
+        patch_pad_cal(&mut s, |reg| {
+            PAD_CAL_REGS.iter().position(|&r| r == reg).map(|i| live[i])
+        })
+        .unwrap();
+        let find = |reg: u32| s.windows(2).find(|w| w[0] == reg).map(|w| w[1]);
+        assert_eq!(find(0x009a_0b04), Some(0x3333_2ac6));
+        assert_eq!(find(0x009a_0b08), Some(0x3333_9db4));
+        assert_eq!(find(0x009a_0b14), Some(0x3333_fefe));
+        assert_eq!(find(0x009a_0b18), Some(0x3333_fefe));
+        assert!(patch_pad_cal(&mut s, |_| Some(0xbadf_1100)).is_none());
+    }
+
+    #[test]
+    fn gtx_1080_cold_prewrites_accept_power_on_values() {
+        let power_on = |reg: u32| match reg {
+            0x0013_71c8 => Some(2),
+            0x0013_7c00 => Some(0x104),
+            0x0013_7450 => Some(0x8000_032a),
+            0x0013_7434 => Some(0),
+            _ => None,
+        };
+        assert!(cold_prewrite_state_ok_for(
+            &UP_COLD_P8_TO_P0_GTX_1080,
+            power_on
+        ));
+        assert!(!cold_prewrite_state_ok_for(
+            &UP_COLD_P8_TO_P0_GTX_1080,
+            |r| if r == 0x0013_7434 {
+                Some(7)
+            } else {
+                power_on(r)
+            }
+        ));
+    }
+}

@@ -3067,6 +3067,34 @@ impl ClockHardware {
                     })?;
                     Self::run_seq_words_in(seq_buf, io, transport, n, id)?;
                 }
+                Step::SeqPad(script, id) => {
+                    let mut pad = [0u32; 4];
+                    for (slot, &reg) in pad.iter_mut().zip(gp104_mclk::PAD_CAL_REGS.iter()) {
+                        *slot = io.register(reg)?;
+                    }
+                    let n = Self::write_seq_words_in(seq_buf, |w| {
+                        let dst = w.get_mut(..script.len())?;
+                        for (d, &s) in dst.iter_mut().zip(script) {
+                            *d = core::hint::black_box(s);
+                        }
+                        gp104_mclk::patch_pad_cal(dst, |reg| {
+                            gp104_mclk::PAD_CAL_REGS.iter().position(|&r| r == reg).map(|i| pad[i])
+                        })?;
+                        Some(script.len())
+                    })?;
+                    Self::run_seq_words_in(seq_buf, io, transport, n, id)?;
+                }
+                Step::TrainingPatternsX(entries) => {
+                    for (index, &(sel, data)) in entries.iter().enumerate() {
+                        let idx = (index as u32) << 8;
+                        Self::write_pairs(io, &[
+                            (0x009a_0968, idx), (0x009a_0920, sel), (0x009a_0918, data),
+                            (0x009a_0920, sel | 0x100), (0x009a_0918, data),
+                            (0x009a_096c, idx), (0x009a_0924, sel), (0x009a_091c, data),
+                            (0x009a_0924, sel | 0x100), (0x009a_091c, data),
+                        ])?;
+                    }
+                }
                 Step::WriteIf(reg, expect, val) => {
                     let cur = io.register(reg)?;
                     if cur == expect {
@@ -3199,7 +3227,8 @@ impl ClockHardware {
                 {
                     // The cold table's opening `WriteIf` registers must be at a recorded value
                     // too; otherwise leave the memory clock alone (note 0x4c470243 = 3).
-                    if !gp104_mclk::cold_prewrite_state_ok(|reg| io.register(reg).ok()) {
+                    let cold = board.cold_up.unwrap_or(&[]);
+                    if !gp104_mclk::cold_prewrite_state_ok_for(cold, |reg| io.register(reg).ok()) {
                         io.note(0x4c47_0243, 3);
                         return Ok(());
                     }
