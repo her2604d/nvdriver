@@ -3043,6 +3043,8 @@ impl ClockHardware {
         steps: &[gp104_mclk::Step],
     ) -> Result<(), NvStatus> {
         use gp104_mclk::Step;
+        let board = gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?)
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
         for (index, step) in steps.iter().enumerate() {
             io.note(0x4c47_0241, index as u32);
             match *step {
@@ -3050,7 +3052,7 @@ impl ClockHardware {
                     for fbp in 0..gp104_mclk::FBP_COUNT {
                         let reg = gp104_mclk::FBPA_050_BASE + (fbp as u32) * gp104_mclk::FBP_STRIDE;
                         let cur = io.register(reg)?;
-                        io.write_register(reg, gp104_mclk::fbpa_050_rmw(cur, high))?;
+                        io.write_register(reg, board.fbpa_050_rmw(cur, high))?;
                     }
                 }
                 Step::Pairs(pairs) => Self::write_pairs(io, pairs)?,
@@ -3186,11 +3188,15 @@ impl ClockHardware {
             // sample taken right after the first one did not read back the clock).
             // A card fresh from power-on (no stock load this boot) takes the traced cold-load
             // steps instead (run42).
+            let Some(board) = gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?) else {
+                io.note(0x4c47_0243, 4);
+                return Ok(());
+            };
             let steps: &[gp104_mclk::Step] = match Self::log_mclk_snapshot(io, 0x0400) {
-                Some((r00, r24, cnt)) if gp104_mclk::p8_entry_state_ok(r00, r24, cnt) => {
-                    &gp104_mclk::UP_P8_TO_P0
-                }
-                Some((r00, r24, cnt)) if gp104_mclk::cold_entry_state_ok(r00, r24, cnt) => {
+                Some((r00, r24, cnt)) if gp104_mclk::p8_entry_state_ok(r00, r24, cnt) => board.up,
+                Some((r00, r24, cnt))
+                    if board.cold_up.is_some() && gp104_mclk::cold_entry_state_ok(r00, r24, cnt) =>
+                {
                     // The cold table's opening `WriteIf` registers must be at a recorded value
                     // too; otherwise leave the memory clock alone (note 0x4c470243 = 3).
                     if !gp104_mclk::cold_prewrite_state_ok(|reg| io.register(reg).ok()) {
@@ -3198,7 +3204,7 @@ impl ClockHardware {
                         return Ok(());
                     }
                     io.note(0x4c47_0243, 2);
-                    &gp104_mclk::UP_COLD_P8_TO_P0
+                    board.cold_up.unwrap_or(&[])
                 }
                 _ => {
                     // Leave the memory clock where it is; the core boost still goes ahead.
@@ -3289,7 +3295,11 @@ impl ClockHardware {
             return Ok(());
         }
         if active_subp0 == gp104_mclk::SCOPE_TAG {
-            let res = Self::run_gp104_steps(io, transport, seq_buf, &gp104_mclk::DOWN_P0_TO_P8);
+            let down = match gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?) {
+                Some(board) => board.down,
+                None => return Err(NvStatus::NOT_SUPPORTED),
+            };
+            let res = Self::run_gp104_steps(io, transport, seq_buf, down);
             match res {
                 Ok(()) => {
                     *mclk_p0_active = false;
