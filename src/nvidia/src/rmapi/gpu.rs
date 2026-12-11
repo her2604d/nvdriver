@@ -3454,6 +3454,10 @@ impl GpuFacts {
         };
     }
 
+    /// Any Pascal GPU (`0x130`: GP100..GP108).
+    pub fn is_pascal(&self) -> bool {
+        self.arch()[0] == 0x130
+    }
     fn has_gp107_four_copy_engines(&self) -> bool {
         matches!(
             self.pci_device_id,
@@ -8187,6 +8191,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             self.refresh_virtual_roots_for_space(gpu, removed_sid);
         }
     }
+    pub fn va_space_identity(&self, client: u32, handle: u32) -> Option<u64> {
+        self.spaces
+            .iter()
+            .flatten()
+            .find(|entry| entry.client == client && entry.handle == handle)
+            .map(|entry| entry.space_id)
+    }
     /// Returns the page directory recorded for `(client, handle)`, if any.
     pub fn space_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
         self.find_space_entry(client, handle)
@@ -9516,6 +9527,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
                     // The same space as the index-3 alias names. `kgmmuInstBlkVaLimitGet`
                     // writes `vaspaceGetVaLimit` of it at 0x208, so on a version 1 chip the
                     // limit is 40 bits for both selectors.
+                    identity: 0,
                     space: device_default_space(self.gpus, &device),
                     directory: None,
                 }),
@@ -9555,6 +9567,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             .ok_or(status::INVALID_STATE)?;
         Ok(SpaceInfo {
             handle,
+            identity: entry.space_id,
             space: match entry.space {
                 Constructed::New(space) | Constructed::DeviceDefault(space) => space,
             },
@@ -14266,6 +14279,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .unwrap_or_else(|| gr_global_sm_order_for_arch(gpu.arch(), fs, params)),
                 None => status::NOT_SUPPORTED,
             },
+            CMD_GR_SET_CTXSW_PREEMPTION_MODE
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                self.classes.channels.set_gp107_compute_preemption(
+                    &mut *self.engine,
+                    entry.gpu_id,
+                    object.client,
+                    params,
+                )
+            }
             CMD_GR_SET_CTXSW_PREEMPTION_MODE => {
                 let compute_mode = get(params, 12);
                 if compute_mode > 2 {

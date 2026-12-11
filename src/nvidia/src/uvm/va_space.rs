@@ -699,6 +699,7 @@ pub trait Backend {
     /// buffer).
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable>;
@@ -1775,6 +1776,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             backend.release_gpu(properties.id, &properties.uuid)?;
             return Ok(status::PAGE_TABLE_NOT_AVAIL);
         }
+        // NVIDIA sets the atomics policy bit when a faultable GPU registers.
+        // The bit records the policy requested for managed mappings.
         let system_wide_atomics_enabled =
             properties.replayable_faults_supported && !properties.scoped_atomics_supported;
         self.gpus[slot] = Some(Gpu {
@@ -3202,7 +3205,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             result = backend.add_user_channel(token, rm, info.token)?;
             if result == status::OK {
                 *added = true;
-                result = backend.bind_channel(info.token, &bindings[..count])?;
+                result = backend.bind_channel(token, info.token, &bindings[..count])?;
             }
         }
         Ok(result)
