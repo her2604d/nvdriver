@@ -303,6 +303,11 @@ pub trait Engine {
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
 
+    /// GP107's client RAMFC layout uses Pascal CONFIG and no VEID or method buffer.
+    fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
     /// in the order the record stores them: `[high, low]`. Level 6 (the timer is running
@@ -2108,7 +2113,7 @@ pub fn release_userd_orphan<A: RmAlloc>(
 ) {
     match userd_aperture {
         Aperture::Video => {
-            if !channels.userd_orphan(gpu, userd_base) {
+            if !channels.has_video_userd(gpu, userd_base) {
                 memory.drop_video_orphan(gpu, userd_base);
             }
         }
@@ -3120,7 +3125,14 @@ impl<A: RmAlloc> Table<A> {
                         scatter_id: 0,
                         ..
                     } => {
-                        let Some(addr) = base.checked_add(memory_offset) else {
+                        // GP107 routes caller USERD by its 512-byte slot offset;
+                        // other Pascal/Maxwell chips keep the raw userd_offset.
+                        let video_offset = if engine.uses_gp107_ramfc(request.gpu) {
+                            slot_offset
+                        } else {
+                            userd_offset
+                        };
+                        let Some(addr) = base.checked_add(video_offset) else {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ADDRESS;
                         };
@@ -3129,7 +3141,7 @@ impl<A: RmAlloc> Table<A> {
                         if !in_bounds || (addr & !0x1ff) < base.saturating_add(window_start) {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ARGUMENT;
-                        }
+                        };
                         (base, addr & !0x1ff, Aperture::Video, memory.handle, 0, None)
                     }
                     Backing::System {
@@ -3464,7 +3476,11 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = if engine.uses_gp107_ramfc(gpu) {
+                image::gp107_ramfc(parameters, &mut |op| apply(engine, gpu, instance, op))
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -5950,13 +5966,12 @@ impl<A: RmAlloc> Table<A> {
         }
         held
     }
-    /// Whether a channel still holds the video frames of a freed memory object at `base`.
-    pub fn userd_orphan(&self, gpu: u32, base: u64) -> bool {
+    /// Whether any live or retiring channel uses caller-supplied video USERD at `base`.
+    pub fn has_video_userd(&self, gpu: u32, base: u64) -> bool {
         self.channels.iter().flatten().any(|channel| {
             channel.gpu == gpu
                 && channel.userd_aperture == Aperture::Video
                 && !channel.internal_userd
-                && channel.userd_memory == 0
                 && channel.userd_base == base
         })
     }
