@@ -23,7 +23,7 @@
   },
   "largest_conservative_function_stack_bytes": 1016,
   "ibt_gate_enforced": true,
-  "functions_without_endbr": 9053,
+  "functions_without_endbr": 9060,
   "endbr64_at_every_function_entry_informational": false,
   "data_relocations_to_code": 1023,
   "data_relocation_targets_without_endbr": 0,
@@ -32,7 +32,7 @@
   "ambiguous_truncated_names": 0,
   "unattributable_duplicate_names": 2,
   "elf_machine": "Advanced Micro Devices X86-64",
-  "object_sha256": "f2267b5fe581fa7766bc4731151a8108171efb919d23cfd84f7cb7b163e416d6",
+  "object_sha256": "629d31662be6eee2a0cf1dd2a04feb876ff0fd50e8ef1f74758a003f37b73cc4",
   "module_sha256": "c495fce9b6de4427686aee1fca005761c3ad3ab95fbe2a0ef792c9060c17adfa",
   "undefined_kernel_symbols": [
     "                 U BUG_func",

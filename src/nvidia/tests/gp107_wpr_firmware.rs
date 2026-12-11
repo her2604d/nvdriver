@@ -109,6 +109,8 @@ fn installed_firmware_builds_a_gp107_shadow_image() {
     let bl = &mut relocated[0];
     let desc = u32::from_le_bytes(bl[12..16].try_into().unwrap()) as usize;
     let start = u32::from_le_bytes(bl[16..20].try_into().unwrap()) as usize;
+    bl.resize(start + 512, 0);
+    bl[20..24].copy_from_slice(&512u32.to_le_bytes());
     bl.copy_within(start..start + 256, start + 256);
     bl[start..start + 256].fill(0xcc);
     bl[desc + 8..desc + 12].copy_from_slice(&256u32.to_le_bytes());

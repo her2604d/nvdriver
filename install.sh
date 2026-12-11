@@ -404,18 +404,19 @@ has_drm_card() {
 }
 snapshot_module_args() {
   local module=$1 param value
+  saved_module_args[$module]=''
   for param in "/sys/module/$module/parameters/"*; do
     [ -e "$param" ] || continue
     # Keep the sysfs line ending through command substitution so we can
     # distinguish it from a newline in the parameter itself.
     if ! value=$(sudo cat "$param" && printf '.'); then
-      echo "ABORT: could not read $module parameter ${param##*/} for rollback." >&2
+      echo "could not read $module parameter ${param##*/} for rollback." >&2
       return 1
     fi
     value=${value%.}
     value=${value%$'\n'}
     if [[ "$value" == *$'\n'* || "$value" == *'"'* ]]; then
-      echo "ABORT: could not represent $module parameter ${param##*/} for rollback." >&2
+      echo "could not represent $module parameter ${param##*/} for rollback." >&2
       return 1
     fi
     # insmod joins argv into the kernel's parameter string.
@@ -429,51 +430,71 @@ module_build_id_matches() (
   local image=$1 loaded_note=$2 scratch
   scratch=$(mktemp -d) || return 1
   trap 'rm -rf -- "$scratch"' EXIT
+  # An appended signature is verified separately from module policy and the ELF.
+  # A malformed signature can prevent loading even under a permissive policy.
+  tail -c 28 -- "$image" > "$scratch/module-tail" || return 1
+  if printf '~Module signature appended~\n' | cmp -s - "$scratch/module-tail"; then
+    echo "Cannot verify rollback image $image: the kernel must validate its appended signature. Leaving the module loaded." >&2
+    return 1
+  fi
+  if ! objcopy --dump-section ".note.gnu.build-id=$scratch/build-id" \
+    --dump-section ".gnu.linkonce.this_module=$scratch/this-module" \
+    "$image" /dev/null 2>/dev/null || [ ! -s "$scratch/this-module" ]; then
+    echo "Cannot verify rollback image $image: no readable .gnu.linkonce.this_module section. Leaving the module loaded." >&2
+    return 1
+  fi
+  if ! LC_ALL=C readelf -WS "$image" |
+    awk '/^ *\[ *[0-9]+\] +[^ ]+ +SYMTAB +/ { found = 1 } END { exit !found }'; then
+    echo "Cannot verify rollback image $image: no ELF symbol table. Leaving the module loaded." >&2
+    return 1
+  fi
+  [ -s "$scratch/build-id" ] && cmp -s "$loaded_note" "$scratch/build-id"
+)
+rollback_signature_policy() {
+  if grep -qx Y /sys/module/module/parameters/sig_enforce 2>/dev/null ||
+     grep -Eq '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown 2>/dev/null; then
+    printf '%s\n' enforced
+  elif grep -qx N /sys/module/module/parameters/sig_enforce 2>/dev/null &&
+       grep -Fq '[none]' /sys/kernel/security/lockdown 2>/dev/null; then
+    printf '%s\n' permissive
+  else
+    printf '%s\n' unknown
+  fi
+}
+matching_module_image() {
+  local module=$1 image saved loaded_note
+  image=$(modinfo -n "$module" 2>/dev/null) || return 1
+  [ -f "$image" ] && [ -r "$image" ] || return 1
+  # The loaded build ID identifies the ELF, while the signature is appended.
+  # Checking the signer name cannot establish the running kernel's trust.
+  case "$(rollback_signature_policy)" in
+    enforced)
+      echo "Cannot verify rollback image $image against the running kernel's module signature policy. Leaving $module loaded." >&2
+      return 1 ;;
+    unknown)
+      echo "Cannot verify rollback image $image: module signature or lockdown policy is unreadable. Leaving $module loaded." >&2
+      echo "Make the running kernel's policy readable (including securityfs lockdown status), or use a maintenance boot with $module unloaded." >&2
+      return 1 ;;
+  esac
+  loaded_note="/sys/module/$module/notes/.note.gnu.build-id"
+  if [ ! -r "$loaded_note" ]; then
+    echo "Cannot verify loaded $module: no readable build ID is available for rollback." >&2
+    return 1
+  fi
+  # Verify the same uncompressed bytes that rollback will give to insmod.
+  saved="$rollback_dir/$module.ko"
   case "$image" in
     *.gz) gzip -dc -- "$image" ;;
     *.xz)
       if ! command -v xz >/dev/null; then
-        echo "Cannot verify rollback image $image: the xz executable is missing." >&2
+        echo "Cannot save rollback image $image: the xz executable is missing." >&2
         return 1
       fi
       xz -dc -- "$image" ;;
     *.zst) zstd -dc -- "$image" ;;
     *) cat -- "$image" ;;
-  esac > "$scratch/module" || return 1
-  objcopy --dump-section ".note.gnu.build-id=$scratch/build-id" \
-    "$scratch/module" /dev/null 2>/dev/null &&
-    [ -s "$scratch/build-id" ] && cmp -s "$loaded_note" "$scratch/build-id"
-)
-rollback_signatures_required() {
-  grep -qx Y /sys/module/module/parameters/sig_enforce 2>/dev/null ||
-    grep -Eq '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown 2>/dev/null
-}
-matching_module_image() {
-  local module=$1 image saved loaded_version loaded_note
-  image=$(modinfo -n "$module" 2>/dev/null) || return 1
-  [ -f "$image" ] && [ -r "$image" ] || return 1
-  # The loaded build ID identifies the ELF, while the signature is appended.
-  # Checking the signer name cannot establish the running kernel's trust.
-  if rollback_signatures_required; then
-    echo "Cannot verify rollback image $image against the running kernel's module signature policy. Leaving $module loaded." >&2
-    return 1
-  fi
-  case "$image" in
-    *.ko.gz|*.ko.xz|*.ko.zst) saved="$rollback_dir/$module.ko.${image##*.}" ;;
-    *) saved="$rollback_dir/$module.ko" ;;
-  esac
-  cp -- "$image" "$saved" || return 1
-  loaded_note="/sys/module/$module/notes/.note.gnu.build-id"
-  if [ -r "$loaded_note" ]; then
-    module_build_id_matches "$saved" "$loaded_note" || return 1
-  else
-    loaded_version=$(cat "/sys/module/$module/srcversion" 2>/dev/null) || loaded_version=
-    if [ -z "$loaded_version" ]; then
-      echo "Cannot verify loaded $module: no build ID or srcversion is available for rollback." >&2
-      return 1
-    fi
-    [ "$(modinfo -F srcversion "$saved" 2>/dev/null)" = "$loaded_version" ] || return 1
-  fi
+  esac > "$saved" || return 1
+  module_build_id_matches "$saved" "$loaded_note" || return 1
   printf '%s\n' "$saved"
 }
 reload_module() {
@@ -484,12 +505,25 @@ reload_module() {
   fi
   sudo insmod "$image" "${args[@]}"
 }
+report_saved_gpu_alias() {
+  local alias=$1 bdf=$2
+  if [ -n "$bdf" ]; then
+    echo "Save this command for after a successful retry, once nvidia_rs reports GPU minor ${alias#nvidia} for $bdf and no conflicting stock NVIDIA modules are loaded. Run it in the host mount namespace:" >&2
+  else
+    echo "Save this command for after a successful retry with no conflicting stock NVIDIA modules loaded. Run it in the host mount namespace:" >&2
+  fi
+  printf '  sudo bash tools/bind_dev_nodes.sh --bind --only %s\n' "$alias" >&2
+}
+
 restore_gpu_binding() {
   local dev=$1 minor=$2 bdf=${1##*/} driver=${1%/*}
   local attempt attempts=5 next_minor actual_minor
   # Legacy PF probe can be rejected while deferred teardown drains.
   for ((attempt=1; attempt<=attempts; attempt++)); do
-    [ ! -e "$dev" ] || break
+    if [ -e "$dev" ]; then
+      echo "Could not verify the new binding for $bdf. It may be draining." >&2
+      return 2
+    fi
     if [ -L "/sys/bus/pci/devices/$bdf/driver" ]; then
       echo "Could not restore $bdf: another PCI driver is bound." >&2
       return 1
@@ -505,7 +539,10 @@ restore_gpu_binding() {
       fi
       break
     fi
-    [ ! -e "$dev" ] || break
+    if [ -e "$dev" ]; then
+      echo "Could not verify the new binding for $bdf. It may be draining." >&2
+      return 2
+    fi
     if ((attempt < attempts)); then
       sleep 1
     fi
@@ -533,7 +570,7 @@ restore_gpu_binding() {
 }
 restore_prepared_devices() {
   local i dev bdf alias name loaded minor mounted_alias expected_vfs actual_vfs
-  local nodes_ok=1 restore_drm=0 have_registered_gpu=0
+  local nodes_ok=1 restore_drm=0 have_registered_gpu=0 bind_status unverified_binding=0
   local aliases_to_restore=() devices_to_restore=("${prepared[@]}")
   local -A restore_by_minor=() draining_prepared=()
   if ! loaded=$(lsmod); then
@@ -599,7 +636,10 @@ restore_prepared_devices() {
       continue
     fi
     unset 'draining_prepared[$dev]'
-    if ! restore_gpu_binding "$dev" "$minor"; then
+    bind_status=0
+    restore_gpu_binding "$dev" "$minor" || bind_status=$?
+    if [ "$bind_status" != 0 ]; then
+      if [ "$bind_status" = 2 ]; then unverified_binding=1; fi
       nodes_ok=0
       break
     fi
@@ -630,7 +670,8 @@ restore_prepared_devices() {
         break
       fi
     done
-    if [ "${#saved_minors[@]}" -gt 0 ] && [ "$have_registered_gpu" = "0" ]; then
+    if [ "$unverified_binding" = 1 ] ||
+       { [ "${#saved_minors[@]}" -gt 0 ] && [ "$have_registered_gpu" = "0" ]; }; then
       echo "Leaving nvidia_rs_drm unloaded until a GPU binding is restored." >&2
       nodes_ok=0
     elif ! reload_module nvidia_rs_drm "${replacement_images[nvidia_rs_drm]}"; then
@@ -650,10 +691,20 @@ restore_prepared_devices() {
   done
   for alias in "${alias_unmount_attempts[@]}"; do
     bdf=${alias_bdfs[$alias]:-}
-    if [ -n "$bdf" ] && [ "$(registered_minor "$bdf" 2>/dev/null)" != "${alias#nvidia}" ]; then
-      echo "Could not restore /dev/$alias: $bdf no longer has its original GPU minor." >&2
-      nodes_ok=0
-      continue
+    if [ -n "$bdf" ]; then
+      dev=/sys/bus/pci/drivers/nvidia_rs/$bdf
+      if [ "$dev" = "$preparing" ] || [ -n "${draining_prepared[$dev]:-}" ]; then
+        echo "Leaving /dev/$alias unmounted until you verify a usable binding for $bdf." >&2
+        report_saved_gpu_alias "$alias" "$bdf"
+        nodes_ok=0
+        continue
+      fi
+      if [ "$(registered_minor "$bdf" 2>/dev/null)" != "${alias#nvidia}" ]; then
+        echo "Could not restore /dev/$alias: $bdf no longer has its original GPU minor." >&2
+        report_saved_gpu_alias "$alias" "$bdf"
+        nodes_ok=0
+        continue
+      fi
     fi
     if ! mounted_alias=$(sudo bash tools/bind_dev_nodes.sh --list-bound --only "$alias"); then
       echo "Could not verify the surviving mount at /dev/$alias. Rollback is incomplete." >&2
@@ -662,10 +713,23 @@ restore_prepared_devices() {
       aliases_to_restore+=("$alias")
     fi
   done
-  if [ "${#aliases_to_restore[@]}" -ne 0 ] &&
-     ! sudo bash tools/bind_dev_nodes.sh --bind --only "${aliases_to_restore[@]}"; then
-    echo "Could not restore the previous /dev/nvidia device aliases." >&2
-    nodes_ok=0
+  if [ "${#aliases_to_restore[@]}" -ne 0 ]; then
+    if [ "$unverified_binding" = 1 ]; then
+      echo "Leaving device aliases unmounted until the PCI binding is verified." >&2
+      for alias in "${aliases_to_restore[@]}"; do
+        report_saved_gpu_alias "$alias" "${alias_bdfs[$alias]:-}"
+      done
+    elif ! sudo bash tools/bind_dev_nodes.sh --bind --only "${aliases_to_restore[@]}"; then
+      echo "Could not restore the previous /dev/nvidia device aliases." >&2
+      nodes_ok=0
+      for alias in "${aliases_to_restore[@]}"; do
+        bdf=${alias_bdfs[$alias]:-}
+        if mounted_alias=$(sudo bash tools/bind_dev_nodes.sh --list-bound --only "$alias") &&
+           [ -z "$mounted_alias" ]; then
+          report_saved_gpu_alias "$alias" "$bdf"
+        fi
+      done
+    fi
   fi
   for name in "${!native_bdfs[@]}"; do
     bdf=${native_bdfs[$name]}
@@ -756,7 +820,14 @@ if [ "$UNLOAD_STOCK" = "1" ]; then
       echo "WARN: no matching rollback image for loaded $m. Leaving it loaded; reboot to finish the driver switch." >&2
       continue
     fi
-    snapshot_module_args "$m" || exit 1
+    if ! snapshot_module_args "$m"; then
+      if grep -q '^nvidia_rs ' <<<"$module_list"; then
+        echo "ABORT: cannot save parameters for loaded $m. Restore access or use UNLOAD_STOCK=0." >&2
+        exit 1
+      fi
+      echo "WARN: cannot save parameters for loaded $m. Leaving it loaded; reboot to finish the driver switch." >&2
+      continue
+    fi
     stock_images[$m]=$image
   done
 fi
@@ -779,7 +850,24 @@ if [ -n "${replacement_images[nvidia_rs_drm]:-}" ]; then
     fi
   done
 fi
-if command -v systemctl >/dev/null 2>&1; then
+restore_persistence_before_teardown() {
+  [ "$PERSISTENCED_WAS_ACTIVE" = 1 ] || return 0
+  local state
+  if [ "$persistence_stop_returned" = 1 ] &&
+     state=$(systemctl show -p ActiveState --value nvidia-persistenced 2>/dev/null); then
+    case "$state" in
+      active) return 0 ;;
+      inactive|failed)
+        if ! sudo systemctl start nvidia-persistenced; then
+          echo "Could not restart nvidia-persistenced. Check systemctl status nvidia-persistenced." >&2
+        fi
+        return ;;
+    esac
+  fi
+  echo "nvidia-persistenced was active before installation." >&2
+  echo "Wait for any stop job to finish, then check the service and restore it before retrying." >&2
+}
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
   if ! persistence_state=$(systemctl show -p ActiveState --value nvidia-persistenced); then
     echo "ABORT: cannot read the nvidia-persistenced state before device teardown." >&2
     exit 1
@@ -787,12 +875,16 @@ if command -v systemctl >/dev/null 2>&1; then
   case "$persistence_state" in
     inactive|failed) ;;
     active)
+      persistence_stop_returned=0
+      trap 'restore_persistence_before_teardown; clear_rollback_images' EXIT
       PERSISTENCED_WAS_ACTIVE=1
-      if ! sudo timeout -k 5 30 systemctl stop nvidia-persistenced ||
+      if sudo timeout -k 5 30 systemctl stop nvidia-persistenced; then
+        persistence_stop_returned=1
+      fi
+      if [ "$persistence_stop_returned" != 1 ] ||
          ! persistence_state=$(systemctl show -p ActiveState --value nvidia-persistenced) ||
          [[ "$persistence_state" != inactive && "$persistence_state" != failed ]]; then
-        echo "ABORT: cannot confirm nvidia-persistenced stopped. It was active before installation." >&2
-        echo "Wait for any stop job to finish, then check the service and restore it before retrying." >&2
+        echo "ABORT: cannot confirm nvidia-persistenced stopped." >&2
         exit 1
       fi ;;
     *)
@@ -888,6 +980,10 @@ for m in "${replacement_companions[@]}" nvidia_rs; do
       if [ -z "${replacement_images[$m]:-}" ]; then
         echo "ABORT: $m loaded after rollback preparation. Retry installation." >&2
         exit 1
+      fi
+      # Refresh the writable modeset allocation limit after GPU preparation.
+      if [ "$m" = nvidia_rs_modeset ]; then
+        snapshot_module_args "$m" || exit 1
       fi
       module_unload_attempts+=("$m")
       sudo rmmod "$m"
@@ -1089,27 +1185,176 @@ done
 firmware_roots=()
 firmware_path_param=/sys/module/firmware_class/parameters/path
 if [[ "$KREL" == "$RUNNING_KREL" && -r "$firmware_path_param" ]]; then
-  firmware_path=$(<"$firmware_path_param")
-  if [[ -n "$firmware_path" ]]; then
-    firmware_roots+=("$firmware_path")
+  # Preserve newlines from the sysfs value until the kernel's path rule is applied.
+  if firmware_path=$(cat -- "$firmware_path_param" && printf .); then
+    firmware_path=${firmware_path%.}
+    firmware_path=${firmware_path%$'\n'}
+    if [[ -n "$firmware_path" ]]; then
+      firmware_path=${firmware_path%%$'\n'*}
+      # The kernel looks up even relative firmware paths from init's root.
+      [[ "$firmware_path" = /* ]] || firmware_path="/$firmware_path"
+      firmware_roots+=("$firmware_path")
+    fi
+  else
+    echo "WARN: could not read the custom firmware path from $firmware_path_param; using default firmware roots." >&2
   fi
 fi
 firmware_roots+=("/lib/firmware/updates/$KREL" /lib/firmware/updates "/lib/firmware/$KREL" /lib/firmware)
+firmware_path_lookup() {
+  # Shell file tests also fail when a parent directory cannot be searched.
+  timeout 5s python3 -I - "$1" 2>/dev/null <<'PY'
+import os
+import sys
+
+try:
+    os.stat(sys.argv[1])
+except FileNotFoundError:
+    sys.exit(0)
+except NotADirectoryError:
+    sys.exit(2)
+sys.exit(1)
+PY
+}
 usable_firmware_file() {
-  [ -f "$1" ] && [ -s "$1" ] && [ -r "$1" ]
+  [ -f "$1" ] && [ -s "$1" ]
 }
 gr_rows_fit() {
   local size=$1 row_bytes=$2
-  # The GP107 graphics loader accepts 1 to 4096 complete records.
+  # This checks the size bound for 1 to 4096 GP107 graphics records.
   (( size >= row_bytes && size <= 4096 * row_bytes && size % row_bytes == 0 ))
 }
-compressed_gr_bytes() {
-  local path=$1 limit=$2
-  case "$path" in
-    *.zst) timeout 5s zstd -dcq -M64MB -- "$path" ;;
-    *.xz) timeout 5s xz -dc --memlimit-decompress=64MiB -- "$path" ;;
-  esac 2>/dev/null | head -c "$limit" | wc -c
+zstd_gr_bytes() {
+  local path=$1 decoded bytes decoder reader
+  decoded=$(
+    timeout 5s zstd -dcq -M64MB -- "$path" 2>/dev/null | wc -c
+    printf '%s %s\n' "${PIPESTATUS[@]}"
+  )
+  bytes=${decoded%$'\n'*}
+  read -r decoder reader <<<"${decoded##*$'\n'}"
+  [[ "$bytes" =~ ^[0-9]+$ && "$decoder" = 0 && "$reader" = 0 ]] || return 1
+  printf '%s\n' "$bytes"
 }
+xz_gr_bytes() {
+  local path=$1 decoded decoder reader bytes
+  decoded=$({
+    LC_ALL=C XZ_DEFAULTS= XZ_OPT= timeout 5s xz -dc --single-stream --memlimit-decompress=64MiB <"$path" |
+      wc -c
+    printf '%s %s\n' "${PIPESTATUS[@]}"
+  } 2>&1)
+  read -r decoder reader <<<"${decoded##*$'\n'}"
+  decoded=${decoded%$'\n'*}
+  bytes=${decoded##*$'\n'}
+  case "$decoder" in
+    0)
+      [[ "$bytes" =~ ^[0-9]+$ && "$reader" = 0 ]] || return 1 ;;
+    1)
+      # xz uses this exit code for I/O and resource errors as well as corruption.
+      case $'\n'"$decoded"$'\n' in
+        *$'\nxz: (stdin): Compressed data is corrupt\n'*) return 2 ;;
+      esac
+      return 1 ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$bytes"
+}
+zstd_firmware_content_size() {
+  local path=$1 header descriptor single_segment size_flag size_bytes offset i size=0
+  local -a bytes
+  header=$(od -An -v -w18 -N18 -tu1 -- "$path") || return 1
+  read -r -a bytes <<<"$header"
+  [[ "${bytes[*]:0:4}" == '40 181 47 253' && "${#bytes[@]}" -ge 5 ]] || return 1
+  descriptor=${bytes[4]}
+  single_segment=$(((descriptor >> 5) & 1))
+  size_flag=$((descriptor >> 6))
+  (( single_segment || size_flag )) || return 1
+  size_bytes=$((1 << size_flag))
+  offset=$((5 + (1 - single_segment)))
+  # The dictionary-ID flag selects a 0, 1, 2 or 4-byte field.
+  if (( descriptor & 3 )); then
+    offset=$((offset + (1 << ((descriptor & 3) - 1))))
+  fi
+  (( ${#bytes[@]} >= offset + size_bytes )) || return 1
+  # An unsigned 8-byte size outside Bash's signed range is also too large
+  # for the kernel to allocate. Keep all other capacities for the decode check.
+  if (( size_bytes == 8 && bytes[offset + 7] >= 128 )); then
+    return 1
+  fi
+  for ((i=offset + size_bytes - 1; i>=offset; i--)); do
+    size=$((size * 256 + bytes[i]))
+  done
+  if (( size_bytes == 2 )); then
+    size=$((size + 256))
+  fi
+  printf '%s\n' "$size"
+}
+first_xz_stream_listing() {
+  # xz --list validates the entire container. Recover the first stream's
+  # metadata when trailing bytes prevent listing the original file.
+  LC_ALL=C XZ_DEFAULTS= XZ_OPT= timeout 5s python3 -I - "$1" "$2" <<'PYXZ'
+import lzma
+import signal
+import subprocess
+import sys
+import tempfile
+
+def stop(*_):
+    sys.exit(1)
+
+signal.signal(signal.SIGTERM, stop)
+limit = 64 * 1024 * 1024
+decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=limit)
+remaining_input = limit
+remaining_output = int(sys.argv[2])
+with open(sys.argv[1], "rb") as source, tempfile.NamedTemporaryFile(suffix=".xz") as prefix:
+    while not decoder.eof:
+        if remaining_input == 0:
+            sys.exit(1)
+        chunk = source.read(min(65536, remaining_input))
+        if not chunk:
+            # Distinguish a complete read of an incomplete stream from a limit or I/O failure.
+            sys.exit(3)
+        remaining_input -= len(chunk)
+        remaining_output -= len(decoder.decompress(chunk, max_length=remaining_output))
+        if remaining_output == 0:
+            sys.exit(1)
+        prefix.write(chunk[:len(chunk) - len(decoder.unused_data)])
+    prefix.flush()
+    sys.exit(subprocess.run(["xz", "--robot", "--list", "-vv", "--", prefix.name]).returncode)
+PYXZ
+}
+kernel_xz_firmware_issue() {
+  local listing
+  listing=$(LC_ALL=C XZ_DEFAULTS= XZ_OPT= timeout 5s xz --robot --list -vv -- "$1" 2>/dev/null) ||
+    listing=$(first_xz_stream_listing "$1" "$2" 2>/dev/null) || {
+    if [ "$?" -eq 3 ]; then
+      printf '%s\n' 'truncated XZ stream'
+    else
+      printf '%s\n' unknown
+    fi
+    return
+  }
+  awk -F '\t' -v bcj="$xz_bcj_filters" '
+    $1 == "stream" && $2 == 1 { check = $9 }
+    $1 == "block" && $2 == 1 {
+      if ($16 ~ /(^| )--delta([= ]|$)/) unsupported = 1
+      else if ($16 !~ /^--lzma2(=[^ ]+)?$/) {
+        count = split($16, filters, " ")
+        if (count != 2 || filters[2] !~ /^--lzma2(=[^ ]+)?$/ ||
+            index(bcj, " " filters[1] " ") == 0) unknown = 1
+      }
+    }
+    END {
+      if (check == "CRC64" || check == "SHA-256") print "unsupported XZ integrity check"
+      else if (unsupported) print "unsupported XZ filter"
+      else if (unknown || (check != "None" && check != "CRC32")) print "unknown"
+    }' <<<"$listing"
+}
+xz_bcj_filters=" "
+for filter in X86 POWERPC IA64 ARM ARMTHUMB ARM64 SPARC RISCV; do
+  if grep -qx "CONFIG_XZ_DEC_$filter=y" <<<"$firmware_config"; then
+    xz_bcj_filters+="--${filter,,} "
+  fi
+done
 firmware_suffixes=("")
 if grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' <<<"$firmware_config"; then
   firmware_suffixes+=(.zst)
@@ -1125,28 +1370,125 @@ for dev in /sys/bus/pci/devices/*; do
     0x1c[89a-f][0-9a-f]) ;;
     *) continue ;;
   esac
+  echo "== check GP107 graphics firmware payload sizes (record contents are validated by the driver) =="
   for asset in sw_nonctx.bin sw_ctx.bin sw_bundle_init.bin sw_method_init.bin; do
     selected=
+    plain_rejected=0
+    zstd_result=missing
+    row_bytes=8
+    [[ "$asset" != sw_ctx.bin ]] || row_bytes=12
+    limit=$((4096 * row_bytes + 1))
     # The loader searches every root for plain files, then for Zstd, then XZ.
     for suffix in "${firmware_suffixes[@]}"; do
+      # request_firmware advances to another suffix only after ENOENT.
+      if [ -n "$suffix" ] && (( plain_rejected )); then
+        echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. The final uncompressed copy is unusable and the kernel may skip compressed firmware." >&2
+        continue 2
+      fi
+      if [ "$suffix" = .xz ]; then
+        case "$zstd_result" in
+          rejected)
+            echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. The final Zstd copy was rejected, so the kernel will not try XZ." >&2
+            continue 2 ;;
+          unchecked)
+            echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. Could not verify the final Zstd copy or whether the kernel can fall back to XZ." >&2
+            continue 2 ;;
+        esac
+      fi
       for fwroot in "${firmware_roots[@]}"; do
         path="$fwroot/nvidia/gp107/gr/$asset$suffix"
-        if usable_firmware_file "$path"; then
-          selected=$path
-          break 2
+        case "$suffix" in
+          "") plain_rejected=0 ;;
+          .zst) zstd_result=missing ;;
+        esac
+        if [ ! -e "$path" ]; then
+          lookup=0
+          firmware_path_lookup "$path" || lookup=$?
+          case "$lookup" in
+            0) continue ;;
+            2)
+              case "$suffix" in
+                "") plain_rejected=1 ;;
+                .zst) zstd_result=rejected ;;
+              esac
+              continue ;;
+          esac
         fi
+        if [ ! -r "$path" ]; then
+          echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. Could not verify firmware selection because the installer cannot read $path." >&2
+          continue 3
+        fi
+        if [ -f "$path" ]; then
+          if ! size=$(stat -Lc '%s' -- "$path"); then
+            echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. Could not verify the size of $path." >&2
+            continue 3
+          fi
+          # The firmware loader uses INT_MAX for the raw read, even when it
+          # will decompress the file afterward.
+          if (( size > 2147483647 )); then
+            echo "WARN: Skipping $path: exceeds the kernel firmware read limit." >&2
+            case "$suffix" in
+              "") plain_rejected=1 ;;
+              .zst) zstd_result=rejected ;;
+            esac
+            continue
+          fi
+        fi
+        if [ -z "$suffix" ]; then
+          if ! usable_firmware_file "$path"; then
+            echo "WARN: Skipping $path: empty or not a regular file." >&2
+            plain_rejected=1
+            continue
+          fi
+        elif [ "$suffix" = .zst ]; then
+          if ! usable_firmware_file "$path" || ! frame_size=$(zstd_firmware_content_size "$path"); then
+            echo "WARN: Skipping $path: invalid header or no declared Zstd frame content size." >&2
+            zstd_result=rejected
+            continue
+          fi
+          if ! size=$(zstd_gr_bytes "$path"); then
+            echo "WARN: the target kernel supports $suffix firmware, but could not check the decoded contents of $path." >&2
+            # The kernel retries later roots after a decode error. A userspace
+            # decode failure alone cannot establish whether the kernel rejects it.
+            zstd_result=unchecked
+            continue
+          fi
+          if (( size > frame_size )); then
+            echo "WARN: Skipping $path: decoded payload exceeds the first Zstd frame content size." >&2
+            zstd_result=rejected
+            continue
+          fi
+        else
+          usable_firmware_file "$path" || continue
+        fi
+        if [ "$suffix" = .xz ]; then
+          xz_issue=$(kernel_xz_firmware_issue "$path" "$limit") || xz_issue=unknown
+          case "$xz_issue" in
+            unknown)
+              echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. Could not verify XZ decoder compatibility for $path." >&2
+              continue 3 ;;
+            "") ;;
+            *)
+              echo "WARN: Skipping $path: $xz_issue." >&2
+              continue ;;
+          esac
+          decode=0
+          size=$(xz_gr_bytes "$path") || decode=$?
+          case "$decode" in
+            0) ;;
+            2)
+              echo "WARN: Skipping $path: corrupt XZ payload." >&2
+              continue ;;
+            *)
+              echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. The installer could not check the decoded contents of $path." >&2
+              continue 3 ;;
+          esac
+        fi
+        selected=$path
+        break 2
       done
     done
     if [ -n "$selected" ]; then
-      row_bytes=8
-      [[ "$asset" != sw_ctx.bin ]] || row_bytes=12
-      limit=$((4096 * row_bytes + 1))
-      if [ -z "$suffix" ]; then
-        size=$(stat -Lc '%s' -- "$selected") || size=0
-      elif ! size=$(compressed_gr_bytes "$selected" "$limit") && (( size < limit )); then
-        echo "WARN: the target kernel supports $suffix firmware, but could not check the decoded contents of $selected." >&2
-        continue
-      fi
       if ! gr_rows_fit "$size" "$row_bytes"; then
         echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset with complete records. Selected file $selected has an invalid payload size." >&2
       fi
@@ -1403,13 +1745,14 @@ release_policy_lock
 if [ "${#optional_packs[@]}" -ne 0 ]; then
   staged_dir=
   staged_owner=
+  staged_identity=
   staged_pack_dir() {
-    sudo /usr/bin/python3 - "$1" "$staged_dir" "$staged_owner" <<'PY_STAGE'
+    sudo /usr/bin/python3 - "$1" "$staged_identity" "$staged_dir" "$staged_owner" <<'PY_STAGE'
 from pathlib import Path
 import signal
 import sys
 
-operation, path, owner_name = sys.argv[1:]
+operation, recorded_identity, path, owner_name = sys.argv[1:]
 directory = Path(path)
 owner = directory.parent / owner_name
 signals = {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
@@ -1417,30 +1760,38 @@ signals = {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
 signal.pthread_sigmask(signal.SIG_BLOCK, signals)
 def directory_identity():
     info = directory.lstat()
-    return Path(f"{info.st_dev}:{info.st_ino}")
+    return f"{info.st_dev}:{info.st_ino}"
 
 
 if operation == "remove":
-    if owner.is_symlink():
+    marked = owner.is_symlink()
+    expected_identity = str(owner.readlink()) if marked else recorded_identity
+    if expected_identity:
         try:
             identity = directory_identity()
         except FileNotFoundError:
             pass  # A previous cleanup removed the directory but left the marker.
         else:
-            if owner.readlink() != identity or not directory.is_dir() or directory.is_symlink():
+            if expected_identity != identity or not directory.is_dir() or directory.is_symlink():
                 raise RuntimeError("firmware staging directory was replaced")
-            (directory / "pack").unlink(missing_ok=True)
+            if marked:
+                (directory / "pack").unlink(missing_ok=True)
+            # A failed marker write precedes the pack copy. Remove only an empty directory.
             directory.rmdir()
-        owner.unlink()
+        if marked:
+            owner.unlink()
     sys.exit(0)
 try:
     directory.mkdir(mode=0o755)
 except FileExistsError:
     sys.exit(1)
+identity = directory_identity()
+# Return proof of exclusive creation even if the destination cannot take the marker.
+print(identity, flush=True)
 try:
     directory.chmod(0o755)
     # Create the marker atomically, without a separate write to its contents.
-    owner.symlink_to(directory_identity())
+    owner.symlink_to(identity)
 except OSError:
     directory.rmdir()
     raise
@@ -1448,7 +1799,8 @@ sys.exit(bool(signal.sigpending() & signals))
 PY_STAGE
   }
   clear_staged_pack() {
-    if [ -n "$staged_dir" ] && [ -L "${staged_dir%/*}/$staged_owner" ]; then
+    if [ -n "$staged_dir" ] &&
+       { [ -n "$staged_identity" ] || [ -L "${staged_dir%/*}/$staged_owner" ]; }; then
       if ! staged_pack_dir remove; then
         echo "WARN: could not clean up firmware staging directory $staged_dir." >&2
         return 1
@@ -1456,6 +1808,7 @@ PY_STAGE
     fi
     staged_dir=
     staged_owner=
+    staged_identity=
   }
   trap 'clear_staged_pack || true' EXIT
   trap 'exit 129' HUP
@@ -1473,16 +1826,16 @@ PY_STAGE
        staging_name=$(mktemp --dry-run -- "$dest.XXXXXXXXXXXXXXXXXXXXXXXX"); then
       staged_dir=${staging_name::-12}
       staged_owner=".owner.${staging_name: -12}"
-      if staged_pack_dir create &&
+      if staged_identity=$(staged_pack_dir create) &&
          sudo install -m 0644 "$fw" "$staged_dir/pack" &&
          firmware_pack_ready "$staged_dir/pack" "${fw##*/}" &&
          sudo mv -fT -- "$staged_dir/pack" "$dest"; then
-        clear_staged_pack || break
+        clear_staged_pack || clear_staged_pack || break
         continue
       fi
     fi
     echo "WARN: could not install optional firmware $dest; its GPU feature may be unavailable." >&2
-    clear_staged_pack || break
+    clear_staged_pack || clear_staged_pack || break
   done
   if [ -z "$staged_dir" ]; then
     trap - EXIT HUP INT TERM

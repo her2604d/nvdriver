@@ -2839,9 +2839,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
         #[cfg(not(nv_rs_edu_guest))]
         let Some(_node) = NodeTryGuard::acquire() else {
             return nv_rs_core::uvm::status::BUSY_RETRY.0;
-        };        let iface = iface_mut();
+        };
+        let iface = iface_mut();
         // The stored channel handle is checked again before anything changes.
         #[cfg(not(nv_rs_edu_guest))]
+        #[cfg(not(nv_rs_edu_guest))]
+        if iface.retained_channel_device_retired(retained_channel) {
+            return nv_rs_core::uvm::status::INVALID_STATE.0;
+        }
         let channel = match retained_channel_checked(
             iface,
             retained_channel,
