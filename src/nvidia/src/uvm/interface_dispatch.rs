@@ -5658,7 +5658,9 @@ mod tests {
             let (session, _) = reg.session_create().unwrap();
             let device = reg.device_create(session, &uuid).unwrap();
             let (vas, _) = reg.address_space_create(device, 0, 1 << 49, false).unwrap();
-            let retained = reg.retain_channel(vas, 1, 2, BridgeOwner::default()).unwrap();
+            let retained = reg
+                .retain_channel(vas, 1, 2, BridgeOwner::default())
+                .unwrap();
             let tsg = reg
                 .tsg_allocate(
                     vas,

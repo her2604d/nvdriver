@@ -3236,7 +3236,7 @@ impl<A: RmAlloc> Table<A> {
                         let video_offset = if engine.uses_gp107_ramfc(request.gpu) {
                             slot_offset
                         } else {
-                            userd_offset
+                            memory_offset
                         };
                         let Some(addr) = base.checked_add(video_offset) else {
                             cleanup_rm_group(self, engine);
@@ -5386,7 +5386,7 @@ impl<A: RmAlloc> Table<A> {
 
         // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
         let preempted = engine.preempt_group(gpu, group_id, true, None) == status::OK;
-        let mut preempt_confirmed = if gp107 {
+        let preempt_confirmed = if gp107 {
             preempted
         } else if preempted {
             true

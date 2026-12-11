@@ -3075,7 +3075,7 @@ fn execute_with_scratch_outcome_covers_sd28_and_error_paths() {
     assert!(!t.is_fixed_surface_held(tc));
 
     // 4. Post-publication wait error -> published = true, Uncertain, holding ThermDeviceSet.
-    let mut broken = Broken(m);
+    let mut broken = Broken(m, false);
     let mut rpc = fan_cooler_status_rpc();
     let out = t.execute_with_scratch_outcome(&mut broken, Queue::Low, &mut rpc, 0x70, Some(td));
     let exp = outcome_of(Err(NvStatus(0x999)), true, Copy::None, false);

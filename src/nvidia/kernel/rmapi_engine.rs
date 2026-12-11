@@ -22144,6 +22144,7 @@ mod tests {
             assert_eq!(kind, (pte >> 56) as u32, "the reply of dup_memory and the PTE");
             Some(kind as u8)
         });
+    }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]

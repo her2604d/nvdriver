@@ -135,6 +135,9 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
         0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
         0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
+        0xc3b7 if arch[0] == 0x130 && arch[1] == 7 => {
+            Some(crate::gpu::video_falcon::VideoEngine::Nvenc0.class_id_for_arch(0x137))
+        }
         // Only map the media classes through the chip profile for families whose channel
         // allocation path accepts those IDs (Turing and later). On Kepler/Maxwell/Pascal,
         // keep the previous pass-through IDs: GM204/GP100 advertise 0xb6b0/0xd0b7 or

@@ -2885,6 +2885,7 @@ fn a_scattered_video_notifier_is_refused_whatever_its_window() {
     let resolver = |window: (u64, u64), scatter_id: u32| Fixed {
         space: SpaceInfo {
             handle: 7,
+            identity: 0,
             space: VaSpace::DEVICE_DEFAULT,
             directory: Some(DIRECTORY),
         },

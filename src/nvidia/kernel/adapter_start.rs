@@ -2520,7 +2520,7 @@ fn park_legacy_runtime(
                 1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                 2 => {
                     if nv_rs_rmapi_node_trylock() != 0 {
-                        crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+                        crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, false);
                         nv_rs_rmapi_node_unlock();
                     }
                 }
@@ -3133,13 +3133,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         );
                     }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
+                    5 => return crate::rmapi_node::deactivate_runtime_checked(pci, true),
                     rc => {
                         if rc < 0 {
                             park_err = Some(rc);
                         }
                         break;
                     }
-                    5 => return crate::rmapi_node::deactivate_runtime_checked(pci, true),
                 }
             }
             // Invalidate live power telemetry on legacy runtime retirement so a stopped

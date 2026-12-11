@@ -607,13 +607,41 @@ void nv_rs_uvm_finish_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement
 {
     struct nv_rs_uvm_cpu_dma_record records[16] = {};
     u32 dead_head;
+
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-    while (nv_rs_uvm_dma_pop_detached(&retirement->detached, &rec)) {
-        /* An unfenced GPU may still use this page. Keep its reference. */
-        if (dma_quiesced)
-            nv_rs_uvm_unmap_dma_record(&rec);
-    }
+    dead_head = retirement->detached;
+    retirement->detached = 0;
     list_del(&retirement->pending);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    while (dead_head) {
+        u32 count, i;
+
+        mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+        count = nv_rs_uvm_dma_pop_detached_batch(&dead_head, records, ARRAY_SIZE(records));
+        mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+        if (!count)
+            break;
+        /* An unfenced GPU may still use these pages. Keep their references. */
+        if (!dma_quiesced)
+            continue;
+        for (i = 0; i < count; i++) {
+            dma_unmap_page(records[i].dev, (dma_addr_t)records[i].dma,
+                           PAGE_SIZE, DMA_BIDIRECTIONAL);
+            put_page(records[i].page);
+            put_device(records[i].dev);
+        }
+    }
+}
+
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+{
+    struct nv_rs_uvm_cpu_dma_record records[16] = {};
+    u32 dead_head;
+
+    if (!dev)
+        return;
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    dead_head = nv_rs_uvm_dma_detach_dev(dev);
     mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
     while (dead_head) {
         u32 count, i;

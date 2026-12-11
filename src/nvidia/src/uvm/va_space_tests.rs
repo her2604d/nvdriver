@@ -9141,7 +9141,7 @@ fn register_channel_batches_channel_resource_tlb_flush_before_bind() {
             "map_channel_resource 101 4 205620000",
             "map_channel_resource 101 0 205601000",
             "flush_channel_resources 101",
-            "bind_channel 9060 2@205610000,4@205620000,0@205601000",
+            "bind_channel 101 9060 2@205610000,4@205620000,0@205601000",
         ]
     );
 
@@ -9161,7 +9161,7 @@ fn register_channel_batches_channel_resource_tlb_flush_before_bind() {
         mock.taken(),
         [
             "retain_channel 101 66",
-            "bind_channel 9066 2@205610000,4@205620000,0@205601000",
+            "bind_channel 101 9066 2@205610000,4@205620000,0@205601000",
         ]
     );
 

@@ -1,15 +1,8 @@
 extern crate std;
 
-use std::{
-    env,
-    path::{Path, PathBuf},
-    process::Command,
-    vec::Vec,
-};
+use std::{env, fs, path::Path, process::Command, vec::Vec};
 
 pub fn read(relative: &Path) -> Vec<u8> {
-    let root = env::var_os("NV_RS_FIRMWARE_ROOT")
-        .map_or_else(|| PathBuf::from("/lib/firmware"), PathBuf::from);
     let release = Command::new("uname")
         .arg("-r")
         .output()
@@ -18,10 +11,34 @@ pub fn read(relative: &Path) -> Vec<u8> {
     let release = std::str::from_utf8(&release.stdout)
         .expect("kernel release is not UTF-8")
         .trim();
-    read_from(&root, release, relative)
+    if let Some(root) = env::var_os("NV_RS_FIRMWARE_ROOT") {
+        // An explicit fixture root can contain either format independently of the host.
+        return read_from(Path::new(&root), release, relative, None);
+    }
+    let config = running_kernel_config(release).unwrap_or_default();
+    read_from(Path::new("/lib/firmware"), release, relative, Some(&config))
 }
 
-fn read_from(root: &Path, release: &str, relative: &Path) -> Vec<u8> {
+fn running_kernel_config(release: &str) -> Option<std::string::String> {
+    for path in [
+        std::format!("/boot/config-{release}"),
+        std::format!("/lib/modules/{release}/build/.config"),
+    ] {
+        if let Ok(config) = fs::read_to_string(path) {
+            return Some(config);
+        }
+    }
+    let config = Command::new("gzip")
+        .args(["-dc", "--", "/proc/config.gz"])
+        .output()
+        .ok()?;
+    if !config.status.success() {
+        return None;
+    }
+    std::string::String::from_utf8(config.stdout).ok()
+}
+
+fn read_from(root: &Path, release: &str, relative: &Path, kernel_config: Option<&str>) -> Vec<u8> {
     let directories = [
         root.join("updates").join(release),
         root.join("updates"),
@@ -30,11 +47,20 @@ fn read_from(root: &Path, release: &str, relative: &Path) -> Vec<u8> {
     ];
     // Linux searches all firmware directories for the raw name before
     // retrying the search with compressed-name suffixes.
-    for (extension, decoder) in [
-        (None, None),
-        (Some("bin.zst"), Some("zstd")),
-        (Some("bin.xz"), Some("xz")),
+    let has = |line| kernel_config.is_some_and(|config| config.lines().any(|entry| entry == line));
+    let zstd = kernel_config.is_none() || has("CONFIG_FW_LOADER_COMPRESS_ZSTD=y");
+    // Older kernels used the generic compression switch for XZ.
+    let xz = kernel_config.is_none()
+        || ((has("CONFIG_FW_LOADER_COMPRESS_XZ=y") || has("CONFIG_FW_LOADER_COMPRESS=y"))
+            && !has("# CONFIG_FW_LOADER_COMPRESS_XZ is not set"));
+    for (enabled, extension, decoder) in [
+        (true, None, None),
+        (zstd, Some("bin.zst"), Some("zstd")),
+        (xz, Some("bin.xz"), Some("xz")),
     ] {
+        if !enabled {
+            continue;
+        }
         for directory in &directories {
             let path = directory.join(relative);
             let path = match extension {
@@ -47,7 +73,7 @@ fn read_from(root: &Path, release: &str, relative: &Path) -> Vec<u8> {
         }
     }
     panic!(
-        "missing firmware {} under {} (including kernel-release and updates directories) (.zst and .xz also accepted)",
+        "missing firmware {} under {} (including kernel-release and updates directories and eligible compressed copies)",
         relative.display(),
         root.display()
     );
@@ -59,7 +85,7 @@ fn try_read(path: &Path, decoder: Option<&str>) -> Option<Vec<u8>> {
     }
     let Some(command) = decoder else {
         return Some(
-            std::fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
+            fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
         );
     };
     let resolved = path
@@ -77,6 +103,7 @@ fn try_read(path: &Path, decoder: Option<&str>) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn raw_firmware_precedes_compressed_overrides() {
@@ -101,8 +128,12 @@ mod tests {
         // No decoder should be invoked while a raw firmware file exists.
         std::fs::write(override_dir.join("fecs_bl.bin.zst"), b"not selected").unwrap();
         std::fs::write(root.join(relative), b"raw").unwrap();
-        assert_eq!(read_from(&root, "test-release", relative), b"raw");
+        let config = Some("CONFIG_FW_LOADER_COMPRESS_ZSTD=y\n");
+        assert_eq!(read_from(&root, "test-release", relative, config), b"raw");
         std::fs::write(override_dir.join("fecs_bl.bin"), b"override").unwrap();
-        assert_eq!(read_from(&root, "test-release", relative), b"override");
+        assert_eq!(
+            read_from(&root, "test-release", relative, config),
+            b"override"
+        );
     }
 }
