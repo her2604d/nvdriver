@@ -68,7 +68,8 @@ class TestDevLoopScripts(unittest.TestCase):
                         fresh=False, display_status=None, restore_health_status=0,
                         start_timeout=False, settle_status=0, restore_state="live",
                         load_state="loaded", activity=None, stop_status=0, live_uvm="Y",
-                        extra_args=("uvm_sysfs_compat=0",)):
+                        extra_args=("uvm_sysfs_compat=0",), prepare_status=None,
+                        late_binding=None):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -78,6 +79,10 @@ class TestDevLoopScripts(unittest.TestCase):
             (root / "dev").mkdir()
             bdf = "0000:01:00.0"
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
+            if prepare_status is not None:
+                bound = root / "sys/bus/pci/drivers/nvidia_rs" / bdf
+                bound.mkdir(parents=True)
+                (bound / "prepare_remove").touch()
             params = root / "sys/module/nvidia_rs/parameters"
             if not fresh:
                 params.mkdir(parents=True)
@@ -105,7 +110,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
             for name in ("sys", "proc", "dev"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
+                source = source.replace(f"/{name}/", f"./{name}/")
             if display_failure:
                 # Inject a wait result without unloading modules or delaying the test.
                 source = source.replace("SAVED_ALIASES=\n",
@@ -115,6 +120,12 @@ class TestDevLoopScripts(unittest.TestCase):
             script.write_text(source)
             commands = {
                 "sudo": 'printf "sudo:%s\\n" "$*" >&2\ncase "$1" in\n'
+                'tee) read -r value; case "$2" in\n'
+                '*/prepare_remove) [ "$value" = 1 ] || exit 97; exit "$TEST_PREPARE_STATUS" ;;\n'
+                '*/unbind) printf "pci-unbind:%s\\n" "$value" >&2; rm -r "${2%/unbind}/$value";\n'
+                '  if [ "$TEST_LATE_BINDING" = pci ] && [ "$value" = "$NV_RS_DEV_RELOAD_BDF" ]; then\n'
+                '    mkdir "${2%/unbind}/0001:02:00.0"; fi ;;\n'
+                '*) exit 97 ;; esac ;;\n'
                 'rmmod) rm -r "$TEST_ROOT/sys/module/$2" ;;\n'
                 'insmod) printf "%s\\n" "$*"; case "$2" in\n'
                 '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;; esac\n'
@@ -122,13 +133,15 @@ class TestDevLoopScripts(unittest.TestCase):
                 'mkdir -p "$TEST_ROOT/sys/module/nvidia_rs" && touch "$TEST_ROOT/inserted" ;;\n'
                 'bash) case "$3" in\n'
                 '--list-bound) printf "%s\\n" $TEST_ALIASES; exit "$TEST_SNAPSHOT_STATUS" ;;\n'
-                '--unbind) printf "%s\\n" "$*"; exit "$TEST_UNBIND_STATUS" ;;\n'
+                '--unbind) printf "%s\\n" "$*"; if [ "$TEST_LATE_BINDING" = aliases ]; then\n'
+                '  mkdir "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/0001:02:00.0"; fi;\n'
+                '  exit "$TEST_UNBIND_STATUS" ;;\n'
                 '--bind) printf "%s\\n" "$*"; exit "$TEST_BIND_STATUS" ;;\n'
                 '*) exit 97 ;; esac ;;\n'
                 'systemctl|timeout) exec "$@" ;;\n'
                 'udevadm) exit "$TEST_SETTLE_STATUS" ;;\n'
                 'esac\n',
-                "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
+                "mountpoint": '[ "$2" = "./dev/nvidia-uvm" ]\n',
                 "systemctl": 'printf "service:%s\\n" "$*" >> "$TEST_ROOT/services.log"\n'
                 'case "$1" in\n'
                 'show) case "$3" in\n'
@@ -153,6 +166,7 @@ class TestDevLoopScripts(unittest.TestCase):
             env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td,
                        NV_RS_DEV_RELOAD_BDF=bdf, TEST_PERSISTED=str(int(persisted)),
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
+                       TEST_LATE_BINDING=late_binding or "",
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
                        TEST_INSMOD_STATUS=str(insmod_status),
                        TEST_ALIASES=aliases, TEST_SNAPSHOT_STATUS=str(snapshot_status),
@@ -162,13 +176,65 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_RESTORE_HEALTH_STATUS=str(restore_health_status),
                        TEST_RESTORE_STATE=restore_state, TEST_LOAD_STATE=load_state,
                        TEST_ACTIVITY=activity or ("active" if persisted else "inactive"),
-                       TEST_STOP_STATUS=str(stop_status),
+                       TEST_STOP_STATUS=str(stop_status), TEST_PREPARE_STATUS=str(prepare_status or 0),
                        TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status))
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", *extra_args],
                 env=env, capture_output=True, text=True, timeout=5,
             )
             return proc, (root / "services.log").read_text()
+
+    def test_gp107_reload_refuses_unconfirmed_preparation_before_alias_or_pci_unbind(self):
+        proc, calls = self.exercise_reload(aliases="nvidia0", persisted=True, prepare_status=1)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("prepare_remove", proc.stderr)
+        self.assertNotIn("--unbind --only", proc.stderr)
+        self.assertNotIn("/nvidia_rs/unbind", proc.stderr)
+        self.assertNotIn("start nvidia-persistenced", calls)
+        self.assertIn("still be draining", proc.stderr)
+
+    def test_gp107_reload_prepares_before_alias_or_pci_unbind(self):
+        proc, calls = self.exercise_reload(aliases="nvidia0", persisted=True, prepare_status=0)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("prepare_remove", proc.stderr)
+        self.assertLess(proc.stderr.index("prepare_remove"), proc.stderr.index("--unbind --only"))
+        self.assertLess(proc.stderr.index("prepare_remove"), proc.stderr.index("/nvidia_rs/unbind"))
+        self.assertIn("start nvidia-persistenced", calls)
+
+    def test_gp107_reload_refuses_gpu_bound_during_alias_teardown(self):
+        proc, _ = self.exercise_reload(prepare_status=0, late_binding="aliases")
+        self.assertNotIn("pci-unbind:0001:02:00.0", proc.stderr)
+        self.assertNotIn("pci-unbind:0000:01:00.0", proc.stderr)
+        self.assertNotIn("sudo:rmmod nvidia_rs", proc.stderr)
+        self.assertIn("nvidia_rs is also bound to 0001:02:00.0", proc.stderr)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+
+    def test_gp107_reload_refuses_module_removal_after_another_gpu_binds(self):
+        proc, _ = self.exercise_reload(prepare_status=0, late_binding="pci")
+        self.assertIn("pci-unbind:0000:01:00.0", proc.stderr)
+        self.assertNotIn("pci-unbind:0001:02:00.0", proc.stderr)
+        self.assertNotIn("sudo:rmmod nvidia_rs", proc.stderr)
+        self.assertIn("nvidia_rs is also bound to 0001:02:00.0", proc.stderr)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+
+    def test_gp107_reload_fixture_supports_spaces_in_tmpdir(self):
+        with tempfile.TemporaryDirectory(prefix="reload fixture ") as temp:
+            with mock.patch.object(tempfile, "tempdir", temp):
+                self.test_gp107_reload_prepares_before_alias_or_pci_unbind()
+
+    def test_gp107_reload_timeout_reports_draining_before_any_rollback(self):
+        for module in ("nvidia_rs_drm", "nvidia_rs_modeset"):
+            with self.subTest(module=module):
+                proc, calls = self.exercise_reload(
+                    persisted=True, prepare_status=0, display_failure=(module, 124),
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(f"fixture-rmmod:{module}", proc.stderr)
+                self.assertIn("still be draining", proc.stderr)
+                self.assertIn("Restore nvidia-persistenced", proc.stderr)
+                self.assertNotIn("--bind --only", proc.stderr)
+                self.assertNotIn("start nvidia-persistenced", calls)
+                self.assertNotIn("/nvidia_rs/unbind", proc.stderr)
 
     def test_dev_reload_keeps_builtin_uvm_discovery(self):
         proc, calls = self.exercise_reload()
@@ -681,7 +747,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
 class TestSelectedDeviceAliases(unittest.TestCase):
     def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
                  symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False,
-                 modeset_entry=None, stale=None, stale_fs="0:5", rdev=None):
+                 modeset_entry=None, stale=None, stale_fs="0:5", rdev=None, stacked=()):
         real_stat = shutil.which("stat")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -712,6 +778,11 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                     source_path.rename(actual)
                     source_path.symlink_to(actual.name)
             (root / "dev/nvidia0-backup").write_text("unrelated")
+            (root / "proc/self").mkdir(exist_ok=True)
+            entries = []
+            for mount_id, name in enumerate((*mounted, *stacked), start=2):
+                entries.append(
+                    f"{mount_id} 1 0:1 /node {root}/dev/{name} rw - tmpfs tmpfs rw\n")
             # Stale aliases: the mount on the alias names its root (source) as the kernel prints it.
             if stale is not None:
                 lines = [f"22 1 0:5 / {root}/dev rw,nosuid shared:2 - devtmpfs udev rw"]
@@ -721,9 +792,13 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 for mount_id, (alias, mount_root) in enumerate(records, 30):
                     lines.append(f"{mount_id} 22 {stale_fs} {mount_root} {root}/dev/{alias} "
                                  "rw,nosuid shared:2 - devtmpfs udev rw")
-                (root / "proc/self").mkdir()
+                (root / "proc/self").mkdir(exist_ok=True)
                 (root / "proc/self/mountinfo").write_text("\n".join(lines) + "\n")
-            source = sandboxed_bind_script(root)
+                source = sandboxed_bind_script(root)
+            else:
+                (root / "proc/self").mkdir(exist_ok=True)
+                (root / "proc/self/mountinfo").write_text("".join(entries))
+                source = sandboxed_bind_script(root)
             # Regular files stand in for devices; actual inode comparisons remain unchanged.
             source = source.replace(" -c ", " -f ")
             script = root / "bind.sh"
@@ -754,7 +829,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                        TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error),
                        TEST_UNMOUNT_ERROR=str(int(unmount_error)), TEST_VANISH=str(int(vanish_after_ctl)))
             proc = subprocess.run(["bash", str(script), *args], env=env,
-                                  capture_output=True, text=True, timeout=5)
+                                  cwd=root, capture_output=True, text=True, timeout=5)
             log = root / "calls"
             return proc, log.read_text().splitlines() if log.exists() else []
 
@@ -762,6 +837,34 @@ class TestSelectedDeviceAliases(unittest.TestCase):
         proc, calls = self.exercise(["--list-bound"], mounted=("nvidia12", "nvidia-modeset", "nvidia0-backup"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(set(proc.stdout.split()), {"nvidia12", "nvidia-modeset"})
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_selected_snapshot_checks_only_requested_alias(self):
+        proc, calls = self.exercise(
+            ["--list-bound", "--only", "nvidia12"],
+            mounted=("nvidia12", "nvidia-modeset"),
+            foreign=("nvidia-modeset",),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), ["nvidia12"])
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].startswith("mountpoint "))
+
+        proc, calls = self.exercise(
+            ["--list-bound", "--only", "nvidia12"],
+            mounted=("nvidia12",),
+            foreign=("nvidia12",),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("refusing unrelated mount", proc.stderr)
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_snapshot_rejects_stacked_alias_mounts(self):
+        proc, calls = self.exercise(
+            ["--list-bound"], mounted=("nvidia12", "nvidia-uvm"), stacked=("nvidia-uvm",),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("stacked mounts", proc.stderr)
         self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
 
     def test_snapshot_refuses_foreign_mount_before_mutation(self):

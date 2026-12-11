@@ -461,6 +461,7 @@ impl Backend for Mock {
         }
         let mut info = ChannelInfo {
             token: 0x9000 + u64::from(channel.object),
+            engine_lifetime: 0,
             runlist_id: 0,
             tsg: None,
             resources: [ChannelResource::default(); MAX_CHANNEL_RESOURCES],

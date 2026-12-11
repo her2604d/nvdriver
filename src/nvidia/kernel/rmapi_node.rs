@@ -3043,7 +3043,8 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 }
 
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
-/// Returns channel identity, graphics classification and the MAIN context, or an
+/// Returns channel identity, graphics classification, the MAIN context and
+/// the native engine lifetime, or an
 /// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_channel(
@@ -3052,7 +3053,7 @@ pub(crate) unsafe fn lookup_channel(
     expected_gpu: Option<u32>,
     expected_va_space: Option<u64>,
     expected_root: Option<(u64, bool)>,
-) -> Result<(u32, u32, u32, u64, bool, u64, u64), nv_rs_abi::NvStatus> {
+) -> Result<(u32, u32, u32, u64, bool, u64, u64, u64), nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -3073,7 +3074,10 @@ pub(crate) unsafe fn lookup_channel(
             return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
         }
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        let engine = engines.by_gpu_mut(info.gpu);
+        let (lifetime, engine) = match engines.uvm_engine(info.gpu) {
+            Some((lifetime, engine)) => (lifetime, Some(engine)),
+            None => (0, None),
+        };
         let graphics = if engine.as_ref().is_some_and(|engine| engine.has_gp107_graphics()) {
             if expected_root.is_some_and(|root| {
                 root != (info.page_directory.address, info.page_directory.sysmem)
@@ -3098,6 +3102,7 @@ pub(crate) unsafe fn lookup_channel(
             graphics,
             ctx_vram,
             ctx_size,
+            lifetime,
         ))
     }
 }
@@ -3194,9 +3199,6 @@ pub(crate) unsafe fn bind_channel_context(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return (nv_rs_core::rmapi::status::INVALID_CHANNEL, 0);
         };
-        node.classes
-            .channels
-            .set_context_bound(client, handle, true);
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
             if eng.active && !resources.is_empty() {
                 use nv_rs_core::rmapi::channel::{Engine, PromoteEntry};
@@ -3222,9 +3224,12 @@ pub(crate) unsafe fn bind_channel_context(
                     info.instance,
                     &entries[..count],
                 );
-                return (st, info.gpu);
+                if st != nv_rs_core::rmapi::status::OK {
+                    return (st, info.gpu);
+                }
             }
         }
+        node.classes.channels.set_context_bound(client, handle, true);
         (nv_rs_core::rmapi::status::OK, info.gpu)
     }
 }
@@ -3256,6 +3261,12 @@ fn stop_retained_channel(
         return disabled;
     }
     engine.preempt_group(info.gpu, info.group_id, true, None)
+}
+
+/// The caller holds the node lock and provides an observed native engine lifetime.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_channel_engine_retired(lifetime: u64) -> bool {
+    unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).uvm_lifetime_retired(lifetime) }
 }
 
 /// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`. `immediate` is UVM's
@@ -4946,6 +4957,9 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                 return Err(if lost { -19 } else { -5 });
             }
             crate::uvm_interface_ffi::reclaim_retired_engine_backings();
+            if gp107 {
+                crate::uvm_interface_ffi::retire_gpu_channels_locked(gpu_id);
+            }
             return Ok(());
         }
         Err(-19)

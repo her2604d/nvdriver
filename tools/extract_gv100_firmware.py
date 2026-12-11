@@ -278,6 +278,8 @@ def parse_args(argv=None):
                            help="extract the GP107 light-secure controller firmware")
     selection.add_argument("--gp107-acr", dest="family", action="store_const", const="gp107-acr",
                            help="extract the GP107 high-secure ACR load firmware")
+    selection.add_argument("--gp107-nvenc", dest="family", action="store_const", const="gp107-nvenc",
+                           help="extract the GP107 encoder image and layout")
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--check", action="store_true",
@@ -287,7 +289,7 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     arguments = parse_args(argv)
-    gp107_only = arguments.family in ("gp107-pmu", "gp107-acr")
+    gp107_only = arguments.family in ("gp107-pmu", "gp107-acr", "gp107-nvenc")
     default_name = arguments.family if gp107_only else "gv100"
     if arguments.out is None:
         arguments.out = ROOT / "target/firmware" / PACK_DIRECTORY / f"{default_name}.fw"
@@ -305,7 +307,7 @@ def main(argv=None) -> int:
     if arguments.family in ("gv100", "all"):
         outputs.update(gv100=arguments.out, manifest=arguments.manifest)
     if arguments.family == "all":
-        for name in ("gp107-acr", "gp107-pmu"):
+        for name in ("gp107-acr", "gp107-pmu", "gp107-nvenc"):
             outputs[name] = arguments.out.parent / f"{name}.fw"
             outputs[f"{name}-manifest"] = arguments.out.parent / f"{name}.json"
     if gp107_only:
@@ -431,6 +433,11 @@ def main(argv=None) -> int:
             gp107_bundle_records(GP107_HS_ACR_BUNDLE, 6), GP107_HS_ACR_RECORDS,
         ),
         "gp107-pmu": gp107_pmu_records,
+        # OBJMSENC image and layout getters _nv046336rm and _nv046326rm.
+        "gp107-nvenc": lambda: checked_gp107_records(
+            [descriptor(0x114aca0), descriptor(0x114add8)],
+            ((0, 0x114aca0, 110336, 59606, 11), (0, 0x114add8, 236, 79, 11)),
+        ),
     }
     if gp107_only:
         build_gp107_pack(arguments.family, gp107_records[arguments.family](),

@@ -1018,6 +1018,9 @@ struct RetainedChannelSlot {
     user_channel: u32,
     owner: BridgeOwner,
     stopped: bool,
+    gpu_id: Option<u32>,
+    engine_lifetime: u64,
+    device_retired: bool,
     bound_resources: u32,
 }
 
@@ -2777,6 +2780,65 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         )
     }
 
+    /// Record device-wide DMA retirement before recycling the GPU or its engine slot.
+    pub fn retire_gpu_channels(&mut self, gpu_id: u32) {
+        for channel in self.channels.iter_mut().flatten() {
+            if channel.hw_gpu_id == gpu_id && channel.has_hw_resources() {
+                channel.hw_retiring = true;
+                channel.hw_inst_phys = 0;
+                channel.hw_userd_phys = 0;
+                channel.hw_gpfifo_bytes = 0;
+            }
+        }
+        for channel in self.retained_channels.iter_mut().flatten() {
+            if channel.gpu_id == Some(gpu_id) {
+                channel.device_retired = true;
+            }
+        }
+    }
+
+    /// Record the native engine bound to a channel at the checked retain lookup.
+    pub fn set_retained_channel_engine_lifetime(&mut self, handle: u64, lifetime: u64) {
+        if let Some(channel) = self
+            .retained_channels
+            .iter_mut()
+            .flatten()
+            .find(|channel| channel.handle == handle)
+        {
+            channel.engine_lifetime = lifetime;
+        }
+    }
+
+    /// Confirm retirement against the native engine that owned this reference.
+    pub fn confirm_retained_channel_engine_retired(
+        &mut self,
+        handle: u64,
+        engine_retired: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        let Some(channel) = self
+            .retained_channels
+            .iter_mut()
+            .flatten()
+            .find(|channel| channel.handle == handle)
+        else {
+            return false;
+        };
+        if !channel.device_retired
+            && channel.engine_lifetime != 0
+            && engine_retired(channel.engine_lifetime)
+        {
+            channel.device_retired = true;
+        }
+        channel.device_retired
+    }
+
+    pub fn retained_channel_device_retired(&self, handle: u64) -> bool {
+        self.retained_channels
+            .iter()
+            .flatten()
+            .any(|channel| channel.handle == handle && channel.device_retired)
+    }
+
     /// Returns the 16-byte GPU UUID for a UVM device handle.
     pub fn device_uuid(&self, device: u64) -> Option<[u8; 16]> {
         self.device_gpu(device).ok().map(|g| g.uuid)
@@ -2907,6 +2969,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         self.active_address_space_slot(va_space)?;
+        let gpu_id = self.vas_hw_info(va_space).map(|(gpu, _, _, _)| gpu);
+        let engine_lifetime = self.vas_hw_lifetime(va_space);
         let handle = self.alloc_handle();
         for slot in self.retained_channels.iter_mut() {
             if slot.is_none() {
@@ -2917,6 +2981,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     user_channel,
                     owner,
                     stopped: false,
+                    gpu_id,
+                    engine_lifetime,
+                    device_retired: false,
                     bound_resources: 0,
                 });
                 return Ok(handle);
@@ -2929,6 +2996,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     pub fn bind_channel_resources(&mut self, retained_channel: u64, count: u32) -> NvStatus {
         for slot in self.retained_channels.iter_mut().flatten() {
             if slot.handle == retained_channel {
+                if slot.device_retired {
+                    return crate::uvm::status::INVALID_STATE;
+                }
                 slot.bound_resources = count;
                 return NvStatus::OK;
             }
@@ -5574,6 +5644,71 @@ mod tests {
         // Explicit channel_destroy removes the hardware-bound channel slot cleanly.
         assert_eq!(reg.channel_destroy(ch), NvStatus::OK);
         assert_eq!(reg.channel_hw_info(ch), None);
+    }
+
+    #[test]
+    fn confirmed_gpu_retirement_releases_only_its_uvm_channels() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let gpu_a = [0x87; 16];
+        let gpu_b = [0x88; 16];
+        let mut make = |uuid, gpu| {
+            let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+            desc.gpu_id = gpu;
+            reg.add_probed_gpu(desc).unwrap();
+            let (session, _) = reg.session_create().unwrap();
+            let device = reg.device_create(session, &uuid).unwrap();
+            let (vas, _) = reg.address_space_create(device, 0, 1 << 49, false).unwrap();
+            let retained = reg.retain_channel(vas, 1, 2, BridgeOwner::default()).unwrap();
+            let tsg = reg
+                .tsg_allocate(
+                    vas,
+                    UvmGpuTsgAllocParams {
+                        engine_type: 1,
+                        engine_index: 0,
+                    },
+                )
+                .unwrap();
+            let ch = reg
+                .channel_allocate(
+                    tsg,
+                    UvmGpuChannelAllocParams {
+                        num_gp_fifo_entries: 16,
+                        gp_fifo_loc: 1,
+                        gp_put_loc: 1,
+                    },
+                )
+                .unwrap();
+            reg.channel_set_hw(ch, gpu, 2, 3, 0x1000, 0x2000).unwrap();
+            reg.channel_set_gpfifo_mapping(
+                ch,
+                gpu,
+                u64::from(gpu),
+                0x1000,
+                0x2000,
+                0x10000,
+                0x1000,
+            );
+            (retained, ch, tsg)
+        };
+        let (retained_a, ch_a, _) = make(gpu_a, 1);
+        let (retained_b, ch_b, tsg_b) = make(gpu_b, 2);
+        reg.channel_clear_hw_bind(ch_b);
+        assert_eq!(reg.tsg_destroy(tsg_b), NvStatus::OK);
+        assert!(reg.channel_gpfifo_mapping(ch_b).is_some());
+
+        assert!(!reg.retained_channel_device_retired(retained_a));
+        reg.retire_gpu_channels(1);
+        assert!(reg.retained_channel_device_retired(retained_a));
+        assert!(!reg.retained_channel_device_retired(retained_b));
+        assert!(reg.channel_hw_info(ch_a).is_none());
+        assert!(reg.channel_gpfifo_mapping(ch_a).is_none());
+        assert!(reg.channel_gpfifo_mapping(ch_b).is_some());
+        assert_eq!(
+            reg.bind_channel_resources(retained_a, 1),
+            crate::uvm::status::INVALID_STATE
+        );
+        assert_eq!(reg.stop_channel(retained_a, false), NvStatus::OK);
+        assert_eq!(reg.channel_destroy(ch_a), NvStatus::OK);
     }
 
     #[test]
