@@ -213,6 +213,8 @@ pub struct ChannelResource {
 pub struct ChannelInfo {
     /// Backend name of the retained channel.
     pub token: u64,
+    /// Native engine lifetime observed at retain, or zero when unavailable.
+    pub engine_lifetime: u64,
     pub runlist_id: u32,
     /// `tsgId` when `bTsgChannel`.
     pub tsg: Option<u32>,
@@ -597,6 +599,14 @@ pub trait Backend {
     /// `va_space->user_channel_stops_are_immediate` (`uvm_user_channel.c:787-788`), and
     /// whether anything confirms that the channel stopped.
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable>;
+    fn stop_retained_channel(
+        &mut self,
+        channel: u64,
+        _engine_lifetime: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
+        self.stop_channel(channel, immediate)
+    }
     /// The deferred channel free: fault buffer flush and `ReleaseChannel`.
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable>;
     /// `uvm_mem_alloc` of zeroed system memory and its kernel CPU mapping.
@@ -877,9 +887,10 @@ struct Channel {
     client: u32,
     object: u32,
     token: u64,
+    engine_lifetime: u64,
     /// Start of the VA range of each resource, in the module's sorted order.
     ranges: [u64; MAX_CHANNEL_RESOURCES],
-    resource_count: usize,
+    resource_count: u8,
 }
 
 /// `uvm_va_space_mm_t::state`.
@@ -1746,14 +1757,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         gpu: u8,
     ) -> Result<bool, Unavailable> {
         for index in 0..C {
-            let Some(channel) = self.channels[index]
+            let Some((channel, engine_lifetime)) = self.channels[index]
                 .as_ref()
                 .filter(|channel| channel.gpu == gpu)
-                .map(|channel| channel.token)
+                .map(|channel| (channel.token, channel.engine_lifetime))
             else {
                 continue;
             };
-            let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
+            let stop = backend.stop_retained_channel(
+                channel,
+                engine_lifetime,
+                self.user_channel_stops_are_immediate,
+            )?;
             if stop == ChannelStop::Unconfirmed {
                 self.hold_unstopped(backend, gpu)?;
             }
@@ -2799,6 +2814,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         let mut info = ChannelInfo {
             token: 0,
+            engine_lifetime: 0,
             runlist_id: 0,
             tsg: None,
             resources: [ChannelResource {
@@ -2863,10 +2879,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             client: rm.client,
             object: rm.object,
             token: info.token,
+            engine_lifetime: info.engine_lifetime,
             ranges: [0; MAX_CHANNEL_RESOURCES],
             resource_count: 0,
         };
-        let mut created = [false; MAX_CHANNEL_RESOURCES];
+        let mut created: u32 = 0;
         let mut added = false;
         if result == status::OK && count > 0 {
             let end = base + length - 1;
@@ -2883,8 +2900,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 match self.channel_range(gpu.id, &info, resource, base, end) {
                     Ok((start, new)) => {
                         channel.ranges[index] = start;
-                        created[index] = new;
-                        channel.resource_count = index + 1;
+                        if new {
+                            created |= 1 << index;
+                        }
+                        channel.resource_count = (index + 1) as u8;
                     }
                     Err(failure) => result = failure,
                 }
@@ -2897,7 +2916,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 &rm,
                 &info,
                 &channel.ranges[..count],
-                &created[..count],
+                created,
                 &mut added,
             )?;
         }
@@ -2907,11 +2926,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 client: channel.client,
                 object: channel.object,
                 token: channel.token,
+                engine_lifetime: channel.engine_lifetime,
                 ranges: [0; MAX_CHANNEL_RESOURCES],
                 resource_count: channel.resource_count,
             });
             if let Some(dst) = self.channels[slot].as_mut() {
-                for i in 0..channel.resource_count {
+                for i in 0..usize::from(channel.resource_count) {
                     dst.ranges[i] = channel.ranges[i];
                 }
             }
@@ -2935,7 +2955,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         rm: &RmUserObject,
         info: &ChannelInfo,
         ranges: &[u64],
-        created: &[bool],
+        created: u32,
         added: &mut bool,
     ) -> Result<NvStatus, Unavailable> {
         let count = ranges.len();
@@ -2943,7 +2963,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut bindings = [(0u32, 0u64); MAX_CHANNEL_RESOURCES];
         for (index, resource) in info.resources[..count].iter().enumerate() {
             bindings[index] = (resource.id, ranges[index]);
-            if created[index] && result == status::OK {
+            if created & (1 << index) != 0 && result == status::OK {
                 result = backend.map_channel_resource(token, resource, ranges[index])?;
             }
         }
@@ -3024,7 +3044,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend: &mut impl Backend,
         channel: &Channel,
     ) -> Result<(), Unavailable> {
-        for &start in &channel.ranges[..channel.resource_count] {
+        for &start in &channel.ranges[..usize::from(channel.resource_count)] {
             let Some(index) = self.find(start) else {
                 continue;
             };
@@ -3079,7 +3099,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         else {
             return Ok(());
         };
-        for slot in 0..count {
+        for slot in 0..usize::from(count) {
             let start = self.channels[index].as_ref().unwrap().ranges[slot];
             let Some(range_idx) = self.find(start) else {
                 continue;
@@ -3140,8 +3160,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         if let Some(channel) = self.channels[index].as_ref() {
             let gpu = channel.gpu;
-            let stop =
-                backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
+            let stop = backend.stop_retained_channel(
+                channel.token,
+                channel.engine_lifetime,
+                self.user_channel_stops_are_immediate,
+            )?;
             if stop == ChannelStop::Unconfirmed {
                 self.hold_unstopped(backend, gpu)?;
             }

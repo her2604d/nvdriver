@@ -7396,6 +7396,16 @@ impl LiveEngine {
         ]
     }
 
+    fn set_encoder_scheduler_mask(&self, mask: u32) -> Result<(), NvStatus> {
+        self.pci_write32_checked(SCHED_DISABLE_REG, mask)?;
+        self.flush_bus_checked()?;
+        if self.read_pri_register(SCHED_DISABLE_REG as u32) == Some(mask) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        }
+    }
+
     fn append_single_runlist_channel(&mut self, gpu: u32, channel: nv_rs_core::fifo::RunlistChannel) -> NvStatus {
         let Ok(words) = nv_rs_core::fifo::single_channel_runlist(channel) else {
             return status::INVALID_ARGUMENT;
@@ -8280,6 +8290,48 @@ impl LiveEngine {
             .and_then(|_| self.read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
         self.write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
         (self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
+    }
+
+    fn program_gp107_instance(&self, inst: u64, program: impl Fn(&mut dyn FnMut(u64, u32))) -> bool {
+        let Some(saved) = self.read_pri_register(PRAMIN_WIN_REG as u32) else {
+            return false;
+        };
+        let window = (inst >> 16) as u32;
+        let base = PRAMIN_BASE + (inst & 0xffff);
+        let mut valid = self.write_pascal_register(PRAMIN_WIN_REG, window).is_ok()
+            && self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(window);
+        program(&mut |offset, value| {
+            valid = valid && self.write_pascal_register(base + offset, value).is_ok();
+        });
+        valid = valid && self.flush_pascal_bar1().is_ok()
+            && self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(window);
+        program(&mut |offset, value| {
+            valid = valid && self.read_pci_checked(base + offset) == Some(value);
+        });
+        let restored = self.write_pascal_register(PRAMIN_WIN_REG, saved).is_ok()
+            && self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved);
+        valid && restored
+    }
+
+    fn program_gp107_wfi(&self, instance: u64, lo: u32, hi: u32) -> bool {
+        let Some(ramfc_ac) = self.pramin_read32_checked(instance + 0xac)
+            .filter(|&word| word != u32::MAX && word >> 20 != 0xbad)
+        else {
+            return false;
+        };
+        [(0x210, lo), (0x214, hi), (0xac, ramfc_ac | 0x1_0000)]
+            .into_iter()
+            .all(|(offset, word)| self.write_gp107_instance_word(instance + offset, word))
+    }
+
+    fn write_gp107_instance_word(&self, address: u64, value: u32) -> bool {
+        write_pramin_word_verified(
+            address,
+            value,
+            |reg| self.read_pci_checked(reg),
+            |reg, word| self.write_pascal_register(reg, word).is_ok(),
+            || self.flush_pascal_bar1().is_ok(),
+        )
     }
 
     fn gp107_program_main_compute_preemption(&self, main: u64, mode: ComputePreemptMode) -> bool {
@@ -10082,9 +10134,9 @@ impl Engine for LiveEngine {
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),
-            // The signed GP107 CUDA path has no verified encoder runlist or
-            // firmware setup. Reject encoder allocation before submitting DMA.
-            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => None,
+            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => {
+                (engine == 0x1b && self.gp107_graphics.as_ref()?.encoder_ready).then_some(2)
+            }
             0x1b => Some(2),
             0x26 => Some(3),
             0x1c => Some(4),
@@ -10841,6 +10893,14 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn runlist_standalone(&mut self, gpu: u32, group: u32, entry: [u32; 4]) -> NvStatus {
+        let chid = entry[2] & 0xfff;
+        if !self.stage_tsg(group, self.runlist_active as u8, chid) {
+            return status::NO_MEMORY;
+        }
+        self.runlist_channel(gpu, entry)
+    }
+
     fn runlist_channel(&mut self, _gpu: u32, entry: [u32; 4]) -> NvStatus {
         if self.arch_mode.is_legacy_8b_runlist() {
             let words = if self.arch_mode.is_pascal() {
@@ -11065,7 +11125,7 @@ impl Engine for LiveEngine {
         channel: u32,
         runlist: u32,
         instance: Instance,
-        _class: u32,
+        class: u32,
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::OK;
@@ -11076,15 +11136,45 @@ impl Engine for LiveEngine {
         //    (0xac |= 0x1_0000), so a bus-loss or preemption timeout never leaks `ctx_phys`
         //    or leaves orphaned page-table entries.
         let rl_bit = 1u32 << (runlist & 31);
-        let sched = self.rd32(SCHED_DISABLE_REG);
-        if sched == u32::MAX {
-            return NvStatus(0x65); // NV_ERR_TIMEOUT
+        let nvenc0 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
+            && class == nv_rs_core::rmapi::channel::CLASS_NVENC_GP104
+            && runlist == 2;
+        let sched = if nvenc0 {
+            match self.pci_read32_checked(SCHED_DISABLE_REG) {
+                Ok(mask) if mask != u32::MAX && mask >> 20 != 0xbad => mask,
+                Ok(_) => return status::INVALID_STATE,
+                Err(st) => return st,
+            }
+        } else {
+            let mask = self.rd32(SCHED_DISABLE_REG);
+            if mask == u32::MAX {
+                return NvStatus(0x65); // NV_ERR_TIMEOUT
+            }
+            mask
+        };
+        if nvenc0 {
+            // Teardown must drain this runlist even if setup loses BAR0 before
+            // the channel or its engine object can be published.
+            self.used_runlists |= rl_bit;
+            if let Err(st) = self.set_encoder_scheduler_mask(sched | rl_bit)
+                .and_then(|()| self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit))
+            {
+                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(st);
+            }
+        } else {
+            self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
+            self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
         }
-        self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
-        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
         let mut preempted = false;
         for _ in 0..50_000 {
-            let v = self.rd32(RUNLIST_PREEMPT_REG);
+            let v = if nvenc0 {
+                let Some(value) = self.read_pri_register(RUNLIST_PREEMPT_REG as u32) else {
+                    break;
+                };
+                value
+            } else {
+                self.rd32(RUNLIST_PREEMPT_REG)
+            };
             if v == u32::MAX {
                 break;
             }
@@ -11095,6 +11185,9 @@ impl Engine for LiveEngine {
             unsafe { nv_rs_os_busy_us(1) };
         }
         if !preempted {
+            if nvenc0 {
+                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(NvStatus(0x65));
+            }
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
                 let clear = rl_bit & !self.hbm_sched_held();
@@ -11106,6 +11199,9 @@ impl Engine for LiveEngine {
         // 2. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
         //    channel's VA space (`PDE3` at instance + 0x200).
         let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
+            if nvenc0 {
+                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(status::NO_MEMORY);
+            }
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
                 let clear = rl_bit & !self.hbm_sched_held();
@@ -11114,7 +11210,13 @@ impl Engine for LiveEngine {
             }
             return status::NO_MEMORY;
         };
-        self.pramin_zero(ctx_phys, 0x1000);
+        if nvenc0 {
+            if let Err(st) = self.pramin_zero_checked(ctx_phys, 0x1000) {
+                return st;
+            }
+        } else {
+            self.pramin_zero(ctx_phys, 0x1000);
+        }
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
@@ -11123,12 +11225,29 @@ impl Engine for LiveEngine {
             let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
             if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
                 let pte_idx = (va >> 12) & 0x1ff;
-                self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
-                self.flush_bus();
-                if self.flush_tlb(pde3) {
+                let pte = pte4k + pte_idx * 8;
+                let entry = ((ctx_phys >> 12) << 8) | 0x01;
+                let mapped = if nvenc0 {
+                    if let Err(st) = self
+                        .pramin_write64_checked(pte, entry)
+                        .map_err(|(status, _)| status)
+                        .and_then(|()| self.flush_bus_checked())
+                        .and_then(|()| self.flush_tlb_checked(pde3))
+                    {
+                        // The PTE might be visible. Keep its backing reserved and
+                        // leave scheduling disabled until channel teardown.
+                        return st;
+                    }
+                    true
+                } else {
+                    self.pramin_write64(pte, entry);
+                    self.flush_bus();
+                    self.flush_tlb(pde3)
+                };
+                if mapped {
                     (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
                 } else {
-                    self.pramin_write64(pte4k + pte_idx * 8, 0);
+                    self.pramin_write64(pte, 0);
                     self.retire_created_pt_links(pde3, &mut created_links.0);
                     ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
                 }
@@ -11139,6 +11258,30 @@ impl Engine for LiveEngine {
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
+        if nvenc0 {
+            // _nv027695rm selects the NVENC0 context slot for engine 0xe97b6c00.
+            // Keep scheduling disabled on an ambiguous write to either half.
+            let slot = instance.address + 0x290;
+            let pointer = u64::from(wfi_lo) | (u64::from(wfi_hi) << 32);
+            if let Err((st, _)) = self.pramin_write64_checked(slot, pointer) {
+                return st;
+            }
+            if let Err(st) = self.flush_bus_checked() {
+                return st;
+            }
+            match self.pramin_read64_checked(slot) {
+                Ok(value) if value == pointer => {}
+                Ok(_) => return status::INVALID_STATE,
+                Err(st) => return st,
+            }
+            if !self.program_gp107_wfi(instance.address, wfi_lo, wfi_hi) {
+                return status::INVALID_STATE;
+            }
+            return match self.set_encoder_scheduler_mask(sched & !rl_bit) {
+                Ok(()) => status::OK,
+                Err(st) => st,
+            };
+        }
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
         let ramfc_ac = self.pramin_read32(instance.address + 0xac);
@@ -11191,6 +11334,12 @@ impl Engine for LiveEngine {
                 let va = entry.gpu_virt_addr;
                 let lo = ((va as u32) & !0xfff) | 0x4;
                 let hi = ((va >> 32) as u32) & 0xff;
+                if self.has_gp107_graphics() {
+                    if !self.program_gp107_wfi(instance.address, lo, hi) {
+                        return status::INVALID_STATE;
+                    }
+                    continue;
+                }
                 self.pramin_write32(instance.address + 0x210, lo);
                 self.pramin_write32(instance.address + 0x214, hi);
                 let ramfc_ac = self.pramin_read32(instance.address + 0xac);
@@ -13439,6 +13588,13 @@ impl Engine for LiveEnginePool {
     fn runlist_group(&mut self, gpu: u32, header: [u32; 4]) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_group(gpu, header),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn runlist_standalone(&mut self, gpu: u32, group: u32, entry: [u32; 4]) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.runlist_standalone(gpu, group, entry),
             None => status::INVALID_STATE,
         }
     }
@@ -21135,6 +21291,61 @@ mod tests {
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
+    fn gp107_late_pci_fence_completes_only_the_removed_uvm_channel() {
+        use crate::uvm_interface_ffi::{nv_rs_uvm_iface_stop_channel, test_iface_registry};
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let gpu = UvmFfiFixture::GPU_ID;
+        let pool = fixture.pool;
+        unsafe {
+            let engine = &mut (*pool).engines[0];
+            engine.active = true;
+            engine.gpu_id = gpu;
+            engine.pci_generation = 1;
+            engine.pci = mock.pci();
+            engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+            engine.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+            engine.used_runlists = 1;
+            engine.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+            assert!(engine.record_channel(13));
+        }
+        let (vas, dev, _) = fixture.create_vas_with_parents(0, 0);
+        let old = unsafe { test_iface_registry().retain_channel(vas, 1, 2).unwrap() };
+        let old_lifetime = unsafe { test_iface_registry().vas_hw_lifetime(vas) };
+        assert_ne!(old_lifetime, 0);
+
+        mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
+        assert!(!unsafe { (*pool).deactivate_gpu(gpu) });
+        assert!(unsafe { (*pool).defer_pci_removal(gpu, 1, mock.pci()) });
+        assert!(!unsafe { (*pool).retire_removed_pci(gpu, |_| false) });
+        assert!(!unsafe { (*pool).uvm_lifetime_retired(old_lifetime) });
+        assert!(!unsafe { test_iface_registry().retained_channel_device_retired(old) });
+
+        assert!(unsafe { (*pool).retire_removed_pci(gpu, |_| true) });
+        assert!(unsafe { (*pool).uvm_lifetime_retired(old_lifetime) });
+        let successor = unsafe {
+            let engine = &mut (*pool).engines[0];
+            engine.active = true;
+            engine.gpu_id = gpu;
+            engine.pci_generation = 2;
+            engine.pci = mock.pci();
+            engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+            let lifetime = (*pool).uvm_engine(gpu).unwrap().0;
+            assert_ne!(old_lifetime, lifetime);
+
+            let registry = test_iface_registry();
+            let (vas, _) = registry.address_space_create(dev, 0, 1 << 49, false).unwrap();
+            registry.set_vas_hw_pdb(vas, 0, 0, lifetime);
+            registry.retain_channel(vas, 1, 3).unwrap()
+        };
+        assert_eq!(unsafe { nv_rs_uvm_iface_stop_channel(old, false) }, status::OK.0);
+        assert!(unsafe { test_iface_registry().retained_channel_device_retired(old) });
+        assert!(!unsafe { test_iface_registry().retained_channel_device_retired(successor) });
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
     fn uvm_page_directory_ffi_keeps_dma_backing_when_teardown_wins_before_reclaim() {
         use crate::rmapi_node::{test_after_next_node_unlock, test_engine_pool};
         use crate::uvm_interface_ffi::{
@@ -22785,10 +22996,39 @@ mod tests {
             let p_pte = mock.with(|m| m.read64(p_leaf + ((GOLDEN_PAGEPOOL_VA >> 12) & 0x1ff) * 8));
             assert_eq!((p_pte >> 8) << 12, pagepool_phys);
             assert_eq!(nv_rs_uvm_iface_release_channel(retained), status::OK.0);
-            node.classes
-                .channels
-                .channel_free(&mut (*fixture.pool).engines[0], client, ch);
         }
+
+        use crate::uvm_interface_ffi::{nv_rs_uvm_iface_retain_channel, nv_rs_uvm_iface_stop_channel};
+        let (duplicated, _) = unsafe { test_iface_registry().dup_address_space(device, client, vas) }.unwrap();
+        assert_eq!(unsafe { test_iface_registry().vas_hw_lifetime(duplicated) }, 0);
+        let mut native_retained = 0;
+        let mut native_instance = 0;
+        unsafe {
+            let engine = &mut (*fixture.pool).engines[0];
+            engine.pci_generation = 1;
+            engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+            engine.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+            engine.used_runlists = 1;
+            engine.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+            assert_eq!(nv_rs_uvm_iface_retain_channel(
+                duplicated, client, ch, &mut native_retained, &mut native_instance,
+                core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
+            ), status::OK.0);
+        }
+        assert_eq!(native_instance, inst);
+
+        mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
+        unsafe {
+            let pool = &mut *fixture.pool;
+            assert!(!pool.deactivate_gpu(gpu_id));
+            assert!(pool.defer_pci_removal(gpu_id, 1, mock.pci()));
+            assert!(!pool.retire_removed_pci(gpu_id, |_| false));
+        }
+        assert_eq!(unsafe { nv_rs_uvm_iface_stop_channel(native_retained, false) }, status::NOT_READY.0);
+        assert!(unsafe { (*fixture.pool).retire_removed_pci(gpu_id, |_| true) });
+        assert_eq!(unsafe { nv_rs_uvm_iface_stop_channel(native_retained, false) }, status::OK.0);
+        assert!(unsafe { test_iface_registry().retained_channel_device_retired(native_retained) });
+        assert_eq!(unsafe { nv_rs_uvm_iface_release_channel(native_retained) }, status::OK.0);
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]

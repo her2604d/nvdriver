@@ -4158,7 +4158,7 @@ impl Backend for KernelUvmBackend {
                 Some((tree.root_phys, true)),
             )
         };
-        let (runlist_id, group_id, _chid, _inst_addr, graphics, ctx_vram, ctx_size) =
+        let (runlist_id, group_id, _chid, _inst_addr, graphics, ctx_vram, ctx_size, lifetime) =
             match lookup {
                 Ok(found) => found,
                 Err(st) => return Ok(st),
@@ -4166,6 +4166,7 @@ impl Backend for KernelUvmBackend {
         // channel_alloc already wrote the exact GV100 PDB words (0x200..0x20c, 0x298, 0x2a0..)
         // via channel_image::PdbWords using the PageDir committed in set_page_directory.
         out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
+        out.engine_lifetime = lifetime;
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
         if graphics && ctx_vram != 0 && ctx_size != 0 {
@@ -4322,6 +4323,21 @@ impl Backend for KernelUvmBackend {
             r620_table::released(tree.gpu_id, tree.va_space_key(), channel);
         }
         Ok(())
+    }
+
+    fn stop_retained_channel(
+        &mut self,
+        channel: u64,
+        engine_lifetime: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
+        // Internal UVM holds the RM node lock here, as at the retain lookup.
+        #[cfg(not(nv_rs_edu_guest))]
+        if engine_lifetime != 0 && unsafe { rmapi_node::uvm_channel_engine_retired(engine_lifetime) } {
+            return Ok(ChannelStop::Stopped);
+        }
+        let _ = engine_lifetime;
+        self.stop_channel(channel, immediate)
     }
 
     fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {

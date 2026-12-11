@@ -935,6 +935,26 @@ unsafe fn register_live_gpu_inner(
     }
 }
 
+/// Called after the GP107 owner has blocked restart, joined the worker and
+/// verified PCI DMA quiescence. No runtime engine lookup is needed afterward.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_gpu_dma_retired(gpu_id: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        retire_gpu_channels_locked(gpu_id);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = gpu_id;
+}
+
+/// The caller holds the RM API lock and has confirmed channel retirement.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retire_gpu_channels_locked(gpu_id: u32) {
+    unsafe { iface_mut().retire_gpu_channels(gpu_id) };
+    schedule_retirement_retry(true);
+}
+
 /// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
 ///
 /// The platform info's `dma_addressable_limit` follows the GPU's recorded DMA width
@@ -1526,8 +1546,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        #[cfg(not(nv_rs_edu_guest))]
-        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         match iface.address_space_create(device, va_base, va_size, enable_ats) {
             Ok((handle, info)) => {
@@ -1773,8 +1791,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        #[cfg(not(nv_rs_edu_guest))]
-        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         if let Err(st) = iface.check_address_space_active(va_space) {
             return st.0;
@@ -2087,8 +2103,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             return st.0;
         }
         let _guard = LockGuard::acquire();
-        #[cfg(not(nv_rs_edu_guest))]
-        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         let bind = userd_phys != 0 && gpfifo_phys != 0 && gpfifo_bytes != 0;
         let tsg_hw = iface.tsg_hw_info(tsg);
@@ -2740,9 +2754,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     }
                 }
                 #[cfg(nv_rs_edu_guest)]
-                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64)> = None;
-                let (runlist_id, group_id, chid, inst_addr, graphics, ctx_vram, ctx_size) =
-                    ch_lookup.unwrap_or((0, 0, 0, 0, true, 0, 0));
+                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64, u64)> = None;
+                let (runlist_id, group_id, chid, inst_addr, graphics, ctx_vram, ctx_size, lifetime) =
+                    ch_lookup.unwrap_or((0, 0, 0, 0, true, 0, 0, 0));
+                if lifetime != 0 {
+                    iface.set_retained_channel_engine_lifetime(h, lifetime);
+                }
                 let engine_type = if graphics { 1u32 } else { 2u32 };
                 if !inst_base_out.is_null() {
                     *inst_base_out = inst_addr;

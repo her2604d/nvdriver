@@ -13438,9 +13438,16 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, false);
 #endif
     if (owner && nv_rs_gpu_owner_is_gp107(owner)) {
+        bool fenced;
+
         /* Attempt the PCI fence even when firmware retirement failed. */
         retired = nv_rs_gpu_owner_runtime_stop_for_remove(owner);
-        dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner) && retired;
+        fenced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
+
+        if (fenced)
+            nv_rs_uvm_iface_gpu_dma_retired(((domain & 0xffffU) << 16) |
+                                          ((u32)bus << 8) | (u32)slot);
+        dma_quiesced = fenced && retired;
         if (!retired)
             stop_err = -EIO;
     } else if (owner) {

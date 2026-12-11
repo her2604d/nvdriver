@@ -28,10 +28,20 @@ case "$NV_RS_DEV_RELOAD_BDF" in
 *) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2; exit 2 ;;
 esac
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
-for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-    [ -e "$d" ] || continue
-    [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
-done
+check_binding_scope() {
+    for bound in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+        [ -e "$bound" ] || continue
+        [ "${bound##*/}" = "$1" ] && continue
+        if [ -n "$1" ]; then
+            echo "refusing: nvidia_rs is also bound to ${bound##*/}; only $1 is allowed" >&2
+        else
+            echo "refusing: nvidia_rs is also bound to ${bound##*/}; module removal requires no PCI bindings" >&2
+        fi
+        return 1
+    done
+    return 0
+}
+check_binding_scope "$NV_RS_DEV_RELOAD_BDF" || exit 2
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
@@ -173,7 +183,23 @@ restore_persistence() {
     fi
 }
 
+report_draining_gpu() {
+    echo "GP107 $NV_RS_DEV_RELOAD_BDF may still be draining. Clear the reported blocker and retry reload to detach and rebind the GPU." >&2
+    if [ "$PERSISTED" -ne 0 ]; then
+        echo "Restore nvidia-persistenced after the driver and device nodes are usable again." >&2
+    fi
+}
+
+restart_old_persistence() {
+    if [ "$GP107_PREPARED" -ne 0 ]; then
+        report_draining_gpu
+    else
+        restore_persistence || :
+    fi
+}
+
 PERSISTED=0
+GP107_PREPARED=0
 SAVED_ALIASES=
 if [ -e /sys/module/nvidia_rs ]; then
     SAVED_ALIASES=$(sudo bash tools/bind_dev_nodes.sh --list-bound) || {
@@ -192,6 +218,15 @@ if [ -e /sys/module/nvidia_rs ]; then
         restore_persistence || :
         exit 1
     fi
+    prepare="/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF/prepare_remove"
+    if [ -e "$prepare" ]; then
+        if ! printf '1\n' | sudo tee "$prepare" >/dev/null; then
+            echo "prepare_remove could not confirm GP107 retirement; aborting before alias or PCI unbind." >&2
+            report_draining_gpu
+            exit 1
+        fi
+        GP107_PREPARED=1
+    fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
     if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
@@ -199,7 +234,7 @@ if [ -e /sys/module/nvidia_rs ]; then
             apply_saved_aliases --bind || echo "failed to restore saved aliases after unbind failure" >&2
         fi
         # No module teardown has started; restore the original service intent.
-        restore_persistence || :
+        restart_old_persistence
         exit 1
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
@@ -207,9 +242,12 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_wait nvidia_rs_drm || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
             # A timed-out worker may still unregister devices; do not race it.
-            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$rmmod_rc" -eq 124 ]; then
+                [ "$GP107_PREPARED" -eq 0 ] || report_draining_gpu
+                exit 1
+            fi
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-            restore_persistence || :
+            restart_old_persistence
             exit 1
         fi
     fi
@@ -217,34 +255,45 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_modeset || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
-            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$rmmod_rc" -eq 124 ]; then
+                [ "$GP107_PREPARED" -eq 0 ] || report_draining_gpu
+                exit 1
+            fi
             if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
                 # shellcheck disable=SC2086
                 sudo insmod "$DRM_KO" $DRM_ARGS || echo "failed to restore $DRM_KO after nvidia_rs_modeset rmmod failure" >&2
             fi
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-            restore_persistence || :
+            restart_old_persistence
             exit 1
         fi
     fi
-    # Every PCI domain, not only 0000.
-    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-        [ -e "$d" ] || continue
-        echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null &
+    # Bindings can change while the display modules are being removed.
+    if ! check_binding_scope "$NV_RS_DEV_RELOAD_BDF"; then
+        [ "$GP107_PREPARED" -eq 0 ] || report_draining_gpu
+        exit 1
+    fi
+    d="/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF"
+    if [ -e "$d" ]; then
+        printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null &
         UNBIND=$!
         i=0
         while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
         if kill -0 "$UNBIND" 2>/dev/null; then
-            echo "unbind of ${d##*/} has not returned after 60 s; not attempting rmmod or insmod."
+            echo "unbind of $NV_RS_DEV_RELOAD_BDF has not returned after 60 s; not attempting rmmod or insmod."
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
         if ! wait "$UNBIND" || [ -e "$d" ]; then
-            echo "unbind of ${d##*/} failed; not attempting rmmod or insmod." >&2
+            echo "unbind of $NV_RS_DEV_RELOAD_BDF failed; not attempting rmmod or insmod." >&2
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
-    done
+    fi
+    if ! check_binding_scope ""; then
+        [ "$GP107_PREPARED" -eq 0 ] || report_draining_gpu
+        exit 1
+    fi
     rmmod_wait nvidia_rs || exit 1
 fi
 
