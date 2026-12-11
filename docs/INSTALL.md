@@ -428,7 +428,7 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
   Run both commands again after an update that adds records to a pack. `install.sh` extracts only the packs that are missing, so it keeps an older file. `gp100.fw` has 24 records; the older one had 10 and no graphics firmware.
-- **GP107 CUDA:** Install the GP107 firmware from the Linux firmware project. The graphics initialization files belong under `/lib/firmware/nvidia/gp107/gr/`. The driver needs `sw_nonctx.bin`, `sw_ctx.bin`, `sw_bundle_init.bin` and `sw_method_init.bin` in addition to the signed GPU firmware. Compression is supported when enabled by your kernel.
+- **GP107 CUDA:** Install the GP107 firmware from the Linux firmware project. The graphics initialization files belong under `/lib/firmware/nvidia/gp107/gr/`. The driver needs `sw_nonctx.bin`, `sw_ctx.bin`, `sw_bundle_init.bin` and `sw_method_init.bin` in addition to the signed GPU firmware. Compression is supported when enabled by your kernel. The matching NVIDIA driver object supplies the optional PMU packs for automatic boost.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
 
 GP107 CUDA bring-up does not initialize NVENC. Encoder allocations are

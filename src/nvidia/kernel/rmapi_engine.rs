@@ -106,6 +106,14 @@ unsafe extern "C" {
     fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu_id: u32, inst_ptr: u64);
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
+    fn nv_rs_runtime_request_clock(
+        pci: *mut c_void,
+        client: u32,
+        handle: u32,
+        flags: u32,
+        duration: u32,
+        destroy: bool,
+    ) -> u32;
     fn nv_rs_runtime_request_hshub_update(
         pci: *mut c_void,
         cfg0: u32,
@@ -8631,6 +8639,10 @@ impl LiveEngine {
         if self.pci.is_null() {
             return Err(-19);
         }
+        #[cfg(test)]
+        if let Some(result) = tests::mock_pci_fill32(self.pci, reg, value, count) {
+            return result.map_err(|_| -5);
+        }
         match unsafe { nv_rs_pci_bar0_fill32(self.pci, reg, value, count) } {
             0 => Ok(()),
             error => Err(error),
@@ -10487,6 +10499,17 @@ impl Engine for LiveEngine {
 
     fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
         self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
+    }
+
+    fn gp107_cuda_boost(
+        &mut self, gpu: u32, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
+    ) -> NvStatus {
+        if !self.uses_gp107_ramfc(gpu) || !self.has_gp107_graphics() {
+            return NvStatus::NOT_SUPPORTED;
+        }
+        NvStatus(unsafe {
+            nv_rs_runtime_request_clock(self.pci, client, handle, flags, duration, destroy)
+        })
     }
 
     fn ramfc_policy(&mut self, _gpu: u32) -> RamfcPolicy {
@@ -13679,6 +13702,14 @@ impl Engine for LiveEnginePool {
             })
     }
 
+    fn gp107_cuda_boost(
+        &mut self, gpu: u32, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
+    ) -> NvStatus {
+        self.by_gpu_mut(gpu).map_or(NvStatus::NOT_SUPPORTED, |engine| {
+            engine.gp107_cuda_boost(gpu, client, handle, flags, duration, destroy)
+        })
+    }
+
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.ramfc_policy(gpu),
@@ -15351,6 +15382,22 @@ mod tests {
             return None;
         }
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().map(|p| p.pci_write32(offset, val)))
+    }
+
+    pub(super) fn mock_pci_fill32(
+        pci: *mut c_void,
+        offset: u64,
+        value: u32,
+        count: u32,
+    ) -> Option<Result<(), NvStatus>> {
+        if ACTIVE_MOCK_PCI.with(|active| active.get() != pci) {
+            return None;
+        }
+        MOCK_PRAMIN.with(|mock| {
+            let mut borrow = mock.borrow_mut();
+            let pramin = borrow.as_mut()?;
+            Some((0..count).try_for_each(|word| pramin.pci_write32(offset + u64::from(word) * 4, value)))
+        })
     }
 
     struct MockPraminGuard(*mut c_void);
