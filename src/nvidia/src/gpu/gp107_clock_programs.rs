@@ -8,16 +8,21 @@ use nv_rs_abi::NvStatus;
 
 const CLASS: u8 = 0x02;
 const ROM_HEADER_BYTES: usize = 8;
-const ROM_PROGRAM_BYTES: usize = 27;
-const ROM_SLAVES_OFFSET: usize = 13;
-const ROM_VFE_INDEX_OFFSET: usize = 25;
-// "1b1w2b2d" entry (_nv013019rm): the two dwords at 5..13 are kept only for
-// FLL sources (params +0xb0, copied by the 1x master constructor _nv020765rm).
+// Header byte 2 is the entry size (_nv013019rm): "1b1w2b" (5 bytes) on early
+// GP104/GP106 builds, "1b1w2b2d" (13) on the later ones. The four 3-byte slave
+// entries and the two V/F bytes follow the entry, so the stride is
+// entry_size + 4*3 + 2.
 const ROM_FLL_DATA_OFFSET: usize = 5;
+const ROM_SLAVES_OFFSET: usize = 13;
+const MIN_ROW_BYTES: usize = ROM_FLL_DATA_OFFSET;
+// The two dwords at 5..13 are kept only for FLL sources (params +0xb0, copied
+// by the 1x master constructor _nv020765rm) and only when the entry reaches 13.
 // 1x master export _nv020771rm writes master +0x40..+0x4c at row 0x0c + 0x44.
 const ROW_FLL_DATA_OFFSET: usize = 0x50;
 const SLAVE_COUNT: u8 = 4;
 const VF_ENTRY_COUNT: u8 = 1;
+const SLAVE_BYTES: usize = SLAVE_COUNT as usize * 3;
+const VF_BYTES: usize = VF_ENTRY_COUNT as usize * 2;
 
 const SLOT_COUNT: usize = 255;
 const HEADER_BYTES: usize = 0x30;
@@ -31,7 +36,9 @@ const PLL: u8 = 0;
 const FLL: u8 = 2;
 
 pub struct ClockPrograms<'a> {
-    records: &'a [[u8; ROM_PROGRAM_BYTES]],
+    rows: &'a [u8],
+    row_size: usize,
+    count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +70,40 @@ fn clock_source(flags: u8) -> u8 {
 }
 
 impl<'a> ClockPrograms<'a> {
+    fn rows(&self) -> &'a [u8] {
+        self.rows
+    }
+
+    fn stride(&self) -> usize {
+        self.row_size + SLAVE_BYTES + VF_BYTES
+    }
+
+    fn row(&self, index: usize) -> Option<&'a [u8]> {
+        let rows: &'a [u8] = self.rows;
+        if index >= self.count {
+            return None;
+        }
+        let stride = self.stride();
+        rows.get(index * stride..(index + 1) * stride)
+    }
+
+    fn slaves<'b>(&self, row: &'b [u8]) -> &'b [u8] {
+        &row[self.row_size..self.row_size + SLAVE_BYTES]
+    }
+
+    fn vf_index(&self, row: &[u8]) -> u8 {
+        row[self.row_size + SLAVE_BYTES]
+    }
+
+    /// The two FLL dwords, or nothing when this ROM's entry size is below 13.
+    fn fll_data<'b>(&self, row: &'b [u8]) -> &'b [u8] {
+        if self.row_size >= ROM_SLAVES_OFFSET {
+            &row[ROM_FLL_DATA_OFFSET..ROM_SLAVES_OFFSET]
+        } else {
+            &[]
+        }
+    }
+
     /// Parse the GP107 single-rail clock programming table.
     pub fn from_rom(rom: &'a [u8]) -> Result<Self, NvStatus> {
         let bit = rom_bit::locate(rom, 0).map_err(|_| invalid())?;
@@ -77,37 +118,46 @@ impl<'a> ClockPrograms<'a> {
             .get(address..)
             .filter(|_| address != 0)
             .ok_or_else(invalid)?;
-        let &[0x10, 8, 13, count, 3, SLAVE_COUNT, 2, VF_ENTRY_COUNT, ..] = table else {
+        let &[0x10, 8, size, count, 3, SLAVE_COUNT, 2, VF_ENTRY_COUNT, ..] = table else {
             return Err(NvStatus::NOT_SUPPORTED);
         };
         if count == 0 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        let records_end = ROM_HEADER_BYTES + usize::from(count) * ROM_PROGRAM_BYTES;
-        let records = table
+        let row_size = usize::from(size);
+        if !(MIN_ROW_BYTES..=ROM_SLAVES_OFFSET).contains(&row_size) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let stride = row_size + SLAVE_BYTES + VF_BYTES;
+        let records_end = ROM_HEADER_BYTES + usize::from(count) * stride;
+        let rows = table
             .get(ROM_HEADER_BYTES..records_end)
-            .ok_or_else(invalid)?
-            .as_chunks::<ROM_PROGRAM_BYTES>()
-            .0;
-        for record in records {
-            // GP107 boards carry zeros at 5..13; GP104 FLL masters carry two dwords there.
-            if record[0] & 0x0f > SLAVE
-                || clock_source(record[0]) > FLL
-                || (clock_source(record[0]) != FLL
-                    && record[ROM_FLL_DATA_OFFSET..ROM_SLAVES_OFFSET]
+            .ok_or_else(invalid)?;
+        for row in rows.chunks_exact(stride) {
+            // GP107 boards carry zeros at 5..13; GP104 FLL masters carry two
+            // dwords there. Below 13 bytes the entry has no dwords at all.
+            if row[0] & 0x0f > SLAVE
+                || clock_source(row[0]) > FLL
+                || (row_size >= ROM_SLAVES_OFFSET
+                    && clock_source(row[0]) != FLL
+                    && row[ROM_FLL_DATA_OFFSET..ROM_SLAVES_OFFSET]
                         .iter()
                         .any(|&byte| byte != 0))
             {
                 return Err(NvStatus::NOT_SUPPORTED);
             }
         }
-        Ok(Self { records })
+        Ok(Self {
+            rows,
+            row_size,
+            count: usize::from(count),
+        })
     }
 
     pub fn validate_vfe(&self, vfe: &ClockVfe<'_>) -> Result<(), NvStatus> {
-        for record in self.records {
-            let index = record[ROM_VFE_INDEX_OFFSET];
-            if record[0] & 0x0f != SLAVE && index != u8::MAX && !vfe.has_equation(index) {
+        for row in self.rows().chunks_exact(self.stride()) {
+            let index = self.vf_index(row);
+            if row[0] & 0x0f != SLAVE && index != u8::MAX && !vfe.has_equation(index) {
                 return Err(NvStatus::NOT_SUPPORTED);
             }
         }
@@ -115,11 +165,11 @@ impl<'a> ClockPrograms<'a> {
     }
 
     pub fn slave_ratio(&self, program: u8, domain: u8) -> Option<u8> {
-        let record = self.records.get(usize::from(program))?;
-        if record[0] & 0x0f != MASTER_RATIO {
+        let row = self.row(usize::from(program))?;
+        if row[0] & 0x0f != MASTER_RATIO {
             return None;
         }
-        record[ROM_SLAVES_OFFSET..ROM_VFE_INDEX_OFFSET]
+        self.slaves(row)
             .as_chunks::<3>()
             .0
             .iter()
@@ -147,24 +197,24 @@ impl<'a> ClockPrograms<'a> {
             let mut previous_max = 0u16;
             for program_index in first..=last {
                 let index = usize::from(program_index);
-                let record = self.records.get(index).ok_or_else(invalid)?;
+                let row = self.row(index).ok_or_else(invalid)?;
                 let bit = 1 << (index % 8);
-                if record[0] & 0x0f == SLAVE || visited[index / 8] & bit != 0 {
+                if row[0] & 0x0f == SLAVE || visited[index / 8] & bit != 0 {
                     return Err(NvStatus::NOT_SUPPORTED);
                 }
                 visited[index / 8] |= bit;
 
-                let max_mhz = u16::from_le_bytes([record[1], record[2]]);
+                let max_mhz = u16::from_le_bytes([row[1], row[2]]);
                 let lower_bound = previous_max;
                 previous_max = max_mhz;
-                if record[ROM_VFE_INDEX_OFFSET] == u8::MAX {
+                if self.vf_index(row) == u8::MAX {
                     continue;
                 }
-                let source = clock_source(record[0]);
+                let source = clock_source(row[0]);
                 let (point_source, count) = if source == FLL {
                     (VfSource::FllVoltage, u16::from(fll_point_count))
                 } else {
-                    let step_mhz = if source == PLL { record[4] } else { 0 };
+                    let step_mhz = if source == PLL { row[4] } else { 0 };
                     let count = if step_mhz == 0 {
                         1
                     } else {
@@ -195,15 +245,19 @@ impl<'a> ClockPrograms<'a> {
     /// (dword1 * FLL LUT step in uV) >> 12 (step: GP10x HAL _nv019795rm = 10000,
     /// selected for GP102/GP104/GP107 by _nv005866rm). The upper u16 at +0x4a
     /// stays zero (params +0xba is never set). _nv020771rm exports them at row 0x50.
-    fn write_fll_data(&self, record: &[u8; ROM_PROGRAM_BYTES], row: &mut [u8]) {
-        let data = &record[ROM_FLL_DATA_OFFSET..ROM_SLAVES_OFFSET];
+    fn write_fll_data(&self, program: &[u8], row: &mut [u8]) {
+        let data = self.fll_data(program);
         for (dst, &src) in row[ROW_FLL_DATA_OFFSET..ROW_FLL_DATA_OFFSET + 8]
             .iter_mut()
             .zip(data)
         {
             *dst = core::hint::black_box(src);
         }
-        let dword1 = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+        let dword1 = if data.len() == 8 {
+            u32::from_le_bytes([data[4], data[5], data[6], data[7]])
+        } else {
+            0
+        };
         let scaled = (u64::from(dword1) * u64::from(LUT_STEP_UV)) >> 12;
         write_u16(row, ROW_FLL_DATA_OFFSET + 8, scaled as u16);
     }
@@ -225,10 +279,10 @@ impl<'a> ClockPrograms<'a> {
         out[0] = CLASS;
         out[1] = u8::MAX;
         out[2] = CLASS;
-        write_u16(out, 4, self.records.len() as u16);
+        write_u16(out, 4, self.count as u16);
         out[0x28] = SLAVE_COUNT;
         out[0x29] = VF_ENTRY_COUNT;
-        for (index, record) in self.records.iter().enumerate() {
+        for (index, record) in self.rows().chunks_exact(self.stride()).enumerate() {
             out[8 + index / 8] |= 1 << (index % 8);
             let start = HEADER_BYTES + index * PROGRAM_BYTES;
             let row = &mut out[start..start + PROGRAM_BYTES];
@@ -252,17 +306,12 @@ impl<'a> ClockPrograms<'a> {
             if row[6] == FLL {
                 self.write_fll_data(record, row);
             }
-            row[0x0e] = record[ROM_VFE_INDEX_OFFSET];
+            row[0x0e] = self.vf_index(record);
             // The firmware consumes a byte-sized VFE index and two aligned
             // 16-bit V/F point indices. Byte 0x0f is alignment padding.
             write_u16(row, 0x10, u16::MAX);
             write_u16(row, 0x12, u16::MAX);
-            for (slot, entry) in record[ROM_SLAVES_OFFSET..ROM_VFE_INDEX_OFFSET]
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .enumerate()
-            {
+            for (slot, entry) in self.slaves(record).as_chunks::<3>().0.iter().enumerate() {
                 if usage == MASTER_RATIO {
                     let offset = 0x5d + slot * 2;
                     row[offset] = entry[0];
@@ -294,6 +343,11 @@ mod tests {
 
     use super::*;
 
+    // The 13-byte ("1b1w2b2d") canonical row used by the GM107/GTX 1070 Ti fixtures.
+    const ROM_PROGRAM_BYTES: usize = ROM_SLAVES_OFFSET + SLAVE_BYTES + VF_BYTES;
+    const ROM_VFE_INDEX_OFFSET: usize = ROM_SLAVES_OFFSET + SLAVE_BYTES;
+    const ROM_ROW_SIZE: usize = ROM_SLAVES_OFFSET;
+
     #[test]
     fn vf_point_allocator_uses_the_class_05_capacity() {
         let mut rom = [0u8; 0x100];
@@ -320,25 +374,30 @@ mod tests {
             record[2] = program;
         }
         let domains = ClockDomains::from_rom(&rom).unwrap();
-        let mut records = [[0; ROM_PROGRAM_BYTES]; 3];
-        records[0][4] = 1;
-        records[1][ROM_VFE_INDEX_OFFSET] = u8::MAX;
+        let mut rows = [0u8; 3 * ROM_PROGRAM_BYTES];
+        rows[4] = 1;
+        rows[ROM_PROGRAM_BYTES + ROM_VFE_INDEX_OFFSET] = u8::MAX;
 
         for (first_count, second_count, expected) in [
             (256u16, 1u16, Ok(())),
             (2047, 1, Ok(())),
             (2047, 2, Err(NvStatus::NOT_SUPPORTED)),
         ] {
-            records[0][1..3].copy_from_slice(&first_count.to_le_bytes());
-            records[2][1..3].copy_from_slice(&second_count.to_le_bytes());
-            records[2][4] = 1;
+            rows[1..3].copy_from_slice(&first_count.to_le_bytes());
+            rows[2 * ROM_PROGRAM_BYTES + 1..2 * ROM_PROGRAM_BYTES + 3]
+                .copy_from_slice(&second_count.to_le_bytes());
+            rows[2 * ROM_PROGRAM_BYTES + 4] = 1;
             let mut next = 0;
-            let actual =
-                ClockPrograms { records: &records }.visit_vf_programs(&domains, 1, |program| {
-                    assert_eq!(program.first, next);
-                    next = program.last + 1;
-                    Ok(())
-                });
+            let actual = ClockPrograms {
+                rows: &rows,
+                row_size: ROM_ROW_SIZE,
+                count: 3,
+            }
+            .visit_vf_programs(&domains, 1, |program| {
+                assert_eq!(program.first, next);
+                next = program.last + 1;
+                Ok(())
+            });
             assert_eq!(actual, expected);
             if actual.is_ok() {
                 assert_eq!(next, first_count + second_count);
@@ -354,16 +413,97 @@ mod tests {
             0x61, 0x00, 0x03, 0x5a, 0x00, 0xff, 0x00, 0x00, 0xff, 0x00, 0x00, 0x08, 0x4b,
         ];
         assert_eq!(clock_source(record[0]), FLL);
-        let records = [record];
-        let programs = ClockPrograms { records: &records };
+        let programs = ClockPrograms {
+            rows: &record,
+            row_size: ROM_ROW_SIZE,
+            count: 1,
+        };
         let mut row = std::vec![0u8; PROGRAM_BYTES];
-        programs.write_fll_data(&records[0], &mut row);
+        programs.write_fll_data(&record, &mut row);
         assert_eq!(
             &row[0x50..0x58],
             &[0x20, 0xa1, 0x07, 0x00, 0x30, 0x00, 0x00, 0x00]
         );
         // 0x30 * 10000 >> 12 = 117 = 0x75
         assert_eq!(&row[0x58..0x5c], &[0x75, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn five_byte_entries_zero_the_fll_dwords() {
+        // Early GP104/GP106 clock-programming header: entry size 5 ("1b1w2b").
+        fn write_row(
+            rom: &mut [u8],
+            start: usize,
+            flags: u8,
+            mhz: u16,
+            slaves: &[[u8; 3]; 4],
+            vf: [u8; 2],
+        ) {
+            rom[start] = flags;
+            rom[start + 1..start + 3].copy_from_slice(&mhz.to_le_bytes());
+            for (slot, entry) in slaves.iter().enumerate() {
+                rom[start + 5 + slot * 3..start + 8 + slot * 3].copy_from_slice(entry);
+            }
+            rom[start + 17..start + 19].copy_from_slice(&vf);
+        }
+
+        let mut rom = [0u8; 0x200];
+        let bit = 0x20;
+        let header = &mut rom[bit..bit + 12];
+        header.copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+        header[11] = 0u8.wrapping_sub(header.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)));
+        rom[bit + 12..bit + 18].copy_from_slice(&[b'C', 2, 16, 0, 0x50, 0]);
+        rom[0x5c..0x60].copy_from_slice(&0x80u32.to_le_bytes());
+
+        rom[0x80..0x88].copy_from_slice(&[0x10, 8, 5, 3, 3, 4, 2, 1]);
+        let unused = [0xff; 3];
+        write_row(
+            &mut rom,
+            0x88,
+            0x01,
+            405,
+            &[[0x04, 0x2a, 0x03], unused, unused, unused],
+            [0x17, 0xff],
+        );
+        write_row(
+            &mut rom,
+            0x9b,
+            0xa0,
+            3822,
+            &[[1, 97, 0], [3, 90, 0], unused, unused],
+            [0x08, 0x4b],
+        );
+        write_row(&mut rom, 0xae, 0x02, 810, &[unused; 4], [0xff, 0xff]);
+
+        {
+            let programs = ClockPrograms::from_rom(&rom).expect("5-byte clock rows");
+            assert_eq!(programs.slave_ratio(1, 1), Some(97));
+            assert_eq!(programs.slave_ratio(1, 3), Some(90));
+
+            let mut row = std::vec![0u8; PROGRAM_BYTES];
+            programs.write_fll_data(&rom[0x9b..0xae], &mut row);
+            assert_eq!(
+                &row[ROW_FLL_DATA_OFFSET..ROW_FLL_DATA_OFFSET + 8],
+                &[0u8; 8]
+            );
+            assert_eq!(
+                &row[ROW_FLL_DATA_OFFSET + 8..ROW_FLL_DATA_OFFSET + 10],
+                &[0, 0]
+            );
+        }
+
+        // An entry below 5 bytes and a mobile V/F count of 2 stay rejected.
+        rom[0x82] = 4;
+        assert_eq!(
+            ClockPrograms::from_rom(&rom).err(),
+            Some(NvStatus::NOT_SUPPORTED)
+        );
+        rom[0x82] = 5;
+        rom[0x87] = 2;
+        assert_eq!(
+            ClockPrograms::from_rom(&rom).err(),
+            Some(NvStatus::NOT_SUPPORTED)
+        );
     }
 
     #[test]
