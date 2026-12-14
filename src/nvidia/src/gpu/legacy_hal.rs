@@ -1899,7 +1899,13 @@ pub mod fifo {
     pub const fn copy_runlists_from_ptop(chip: ChipId) -> bool {
         matches!(
             chip,
-            ChipId::Gm107 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104
+            ChipId::Gm107
+                | ChipId::Gp100
+                | ChipId::Gp102
+                | ChipId::Gp104
+                | ChipId::Gp106
+                | ChipId::Gp107
+                | ChipId::Gp108
         )
     }
 
@@ -2179,6 +2185,9 @@ mod tests {
         let copy = fifo::pascal_copy_runlists(gm107).unwrap();
         assert_eq!(copy[..3], [Some(4), None, Some(0)]);
         assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gm107));
+        assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gp106));
+        assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gp107));
+        assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gp108));
         let mask = fifo::copy_runlist_mask(copy);
         assert_ne!(mask & (1 << 4), 0);
         assert_ne!(mask & (1 << 0), 0);

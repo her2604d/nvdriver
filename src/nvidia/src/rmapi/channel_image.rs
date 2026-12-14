@@ -207,6 +207,52 @@ pub fn ramfc_words(
     ]))
 }
 
+/// Pre-Volta (`gk104_chan_ramfc_write`, Maxwell `0xb06f` & Pascal `0xc06f`) RAMFC
+/// slot image. Keeps `0xf4` (CONFIG) at `0` — setting Volta's `0x1000` bit on Pascal
+/// arms the PBDMA `PBENTRY` trap and halts every channel on its first pushbuffer entry —
+/// and omits Volta-only `0x218` (VEID) and `0x220`/`0x224` (fault method buffer).
+pub fn ramfc_pre_volta_slots(parameters: &RamfcParameters) -> Result<[(u32, u32); 13], NvStatus> {
+    if parameters.channel_id >= 4096
+        || parameters.default_device >= 32
+        || !parameters.gpfifo_entries.is_power_of_two()
+    {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let mask = if parameters.device_mask == 0 {
+        1u32 << parameters.default_device
+    } else {
+        parameters.device_mask
+    };
+    let gp_base_hi = ((parameters.gpfifo_va >> 32) as u32 & 0xff)
+        | (parameters.gpfifo_entries.trailing_zeros() << 16);
+    Ok([
+        (0x10, 0xface),
+        (0x30, 0xffff_f902),
+        (0x48, parameters.gpfifo_va as u32),
+        (0x4c, gp_base_hi),
+        (0x84, 0x2040_0000),
+        (0x94, 0x3000_0000 | (mask & 0xfff)),
+        (0x9c, 0x100),
+        (0xac, 0x1f),
+        (0xe4, if parameters.privileged { 0x20 } else { 0 }),
+        (0xe8, u32::from(parameters.channel_id)),
+        (0xb8, 0xf800_0000),
+        (0xf8, 0x1000_3080),
+        (0xfc, 0x1000_0010),
+    ])
+}
+
+/// Emits [`ramfc_pre_volta_slots`] through `sink` for a pre-Volta (`0xb06f`/`0xc06f`) channel.
+pub fn ramfc_words_pre_volta(
+    parameters: &RamfcParameters,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    match ramfc_pre_volta_slots(parameters) {
+        Ok(slots) => sink(Op::Write(&slots)),
+        Err(err) => err,
+    }
+}
+
 /// TSG header of a runlist: type, timeslice, number of channel entries, group id.
 pub fn runlist_header(timeout: u8, scale: u8, length: u32, group: u32) -> [u32; 4] {
     [

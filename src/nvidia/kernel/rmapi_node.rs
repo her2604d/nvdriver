@@ -4748,6 +4748,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
             });
         let (legacy_pdev_cookie, legacy_bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
+        let legacy_copy_runlists = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)
+            .and_then(|engine| engine.uvm_copy_runlists());
         crate::uvm_interface_ffi::register_live_legacy_gpu(
             gpu_id,
             legacy_uuid,
@@ -4757,6 +4760,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_arch,
             legacy_impl,
             legacy_ecc,
+            legacy_copy_runlists,
             legacy_pdev_cookie,
             legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),
@@ -5077,10 +5081,12 @@ pub(crate) fn uvm_retire_sysmem(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_bind_ce_channel(
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn uvm_hw_bind_ce_channel_on_runlist(
     gpu_id: u32,
     lifetime: u64,
     hw_chid: u32,
+    runlist: u32,
     pde3: u64,
     gpfifo_va: u64,
     gpfifo_entries: u32,
@@ -5091,21 +5097,54 @@ pub(crate) unsafe fn uvm_hw_bind_ce_channel(
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
             .uvm_engine_with_lifetime(gpu_id, lifetime)
             .ok_or((nv_rs_core::rmapi::status::INVALID_STATE, None))?
-            .uvm_bind_ce_channel(hw_chid, pde3, gpfifo_va, gpfifo_entries, userd_phys)
+            .uvm_bind_ce_channel_on_runlist(
+                hw_chid,
+                runlist,
+                pde3,
+                gpfifo_va,
+                gpfifo_entries,
+                userd_phys,
+            )
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn uvm_hw_bind_ce_channel(
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn uvm_hw_bind_ce_channel_on_runlist(
     _gpu_id: u32,
     _lifetime: u64,
     _hw_chid: u32,
+    _runlist: u32,
     _pde3: u64,
     _gpfifo_va: u64,
     _gpfifo_entries: u32,
     _userd_phys: u64,
 ) -> Result<u64, (nv_rs_abi::NvStatus, Option<u64>)> {
     Err((nv_rs_core::rmapi::status::INVALID_STATE, None))
+}
+
+#[allow(dead_code)]
+pub(crate) unsafe fn uvm_hw_bind_ce_channel(
+    gpu_id: u32,
+    lifetime: u64,
+    hw_chid: u32,
+    pde3: u64,
+    gpfifo_va: u64,
+    gpfifo_entries: u32,
+    userd_phys: u64,
+) -> Result<u64, (nv_rs_abi::NvStatus, Option<u64>)> {
+    unsafe {
+        uvm_hw_bind_ce_channel_on_runlist(
+            gpu_id,
+            lifetime,
+            hw_chid,
+            0,
+            pde3,
+            gpfifo_va,
+            gpfifo_entries,
+            userd_phys,
+        )
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

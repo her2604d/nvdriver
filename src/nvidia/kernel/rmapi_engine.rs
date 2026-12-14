@@ -2051,6 +2051,19 @@ impl LiveEngine {
         legacy_fifo::pascal_copy_runlists(words)
     }
 
+    /// Returns decoded PTOP copy-engine runlists for pre-Volta GPUs whose CE routing
+    /// comes from `NV_PTOP_DEVICE_INFO` (`0x22700`), or `None` for Volta+ (`GV100` rule).
+    pub fn uvm_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
+        match self.arch_mode {
+            EngineArchMode::Maxwell(chip) | EngineArchMode::Pascal(chip)
+                if legacy_fifo::copy_runlists_from_ptop(chip) =>
+            {
+                self.ptop_copy_runlists()
+            }
+            _ => None,
+        }
+    }
+
     fn maxwell_copy_runlist_mask(&mut self) -> u32 {
         let EngineArchMode::Maxwell(chip) = self.arch_mode else {
             return 0;
@@ -2736,13 +2749,14 @@ impl LiveEngine {
 
     /// Maps a contiguous VRAM range `[phys_base, phys_base + bytes)` at `va_base`
     /// (must lie within the single 512 MiB PDE0 window starting at `0x1_0000_0000`)
-    /// using 4 KiB V2 PTEs.
+    /// using 4 KiB V2 PTEs with optional extra PTE flags (e.g. `PTE_PRIVILEGE_TRUE`).
     fn map_v2_range_in_pde0(
         &mut self,
         pde0: u64,
         va_base: u64,
         phys_base: u64,
         bytes: u64,
+        extra_flags: u64,
     ) -> Option<()> {
         let total_pages = bytes.div_ceil(0x1000);
         let mut mapped = 0u64;
@@ -2765,7 +2779,10 @@ impl LiveEngine {
             };
             for i in 0..chunk {
                 let phys = phys_base + (mapped + i) * 0x1000;
-                self.pramin_write64(pte4k + (pte_start + i) * 8, ((phys >> 12) << 8) | 1);
+                self.pramin_write64(
+                    pte4k + (pte_start + i) * 8,
+                    ((phys >> 12) << 8) | 1 | extra_flags,
+                );
             }
             mapped += chunk;
         }
@@ -5284,11 +5301,24 @@ impl LiveEngine {
         self.map_vram_in_pdb(pde3, va_base, vram_phys, size, pte_kind)
     }
 
-    /// Allocates and programs a live GV100 CE GPFIFO channel instance block + CCSR bind/enable.
+    /// Programs `NV_PCCSR_CHANNEL_RUNLIST` (`0x800004 + 8 * channel` bits `[19:16]`)
+    /// on Maxwell/Pascal (`gk104_chan_bind`) before binding `0x800000 + 8 * channel`.
+    fn set_legacy_ccsr_runlist_checked(&self, channel: u32, runlist: u32) -> Result<(), NvStatus> {
+        if !self.arch_mode.is_legacy_8b_runlist() {
+            return Ok(());
+        }
+        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        let cur = self.read_uvm_ccsr_status(reg)?;
+        self.pci_write32_checked(reg, (cur & 0xfff0_ffff) | ((runlist & 0xf) << 16))
+    }
+
+    /// Allocates and programs a live CE GPFIFO channel instance block + CCSR bind/enable,
+    /// programming `NV_PCCSR_CHANNEL_RUNLIST` on pre-Volta architectures.
     #[inline(never)]
-    pub fn uvm_bind_ce_channel(
+    pub fn uvm_bind_ce_channel_on_runlist(
         &mut self,
         hw_chid: u32,
+        runlist: u32,
         pde3: u64,
         gpfifo_va: u64,
         gpfifo_entries: u32,
@@ -5328,6 +5358,7 @@ impl LiveEngine {
             return Err((status::NO_MEMORY, None));
         }
         let bind = (|| {
+            self.set_legacy_ccsr_runlist_checked(hw_chid, runlist)?;
             self.pci_write32_checked(CCSR_BASE + 8 * u64::from(hw_chid), word)?;
             let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
             let cur = self.read_uvm_ccsr_status(reg)?;
@@ -5340,6 +5371,20 @@ impl LiveEngine {
             Ok(())
         })();
         bind.map(|()| inst).map_err(|status| (status, Some(inst)))
+    }
+
+    /// Allocates and programs a live GV100 CE GPFIFO channel instance block + CCSR bind/enable.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub fn uvm_bind_ce_channel(
+        &mut self,
+        hw_chid: u32,
+        pde3: u64,
+        gpfifo_va: u64,
+        gpfifo_entries: u32,
+        userd_phys: u64,
+    ) -> Result<u64, (NvStatus, Option<u64>)> {
+        self.uvm_bind_ce_channel_on_runlist(hw_chid, 0, pde3, gpfifo_va, gpfifo_entries, userd_phys)
     }
 
     fn read_uvm_ccsr_status(&self, reg: u64) -> Result<u32, NvStatus> {
@@ -5364,7 +5409,10 @@ impl LiveEngine {
             return Err(status::INVALID_STATE);
         }
         let inst = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
-        let mb = if pre_mb != 0 {
+        let pre_volta = self.arch_mode.is_legacy_8b_runlist();
+        let mb = if pre_volta {
+            0
+        } else if pre_mb != 0 {
             pre_mb
         } else {
             let vram = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
@@ -5380,42 +5428,64 @@ impl LiveEngine {
         self.pramin_write32_checked(inst + 0x208, 0xffff_ffff)?;
         self.pramin_write32_checked(inst + 0x20c, 0x0001_ffff)?;
 
-        // Subcontext 0 valid with PDB.
-        self.pramin_write32_checked(inst + 0x298, 0x1)?;
-        self.pramin_write32_checked(inst + 0x29c, 0x0)?;
-        self.pramin_write32_checked(inst + 0x2a0, pdb_lo)?;
-        self.pramin_write32_checked(inst + 0x2a4, pdb_hi)?;
-        for sc in 1..64u64 {
-            let off = 0x2a0 + sc * 16;
-            self.pramin_write32_checked(inst + off, 1)?;
-            self.pramin_write32_checked(inst + off + 4, 1)?;
-        }
-
-        // RAMFC words matching `fifo::initialize_ramfc` + `fifo::userd_words` bit-for-bit.
         let userd_lo = (userd_phys as u32) | 2; // Aperture::SystemCoherent = 2
         let userd_hi = ((userd_phys >> 32) as u32) & 0xff;
         self.pramin_write32_checked(inst + 0x08, userd_lo)?;
         self.pramin_write32_checked(inst + 0x0c, userd_hi)?;
-        self.pramin_write32_checked(inst + 0x10, 0xface)?;
-        self.pramin_write32_checked(inst + 0x30, 0x7fff_f902)?;
-        self.pramin_write32_checked(inst + 0x48, gpfifo_va as u32)?;
-        self.pramin_write32_checked(
-            inst + 0x4c,
-            (((gpfifo_va >> 32) as u32) & 0xff) | (gpfifo_entries.trailing_zeros() << 16),
-        )?;
-        self.pramin_write32_checked(inst + 0x84, 0x2040_0000)?;
-        self.pramin_write32_checked(inst + 0x94, 0x3000_0001)?;
-        self.pramin_write32_checked(inst + 0xac, 0x0002_0000)?;
-        // UVM channels are privileged (CE physical vidmem writes + MEM_OP TLB invalidates):
-        // RAMFC 0xe4 = 0x20 (HCE_CTRL_PRIV) and 0xf4 = 0x1120 (bit 8 = flag_3f9 / PRIV).
-        self.pramin_write32_checked(inst + 0xe4, 0x20)?;
-        self.pramin_write32_checked(inst + 0xe8, hw_chid)?;
-        self.pramin_write32_checked(inst + 0xf4, 0x1120)?;
-        self.pramin_write32_checked(inst + 0xf8, 0x1000_3080)?;
-        self.pramin_write32_checked(inst + 0xfc, 0)?;
-        self.pramin_write32_checked(inst + 0x218, 0)?;
-        self.pramin_write32_checked(inst + 0x220, mb as u32)?;
-        self.pramin_write32_checked(inst + 0x224, (mb >> 32) as u32)?;
+
+        if pre_volta {
+            let params = nv_rs_core::fifo::RamfcParameters {
+                gpfifo_va,
+                gpfifo_entries,
+                channel_id: hw_chid as u16,
+                veid: 0,
+                device_mask: 1,
+                default_device: 0,
+                acquire_timeout_ms: 0,
+                acquire_timeout_enabled: false,
+                privileged: true,
+                flag_3f9: true,
+                engine_mode_84c: None,
+                method_buffer: None,
+            };
+            let slots = nv_rs_core::rmapi::channel_image::ramfc_pre_volta_slots(&params)?;
+            for (off, val) in slots {
+                self.pramin_write32_checked(inst + u64::from(off), val)?;
+            }
+        } else {
+            // Subcontext 0 valid with PDB.
+            self.pramin_write32_checked(inst + 0x298, 0x1)?;
+            self.pramin_write32_checked(inst + 0x29c, 0x0)?;
+            self.pramin_write32_checked(inst + 0x2a0, pdb_lo)?;
+            self.pramin_write32_checked(inst + 0x2a4, pdb_hi)?;
+            for sc in 1..64u64 {
+                let off = 0x2a0 + sc * 16;
+                self.pramin_write32_checked(inst + off, 1)?;
+                self.pramin_write32_checked(inst + off + 4, 1)?;
+            }
+
+            // RAMFC words matching `fifo::initialize_ramfc` + `fifo::userd_words` bit-for-bit.
+            self.pramin_write32_checked(inst + 0x10, 0xface)?;
+            self.pramin_write32_checked(inst + 0x30, 0x7fff_f902)?;
+            self.pramin_write32_checked(inst + 0x48, gpfifo_va as u32)?;
+            self.pramin_write32_checked(
+                inst + 0x4c,
+                (((gpfifo_va >> 32) as u32) & 0xff) | (gpfifo_entries.trailing_zeros() << 16),
+            )?;
+            self.pramin_write32_checked(inst + 0x84, 0x2040_0000)?;
+            self.pramin_write32_checked(inst + 0x94, 0x3000_0001)?;
+            self.pramin_write32_checked(inst + 0xac, 0x0002_0000)?;
+            // UVM channels are privileged (CE physical vidmem writes + MEM_OP TLB invalidates):
+            // RAMFC 0xe4 = 0x20 (HCE_CTRL_PRIV) and 0xf4 = 0x1120 (bit 8 = flag_3f9 / PRIV).
+            self.pramin_write32_checked(inst + 0xe4, 0x20)?;
+            self.pramin_write32_checked(inst + 0xe8, hw_chid)?;
+            self.pramin_write32_checked(inst + 0xf4, 0x1120)?;
+            self.pramin_write32_checked(inst + 0xf8, 0x1000_3080)?;
+            self.pramin_write32_checked(inst + 0xfc, 0)?;
+            self.pramin_write32_checked(inst + 0x218, 0)?;
+            self.pramin_write32_checked(inst + 0x220, mb as u32)?;
+            self.pramin_write32_checked(inst + 0x224, (mb >> 32) as u32)?;
+        }
         self.flush_bus_checked()?;
 
         let bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video).map_err(|_| status::INVALID_STATE)?;
@@ -5980,7 +6050,7 @@ impl LiveEngine {
                 true,
                 Protection::ReadWriteAtomic,
                 true,
-            )
+            ) | mmu_v2::PTE_PRIVILEGE_TRUE
         });
         if st != status::OK {
             return Err(st);
@@ -6027,20 +6097,29 @@ impl LiveEngine {
         self.pagepool_phys = pagepool_phys;
         self.attrib_cb_phys = attrib_phys;
 
-        self.map_v2_range_in_pde0(pde0, GOLDEN_CTX_VA, ctx_vram, ctx_size)?;
+        let priv_flag = nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE;
+        self.map_v2_range_in_pde0(pde0, GOLDEN_CTX_VA, ctx_vram, ctx_size, 0)?;
         self.map_v2_range_in_pde0(
             pde0,
             GOLDEN_BUNDLE_CB_VA,
             bundle_phys,
             u64::from(GOLDEN_BUNDLE_CB_SIZE),
+            priv_flag,
         )?;
         self.map_v2_range_in_pde0(
             pde0,
             GOLDEN_PAGEPOOL_VA,
             pagepool_phys,
             GOLDEN_PAGEPOOL_SIZE,
+            priv_flag,
         )?;
-        self.map_v2_range_in_pde0(pde0, GOLDEN_ATTRIB_CB_VA, attrib_phys, attrib_bytes)?;
+        self.map_v2_range_in_pde0(
+            pde0,
+            GOLDEN_ATTRIB_CB_VA,
+            attrib_phys,
+            attrib_bytes,
+            priv_flag,
+        )?;
 
         // Instance block (`_nv040832rm` + `_nv019334rm` / `_nv027693rm`).
         let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
@@ -6055,29 +6134,35 @@ impl LiveEngine {
         self.pramin_write32(scratch_inst + 0x210, wfi_lo);
         self.pramin_write32(scratch_inst + 0x214, wfi_hi);
 
-        self.pramin_write32(scratch_inst + 0x298, 0x3);
-        self.pramin_write32(scratch_inst + 0x29c, 0);
-        for sc in 0..64u64 {
-            let off = 0x2a0 + sc * 16;
-            if sc < 2 {
-                self.pramin_write32(scratch_inst + off, pdb_lo);
-                self.pramin_write32(scratch_inst + off + 4, pdb_hi);
-            } else {
-                self.pramin_write32(scratch_inst + off, 1);
-                self.pramin_write32(scratch_inst + off + 4, 1);
+        if !self.arch_mode.is_pascal() {
+            self.pramin_write32(scratch_inst + 0x298, 0x3);
+            self.pramin_write32(scratch_inst + 0x29c, 0);
+            for sc in 0..64u64 {
+                let off = 0x2a0 + sc * 16;
+                if sc < 2 {
+                    self.pramin_write32(scratch_inst + off, pdb_lo);
+                    self.pramin_write32(scratch_inst + off + 4, pdb_hi);
+                } else {
+                    self.pramin_write32(scratch_inst + off, 1);
+                    self.pramin_write32(scratch_inst + off + 4, 1);
+                }
             }
+            self.pramin_write32(scratch_inst + 0xac, 0x3_0000);
         }
-        self.pramin_write32(scratch_inst + 0xac, 0x3_0000);
         self.flush_bus();
 
-        // Invalidate MMU TLB for this PDB (`bar1_setup.rs` INVALIDATE_ENTRIES = 0x8000_00c5).
-        self.wr32(MMU_INVALIDATE_PDB_REG, ((pde3 >> 12) as u32) << 4);
-        self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
-        self.wr32(MMU_INVALIDATE_REG, 0x8000_00c5);
-        for _ in 0..10_000 {
-            let v = self.rd32(MMU_INVALIDATE_REG);
-            if v == u32::MAX || v & 0x8000_0000 == 0 {
-                break;
+        if self.arch_mode.is_pascal() {
+            let _ = self.flush_tlb_checked(pde3);
+        } else {
+            // Invalidate MMU TLB for this PDB (`bar1_setup.rs` INVALIDATE_ENTRIES = 0x8000_00c5).
+            self.wr32(MMU_INVALIDATE_PDB_REG, ((pde3 >> 12) as u32) << 4);
+            self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
+            self.wr32(MMU_INVALIDATE_REG, 0x8000_00c5);
+            for _ in 0..10_000 {
+                let v = self.rd32(MMU_INVALIDATE_REG);
+                if v == u32::MAX || v & 0x8000_0000 == 0 {
+                    break;
+                }
             }
         }
         self.flush_bus();
@@ -6930,7 +7015,7 @@ impl LiveEngine {
         self.pramin_zero(inst_vram, 0x1000);
 
         if self
-            .map_v2_range_in_pde0(pde0, SCRUB_GPFIFO_VA, ring_vram, 0x3000)
+            .map_v2_range_in_pde0(pde0, SCRUB_GPFIFO_VA, ring_vram, 0x3000, 0)
             .is_none()
         {
             if !reused_backing {
@@ -8664,7 +8749,7 @@ impl LiveEngine {
         const PFIFO_INTR: u32 = 0x2100;
         use mmu_v2_pascal::Bar1VramSpan as Span;
 
-        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104) {
+        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp106) {
             return Ok(());
         }
         let pmc = self.read_pri_register(PMC_ENABLE).ok_or(-5)?;
@@ -8743,6 +8828,13 @@ impl LiveEngine {
                     return Err(error);
                 }
             }
+        }
+        if matches!(profile.id, ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp106)
+            && !self.has_pascal_userd_bar1()
+        {
+            // Explicitly surface unavailable dedicated BAR1 USERD capability at
+            // startup (whether `vram_probed` was false or setup rolled back cleanly).
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0077, u32::from(vram_probed)) };
         }
         self.reset_mig_and_pmu_defaults(true);
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
@@ -10040,6 +10132,10 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn uses_pre_volta_ramfc(&self, _gpu: u32) -> bool {
+        self.arch_mode.is_legacy_8b_runlist()
+    }
+
     fn timestamp(&mut self, _gpu: u32) -> [u32; 2] {
         for _ in 0..8 {
             let hi1 = self.rd32(TIMER_HI_REG);
@@ -10469,7 +10565,10 @@ impl Engine for LiveEngine {
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)) {
+        if !matches!(
+            self.arch_mode,
+            EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp106)
+        ) {
             return Ok(None);
         }
         let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
@@ -10532,6 +10631,13 @@ impl Engine for LiveEngine {
         self.record_channel(channel);
         self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
         status::OK
+    }
+
+    fn bind_on_runlist(&mut self, gpu: u32, channel: u32, runlist: u32, word: u32) -> NvStatus {
+        if let Err(err) = self.set_legacy_ccsr_runlist_checked(channel, runlist) {
+            return err;
+        }
+        self.bind(gpu, channel, word)
     }
 
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
@@ -11027,8 +11133,10 @@ impl Engine for LiveEngine {
                 let hi = ((va >> 32) as u32) & 0xff;
                 self.pramin_write32(instance.address + 0x210, lo);
                 self.pramin_write32(instance.address + 0x214, hi);
-                let ramfc_ac = self.pramin_read32(instance.address + 0xac);
-                self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
+                if !self.arch_mode.is_legacy_8b_runlist() {
+                    let ramfc_ac = self.pramin_read32(instance.address + 0xac);
+                    self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
+                }
                 self.flush_bus();
             }
         }
@@ -13033,6 +13141,11 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn uses_pre_volta_ramfc(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|e| e.uses_pre_volta_ramfc(gpu))
+    }
+
     fn timestamp(&mut self, gpu: u32) -> [u32; 2] {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.timestamp(gpu),
@@ -13210,6 +13323,13 @@ impl Engine for LiveEnginePool {
     fn bind(&mut self, gpu: u32, channel: u32, word: u32) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.bind(gpu, channel, word),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn bind_on_runlist(&mut self, gpu: u32, channel: u32, runlist: u32, word: u32) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.bind_on_runlist(gpu, channel, runlist, word),
             None => status::INVALID_STATE,
         }
     }
@@ -14513,6 +14633,12 @@ mod tests {
                         });
                     }
                     _ => {}
+                }
+            }
+            if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset) {
+                if let Some(&(_, last)) = self.ccsr_writes.iter().rev().find(|&&(o, _)| o == offset)
+                {
+                    return Ok(last);
                 }
             }
             Ok(0)
@@ -24692,6 +24818,42 @@ mod tests {
                 .uvm_bind_ce_channel(64, pde3, 0x1_0000_0000, 1024, 0x20_0000)
                 .is_ok());
         }
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn uvm_bind_ce_channel_on_runlist_pascal_programs_ccsr_runlist_and_pre_volta_ramfc() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x1_8000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 62;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+
+        let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        let inst = eng
+            .uvm_bind_ce_channel_on_runlist(17, 6, pde3, 0x1_0000_0000, 1024, 0x20_0000)
+            .unwrap();
+        let expected_bind_reg = CCSR_BASE + 8 * 17;
+        let expected_enable_reg = CCSR_BASE + 4 + 8 * 17;
+        let expected_bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video).unwrap();
+        mock.with(|m| {
+            assert_eq!(
+                m.ccsr_writes,
+                &[
+                    (expected_enable_reg, 6 << 16),
+                    (expected_bind_reg, expected_bind_word),
+                    (expected_enable_reg, (6 << 16) | 0x400),
+                ]
+            );
+            assert_eq!(*m.vram.get(&(inst + 0x10)).unwrap_or(&0), 0xface);
+            assert_eq!(*m.vram.get(&(inst + 0xfc)).unwrap_or(&0), 0x1000_0010);
+            assert_eq!(*m.vram.get(&(inst + 0xf4)).unwrap_or(&0), 0);
+            assert_eq!(*m.vram.get(&(inst + 0x298)).unwrap_or(&0), 0);
+        });
         eng.clear_and_free();
     }
 

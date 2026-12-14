@@ -82,6 +82,7 @@ pub struct UvmGpuDescriptor {
     pub fault_ring_cpu: usize,
     pub fault_ring_size: u32,
     pub gpu_id: u32,
+    pub copy_runlists: Option<[Option<u8>; 9]>,
 }
 
 static ECC_ERROR_ZERO: u8 = 0;
@@ -151,6 +152,7 @@ impl UvmGpuDescriptor {
             fault_ring_cpu: 0,
             fault_ring_size: 0,
             gpu_id: 0,
+            copy_runlists: None,
         }
     }
 
@@ -183,6 +185,7 @@ impl UvmGpuDescriptor {
             fault_ring_cpu: 0,
             fault_ring_size: 0,
             gpu_id: 0,
+            copy_runlists: None,
         }
     }
 
@@ -1906,12 +1909,27 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     }
 
     /// `nvUvmInterfaceTsgAllocate` (`nv_uvm_interface.c:554-575`).
+    fn vas_gpu(&self, va_space: u64) -> Option<&UvmGpuDescriptor> {
+        let vas = self.address_space_slot(va_space)?;
+        self.device_gpu(vas.device_handle).ok()
+    }
+
     pub fn tsg_allocate(
         &mut self,
         va_space: u64,
         params: UvmGpuTsgAllocParams,
     ) -> Result<u64, NvStatus> {
         self.active_address_space_slot(va_space)?;
+        if params.engine_type == 1
+            && let Some(table) = self.vas_gpu(va_space).and_then(|g| g.copy_runlists)
+            && table
+                .get(params.engine_index as usize)
+                .copied()
+                .flatten()
+                .is_none()
+        {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         let handle = self.alloc_handle();
         for slot in self.tsgs.iter_mut() {
             if slot.is_none() {
@@ -2145,6 +2163,33 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             | ArchFamily::Blackwell2
             | ArchFamily::Rubin => 10,
         };
+        if let Some(table) = g.copy_runlists {
+            let mut idx = 0usize;
+            while idx < caps.copy_engine_caps.len() {
+                if let Some(rl) = table.get(idx).copied().flatten() {
+                    let mut flags = ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P;
+                    if rl == 0 {
+                        flags |= ce_cap_bits::GRCE;
+                    } else {
+                        flags |= ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE;
+                        if idx >= 3 && g.family == ArchFamily::Pascal {
+                            flags |= ce_cap_bits::NVLINK_P2P;
+                        }
+                    }
+                    caps.copy_engine_caps[idx] = UvmGpuCopyEngineCaps {
+                        flags,
+                        ce_pce_mask: 1u32 << (idx & 31),
+                    };
+                } else {
+                    caps.copy_engine_caps[idx] = UvmGpuCopyEngineCaps {
+                        flags: 0,
+                        ce_pce_mask: 0,
+                    };
+                }
+                idx += 1;
+            }
+            return NvStatus::OK;
+        }
         let mut idx = 0usize;
         while idx < caps.copy_engine_caps.len() {
             if idx < num_ces {
@@ -3297,8 +3342,20 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     pub fn tsg_hw_info(&self, tsg: u64) -> Option<(u64, u32, usize, u64, u64, u32, u16)> {
         let (idx, t) = self.active_tsg_slot(tsg).ok()?;
         let (gpu_id, bar0, pde3, pde0) = self.vas_hw_info(t.va_space_handle)?;
-        // GV100: CE2..CE8 -> runlists 6..=12; CE0/1 -> runlist 0.
-        let runlist = if t.engine_index >= 2 && t.engine_index <= 8 {
+        let copy_runlists = self
+            .vas_gpu(t.va_space_handle)
+            .and_then(|g| g.copy_runlists);
+        // Pre-Volta GPUs with PTOP copy-engine routing derive CE0..CE8 runlists from
+        // `copy_runlists`; Volta GV100+ maps CE2..CE8 -> runlists 6..=12 and CE0/1 -> 0.
+        let runlist = if t.engine_type == 2 {
+            3
+        } else if let Some(table) = copy_runlists {
+            table
+                .get(t.engine_index as usize)
+                .copied()
+                .flatten()
+                .map(u32::from)?
+        } else if t.engine_index >= 2 && t.engine_index <= 8 {
             t.engine_index + 4
         } else {
             0
@@ -6511,5 +6568,106 @@ mod tests {
         assert_eq!(lower, [8 * GIB]);
         assert_eq!(reg.pma_free_pages(device, &lower, GIB), NvStatus::OK);
         assert_eq!(reg.pma_free_pages(device, &upper, PAGE_2M), NvStatus::OK);
+    }
+
+    #[test]
+    fn pre_volta_copy_runlists_route_tsg_hw_info_and_ce_caps() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid_gp106 = [0x36; 16];
+        let mut gp106 = UvmGpuDescriptor::tesla_v100(uuid_gp106, 0x1c20 << 16, 6 * (1 << 30));
+        gp106.family = ArchFamily::Pascal;
+        gp106.gpu_arch = 0x130;
+        gp106.gpu_implementation = 0x6;
+        gp106.gpu_id = 0x100;
+        gp106.bar0_vaddr = 0xdc00_0000;
+        gp106.copy_runlists = Some([Some(0), None, Some(5), None, None, None, None, None, None]);
+        reg.add_probed_gpu(gp106).unwrap();
+
+        let uuid_gp100 = [0x30; 16];
+        let mut gp100 = UvmGpuDescriptor::tesla_v100(uuid_gp100, 0x15f8 << 16, 16 * (1 << 30));
+        gp100.family = ArchFamily::Pascal;
+        gp100.gpu_arch = 0x130;
+        gp100.gpu_implementation = 0x0;
+        gp100.gpu_id = 0x200;
+        gp100.bar0_vaddr = 0xde00_0000;
+        gp100.copy_runlists = Some([
+            Some(6),
+            Some(7),
+            Some(0),
+            Some(8),
+            Some(9),
+            Some(10),
+            None,
+            None,
+            None,
+        ]);
+        reg.add_probed_gpu(gp100).unwrap();
+
+        let (session, _) = reg.session_create().unwrap();
+        let dev106 = reg.device_create(session, &uuid_gp106).unwrap();
+        let (vas106, _) = reg.address_space_create(dev106, 0, 1 << 40, false).unwrap();
+        let caps106 = reg.query_copy_engines_caps(dev106).unwrap();
+        assert_ne!(caps106.copy_engine_caps[0].flags & ce_cap_bits::GRCE, 0);
+        assert_eq!(caps106.copy_engine_caps[1].flags, 0);
+        assert_ne!(
+            caps106.copy_engine_caps[2].flags
+                & (ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE),
+            0
+        );
+        assert_eq!(caps106.copy_engine_caps[3].flags, 0);
+
+        let tsg_ce0 = reg
+            .tsg_allocate(
+                vas106,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(reg.tsg_hw_info(tsg_ce0).unwrap().5, 0);
+        assert_eq!(
+            reg.tsg_allocate(
+                vas106,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 1,
+                },
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let tsg_ce2 = reg
+            .tsg_allocate(
+                vas106,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(reg.tsg_hw_info(tsg_ce2).unwrap().5, 5);
+
+        let dev100 = reg.device_create(session, &uuid_gp100).unwrap();
+        let (vas100, _) = reg.address_space_create(dev100, 0, 1 << 40, false).unwrap();
+        let tsg100_ce0 = reg
+            .tsg_allocate(
+                vas100,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        let tsg100_ce2 = reg
+            .tsg_allocate(
+                vas100,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(reg.tsg_hw_info(tsg100_ce0).unwrap().5, 6);
+        assert_eq!(reg.tsg_hw_info(tsg100_ce2).unwrap().5, 0);
     }
 }
