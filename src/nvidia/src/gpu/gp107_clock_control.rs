@@ -77,7 +77,7 @@ fn serialize_group_inner(
             continue;
         }
         let id = record[2];
-        let parts_freq_mode = (record[3] >> 0) & 0x3;
+        let parts_freq_mode = record[3] & 0x3;
         if record[3] & !0x3 != 0 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
@@ -104,11 +104,14 @@ fn serialize_group_inner(
         row[5] = id;
         row[6] = parts_freq_mode;
         row[7] = 0; // bdisable
-        write(row, 8, &domain.api_mask.to_le_bytes()); // clk_domain
-        // nv_pmu_clk_clk_freq_controller_boardobj_set fields.
+
+        // clk_domain
+        write(row, 8, &domain.api_mask.to_le_bytes());
+        // nv_pmu_clk_clk_freq_controller_boardobj_set fields:
         write(row, 0xc, &record[0x1a..0x1e]); // vmin above/below (param7)
         write(row, 0x10, &record[0x1e..0x22]); // hyst pos/neg (param8)
-        // nv_pmu_clk_clk_freq_controller_pi_boardobj_set fields.
+
+        // nv_pmu_clk_clk_freq_controller_pi_boardobj_set fields:
         write(row, 0x24, &record[0x06..0x0a]); // prop_gain (param2)
         write(row, 0x28, &record[0x0a..0x0e]); // integ_gain (param3)
         write(row, 0x2c, &record[0x0e..0x12]); // integ_decay (param4)
@@ -248,11 +251,17 @@ mod tests {
         }
         let domains42ff = ClockDomains::from_rom(&rom42ff).unwrap();
         let mut out42ff = [0u8; GROUP_BYTES];
-        assert_eq!(serialize_group(&rom42ff, &domains42ff, &mut out42ff), Ok(()));
+        assert_eq!(
+            serialize_group(&rom42ff, &domains42ff, &mut out42ff),
+            Ok(())
+        );
         assert_eq!(out42ff[HEADER_BYTES + 0x3a], 0xff);
         assert_eq!(out42ff[HEADER_BYTES + 0x3e], 0xff);
         assert_eq!(&out42ff[HEADER_BYTES + 0x3c..HEADER_BYTES + 0x3e], &[0, 0]);
-        assert_eq!(&out42ff[HEADER_BYTES + 0x40..HEADER_BYTES + 0x42], &[0xff, 0xff]);
+        assert_eq!(
+            &out42ff[HEADER_BYTES + 0x40..HEADER_BYTES + 0x42],
+            &[0xff, 0xff]
+        );
     }
 
     #[test]
@@ -308,6 +317,9 @@ mod tests {
         assert_eq!(out[HEADER_BYTES + 0xe0 + 5], 4); // controller 4 at slot 1
         assert_eq!(out[HEADER_BYTES + 0xe0 + 0x3a], 0xff);
         assert_eq!(out[HEADER_BYTES + 0xe0 + 0x3e], 0xff);
-        assert_eq!(&out[HEADER_BYTES + 0xe0 + 0x40..HEADER_BYTES + 0xe0 + 0x42], &[0xff, 0xff]);
+        assert_eq!(
+            &out[HEADER_BYTES + 0xe0 + 0x40..HEADER_BYTES + 0xe0 + 0x42],
+            &[0xff, 0xff]
+        );
     }
 }
