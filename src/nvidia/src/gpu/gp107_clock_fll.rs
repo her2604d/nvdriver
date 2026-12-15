@@ -47,12 +47,23 @@ pub fn fll_request_matches(expected: u32, actual: u32) -> bool {
         && matches!(actual_mode, 1 | 3)
 }
 
-pub fn clock_state_matches(expected: &[u32; 18], observed: &[u32; 18], gp102: bool, gp106: bool) -> bool {
+pub fn clock_state_matches(
+    expected: &[u32; 18],
+    observed: &[u32; 18],
+    gp102: bool,
+    gp106: bool,
+) -> bool {
     if observed[0] != expected[0] || observed[1] != expected[1] {
         return false;
     }
     let required = if gp102 { 1 } else { FLL_LOCK_ENABLED };
-    let pairs = if gp102 { 8 } else if gp106 { 3 } else { 4 };
+    let pairs = if gp102 {
+        8
+    } else if gp106 {
+        3
+    } else {
+        4
+    };
     for index in 0..pairs {
         let ctrl_index = 2 + index * 2;
         let expected_ctrl = expected[ctrl_index];
@@ -559,7 +570,12 @@ mod tests {
         for i in 0..4 {
             gp107_restored[2 + i * 2 + 1] = 0x1020_0305;
         }
-        assert!(clock_state_matches(&gp107_base, &gp107_restored, false, false));
+        assert!(clock_state_matches(
+            &gp107_base,
+            &gp107_restored,
+            false,
+            false
+        ));
 
         // On GP107, if lock bit is absent at baseline, raw request must match verbatim.
         let mut gp107_unlocked = gp107_base;
@@ -576,6 +592,11 @@ mod tests {
         // On GP107, losing lock bit at teardown fails even when ndiv matches.
         let mut gp107_lost_lock = gp107_restored;
         gp107_lost_lock[2] = 0x0000_0001;
-        assert!(!clock_state_matches(&gp107_base, &gp107_lost_lock, false, false));
+        assert!(!clock_state_matches(
+            &gp107_base,
+            &gp107_lost_lock,
+            false,
+            false
+        ));
     }
 }
