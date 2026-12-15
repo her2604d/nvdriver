@@ -61,6 +61,17 @@ pub const LATCH_SUBSTATE_88A10: u32 = 0x0008_8a10;
 pub const LATCH_SUBSTATE_88A20: u32 = 0x0008_8a20;
 pub const SUBSTATE_TIMING_MASK: u32 = 0xe000_e000;
 pub const SUBSTATE_TIMING_FIELDS: (u32, u32, u32, u32) = (30, 2, 30, 2);
+pub const SUBSTATE_TIMING_P8_FIELDS: (u32, u32, u32, u32) = (100, 2, 100, 2);
+
+/// Stock 580.196.07 P106-090 P0 -> P8 host un-latch sequence observed in the
+/// same mmiotrace before the downclock SEQ script. The final `0x8b900` RMW
+/// clears bits 31:26 and restores 0x5000_0000, leaving the P8 word 0x53ff0000.
+pub const CLOCK_RESTORE_RMW: [(u32, u32, u32); 4] = [
+    (0x0008_8150, 0x0600_0000, 0x0000_0000),
+    (0x0008_b980, 0x00ff_0000, 0x0000_0000),
+    (0x0008_8150, 0x0600_0000, 0x0000_0000),
+    (0x0008_b900, 0xfc00_0000, 0x5000_0000),
+];
 
 /// Exact RMW shape used by the three stock latch leaves.
 pub const fn latch_rmw(old: u32, clear: u32, set: u32) -> u32 {
@@ -2344,6 +2355,26 @@ mod tests {
             super::substate_timing_value(0xffff_ffff, 0x3ff, 7, 0x3ff, 7),
             0xffff_ffff
         );
+        // P0 -> P8 restore unlatch, matching the stock mmiotrace words.
+        let mut restore = [
+            (0x0008_8150u32, 0xe000_0195u32),
+            (0x0008_b980, 0x0200_a043),
+            (0x0008_b900, 0xabff_0000),
+            (super::LATCH_SUBSTATE_88A10, 0x081e_081e),
+            (super::LATCH_SUBSTATE_88A20, 0x0000_0600),
+        ];
+        for &(address, clear, set) in &super::CLOCK_RESTORE_RMW {
+            let entry = restore.iter_mut().find(|(r, _)| *r == address).unwrap();
+            entry.1 = super::latch_rmw(entry.1, clear, set);
+        }
+        assert_eq!(restore[0].1, 0xe000_0195);
+        assert_eq!(restore[1].1, 0x0200_a043);
+        assert_eq!(restore[2].1, 0x53ff_0000);
+        let (a, b, c, d) = super::SUBSTATE_TIMING_P8_FIELDS;
+        restore[3].1 = super::substate_timing_value(restore[3].1, a, b, c, d);
+        assert_eq!(restore[3].1, 0x0864_0864);
+        restore[4].1 |= 1;
+        assert_eq!(restore[4].1, 0x0000_0601);
     }
 
     #[test]
