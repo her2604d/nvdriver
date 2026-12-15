@@ -3501,12 +3501,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
                 }
             }
-            let has_user_override = gpu_power_limit_mw(gpu_id) != 0;
             if let Some(limits) = vbios_pwr_limits {
-                facts.set_vbios_pwr_limits(limits, has_user_override);
+                facts.set_vbios_pwr_limits(limits);
                 set_gpu_vbios_power_limits(gpu_id, limits.min_mw, limits.default_mw, limits.max_mw);
             } else {
-                facts.clear_vbios_pwr_limits(has_user_override);
+                facts.clear_vbios_pwr_limits();
                 clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
             }
             // Set on every activation: an unreadable SKU must not keep the one an earlier
@@ -4562,7 +4561,10 @@ pub(crate) unsafe fn hbm_other_sched_held_mask(gpu_id: u32) -> u32 {
 /// polled by the 1 Hz `pmu_bringup.rs` governor loop).
 struct PowerLimitSlot {
     gpu_id: AtomicU32,
+    /// Effective operator cap after envelope clamping; 0 means no override is active.
     limit_mw: AtomicU32,
+    /// Accepted operator request before envelope clamping; 0 means no override (reset).
+    request_mw: AtomicU32,
     activity_epoch: AtomicU32,
     vbios_min_mw: AtomicU32,
     vbios_default_mw: AtomicU32,
@@ -4576,6 +4578,7 @@ impl PowerLimitSlot {
         Self {
             gpu_id: AtomicU32::new(0),
             limit_mw: AtomicU32::new(0),
+            request_mw: AtomicU32::new(0),
             activity_epoch: AtomicU32::new(0),
             vbios_min_mw: AtomicU32::new(0),
             vbios_default_mw: AtomicU32::new(0),
@@ -4618,9 +4621,10 @@ fn power_limit_slot(gpu_id: u32, allocate: bool) -> Option<&'static PowerLimitSl
 }
 
 #[inline]
-pub(crate) fn set_gpu_power_limit_mw(gpu_id: u32, limit_mw: u32) {
+pub(crate) fn set_gpu_power_limit_request_mw(gpu_id: u32, request_mw: u32) {
     if let Some(slot) = power_limit_slot(gpu_id, true) {
-        slot.limit_mw.store(limit_mw, Ordering::Release);
+        slot.request_mw.store(request_mw, Ordering::Release);
+        slot.limit_mw.store(request_mw, Ordering::Release);
     }
 }
 
@@ -4649,20 +4653,21 @@ pub(crate) fn set_gpu_vbios_power_limits(gpu_id: u32, min_mw: u32, default_mw: u
 }
 
 /// The cap to publish once `slot`'s envelope became `[min_mw, max_mw]`: `default_mw` when no
-/// user limit is set (`limit_mw == 0`), else the user limit clamped into the envelope, stored
-/// and returned only when clamping changed it.
+/// user request is set (`request_mw == 0`), else the preserved request clamped into the
+/// envelope, stored in `limit_mw` and returned only when the effective cap changed.
 fn retarget_user_limit(
     slot: &PowerLimitSlot,
     min_mw: u32,
     max_mw: u32,
     default_mw: Option<u32>,
 ) -> Option<u32> {
-    let cur_user = slot.limit_mw.load(Ordering::Acquire);
-    if cur_user == 0 {
+    let request = slot.request_mw.load(Ordering::Acquire);
+    if request == 0 {
+        slot.limit_mw.store(0, Ordering::Release);
         return default_mw;
     }
-    let clamped = cur_user.clamp(min_mw, max_mw);
-    if clamped == cur_user {
+    let clamped = request.clamp(min_mw, max_mw);
+    if clamped == slot.limit_mw.load(Ordering::Acquire) {
         return None;
     }
     slot.limit_mw.store(clamped, Ordering::Release);
@@ -4726,6 +4731,7 @@ fn reset_gpu_power_limit_slot(gpu_id: u32) {
     if let Some(slot) = power_limit_slot(gpu_id, false) {
         take_vbios_power_limits(slot);
         slot.limit_mw.store(0, Ordering::Relaxed);
+        slot.request_mw.store(0, Ordering::Relaxed);
         slot.activity_epoch.store(0, Ordering::Relaxed);
         slot.locked_gpc_packed.store(0, Ordering::Relaxed);
         slot.locked_gpc_epoch.store(0, Ordering::Relaxed);
@@ -7430,12 +7436,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                 | 0x2080_e61d
                                 | 0x2080_e61e
                         ) {
-                            let has_user_override = gpu_power_limit_mw(target_gpu) != 0;
                             if let Some(f) = (&mut *node).gpus.facts_mut(target_gpu) {
                                 if let Some(limits) = gpu_vbios_power_limits(target_gpu) {
-                                    f.set_vbios_pwr_limits(limits, has_user_override);
+                                    f.set_vbios_pwr_limits(limits);
                                 } else {
-                                    f.clear_vbios_pwr_limits(has_user_override);
+                                    f.clear_vbios_pwr_limits();
                                 }
                             }
                         }
@@ -7637,9 +7642,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                             nv_rs_rmapi_service_interrupts_for_gpu(gid);
                         } else if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
-                                set_gpu_power_limit_mw(gid, f.power_limit_mw);
+                                set_gpu_power_limit_request_mw(gid, f.power_limit_request_mw);
                                 // GPUs without a live telemetry poll never refresh `power1_cap`, so
-                                // publish the accepted (or reset-to-default) limit to hwmon as well.
+                                // publish the accepted effective (or reset-to-default) limit to hwmon.
                                 publish_power_cap_mw(gid, f.power_limit_mw);
                             }
                         } else if cmd == 0x2080_e0af {

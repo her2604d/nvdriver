@@ -2280,6 +2280,25 @@ pub fn pmgr_pwr_policy_limit_arb_input_set_for_limits(
     limit_mw_slot: &mut u32,
     params: &mut [u8],
 ) -> NvStatus {
+    let mut request_mw = 0;
+    pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request(
+        limits,
+        limit_mw_slot,
+        &mut request_mw,
+        params,
+    )
+}
+
+/// `0x2080e61e` with the accepted operator request kept apart from the effective cap.
+/// Reset (`0xffffffff`) clears the request intent; an explicit request equal to the current
+/// default remains an override so a later envelope change preserves it.
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request(
+    limits: PwrLimits,
+    limit_mw_slot: &mut u32,
+    request_mw_slot: &mut u32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -2290,12 +2309,14 @@ pub fn pmgr_pwr_policy_limit_arb_input_set_for_limits(
     }
     let req_mw = get(params, 4);
     if req_mw == 0xffff_ffff && client_idx != 0xfe {
+        *request_mw_slot = 0;
         *limit_mw_slot = limits.default_mw;
         return status::OK;
     }
     if !(limits.min_mw..=limits.max_mw).contains(&req_mw) {
         return status::INVALID_ARGUMENT;
     }
+    *request_mw_slot = req_mw;
     *limit_mw_slot = req_mw;
     status::OK
 }

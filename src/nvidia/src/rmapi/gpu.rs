@@ -2771,6 +2771,10 @@ pub struct GpuFacts {
     pub live_pstate_low_power: bool,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
+    /// Accepted operator power-limit request in mW; 0 means no override (including RMAPI
+    /// reset-to-default). Kept separate from `power_limit_mw` (effective, envelope-clamped)
+    /// so a temporary fallback envelope can constrain the cap without erasing the request.
+    pub power_limit_request_mw: u32,
     /// User-configured GV100 GPC locked clock range (`0x2080e0af`, `nvidia-smi -lgc` / `-rgc`).
     pub locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange,
     /// Board power policy envelope `(min, default, max)` parsed from VBIOS `PWR_POLICY`
@@ -3076,6 +3080,7 @@ impl GpuFacts {
             live_pstate_low_power: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
+            power_limit_request_mw: 0,
             locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
             vbios_pwr_limits: None,
             vbios_ina3221: None,
@@ -3271,37 +3276,34 @@ impl GpuFacts {
             crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
         })
     }
-    /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. When no explicit user
-    /// override is active (`!has_user_override`) and `power_limit_mw` is still at the
-    /// previous default, updates it to `limits.default_mw`; otherwise preserves an explicit
-    /// operator setting within `[limits.min_mw, limits.max_mw]` (clamping only if out of
-    /// range). Ignores malformed bounds.
-    pub fn set_vbios_pwr_limits(
-        &mut self,
-        limits: crate::rmapi::nvml_ctrl::PwrLimits,
-        has_user_override: bool,
-    ) {
+    /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. With no explicit
+    /// operator request (`power_limit_request_mw == 0`) the effective cap follows
+    /// `limits.default_mw`; otherwise the preserved request is clamped into
+    /// `[limits.min_mw, limits.max_mw]`. Ignores malformed bounds.
+    pub fn set_vbios_pwr_limits(&mut self, limits: crate::rmapi::nvml_ctrl::PwrLimits) {
         if !limits.is_ordered() {
             return;
         }
-        let prev_default = self.pwr_limits().default_mw;
         self.vbios_pwr_limits = Some(limits);
-        self.power_limit_mw = limits.retarget(
-            self.power_limit_mw,
-            !has_user_override && self.power_limit_mw == prev_default,
-        );
+        self.power_limit_mw = if self.power_limit_request_mw != 0 {
+            limits.retarget(self.power_limit_request_mw, false)
+        } else {
+            limits.default_mw
+        };
     }
     /// Clears any cached VBIOS `PWR_POLICY` limits so the board falls back to
-    /// `nvml_ctrl::pwr_limits_for_board`. Preserves an explicit operator override within
-    /// the fallback envelope.
-    pub fn clear_vbios_pwr_limits(&mut self, has_user_override: bool) {
-        let Some(prev) = self.vbios_pwr_limits.take() else {
-            return;
+    /// `nvml_ctrl::pwr_limits_for_board`. A preserved explicit operator request stays
+    /// stored and is clamped into the fallback envelope; without one the effective cap
+    /// follows the fallback default. A reset (`request == 0`) therefore does not turn
+    /// into an override on a later envelope change.
+    pub fn clear_vbios_pwr_limits(&mut self) {
+        self.vbios_pwr_limits = None;
+        let fallback = self.pwr_limits();
+        self.power_limit_mw = if self.power_limit_request_mw != 0 {
+            fallback.retarget(self.power_limit_request_mw, false)
+        } else {
+            fallback.default_mw
         };
-        self.power_limit_mw = self.pwr_limits().retarget(
-            self.power_limit_mw,
-            !has_user_override && self.power_limit_mw == prev.default_mw,
-        );
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
@@ -12928,9 +12930,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET => {
                 let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set_for_limits(
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request(
                     limits,
                     &mut gpu.power_limit_mw,
+                    &mut gpu.power_limit_request_mw,
                     params,
                 )
             }

@@ -12223,44 +12223,129 @@ fn gv100_pcie_fallback_and_vbios_pwr_limits_override() {
 
     let mut sxm2 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     assert_eq!(sxm2.power_limit_mw, 300_000);
-    sxm2.set_vbios_pwr_limits(
-        crate::rmapi::nvml_ctrl::PwrLimits {
-            min_mw: 100_000,
-            default_mw: 250_000,
-            max_mw: 250_000,
-        },
-        false,
-    );
+    sxm2.set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
+        min_mw: 100_000,
+        default_mw: 250_000,
+        max_mw: 250_000,
+    });
     assert_eq!(sxm2.power_limit_mw, 250_000);
     assert_eq!(sxm2.pwr_limits().max_mw, 250_000);
 
     // An explicit operator limit equal to the previous default is preserved when valid.
-    sxm2.set_vbios_pwr_limits(
-        crate::rmapi::nvml_ctrl::PwrLimits {
-            min_mw: 100_000,
-            default_mw: 225_000,
-            max_mw: 260_000,
-        },
-        true,
-    );
+    sxm2.power_limit_request_mw = 250_000;
+    sxm2.set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
+        min_mw: 100_000,
+        default_mw: 225_000,
+        max_mw: 260_000,
+    });
     assert_eq!(sxm2.power_limit_mw, 250_000);
 
     // Malformed bounds (min > max) are ignored without panicking.
-    sxm2.set_vbios_pwr_limits(
-        crate::rmapi::nvml_ctrl::PwrLimits {
-            min_mw: 300_000,
-            default_mw: 250_000,
-            max_mw: 200_000,
-        },
-        false,
-    );
+    sxm2.set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
+        min_mw: 300_000,
+        default_mw: 250_000,
+        max_mw: 200_000,
+    });
     assert_eq!(sxm2.power_limit_mw, 250_000);
     assert_eq!(sxm2.pwr_limits().max_mw, 260_000);
 
     // Clearing VBIOS limits falls back to the board envelope while preserving an explicit cap.
-    sxm2.clear_vbios_pwr_limits(true);
+    sxm2.clear_vbios_pwr_limits();
+    assert_eq!(sxm2.power_limit_request_mw, 250_000);
     assert_eq!(sxm2.power_limit_mw, 250_000);
     assert_eq!(sxm2.pwr_limits().max_mw, 300_000);
+}
+
+/// P106-090 (`10de:1c09`) power-cap request vs effective cap: a temporary fallback envelope
+/// must constrain the effective cap without erasing the operator request, while RMAPI
+/// reset-to-default clears the override intent so a later fallback follows its own default.
+#[test]
+fn p106_power_limit_request_survives_fallback_and_reset_clears_override() {
+    use crate::rmapi::nvml_ctrl::{
+        pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request, PwrLimits,
+    };
+    let p106_limits = PwrLimits {
+        min_mw: 60_000,
+        default_mw: 75_000,
+        max_mw: 75_000,
+    };
+    let fallback = crate::rmapi::nvml_ctrl::pwr_limits_for_board([0x130, 6, 0], 0x1c09_10de);
+    assert_eq!(fallback.default_mw, 300_000);
+
+    let mut facts = GpuFacts::new(0x1360_00a1, 0x1c09_10de, 0, 0xa1);
+    facts.set_vbios_pwr_limits(p106_limits);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (75_000, 0)
+    );
+
+    let mut set_req = [0u8; 12];
+    set_req[0] = 0;
+    set_req[1] = 0xfd;
+    let mut set_limit = |facts: &mut GpuFacts, mw: u32| {
+        set_req[4..8].copy_from_slice(&mw.to_le_bytes());
+        let limits = facts.pwr_limits();
+        let status = pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request(
+            limits,
+            &mut facts.power_limit_mw,
+            &mut facts.power_limit_request_mw,
+            &mut set_req,
+        );
+        assert_eq!(status, crate::rmapi::status::OK);
+    };
+
+    // 65 W accepted under the VBIOS envelope.
+    set_limit(&mut facts, 65_000);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (65_000, 65_000)
+    );
+
+    // Fallback envelope [150, 300] W constrains the effective cap but keeps 65 W requested.
+    facts.clear_vbios_pwr_limits();
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (150_000, 65_000)
+    );
+    facts.set_vbios_pwr_limits(p106_limits);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (65_000, 65_000)
+    );
+
+    // Explicit request equal to the current default is still an override.
+    set_limit(&mut facts, 75_000);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (75_000, 75_000)
+    );
+    facts.clear_vbios_pwr_limits();
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (150_000, 75_000)
+    );
+    facts.set_vbios_pwr_limits(p106_limits);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (75_000, 75_000)
+    );
+
+    // Reset-to-default clears override intent; fallback follows the 300 W default, not 150 W.
+    set_limit(&mut facts, 0xffff_ffff);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (75_000, 0)
+    );
+    facts.clear_vbios_pwr_limits();
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (300_000, 0)
+    );
+    facts.set_vbios_pwr_limits(p106_limits);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (75_000, 0)
+    );
 }
 
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
