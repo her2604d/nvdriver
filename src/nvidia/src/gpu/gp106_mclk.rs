@@ -44,6 +44,66 @@ pub const CLOCK_CTRL_P8: u32 = 0x8710_0006;
 pub const MCLK_P8_KHZ: u32 = 405_000;
 pub const MCLK_P0_KHZ: u32 = 4_004_000;
 
+/// Stock 580.196.07 P106-090 P8 -> P0 host clock-latch RMW steps before the
+/// first PMU SEQ script. Evidence: `tools/gp106/mclk.py` executes the original
+/// `_nv017311rm`, `_nv017076rm` and `_nv017835rm` instructions in Unicorn and
+/// matches the stock mmiotrace witness (0x88150, 0x8b980, 0x8b900).
+pub const CLOCK_LATCH_RMW: [(u32, u32, u32); 4] = [
+    (0x0008_8150, 0x0600_0000, 0x0000_0000),
+    (0x0008_b980, 0x00ff_0000, 0x0000_0000),
+    (0x0008_8150, 0x0600_0000, 0x0000_0000),
+    (0x0008_b900, 0xfc00_0000, 0xa800_0000),
+];
+
+/// Substate timing registers programmed by original `_nv017821rm` with
+/// latency 30, ratio 2, 30, 2 on P106-090 (`0x081e081e` / `0x601`).
+pub const LATCH_SUBSTATE_88A10: u32 = 0x0008_8a10;
+pub const LATCH_SUBSTATE_88A20: u32 = 0x0008_8a20;
+pub const SUBSTATE_TIMING_MASK: u32 = 0xe000_e000;
+pub const SUBSTATE_TIMING_FIELDS: (u32, u32, u32, u32) = (30, 2, 30, 2);
+
+/// Exact RMW shape used by the three stock latch leaves.
+pub const fn latch_rmw(old: u32, clear: u32, set: u32) -> u32 {
+    (old & !clear) | set
+}
+
+/// Exact field packing of original `_nv017821rm` for `0x88a10`.
+pub const fn substate_timing_value(old: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    (old & SUBSTATE_TIMING_MASK)
+        | (a & 0x3ff)
+        | ((b & 7) << 10)
+        | ((c & 0x3ff) << 16)
+        | ((d & 7) << 26)
+}
+
+/// Stock 580.196.07 P106-090 FBIO delay trim registers read back identical in
+/// P8 and P0 snapshots (`barregs-snapshot-stock-p8/p0.txt`).
+pub const FBIO_DELAY_TRIMS: [(u32, u32); 6] = [
+    (0x0098_4d74, 0x1f37_2f21),
+    (0x0098_4d78, 0x2d00_2907),
+    (0x0098_4d7c, 0x0025_232b),
+    (0x0098_4d88, 0x2333_2919),
+    (0x0098_4d8c, 0x1d00_1b21),
+    (0x0098_4d90, 0x0025_1b19),
+];
+
+/// Stock 580.196.07 P106-090 final P0 register state after SEQ step28:
+/// the training phase uses the nvgpu script values, then these board-default
+/// values are restored/completed as observed in `barregs-snapshot-stock-p0.txt`.
+pub const P0_CONFIG_FIXUPS: [(u32, u32); 4] = [
+    (0x009a_0250, 0x0000_00a1),
+    (0x009a_02a4, 0xa6b2_70e2),
+    (0x009a_033c, 0x0040_06af),
+    (0x009a_0344, 0x0060_0008),
+];
+/// P0 -> P8 restore-side register state (stock P8 snapshot).
+pub const P8_CONFIG_FIXUPS: [(u32, u32); 4] = [
+    (0x009a_0250, 0x0000_00a1),
+    (0x009a_02a4, 0xa6b2_7092),
+    (0x009a_033c, 0x0040_06af),
+    (0x009a_0344, 0x0060_0008),
+];
+
 /// `0x900050 + fbp*0x4000` values written by the stock driver on P106-090:
 /// P8/safe `0xff0004e3/e7/f1`, P0 `0xff0010e3/e7/f1`.
 pub const FBPA_050_SAFE: [u32; 3] = [0xff00_04e3, 0xff00_04e7, 0xff00_04f1];
@@ -2113,6 +2173,9 @@ pub fn init_memory_clock_hardware<I: RegisterIo>(
     for &(reg, val) in TRAINING_PATTERN.iter() {
         io.write_reg(reg, val)?;
     }
+    for &(reg, val) in FBIO_DELAY_TRIMS.iter() {
+        io.write_reg(reg, val)?;
+    }
     Ok(())
 }
 
@@ -2230,6 +2293,57 @@ mod tests {
         assert_eq!(step32.iter().filter(|&&w| w == 0x0090_8910).count(), 2);
         assert_eq!(step32.iter().filter(|&&w| w == 0x0090_8914).count(), 2);
         assert_eq!(step32.iter().filter(|&&w| w == 0x0090_8974).count(), 1);
+        // Training-time values stay in the SEQ script; stock final P0 values
+        // are applied by P0_CONFIG_FIXUPS after the script completes.
+        for (addr, val) in [
+            (0x009a_0250, 0x0000_0143),
+            (0x009a_033c, 0x0040_01ff),
+            (0x009a_0344, 0x0060_0118),
+        ] {
+            assert!(contains(step28, &[addr, val]) >= 1, "{addr:#x}={val:#x}");
+        }
+        for (addr, val) in super::P0_CONFIG_FIXUPS {
+            assert!(!(addr == 0x009a_0250 && val == 0x0000_0143));
+        }
+        assert_eq!(super::P0_CONFIG_FIXUPS.len(), 4);
+        assert_eq!(super::P8_CONFIG_FIXUPS.len(), 4);
+        assert_eq!(super::FBIO_DELAY_TRIMS.len(), 6);
+    }
+
+    #[test]
+    fn stock_p8_to_p0_clock_latch_matches_oracle_and_trace() {
+        let mut reg = [
+            (0x0008_8150u32, 0xe000_0195u32),
+            (0x0008_b980, 0x0200_a043),
+            (0x0008_b900, 0x53ff_0000),
+            (super::LATCH_SUBSTATE_88A10, 0x0864_0864),
+            (super::LATCH_SUBSTATE_88A20, 0x0000_0600),
+        ];
+        for &(address, clear, set) in &super::CLOCK_LATCH_RMW {
+            let entry = reg.iter_mut().find(|(r, _)| *r == address).unwrap();
+            entry.1 = super::latch_rmw(entry.1, clear, set);
+        }
+        assert_eq!(reg[0].1, 0xe000_0195);
+        assert_eq!(reg[1].1, 0x0200_a043);
+        assert_eq!(reg[2].1, 0xabff_0000);
+        let (a, b, c, d) = super::SUBSTATE_TIMING_FIELDS;
+        reg[3].1 = super::substate_timing_value(reg[3].1, a, b, c, d);
+        assert_eq!(reg[3].1, 0x081e_081e);
+        reg[4].1 |= 1;
+        assert_eq!(reg[4].1, 0x0000_0601);
+        // Branch coverage for the original set/clear masks.
+        assert_eq!(
+            super::latch_rmw(0x0200_a043, 0x00ff_0000, 0x0002_0000),
+            0x0202_a043
+        );
+        assert_eq!(
+            super::latch_rmw(0xe000_0195, 0x0600_0000, 0x0600_0000),
+            0xe600_0195
+        );
+        assert_eq!(
+            super::substate_timing_value(0xffff_ffff, 0x3ff, 7, 0x3ff, 7),
+            0xffff_ffff
+        );
     }
 
     #[test]

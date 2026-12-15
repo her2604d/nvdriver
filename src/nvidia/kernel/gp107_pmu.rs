@@ -1062,10 +1062,6 @@ impl BoardGroups {
                 return Ok(());
             }
             if io.clock.monotonic_ns().wrapping_sub(start) >= DEADLINE_NS {
-                let p = io.register(gp107_voltage::VID_PERIOD_REGISTER).unwrap_or(0xffff_ffff);
-                let d = io.register(gp107_voltage::VID_DUTY_REGISTER).unwrap_or(0xffff_ffff);
-                io.note(0x4c47_04f0, p);
-                io.note(0x4c47_04f1, d);
                 return Err(pmu_ls_start::TIMEOUT);
             }
             unsafe { nv_rs_os_schedule_tick() };
@@ -3083,6 +3079,34 @@ impl ClockHardware {
         Ok(())
     }
 
+    /// Stock 580.196.07 P106-090 host clock-latch sequence before the first
+    /// P8 -> P0 PMU SEQ script. REA/Unicorn oracle: tools/gp106/mclk.py.
+    #[inline(never)]
+    fn latch_gp106_p0_transition(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+        for &(reg, clear, set) in &gp106_mclk::CLOCK_LATCH_RMW {
+            let old = io.register(reg)?;
+            io.write_register(reg, gp106_mclk::latch_rmw(old, clear, set))?;
+        }
+        let old = io.register(gp106_mclk::LATCH_SUBSTATE_88A10)?;
+        let (a, b, c, d) = gp106_mclk::SUBSTATE_TIMING_FIELDS;
+        io.write_register(
+            gp106_mclk::LATCH_SUBSTATE_88A10,
+            gp106_mclk::substate_timing_value(old, a, b, c, d),
+        )?;
+        let old = io.register(gp106_mclk::LATCH_SUBSTATE_88A20)?;
+        io.write_register(gp106_mclk::LATCH_SUBSTATE_88A20, old | 1)?;
+        let started = io.now()?;
+        loop {
+            if io.register(gp106_mclk::LATCH_SUBSTATE_88A20)? & 1 == 0 {
+                return Ok(());
+            }
+            if io.timeout(started)? == NvStatus(0x65) {
+                return Err(NvStatus(0x65));
+            }
+            unsafe { nv_rs_os_schedule_tick() };
+        }
+    }
+
     #[inline(never)]
     fn write_pairs(io: &mut PmuIo<'_, '_>, pairs: &[(u32, u32)]) -> Result<(), NvStatus> {
         for &(reg, val) in pairs {
@@ -3422,12 +3446,12 @@ impl ClockHardware {
                     gp106_mclk::init_memory_clock_hardware(rom, &plan, io)?;
                 }
                 self.mclk_init_done = true;
-                io.note(0x4c47_04f2, 0x1000_0000 | plan.op_count as u32);
             } else {
                 self.mclk_touched = true;
             }
             // Stock 580.196.07 P106-090 P8 -> P0 host sequence (mmiotrace).
             Self::write_fbpa_050_gp106(io, false)?;
+            Self::latch_gp106_p0_transition(io)?;
             Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
             io.write_register(gp106_mclk::SEQ_CTRL_REG, gp106_mclk::SEQ_CTRL_P8)?;
             let n1 = self.write_static_seq(&gp106_mclk::SEQ_P8_RETRAIN_PG418)?;
@@ -3438,16 +3462,11 @@ impl ClockHardware {
             let mut training_ok = true;
             for fbp in 0..gp106_mclk::FBP_COUNT {
                 let status = io.register(0x0090_0974 + (fbp as u32) * gp106_mclk::FBP_STRIDE)?;
-                io.note(0x4c47_0508 + fbp as u32, status);
                 training_ok &= status == 0;
             }
             if !training_ok {
                 return Err(INVALID_STATE);
             }
-            let retrain_pattern = io.register(0x009a_0914)?;
-            let retrain_pll = io.register(gp106_mclk::PLL_CTRL_REG)?;
-            io.note(0x4c47_0514, retrain_pattern);
-            io.note(0x4c47_0515, retrain_pll);
             Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
             Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
             io.write_register(gp106_mclk::PLL_CTRL_REG, gp106_mclk::PLL_CTRL_P0)?;
@@ -3459,12 +3478,12 @@ impl ClockHardware {
                 let seq_buf = self.seq_buf.as_ref().ok_or(INVALID_STATE)?;
                 Self::run_seq_words_in(seq_buf, io, transport, n, 0x106)?;
             }
+            Self::write_pairs(io, &gp106_mclk::P0_CONFIG_FIXUPS)?;
             self.mclk_active_subp0 = gp106_mclk::SCOPE_TAG;
             self.mclk_p0_active = true;
             let mut training_ok = true;
             for fbp in 0..gp106_mclk::FBP_COUNT {
                 let status = io.register(0x0090_0974 + (fbp as u32) * gp106_mclk::FBP_STRIDE)?;
-                io.note(0x4c47_050b + fbp as u32, status);
                 training_ok &= status == 0;
             }
             if !training_ok {
@@ -3476,53 +3495,6 @@ impl ClockHardware {
                 gp106_mclk::CLOCK_CTRL_P0,
             )?;
             Self::write_fbpa_050_gp106(io, true)?;
-            let mux = io.register(0x0013_73f0).unwrap_or(0xffff_ffff);
-            io.note(0x4c47_04f3, mux);
-            // P106-090 P0 post-check: clock/PLL state and per-FBP DRAM training.
-            for &(note, reg) in &[
-                (0x4c47_04f5, 0x0013_2000),
-                (0x4c47_04f6, 0x0013_2004),
-                (0x4c47_04f7, 0x0013_73f0),
-                (0x4c47_04f8, 0x0013_73f4),
-                (0x4c47_04f9, 0x0013_2020),
-                (0x4c47_04fa, 0x0013_2024),
-                (0x4c47_04fb, 0x0013_2028),
-                (0x4c47_04fc, 0x0013_202c),
-                (0x4c47_04fd, 0x0090_0974),
-                (0x4c47_04fe, 0x0090_4974),
-                (0x4c47_04ff, 0x0090_8974),
-                (0x4c47_0500, 0x0090_0910),
-                (0x4c47_0501, 0x0090_4910),
-                (0x4c47_0502, 0x0090_8910),
-                (0x4c47_0503, 0x0090_0914),
-                (0x4c47_0504, 0x0090_4914),
-                (0x4c47_0505, 0x0090_8914),
-                (0x4c47_0506, 0x009a_0830),
-                (0x4c47_0507, 0x009a_0200),
-                (0x4c47_050e, 0x0013_2030),
-                (0x4c47_050f, 0x0013_2034),
-                (0x4c47_0510, 0x0013_7270),
-                (0x4c47_0511, 0x0090_0050),
-                (0x4c47_0512, 0x0090_4050),
-                (0x4c47_0513, 0x0090_8050),
-                (0x4c47_0516, 0x009a_0248),
-                (0x4c47_0517, 0x009a_0294),
-                (0x4c47_0518, 0x009a_0200),
-                (0x4c47_0519, 0x009a_0914),
-                (0x4c47_051a, 0x009a_024c),
-                (0x4c47_051b, 0x009a_029c),
-                (0x4c47_051c, 0x009a_0610),
-                (0x4c47_051d, 0x009a_0808),
-                (0x4c47_051e, 0x0008_8150),
-                (0x4c47_051f, 0x0008_b900),
-                (0x4c47_0520, 0x0008_8a10),
-                (0x4c47_0521, 0x0008_8a20),
-                (0x4c47_0522, 0x009a_0210),
-            ] {
-                if let Ok(value) = io.register(reg) {
-                    io.note(note, value);
-                }
-            }
             Ok(())
         })();
         if let Err(err) = res {
@@ -3559,13 +3531,12 @@ impl ClockHardware {
                     Some(script.len())
                 })?;
                 Self::run_seq_words_in(seq_buf, io, transport, n, 0x107)?;
+                Self::write_pairs(io, &gp106_mclk::P8_CONFIG_FIXUPS)?;
                 Ok(())
             })();
             match res {
                 Ok(()) => {
                     *mclk_p0_active = false;
-                    let mux = io.register(0x0013_73f0).unwrap_or(0xffff_ffff);
-                    io.note(0x4c47_04f4, mux);
                 }
                 Err(err) => {
                     io.note(0x4c47_01df, err.0 | 0x8900_0000);
