@@ -3509,11 +3509,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.clear_vbios_pwr_limits(has_user_override);
                 clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
             }
+            // Set on every activation: an unreadable SKU must not keep the one an earlier
+            // activation of this record read, so it falls back to "896".
+            facts.vbios_chip_sku =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
-                // Set on every activation: an unreadable SKU must not keep the one an earlier
-                // activation of this record read, so it falls back to "896".
-                facts.vbios_chip_sku =
-                    nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
                 facts.gp100_inforom = None;
                 // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
                 // and is only written here.

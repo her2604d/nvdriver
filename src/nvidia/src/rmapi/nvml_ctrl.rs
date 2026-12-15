@@ -1689,16 +1689,35 @@ pub fn fan_cooler_get_status(live_fan_pwm_fxp16: Option<u32>, params: &mut [u8])
 /// thermal event temperature thresholds, 24 bytes).
 #[inline(never)]
 pub fn thermal_event_temp(params: &mut [u8]) -> NvStatus {
+    thermal_event_temp_for_board(false, params)
+}
+
+/// 0x20808546 with the P106-090 (`10de:1c09`) board thresholds: stock 580.196.07
+/// `nvidia-smi -q` reports GPU Shutdown Temp 101 C and GPU Slowdown Temp 98 C on that
+/// board [O], instead of the GV100 90 C / 87 C programme.
+#[inline(never)]
+pub fn thermal_event_temp_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    thermal_event_temp_for_board(gpu.pci_device_id >> 16 == 0x1c09, params)
+}
+
+#[inline(never)]
+fn thermal_event_temp_for_board(p106_090: bool, params: &mut [u8]) -> NvStatus {
     if params.len() < 24 {
         return status::INVALID_PARAM_STRUCT;
     }
     let event_id = params[0];
     let (temp_fxp, factor_a, factor_b, flags) = match event_id {
-        0x0a => (0x5a00, 0x20, 0x100, 0x7), // 90 C
-        0x0c => (0x5900, 0x20, 0x100, 0x7), // 89 C
-        0x0d => (0x5700, 0x80, 0x100, 0x7), // 87 C (GPU Slowdown Temp)
+        // libnvidia-ml queries 0x0a, 0x0c and 0x0d for the reported GPU Slowdown Temp and
+        // publishes the lowest reply: P106-090 stock 98 C (all three), GV100 table 90 / 89 / 87 C.
+        0x0a => (if p106_090 { 0x6200 } else { 0x5a00 }, 0x20, 0x100, 0x7),
+        0x0c => (if p106_090 { 0x6200 } else { 0x5900 }, 0x20, 0x100, 0x7),
+        0x0d => (if p106_090 { 0x6200 } else { 0x5700 }, 0x80, 0x100, 0x7),
         0x12 | 0x13 => (0xfff8, 0x100, 0x100, 0x0),
-        0x16 => (0x5a00, 0x1, 0x1, 0x7), // 90 C (GPU Shutdown Temp)
+        // GPU Shutdown Temp: P106-090 stock 101 C, GV100 table 90 C.
+        0x16 => (if p106_090 { 0x6500 } else { 0x5a00 }, 0x1, 0x1, 0x7),
         _ => return status::NOT_SUPPORTED,
     };
     put(params, 0x04, temp_fxp);
@@ -4001,6 +4020,51 @@ mod tests {
         assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), Some(true));
         let p = prom_with_tokens(6, &[(b'i', 2, 0x40, 0x400), (b'i', 3, 0x44, 0x500)]);
         assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
+    }
+
+    /// P106-090 VBIOS `86.06.5B.00.0A` BIT `'P'` v2 slot `0x2c` Power Policy Table 3.x:
+    /// header `30 27 36 14 14 00 14 00 0a 0f 02 ...` (`hs=0x27`, `es=0x36`, `n=0x14`,
+    /// `tgpPolicyIdx=2`), entry 2 limits 60000 / 75000 / 75000 mW. Stock 580.196.07
+    /// `nvidia-smi -q` reports Min 60.00 W, Default/Current/Max 75.00 W [O].
+    #[test]
+    fn read_prom_vbios_pwr_limits_reads_p106_tgp_policy_and_rejects_bad_tables() {
+        fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+            buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 6, 1, true);
+        // BIT 'P' v2, data size 0x9c, pointer 0x200: slot 0x2c -> table at 0x300.
+        prom[0x10c..0x112].copy_from_slice(&[0x50, 2, 0x9c, 0x00, 0x00, 0x02]);
+        put_u32(&mut prom, 0x200 + 0x2c, 0x300);
+        prom[0x300..0x30b].copy_from_slice(&[
+            0x30, 0x27, 0x36, 0x14, 0x14, 0x00, 0x14, 0x00, 0x0a, 0x0f, 0x02,
+        ]);
+        let entry = 0x300 + 0x27 + 2 * 0x36;
+        put_u32(&mut prom, entry + 2, 60_000);
+        put_u32(&mut prom, entry + 6, 75_000);
+        put_u32(&mut prom, entry + 10, 75_000);
+        assert_eq!(
+            read_prom_vbios_pwr_limits(prom_reader(&prom)),
+            Some(PwrLimits {
+                min_mw: 60_000,
+                default_mw: 75_000,
+                max_mw: 75_000,
+            })
+        );
+
+        // Out-of-range tgpPolicyIdx, malformed bounds and absent slot fall back to None.
+        let mut bad_idx = prom;
+        bad_idx[0x30a] = 0x14;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&bad_idx)), None);
+        let mut bad_bounds = prom;
+        put_u32(&mut bad_bounds, entry + 6, 50_000);
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&bad_bounds)), None);
+        let mut no_slot = prom;
+        put_u32(&mut no_slot, 0x200 + 0x2c, 0);
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&no_slot)), None);
+        let mut short = prom;
+        short[0x10e] = 0x2c;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&short)), None);
     }
 
     #[test]

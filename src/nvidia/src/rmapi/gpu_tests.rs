@@ -13935,12 +13935,12 @@ fn gp100_answers_the_clock_tables_nvidia_smi_reads() {
     }
 }
 
-/// `0x208001a4` on a Tesla P100 PCIe 16 GB: stock 580.178.04 prints "GPU Part Number
-/// 15F8-892-A1", the chip SKU "892" being the VBIOS BIT `'i'` string at +0x30 [O]. Read through
-/// the PROM window; a blank or unreadable field gives no SKU. Every other chip, and a P100
-/// without a SKU, keeps "<device>-896-A1".
+/// `0x208001a4`: the chip SKU comes from the VBIOS BIT `'i'` string at +0x30. Stock
+/// 580.178.04 prints "15F8-892-A1" on a Tesla P100 PCIe 16 GB and "1C09-090-A1" on a
+/// P106-090 (`10de:1c09`, VBIOS `86.06.5B.00.0A`) [O]. A blank or unreadable field gives
+/// no SKU and keeps the "<device>-896-A1" fallback.
 #[test]
-fn gp100_part_number_takes_the_chip_sku_from_the_vbios() {
+fn part_number_takes_the_chip_sku_from_the_vbios() {
     // A PROM image with a BIT header at 0x100 and one `'i'` v2 token whose data is at 0x200.
     let mut rom = std::vec![0u8; 0x1000];
     rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
@@ -13999,7 +13999,16 @@ fn gp100_part_number_takes_the_chip_sku_from_the_vbios() {
     assert_eq!(part(&mut p100), answer(0x15f8, b"892\0"));
     let mut unread = Gp100Subdevice::new();
     assert_eq!(part(&mut unread), answer(0x15f8, b"896\0"), "SKU not read");
-    // Another P100 board, GV100 and GP102 keep the GV100 SKU, even with a SKU set.
+    let mut p106 = Gp100Subdevice::with_chip(0x1360_00a1, 0x1c09_10de);
+    p106.facts().vbios_chip_sku = *b"090\0";
+    assert_eq!(part(&mut p106), answer(0x1c09, b"090\0"));
+    let mut p106_unread = Gp100Subdevice::with_chip(0x1360_00a1, 0x1c09_10de);
+    assert_eq!(
+        part(&mut p106_unread),
+        answer(0x1c09, b"896\0"),
+        "P106-090 SKU not read"
+    );
+    // Once a board's BIT 'i' SKU was read, every chip family reports it in the part number.
     for (boot0, pci) in [
         (0x1300_00a1, 0x15f7_10de),
         (0x1400_00a1, 0x1db5_10de),
@@ -14007,7 +14016,66 @@ fn gp100_part_number_takes_the_chip_sku_from_the_vbios() {
     ] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         other.facts().vbios_chip_sku = *b"892\0";
-        assert_eq!(part(&mut other), answer(pci >> 16, b"896\0"), "{pci:#x}");
+        assert_eq!(part(&mut other), answer(pci >> 16, b"892\0"), "{pci:#x}");
+    }
+}
+
+/// `0x20808546` thermal thresholds on P106-090: stock 580.196.07 reports GPU Shutdown Temp
+/// 101 C and GPU Slowdown Temp 98 C [O]. GV100 keeps its 90 C / 87 C replies.
+#[test]
+fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
+    use crate::rmapi::nvml_ctrl;
+    let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
+    let p106 = GpuFacts::new(0x1360_00a1, 0x1c09_10de, 0, 0xa1);
+    let mut params = [0u8; 24];
+    for (facts, shutdown) in [(gv100, 90u32), (p106, 101)] {
+        params.fill(0);
+        params[0] = 0x16;
+        assert_eq!(
+            nvml_ctrl::thermal_event_temp_for_gpu(&facts, &mut params),
+            status::OK
+        );
+        assert_eq!(word(&params, 4), shutdown << 8);
+        for (event, expected) in if shutdown == 101 {
+            [(0x0a, 98u32), (0x0c, 98), (0x0d, 98)]
+        } else {
+            [(0x0a, 90u32), (0x0c, 89), (0x0d, 87)]
+        } {
+            params.fill(0);
+            params[0] = event;
+            assert_eq!(
+                nvml_ctrl::thermal_event_temp_for_gpu(&facts, &mut params),
+                status::OK
+            );
+            assert_eq!(word(&params, 4), expected << 8);
+        }
+    }
+}
+
+/// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
+/// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
+/// Brand instead of branding every GPU as Tesla.
+#[test]
+fn gpu_info_v2_tesla_capability_follows_product_brand() {
+    let p106 = GpuFacts::new(0x1360_00a1, 0x1c09_10de, 0, 0xa1);
+    let v100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+    assert!(!p106.is_tesla_brand());
+    assert!(v100.is_tesla_brand());
+    for (facts, expected) in [(p106, 0u32), (v100, 1u32)] {
+        let mut query = [0u8; 564];
+        query[..4].copy_from_slice(&1u32.to_le_bytes());
+        query[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+        assert_eq!(
+            super::gpu::gpu_info_v2_for_gpu(
+                0,
+                false,
+                Some(&facts.props),
+                facts.is_tesla_brand(),
+                &mut query,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&query, 8), expected);
     }
 }
 
