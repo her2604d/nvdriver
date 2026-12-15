@@ -225,6 +225,20 @@ pub fn boost_operating_point(
     fll: &[u8],
     status: &[u8],
 ) -> Result<OperatingPoint, NvStatus> {
+    boost_operating_point_formode(rom, fll, status, false)
+}
+
+/// P106-090 has two usable upper points: the VBIOS boost row (~1354 MHz) is
+/// the Boost 3.0 rated point, while the highest point within P0 max and
+/// <= 1.06875 V (~1885 MHz) is the static GPU Boost target. When the Boost 3.0
+/// governor is enabled, start from the VBIOS boost row so its ladder can step
+/// up to the top point; otherwise keep the static highest-point behavior.
+pub fn boost_operating_point_formode(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    boost3_ladder: bool,
+) -> Result<OperatingPoint, NvStatus> {
     let pstates = ClockPstates::from_rom(rom)?;
     let boost = pstates
         .turbo_boost_clock(0)
@@ -240,7 +254,7 @@ pub fn boost_operating_point(
     // boost index: stock reaches ~1885 MHz (raw FLL units 3770) while the
     // VBIOS boost row is only 2708 (1354 MHz). Target the highest VBIOS V/F
     // point within the P0 maximum instead of the lower base-boost entry.
-    let gpc_point = if rom_pci_device_id(rom) == Some(0x1c09) {
+    let gpc_point = if rom_pci_device_id(rom) == Some(0x1c09) && !boost3_ladder {
         highest_point_at_or_below(
             &domains,
             &programs,

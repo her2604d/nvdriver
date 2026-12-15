@@ -821,8 +821,14 @@ impl BoardGroups {
         rom: &[u8],
         fll: &[u8],
         status: &[u8],
+        boost3_ladder: bool,
     ) -> Result<OperatingPoint, NvStatus> {
-        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)?;
+        let point = gp107_clock_transition::boost_operating_point_formode(
+            rom,
+            fll,
+            status,
+            boost3_ladder,
+        )?;
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);
@@ -1659,7 +1665,17 @@ impl Session {
         mut status: ImageBuffer,
     ) -> Result<RuntimeClock, NvStatus> {
         BoardGroups::read_clock_curve(io, transport, status.bytes_mut())?;
-        let point = BoardGroups::note_operating_point(io, tables.rom, tables.fll, status.bytes())?;
+        let boost3_requested = (board.gp102 || board.gp106)
+            && gp10x_boost3::Boost3Mode::from_param(crate::adapter_start::effective_gp10x_boost3(
+                io.aperture.guard.pci_token(),
+            )) == gp10x_boost3::Boost3Mode::Enable;
+        let point = BoardGroups::note_operating_point(
+            io,
+            tables.rom,
+            tables.fll,
+            status.bytes(),
+            board.gp106 && boost3_requested,
+        )?;
         let vid = gp107_voltage::ThermalVid::from_groups(board.voltage.bytes())?;
         vid.expected_duty(point.rail.target_uv)?;
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
@@ -2576,7 +2592,9 @@ impl ClockHardware {
         let vf_bytes = b3.vf_status.bytes();
         // Refresh rated_point from live temperature-compensated VF curve so warm step-downs
         // never request a stale cold-boot voltage below the live VF floor.
-        if let Ok(live_rated) = gp107_clock_transition::boost_operating_point(rom, fll, vf_bytes) {
+        if let Ok(live_rated) =
+            gp107_clock_transition::boost_operating_point_formode(rom, fll, vf_bytes, true)
+        {
             if live_rated.clocks.gpc_khz <= initial_peak.clocks.gpc_khz
                 && live_rated.rail.target_uv <= gp10x_boost3::MAX_BOOST3_VOLTAGE_UV
             {
@@ -3122,6 +3140,34 @@ impl ClockHardware {
         }
     }
 
+    /// Stock 580.196.07 P106-090 P0 -> P8 host un-latch sequence before the
+    /// downclock SEQ script (mmiotrace 64.217005-64.217037).
+    #[inline(never)]
+    fn unlatch_gp106_p8_transition(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+        for &(reg, clear, set) in &gp106_mclk::CLOCK_RESTORE_RMW {
+            let old = io.register(reg)?;
+            io.write_register(reg, gp106_mclk::latch_rmw(old, clear, set))?;
+        }
+        let old = io.register(gp106_mclk::LATCH_SUBSTATE_88A10)?;
+        let (a, b, c, d) = gp106_mclk::SUBSTATE_TIMING_P8_FIELDS;
+        io.write_register(
+            gp106_mclk::LATCH_SUBSTATE_88A10,
+            gp106_mclk::substate_timing_value(old, a, b, c, d),
+        )?;
+        let old = io.register(gp106_mclk::LATCH_SUBSTATE_88A20)?;
+        io.write_register(gp106_mclk::LATCH_SUBSTATE_88A20, old | 1)?;
+        let started = io.now()?;
+        loop {
+            if io.register(gp106_mclk::LATCH_SUBSTATE_88A20)? & 1 == 0 {
+                return Ok(());
+            }
+            if io.timeout(started)? == NvStatus(0x65) {
+                return Err(NvStatus(0x65));
+            }
+            unsafe { nv_rs_os_schedule_tick() };
+        }
+    }
+
     #[inline(never)]
     fn write_pairs(io: &mut PmuIo<'_, '_>, pairs: &[(u32, u32)]) -> Result<(), NvStatus> {
         for &(reg, val) in pairs {
@@ -3534,6 +3580,13 @@ impl ClockHardware {
         }
         if active_subp0 == gp106_mclk::SCOPE_TAG {
             let res: Result<(), NvStatus> = (|| {
+                io.write_register(
+                    gp106_mclk::CLOCK_CTRL_137270,
+                    gp106_mclk::CLOCK_CTRL_P8,
+                )?;
+                Self::write_fbpa_050_gp106(io, false)?;
+                Self::unlatch_gp106_p8_transition(io)?;
+                Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
                 io.write_register(gp106_mclk::SEQ_CTRL_REG, gp106_mclk::SEQ_CTRL_P8)?;
                 let n = Self::write_seq_words_in(seq_buf, |w| {
                     let script = &gp106_mclk::SEQ_STEP32_LS_PG418;
@@ -3547,6 +3600,8 @@ impl ClockHardware {
                 })?;
                 Self::run_seq_words_in(seq_buf, io, transport, n, 0x107)?;
                 Self::write_pairs(io, &gp106_mclk::P8_CONFIG_FIXUPS)?;
+                Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
+                Self::write_fbpa_050_gp106(io, false)?;
                 Ok(())
             })();
             match res {
