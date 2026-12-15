@@ -787,6 +787,12 @@ fn engine_pmc_mask(guard: &mut LockedGpuRegisters, engine: u32) -> Result<u32, i
 
 fn reset_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
     masked_write(guard, base + 0x3c0, 1, 1)?;
+    for _ in 0..1000 {
+        if read_pri_status(guard, base + 0x3c0)? & 1 != 0 {
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(10) };
+    }
     unsafe { nv_rs_os_busy_us(10) };
     masked_write(guard, base + 0x3c0, 1, 0)?;
     for _ in 0..1000 {
@@ -796,6 +802,58 @@ fn reset_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
         unsafe { nv_rs_os_busy_us(10) };
     }
     Err(-110)
+}
+
+/// Halt request _nv028516rm: ICD_COMMAND (base+0xa4) = 2 and wait bit 9.
+fn halt_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<u32, i32> {
+    guard.write(base + 0xa4, 2)?;
+    let mut value = 0;
+    for _ in 0..2000 {
+        value = guard.read(base + 0xa4)?;
+        if value & 0x200 != 0 {
+            return Ok(value);
+        }
+        unsafe { nv_rs_os_busy_us(10) };
+    }
+    Ok(value)
+}
+
+fn reset_falcon_checked(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
+    masked_write(guard, base + 0x3c0, 1, 1)?;
+    let mut asserted = false;
+    for _ in 0..1000 {
+        if read_pri_status(guard, base + 0x3c0)? & 1 != 0 {
+            asserted = true;
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(10) };
+    }
+    if !asserted {
+        return Err(-110);
+    }
+    unsafe { nv_rs_os_busy_us(10) };
+    masked_write(guard, base + 0x3c0, 1, 0)?;
+    for _ in 0..1000 {
+        if read_pri_status(guard, base + 0x10c)? & 6 == 0 {
+            return Ok(());
+        }
+        unsafe { nv_rs_os_busy_us(10) };
+    }
+    Err(-110)
+}
+
+/// Full Falcon v1 reset as performed by nvkm_falcon_reset (gm200_flcn_disable
+/// + gm200_flcn_enable): clear interface bits, mask interrupts, pulse the
+/// engine reset, then program the RM/boot-id register from PMC_BOOT_0.
+fn reset_falcon_full(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
+    masked_write(guard, base + 0x048, 3, 0)?;
+    guard.write(base + 0x014, u32::MAX)?;
+    let _ = halt_falcon(guard, base).unwrap_or(0xffff_ffff);
+    reset_falcon_checked(guard, base)?;
+    reset_falcon_checked(guard, base)?;
+    let boot0 = read_pri_status(guard, 0)?;
+    guard.write(base + 0x084, boot0)?;
+    Ok(())
 }
 
 /// Reset the GP102 PMU Falcon via `NV_PPWR_FALCON_ENGINE` (`0x10a3c0`) and wait for
@@ -843,31 +901,49 @@ fn stage_falcon_bootloader(
     base: u32,
     acr: &AcrFirmware<'_>,
 ) -> Result<(), i32> {
-    let code_capacity = (guard.read(base + 0x108)? & 0x1ff) << 8;
+    let hwcfg = guard.read(base + 0x108)?;
+    let code_capacity = (hwcfg & 0x1ff) << 8;
     let boot_len = u32::try_from(acr.bootloader.len()).map_err(|_| -22)?;
     if boot_len == 0 || boot_len & 0xff != 0 {
         return Err(-22);
     }
     let boot_offset = code_capacity.checked_sub(boot_len).ok_or(-22)?;
+
+    let mut storage = [0; 0x54];
+    let descriptor = &mut storage[..acr.boot_descriptor_bytes()];
+    acr.boot_descriptor(CODE_VA, descriptor).map_err(|_| -22)?;
+    let boundary = guard.read(base + 0x268)? << 8;
+    let bytes = descriptor.len() as u32;
+    if boundary != 0 && boundary < bytes {
+        return Err(-22);
+    }
+    let protected = boundary == 0;
+    let mode = if protected { 1 << 28 } else { 0 };
+    guard.write(base + 0x1c0, (1 << 24) | mode)?;
+    for word in descriptor.chunks_exact(4) {
+        guard.write(base + 0x1c4, get_word(word))?;
+        if protected {
+            let st = guard.read(base + 0x1c0)?;
+            if st & 0xe000_0000 != 0 {
+                return Err(-5);
+            }
+        }
+    }
+    if !protected {
+        guard.write(base + 0x1c0, (1 << 25) | mode)?;
+        for word in descriptor.chunks_exact(4) {
+            let actual = guard.read(base + 0x1c4)?;
+            if actual != get_word(word) {
+                return Err(-5);
+            }
+        }
+    }
+
     guard.write(base + 0x180, (1 << 24) | boot_offset)?;
     for (index, block) in acr.bootloader.chunks_exact(0x100).enumerate() {
         guard.write(base + 0x188, (acr.boot_address >> 8) + index as u32)?;
         for word in block.chunks_exact(4) {
             guard.write(base + 0x184, get_word(word))?;
-        }
-    }
-
-    let mut storage = [0; 0x54];
-    let descriptor = &mut storage[..acr.boot_descriptor_bytes()];
-    acr.boot_descriptor(CODE_VA, descriptor).map_err(|_| -22)?;
-    guard.write(base + 0x1c0, 1 << 24)?;
-    for word in descriptor.chunks_exact(4) {
-        guard.write(base + 0x1c4, get_word(word))?;
-    }
-    guard.write(base + 0x1c0, 1 << 25)?;
-    for word in descriptor.chunks_exact(4) {
-        if guard.read(base + 0x1c4)? != get_word(word) {
-            return Err(-5);
         }
     }
     Ok(())
@@ -1026,7 +1102,7 @@ fn run_falcon_bootloader(
     let pci = guard.pci_token();
     guard.write(base + 0x040, 0xcafe_beef)?;
     guard.write(base + 0x104, boot)?;
-    guard.write(base + 0x100, 2)?;
+    start_falcon(guard, base)?;
     let mut clock = crate::clock::LinuxClock;
     let start = clock.monotonic_ns();
     while clock.monotonic_ns().wrapping_sub(start) < 2_000_000_000 {
@@ -1075,7 +1151,15 @@ fn unload_protection(
     let status = (|| {
         write_image(aperture, code, image)?;
         check_image(aperture, code, image)?;
-        reset_falcon(aperture.guard, PMU)?;
+        reset_falcon_full(aperture.guard, PMU)?;
+        // Original ACR-unload launch preamble: mask Falcon interrupts,
+        // clear DMACTL bit 0 and enable the protected DMEM port through
+        // 0x10ae24 bit 7 before staging the descriptor.
+        aperture.guard.write(PMU + 0x014, 0xffff)?;
+        let dmactl = aperture.guard.read(PMU + 0x10c)?;
+        aperture.guard.write(PMU + 0x10c, dmactl & !1)?;
+        let value = aperture.guard.read(0x10_ae24)?;
+        aperture.guard.write(0x10_ae24, value | 0x80)?;
         bind_pmu_instance(aperture.guard, instance)?;
         stage_falcon_bootloader(aperture.guard, PMU, unload)?;
         run_falcon_bootloader(aperture.guard, PMU, unload.boot_address, 0x1d)
@@ -2102,10 +2186,13 @@ pub(crate) fn prepare_runtime_clock(
     // GP104 (GTX 1070 Ti only) runs the GP102 board path: six VIN fuse words, PROM
     // fallback, GP102 FLL restore and MCLK hooks. Its GPC FLL count is read from PMC_BOOT_0.
     let gp102 = matches!(chip, ChipId::Gp102 | ChipId::Gp104);
+    let gp106 = chip == ChipId::Gp106;
     // GP104: GTX 1070 Ti (10de:1b82, verified by the #554 author) and GTX 1080 (10de:1b80).
+    // GP106: P106-090 (10de:1c09) only; uses the two-GPC GP107-style board path.
     let board_ids: &[u32] = match chip {
         ChipId::Gp102 => &[0x1b06_10de],
         ChipId::Gp104 => &[0x1b82_10de, 0x1b80_10de],
+        ChipId::Gp106 => &[0x1c09_10de],
         _ => &[],
     };
     if !board_ids.is_empty() {
@@ -2121,11 +2208,11 @@ pub(crate) fn prepare_runtime_clock(
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
-    let board = match unsafe { pmu::BoardGroups::from_acpi(pci, &fuses, gp102) } {
+    let board = match unsafe { pmu::BoardGroups::from_acpi(pci, &fuses, gp102, gp106) } {
         Ok(board) => board,
-        Err(_) if gp102 => {
+        Err(_) if gp102 || chip == ChipId::Gp106 => {
             let mut guard = unsafe { lease.lock_register_io()? };
-            pmu::BoardGroups::from_prom(&mut guard, &fuses)?
+            pmu::BoardGroups::from_prom(&mut guard, &fuses, gp102, gp106)?
         }
         Err(error) => return Err(error),
     };
@@ -2257,7 +2344,7 @@ impl PreparedFirmware {
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
         let mut guard = unsafe { lease.lock_register_io() }.map_err(Fatal)?;
         let pmu_baseline = if board.is_some() {
-            Some(pmu::read_clock_state(&mut guard, board.is_some_and(|board| board.0.is_gp102())).map_err(|error| Fallback(pmu::errno(error)))?)
+            Some(pmu::read_clock_state(&mut guard, board.is_some_and(|board| board.0.is_gp102()), board.is_some_and(|board| board.0.is_gp106())).map_err(|error| Fallback(pmu::errno(error)))?)
         } else {
             None
         };
@@ -2619,6 +2706,9 @@ impl ActiveAcrCycle {
             self.sec2_mask,
             &self.state,
         )?;
+        if let Some(session) = self.pmu.as_mut() {
+            session.get().restore_gating(aperture).map_err(|_| -5)?;
+        }
         self.flush.restore(aperture.guard)?;
         if self.state.touched_sec2 || self.state.graphics_state.is_some() {
             aperture.guard.write(PMC_ENABLE, self.sec2_pmc)?;

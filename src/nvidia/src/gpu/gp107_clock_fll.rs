@@ -47,12 +47,12 @@ pub fn fll_request_matches(expected: u32, actual: u32) -> bool {
         && matches!(actual_mode, 1 | 3)
 }
 
-pub fn clock_state_matches(expected: &[u32; 18], observed: &[u32; 18], gp102: bool) -> bool {
+pub fn clock_state_matches(expected: &[u32; 18], observed: &[u32; 18], gp102: bool, gp106: bool) -> bool {
     if observed[0] != expected[0] || observed[1] != expected[1] {
         return false;
     }
     let required = if gp102 { 1 } else { FLL_LOCK_ENABLED };
-    let pairs = if gp102 { 8 } else { 4 };
+    let pairs = if gp102 { 8 } else if gp106 { 3 } else { 4 };
     for index in 0..pairs {
         let ctrl_index = 2 + index * 2;
         let expected_ctrl = expected[ctrl_index];
@@ -161,6 +161,26 @@ pub fn serialize_group(
     domains: &ClockDomains<'_>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
+    serialize_group_inner(rom, domains, out, false)
+}
+
+/// P106-090 (GP106, 5 SM) exposes only GPC FLL controller 4; the VBIOS table still
+/// lists the absent controller 3 as the GPC master. Drop that row and re-master the
+/// remaining controllers so the PMU group matches the silicon.
+pub fn serialize_group_gp106(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    serialize_group_inner(rom, domains, out, true)
+}
+
+fn serialize_group_inner(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    out: &mut [u8],
+    single_gpc: bool,
+) -> Result<(), NvStatus> {
     if out.len() != GROUP_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -183,7 +203,8 @@ pub fn serialize_group(
     let mut controller_ids = 0u32;
     let mut domain_master = [u8::MAX; 32];
     let mut broadcast = [0u32; 32];
-    for (index, record) in records.chunks_exact(stride).enumerate() {
+    let mut next_index = 0usize;
+    for record in records.chunks_exact(stride) {
         if record[0] == 0 {
             continue;
         }
@@ -205,6 +226,11 @@ pub fn serialize_group(
         if !matches!(domain_index, 0 | 1 | 3) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        if single_gpc && record[2] == 3 {
+            continue;
+        }
+        let index = next_index;
+        next_index += 1;
         let domain = domains
             .domains()
             .find(|d| d.index == domain_index)
@@ -504,22 +530,22 @@ mod tests {
         for i in 0..8 {
             restored[2 + i * 2 + 1] = 0x1020_0305;
         }
-        assert!(clock_state_matches(&baseline, &restored, true));
+        assert!(clock_state_matches(&baseline, &restored, true, false));
 
         // Any single GP102 FLL left at a higher ndiv (including GPC5 at index 7) must fail.
         let mut left_boosted = restored;
         left_boosted[2 + 7 * 2 + 1] = 0x1020_07d5;
-        assert!(!clock_state_matches(&baseline, &left_boosted, true));
+        assert!(!clock_state_matches(&baseline, &left_boosted, true, false));
 
         // VID period or duty mismatch must fail.
         let mut bad_vid = restored;
         bad_vid[1] = 0x0000_0041;
-        assert!(!clock_state_matches(&baseline, &bad_vid, true));
+        assert!(!clock_state_matches(&baseline, &bad_vid, true, false));
 
         // Control register mismatch must fail.
         let mut bad_ctrl = restored;
         bad_ctrl[2] = 0x0000_0000;
-        assert!(!clock_state_matches(&baseline, &bad_ctrl, true));
+        assert!(!clock_state_matches(&baseline, &bad_ctrl, true, false));
 
         // GP107 requires FLL_LOCK_ENABLED (0x0001_0001) to treat a controller as active.
         let mut gp107_base = [0u32; 18];
@@ -533,7 +559,7 @@ mod tests {
         for i in 0..4 {
             gp107_restored[2 + i * 2 + 1] = 0x1020_0305;
         }
-        assert!(clock_state_matches(&gp107_base, &gp107_restored, false));
+        assert!(clock_state_matches(&gp107_base, &gp107_restored, false, false));
 
         // On GP107, if lock bit is absent at baseline, raw request must match verbatim.
         let mut gp107_unlocked = gp107_base;
@@ -543,12 +569,13 @@ mod tests {
         assert!(!clock_state_matches(
             &gp107_unlocked,
             &gp107_unlocked_restored,
+            false,
             false
         ));
 
         // On GP107, losing lock bit at teardown fails even when ndiv matches.
         let mut gp107_lost_lock = gp107_restored;
         gp107_lost_lock[2] = 0x0000_0001;
-        assert!(!clock_state_matches(&gp107_base, &gp107_lost_lock, false));
+        assert!(!clock_state_matches(&gp107_base, &gp107_lost_lock, false, false));
     }
 }
