@@ -525,7 +525,7 @@ impl BoardGroups {
             *dst = core::hint::black_box(src);
         }
         drop(assembled);
-        let boost3_delta_khz = if gp102 && gp10x_boost3::Boost3Mode::from_param(
+        let boost3_delta_khz = if (gp102 || gp106) && gp10x_boost3::Boost3Mode::from_param(
             crate::adapter_start::effective_gp10x_boost3(guard.pci_token()),
         ) == gp10x_boost3::Boost3Mode::Enable
         {
@@ -757,7 +757,7 @@ impl BoardGroups {
             )?;
         }
         let pci = io.aperture.guard.pci_token();
-        let fan_mode = if self.gp102 {
+        let fan_mode = if self.gp102 || self.gp106 {
             gp10x_fan::FanPmuMode::from_param(crate::adapter_start::effective_gp10x_fan_pmu(pci))
         } else {
             gp10x_fan::FanPmuMode::Off
@@ -790,7 +790,7 @@ impl BoardGroups {
                 if !self.gp106 {
                     Self::load_vin(io, transport)?;
                 }
-                if self.gp102
+                if (self.gp102 || self.gp106)
                     && gp10x_boost3::Boost3Mode::from_param(
                         crate::adapter_start::effective_gp10x_boost3(pci),
                     ) == gp10x_boost3::Boost3Mode::Enable
@@ -1686,9 +1686,9 @@ impl Session {
         }
         let (vid_period, vid_base_uv, vid_scale_uv) = vid.calibration();
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
-        let boost3 = if board.gp102 { Self::try_init_boost3(io, transport, tables, status, point, initial_uv)? } else { None };
+        let boost3 = if board.gp102 || board.gp106 { Self::try_init_boost3(io, transport, tables, status, point, initial_uv)? } else { None };
         let clock = RuntimeClock::allocate(tables.fll, tables.rom, vid, baseline, point, levels.highest_target(), board.gp102, board.gp106, boost3);
-        if board.gp102 {
+        if board.gp102 || board.gp106 {
             let pci = io.aperture.guard.pci_token();
             if clock.is_ok() {
                 crate::rmapi_node::gp10x_publish_vid_calibration(pci, vid_period, vid_base_uv, vid_scale_uv);
@@ -1719,7 +1719,7 @@ impl Session {
         let latched_before = clock.data().hardware.mclk_restore_failed;
         let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
         let pci = io.aperture.guard.pci_token();
-        if clock.data().hardware.gp102 {
+        if clock.data().hardware.gp102 || clock.data().hardware.gp106 {
             crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, None);
             crate::rmapi_node::gp10x_clear_vid_calibration(pci);
         }
@@ -1758,7 +1758,7 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        if clock.hardware.gp102 {
+        if clock.hardware.gp102 || clock.hardware.gp106 {
             let clearing_owner = match request {
                 Some([client, handle, flags, _, destroy])
                     if destroy != 0 || flags == gp107_boost::CLEAR_CUDA =>
@@ -1844,7 +1844,11 @@ impl Session {
         } else {
             policy.hardware.service_boost3(policy.io, policy.transport);
             let fast_tick = policy.hardware.boost3_fast_tick();
-            let now = if policy.hardware.gp102 { policy.io.clock.monotonic_ns() } else { 0 };
+            let now = if policy.hardware.gp102 || policy.hardware.gp106 {
+                policy.io.clock.monotonic_ns()
+            } else {
+                0
+            };
             let run_boost_tick = if !fast_tick {
                 policy.hardware.boost_tick_last_ns = now;
                 true
@@ -2064,6 +2068,9 @@ impl ClockHardware {
         if self.mclk_restore_failed || self.thermal_guard.is_latched() {
             return Err(INVALID_STATE);
         }
+        if self.gp106 && self.thermal_guard.p0_denied() {
+            return Ok(());
+        }
         if self.raised {
             return Ok(());
         }
@@ -2172,6 +2179,14 @@ impl ClockHardware {
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
         if self.gp102 { return self.restore_gp102(io, transport); }
+        if self.boost3.is_some() {
+            unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), false) };
+            if let Some(b3) = self.boost3.as_mut() {
+                b3.gov.reset();
+                b3.fast_tick_on = false;
+                b3.inject_transition_56 = false;
+            }
+        }
         if self.gp106 {
             if self.mclk_restore_failed {
                 io.note(0x4c47_01b9, INVALID_STATE.0);
@@ -3667,8 +3682,12 @@ impl ClockHardware {
             gp10x_mclk_p0::ThermalAction::None => {}
             gp10x_mclk_p0::ThermalAction::StepDownMclkP8 => {
                 io.note(0x4c47_0240, temp_c.unwrap_or(0));
-                self.step_down_boost3_to_rated(io, transport);
-                if let Err(err) = self.restore_mclk_p8(io, transport) {
+                if self.boost3.is_some() {
+                    self.step_down_boost3_to_rated(io, transport);
+                    if let Err(err) = self.restore_mclk_p8(io, transport) {
+                        io.note(0x4c47_0243, err.0);
+                    }
+                } else if let Err(err) = self.restore(io, transport) {
                     io.note(0x4c47_0243, err.0);
                 }
             }

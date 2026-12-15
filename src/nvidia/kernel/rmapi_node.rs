@@ -1976,7 +1976,13 @@ pub(crate) unsafe fn activate_runtime(
 /// GTX 1070 Ti (PMC_BOOT_0 architecture/implementation 0x132 / 0x134).
 #[cfg(not(nv_rs_edu_guest))]
 fn gp10x_clock_board(boot0: u32, pci_device_id: u32) -> bool {
-    matches!(((boot0 >> 20) & 0x1ff, pci_device_id), (0x132, 0x1b06_10de) | (0x134, 0x1b82_10de) | (0x134, 0x1b80_10de))
+    matches!(
+        ((boot0 >> 20) & 0x1ff, pci_device_id),
+        (0x132, 0x1b06_10de)
+            | (0x134, 0x1b82_10de)
+            | (0x134, 0x1b80_10de)
+            | (0x136, 0x1c09_10de)
+    )
 }
 
 /// On-demand rate-limited hwmon refresh for pre-GSP GPUs (Maxwell/Pascal/Volta).
