@@ -857,12 +857,24 @@ impl BoardGroups {
         }
     }
 
-    fn set_fll_requests(io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, fll: &[u8], point: OperatingPoint, ascending: bool, packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES]) -> Result<(), NvStatus> {
+    fn set_fll_requests(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        fll: &[u8],
+        point: OperatingPoint,
+        ascending: bool,
+        packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
+        gp102: bool,
+        gp106: bool,
+    ) -> Result<(), NvStatus> {
         if let Err(status) = Self::request_fll(io, transport, point, ascending, packet) {
-            io.note(0x4c47_026c, (1u32 << 24) | (u32::from(packet[5]) << 16) | (status.0 & 0xffff));
+            io.note(
+                0x4c47_026c,
+                (1u32 << 24) | (u32::from(packet[5]) << 16) | (status.0 & 0xffff),
+            );
             return Err(status);
         }
-        Self::verify_fll(io, fll, point.clocks, true, false)
+        Self::verify_fll(io, fll, point.clocks, gp102, gp106)
     }
 
     fn load_fll(
@@ -2307,7 +2319,7 @@ impl ClockHardware {
             |(io, transport, _, packet_buf, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
+                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet, true, false)?;
                 io.note(0x4c47_01ae, 1);
                 Ok(())
             },
@@ -2383,14 +2395,14 @@ impl ClockHardware {
         if target.rail.target_uv > cur.rail.target_uv {
             // Raising: voltage first, then clocks (ascending).
             let _ = BoardGroups::set_verified_voltage(io, transport, &self.vid, target.rail, packet, true)?;
-            BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, true, packet)?;
+            BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, true, packet, self.gp102, self.gp106)?;
         } else if target.rail.target_uv < cur.rail.target_uv {
             // Lowering: clocks first (descending), then voltage.
-            BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, false, packet)?;
+            BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, false, packet, self.gp102, self.gp106)?;
             let _ = BoardGroups::set_verified_voltage(io, transport, &self.vid, target.rail, packet, true)?;
         } else {
             let ascending = target.clocks.gpc_khz >= cur.clocks.gpc_khz;
-            BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, ascending, packet)?;
+            BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, ascending, packet, self.gp102, self.gp106)?;
         }
         self.current = target;
         Ok(())
@@ -2469,7 +2481,7 @@ impl ClockHardware {
             |(hw, io, transport), clocks_at_cur_rail| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     hw.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                BoardGroups::set_fll_requests(io, transport, hw.fll.bytes(), clocks_at_cur_rail, false, packet)
+                BoardGroups::set_fll_requests(io, transport, hw.fll.bytes(), clocks_at_cur_rail, false, packet, hw.gp102, hw.gp106)
             },
             |(hw, io, transport), rated_rail| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
@@ -2859,6 +2871,7 @@ impl ClockHardware {
         let vid = &self.vid;
         let baseline = self.baseline;
         let active_subp0 = self.mclk_active_subp0;
+        let (gp102, gp106) = (self.gp102, self.gp106);
         let Some(seq_buf) = self.seq_buf.as_mut() else { return gp10x_mclk_p0::TeardownOutcome::MclkRestoreFailed(INVALID_STATE); };
         let packet_buf = &mut self.packet;
         let mclk_active_flag = &mut self.mclk_p0_active;
@@ -2893,7 +2906,7 @@ impl ClockHardware {
             |(io, transport, _, packet_buf, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
+                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet, gp102, gp106)?;
                 io.note(0x4c47_01ae, 1);
                 Ok(())
             },
