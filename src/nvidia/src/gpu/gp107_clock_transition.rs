@@ -158,6 +158,48 @@ fn point_at_or_above(
     chosen.ok_or(NvStatus::NOT_SUPPORTED)
 }
 
+fn highest_point_at_or_below(
+    domains: &ClockDomains<'_>,
+    programs: &ClockPrograms<'_>,
+    status: &[u8],
+    domain_index: u8,
+    max_mhz: u16,
+    max_uv: u32,
+) -> Result<(u8, VfPair), NvStatus> {
+    let (first, last) = domains
+        .domains()
+        .find(|domain| domain.index == domain_index)
+        .and_then(|domain| domain.program_range)
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let mut chosen = None;
+    programs.visit_vf_programs(domains, LUT_POINTS, |program| {
+        if !(first..=last).contains(&program.program_index) {
+            return Ok(());
+        }
+        for index in program.first..=program.last {
+            let point = evaluated_point(status, usize::from(index))?;
+            if point.frequency_mhz <= max_mhz
+                && point.voltage_uv <= max_uv
+                && chosen.is_none_or(|(_, old): (u8, VfPair)| {
+                    (point.frequency_mhz > old.frequency_mhz)
+                        || (point.frequency_mhz == old.frequency_mhz
+                            && point.voltage_uv < old.voltage_uv)
+                })
+            {
+                chosen = Some((program.program_index, point));
+            }
+        }
+        Ok(())
+    })?;
+    chosen.ok_or(NvStatus::NOT_SUPPORTED)
+}
+
+fn rom_pci_device_id(rom: &[u8]) -> Option<u16> {
+    let pcir = usize::from(u16::from_le_bytes(rom.get(0x18..0x1a)?.try_into().ok()?));
+    let header = rom.get(pcir..pcir.checked_add(8)?)?;
+    (header.get(..4)? == b"PCIR").then(|| u16::from_le_bytes([header[6], header[7]]))
+}
+
 pub(crate) fn slave_frequency(
     fll: &[u8],
     mask: u32,
@@ -194,11 +236,27 @@ pub fn boost_operating_point(
     let domains = ClockDomains::from_rom(rom)?;
     let programs = ClockPrograms::from_rom(rom)?;
     let gpc = active.clocks[usize::from(GPC_DOMAIN)];
-    let requested_mhz = u16::try_from(boost.frequency_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?;
-    if !(gpc.min_mhz..=gpc.max_mhz).contains(&requested_mhz) {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
-    let gpc_point = point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?;
+    // P106-090 (10de:1c09) exposes GPU Boost headroom above the recorded
+    // boost index: stock reaches ~1885 MHz (raw FLL units 3770) while the
+    // VBIOS boost row is only 2708 (1354 MHz). Target the highest VBIOS V/F
+    // point within the P0 maximum instead of the lower base-boost entry.
+    let gpc_point = if rom_pci_device_id(rom) == Some(0x1c09) {
+        highest_point_at_or_below(
+            &domains,
+            &programs,
+            status,
+            GPC_DOMAIN,
+            gpc.max_mhz,
+            1_068_750,
+        )?
+    } else {
+        let requested_mhz =
+            u16::try_from(boost.frequency_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?;
+        if !(gpc.min_mhz..=gpc.max_mhz).contains(&requested_mhz) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?
+    };
     if gpc_point.1.frequency_mhz > gpc.max_mhz {
         return Err(NvStatus::NOT_SUPPORTED);
     }
