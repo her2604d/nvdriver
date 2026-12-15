@@ -17,7 +17,7 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp104_mclk, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
+    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp104_mclk, gp106_mclk, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
     pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 
@@ -1712,15 +1712,17 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        if !clock.data().hardware.gp102 {
+        if !(clock.data().hardware.gp102 || clock.data().hardware.gp106) {
             clock.data().hardware.restore(&mut io, &mut self.transport).map_err(errno)?;
             return BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).map_err(errno);
         }
         let latched_before = clock.data().hardware.mclk_restore_failed;
         let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
         let pci = io.aperture.guard.pci_token();
-        crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, None);
-        crate::rmapi_node::gp10x_clear_vid_calibration(pci);
+        if clock.data().hardware.gp102 {
+            crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, None);
+            crate::rmapi_node::gp10x_clear_vid_calibration(pci);
+        }
         if clock.data().hardware.boost3.is_some() && !self.transport.has_failed() {
             let _ = Self::unload_pmgr_power(&mut io, &mut self.transport);
         }
@@ -1748,7 +1750,7 @@ impl Session {
         request: Option<[u32; 5]>,
     ) -> Result<(), NvStatus> {
         let clock = clock.data();
-        if request.is_none() && clock.hardware.gp102 && clock.hardware.mclk_restore_failed { return Ok(()); }
+        if request.is_none() && (clock.hardware.gp102 || clock.hardware.gp106) && clock.hardware.mclk_restore_failed { return Ok(()); }
         let mut io = PmuIo {
             aperture,
             framebuffer: self.framebuffer,
@@ -1993,12 +1995,12 @@ impl RuntimeClock {
         let allocation =
             |bytes| ImageBuffer::allocate(bytes).map_err(|_| NvStatus::INSUFFICIENT_RESOURCES);
         let packet = allocation(gp107_clock_transition::REQUEST_BYTES)?;
-        let seq_buf = if gp102 { Some(allocation(gp10x_mclk_p0::SEQ_MAX_BYTES)?) } else { None };
+        let seq_buf = if gp102 || gp106 { Some(allocation(gp10x_mclk_p0::SEQ_MAX_BYTES)?) } else { None };
         let mut fll_group = allocation(fll.len())?;
         for (byte, source) in fll_group.bytes_mut().iter_mut().zip(fll) {
             *byte = core::hint::black_box(*source);
         }
-        let rom_image = if boost3.is_some() {
+        let rom_image = if boost3.is_some() || gp106 {
             let mut image = allocation(rom.len())?;
             for (byte, source) in image.bytes_mut().iter_mut().zip(rom) { *byte = core::hint::black_box(*source); }
             Some(image)
@@ -2068,10 +2070,14 @@ impl ClockHardware {
         self.restore(io, transport)?;
         // Decide the MCLK scope from register reads alone, before the rail or any clock moves:
         // a board outside the observed scope boosts its core clocks and leaves DRAM at P8.
-        let mclk_p0 = self.gp102
-            && crate::adapter_start::effective_gp10x_mclk_p0(io.aperture.guard.pci_token()) == 3
-            && !self.thermal_guard.p0_denied()
-            && self.mclk_in_scope(io)?;
+        let mclk_p0 = if self.gp106 {
+            !self.thermal_guard.p0_denied()
+        } else {
+            self.gp102
+                && crate::adapter_start::effective_gp10x_mclk_p0(io.aperture.guard.pci_token()) == 3
+                && !self.thermal_guard.p0_denied()
+                && self.mclk_in_scope(io)?
+        };
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
@@ -2166,6 +2172,24 @@ impl ClockHardware {
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
         if self.gp102 { return self.restore_gp102(io, transport); }
+        if self.gp106 {
+            if self.mclk_restore_failed {
+                io.note(0x4c47_01b9, INVALID_STATE.0);
+                return Err(INVALID_STATE);
+            }
+            if !self.voltage_changed && !self.clock_changed && !self.mclk_p0_active {
+                return Ok(());
+            }
+            if transport.has_failed() && self.mclk_p0_active {
+                self.mclk_restore_failed = true;
+                io.note(0x4c47_01be, INVALID_STATE.0);
+                return Err(INVALID_STATE);
+            }
+            if self.mclk_p0_active {
+                self.raised = false;
+                self.restore_mclk_p8(io, transport)?;
+            }
+        }
         if !self.voltage_changed && !self.clock_changed {
             return Ok(());
         }
@@ -3042,6 +3066,48 @@ impl ClockHardware {
     }
 
     #[inline(never)]
+    fn write_fbpa_050_gp106(io: &mut PmuIo<'_, '_>, high_speed: bool) -> Result<(), NvStatus> {
+        let values = if high_speed {
+            &gp106_mclk::FBPA_050_P0
+        } else {
+            &gp106_mclk::FBPA_050_SAFE
+        };
+        for fbp in 0..gp106_mclk::FBP_COUNT {
+            let reg = gp106_mclk::FBPA_050_BASE + (fbp as u32) * gp106_mclk::FBP_STRIDE;
+            io.write_register(reg, values[fbp])?;
+        }
+        Ok(())
+    }
+
+    /// Stock 580.196.07 P106-090 host clock-latch sequence before the first
+    /// P8 -> P0 PMU SEQ script. REA/Unicorn oracle: tools/gp106/mclk.py.
+    #[inline(never)]
+    fn latch_gp106_p0_transition(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+        for &(reg, clear, set) in &gp106_mclk::CLOCK_LATCH_RMW {
+            let old = io.register(reg)?;
+            io.write_register(reg, gp106_mclk::latch_rmw(old, clear, set))?;
+        }
+        let old = io.register(gp106_mclk::LATCH_SUBSTATE_88A10)?;
+        let (a, b, c, d) = gp106_mclk::SUBSTATE_TIMING_FIELDS;
+        io.write_register(
+            gp106_mclk::LATCH_SUBSTATE_88A10,
+            gp106_mclk::substate_timing_value(old, a, b, c, d),
+        )?;
+        let old = io.register(gp106_mclk::LATCH_SUBSTATE_88A20)?;
+        io.write_register(gp106_mclk::LATCH_SUBSTATE_88A20, old | 1)?;
+        let started = io.now()?;
+        loop {
+            if io.register(gp106_mclk::LATCH_SUBSTATE_88A20)? & 1 == 0 {
+                return Ok(());
+            }
+            if io.timeout(started)? == NvStatus(0x65) {
+                return Err(NvStatus(0x65));
+            }
+            unsafe { nv_rs_os_schedule_tick() };
+        }
+    }
+
+    #[inline(never)]
     fn write_pairs(io: &mut PmuIo<'_, '_>, pairs: &[(u32, u32)]) -> Result<(), NvStatus> {
         for &(reg, val) in pairs {
             io.write_register(reg, val)?;
@@ -3241,6 +3307,9 @@ impl ClockHardware {
             return Ok(());
         }
         self.mclk_touched = false;
+        if self.gp106 {
+            return self.raise_mclk_gp106(io, transport);
+        }
         if self.mclk_active_subp0 == gp104_mclk::SCOPE_TAG {
             // Only replay the recorded P8 -> P0 steps from the P8 state they were recorded in,
             // judged from the same sample the 0x0400 snapshot notes (run37: a second counter
@@ -3341,6 +3410,100 @@ impl ClockHardware {
     }
 
     #[inline(never)]
+    fn write_static_seq(&mut self, script: &[u32]) -> Result<usize, NvStatus> {
+        Self::write_seq_words_in(self.seq_buf.as_mut().ok_or(INVALID_STATE)?, |w| {
+            let dst = w.get_mut(..script.len())?;
+            let mut index = 0usize;
+            while index < script.len() {
+                dst[index] = core::hint::black_box(script[index]);
+                index += 1;
+            }
+            Some(script.len())
+        })
+    }
+
+    /// GP106 P8 (405 MHz) -> P0 (4004 MHz): VBIOS shadow-bank init, pattern RAM,
+    /// `seq_script_step28_pg418` through the PMU SEQ unit (`nvgpu gp106/mclk_gp106.c`).
+    #[inline(never)]
+    fn raise_mclk_gp106(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        let res: Result<(), NvStatus> = (|| {
+            if transport.has_failed() {
+                return Err(INVALID_STATE);
+            }
+            if !self.mclk_init_done {
+                let mut plan = gp106_mclk::empty_plan();
+                {
+                    let rom = self.rom.as_ref().ok_or(INVALID_STATE)?.bytes();
+                    gp106_mclk::parse_clock_table_plan(rom, &mut plan)?;
+                }
+                self.mclk_touched = true;
+                {
+                    let rom = self.rom.as_ref().ok_or(INVALID_STATE)?.bytes();
+                    gp106_mclk::init_memory_clock_hardware(rom, &plan, io)?;
+                }
+                self.mclk_init_done = true;
+            } else {
+                self.mclk_touched = true;
+            }
+            // Stock 580.196.07 P106-090 P8 -> P0 host sequence (mmiotrace).
+            Self::write_fbpa_050_gp106(io, false)?;
+            Self::latch_gp106_p0_transition(io)?;
+            Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
+            io.write_register(gp106_mclk::SEQ_CTRL_REG, gp106_mclk::SEQ_CTRL_P8)?;
+            let n1 = self.write_static_seq(&gp106_mclk::SEQ_P8_RETRAIN_PG418)?;
+            {
+                let seq_buf = self.seq_buf.as_ref().ok_or(INVALID_STATE)?;
+                Self::run_seq_words_in(seq_buf, io, transport, n1, 0x108)?;
+            }
+            let mut training_ok = true;
+            for fbp in 0..gp106_mclk::FBP_COUNT {
+                let status = io.register(0x0090_0974 + (fbp as u32) * gp106_mclk::FBP_STRIDE)?;
+                training_ok &= status == 0;
+            }
+            if !training_ok {
+                return Err(INVALID_STATE);
+            }
+            Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
+            Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
+            io.write_register(gp106_mclk::PLL_CTRL_REG, gp106_mclk::PLL_CTRL_P0)?;
+            let _ = io.register(gp106_mclk::PLL_CTRL_REG)?;
+            let _ = io.register(gp106_mclk::PLL_CTRL_REG)?;
+            io.write_register(gp106_mclk::SEQ_CTRL_REG, gp106_mclk::SEQ_CTRL_P8)?;
+            let n = self.write_static_seq(&gp106_mclk::SEQ_STEP28_PG418)?;
+            {
+                let seq_buf = self.seq_buf.as_ref().ok_or(INVALID_STATE)?;
+                Self::run_seq_words_in(seq_buf, io, transport, n, 0x106)?;
+            }
+            Self::write_pairs(io, &gp106_mclk::P0_CONFIG_FIXUPS)?;
+            self.mclk_active_subp0 = gp106_mclk::SCOPE_TAG;
+            self.mclk_p0_active = true;
+            let mut training_ok = true;
+            for fbp in 0..gp106_mclk::FBP_COUNT {
+                let status = io.register(0x0090_0974 + (fbp as u32) * gp106_mclk::FBP_STRIDE)?;
+                training_ok &= status == 0;
+            }
+            if !training_ok {
+                return Err(INVALID_STATE);
+            }
+            Self::write_pairs(io, &gp106_mclk::FBPA_04XX_P0)?;
+            io.write_register(
+                gp106_mclk::CLOCK_CTRL_137270,
+                gp106_mclk::CLOCK_CTRL_P0,
+            )?;
+            Self::write_fbpa_050_gp106(io, true)?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            io.note(0x4c47_01df, err.0 | 0x0900_0000);
+        }
+        gp10x_mclk_p0::settle_mclk_operation(self.mclk_touched, &mut self.mclk_restore_failed, res)
+    }
+
+    #[inline(never)]
     fn restore_mclk_p8_inner(
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
@@ -3353,6 +3516,34 @@ impl ClockHardware {
         }
         if !*mclk_p0_active {
             return Ok(());
+        }
+        if active_subp0 == gp106_mclk::SCOPE_TAG {
+            let res: Result<(), NvStatus> = (|| {
+                io.write_register(gp106_mclk::SEQ_CTRL_REG, gp106_mclk::SEQ_CTRL_P8)?;
+                let n = Self::write_seq_words_in(seq_buf, |w| {
+                    let script = &gp106_mclk::SEQ_STEP32_LS_PG418;
+                    let dst = w.get_mut(..script.len())?;
+                    let mut index = 0usize;
+                    while index < script.len() {
+                        dst[index] = core::hint::black_box(script[index]);
+                        index += 1;
+                    }
+                    Some(script.len())
+                })?;
+                Self::run_seq_words_in(seq_buf, io, transport, n, 0x107)?;
+                Self::write_pairs(io, &gp106_mclk::P8_CONFIG_FIXUPS)?;
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    *mclk_p0_active = false;
+                }
+                Err(err) => {
+                    io.note(0x4c47_01df, err.0 | 0x8900_0000);
+                    Self::log_mclk_restore_fault(io);
+                }
+            }
+            return res;
         }
         if active_subp0 == gp104_mclk::SCOPE_TAG {
             let down = match gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?) {
@@ -3892,6 +4083,16 @@ impl nv_rs_core::gpu::registers::RegisterIo for PmuIo<'_, '_> {
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.write_register(offset, value)
+    }
+}
+
+impl gp106_mclk::RegisterIo for PmuIo<'_, '_> {
+    fn read_reg(&mut self, reg: u32) -> Result<u32, NvStatus> {
+        self.register(reg)
+    }
+
+    fn write_reg(&mut self, reg: u32, val: u32) -> Result<(), NvStatus> {
+        self.write_register(reg, val)
     }
 }
 

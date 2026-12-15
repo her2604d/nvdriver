@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-AREAS="memory legacy layout regions heap-inputs acr wpr sec2 hs-wpr upload launch run unmap control inputs tlb pf-cpu pte-policy bar2"
+AREAS="memory legacy layout regions heap-inputs acr wpr sec2 hs-wpr upload launch run unmap control inputs tlb pf-cpu pte-policy bar2 mclk"
 
 case "${1:-}" in
     all)
@@ -147,6 +147,10 @@ case "${1:-}" in
     pte-policy)
         "${REA_PYTHON:-python3}" tools/gp106/pte_policy.py
         cargo test -p nv-rs-core --lib original_gp106_pte_policy -- --include-ignored
+        ;;
+    mclk)
+        "${REA_PYTHON:-python3}" tools/gp106/mclk.py
+        cargo test -p nv-rs-core --lib gp106_mclk::
         ;;
     *)
         echo "Usage: bash tools/gp106/check.sh {all|${AREAS// /|}}" >&2
