@@ -187,11 +187,15 @@ pub fn serialize_group(
         if record[0] == 0 {
             continue;
         }
+        // _nv000238rm reads entry bytes 7..9 as a u16 fll_params and uses
+        // only MDIV (bits 0..4) and SKIP_PLDIV_BELOW_DVCO_MIN (bit 5).
+        let fll_params = u16::from_le_bytes([record[7], record[8]]);
+        let mdiv = (fll_params & 0x1f) as u8;
+        let skip_pldiv_below_dvco_min = ((fll_params >> 5) & 1) as u8;
         if record[0] != 1
             || record[5] == u8::MAX
             || record[6] == u8::MAX
-            || record[7] & 0x1f == 0
-            || record[8] != 0
+            || mdiv == 0
             || record[11..13] == [0, 0]
         {
             return Err(NvStatus::NOT_SUPPORTED);
@@ -223,7 +227,7 @@ pub fn serialize_group(
         let row = &mut out[base..base + RECORD_BYTES];
         row[0] = 1;
         row[4] = record[2];
-        row[5] = record[7] & 0x1f;
+        row[5] = mdiv;
         row[6] = record[5];
         row[7] = record[6];
         write(row, 0xa, &record[11..13]);
@@ -235,7 +239,7 @@ pub fn serialize_group(
         write(row, 0x1e, &record[13..15]);
         row[0x20] = record[9];
         row[0x22] = record[10];
-        row[0x23] = (record[7] >> 5) & 1;
+        row[0x23] = skip_pldiv_below_dvco_min;
         row[0x24] = 1;
         dvco_1x |= u32::from(row[0x23]) << index;
     }
@@ -310,6 +314,114 @@ mod tests {
         assert_eq!(scale.round_down(1022), 1022);
         assert_eq!(scale.round_down(1024), 1022);
         assert_eq!(scale.round_down(u16::MAX), 1022);
+    }
+
+    fn make_fll_rom(headers: [u8; 6], entries: &[[u8; 15]]) -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x600];
+        let bit = 0x20usize;
+        let hdr = &mut rom[bit..bit + 12];
+        hdr.copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+        hdr[11] = 0u8.wrapping_sub(hdr.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)));
+        rom[bit + 12..bit + 18].copy_from_slice(&[b'C', 2, 0x14, 0, 0x50, 0]);
+        rom[0x58..0x5c].copy_from_slice(&0x80u32.to_le_bytes());
+        rom[0x60..0x64].copy_from_slice(&0x120u32.to_le_bytes());
+
+        rom[0x80..0x87].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xe8, 0x03]);
+        for (record, (usage, first, last, master)) in
+            rom[0x87..0xd8].as_chunks_mut::<9>().0.iter_mut().zip([
+                (1u8, 0u8, 0u8, 0u8),
+                (2, 1, 1, 0),
+                (1, 3, 3, 0),
+                (2, 2, 2, 0),
+                (2, 4, 4, 7),
+                (0, 0, 0, 0),
+                (0, 0, 0, 0),
+                (1, 5, 5, 0),
+                (2, 4, 4, 2),
+            ])
+        {
+            record[0] = usage;
+            record[1] = first;
+            record[2] = last;
+            record[3] = master;
+        }
+
+        rom[0x120..0x126].copy_from_slice(&headers);
+        for (idx, entry) in entries.iter().enumerate() {
+            let off = 0x126 + idx * 15;
+            rom[off..off + 15].copy_from_slice(entry);
+        }
+        rom
+    }
+
+    fn fll_entry(fll_params: [u8; 2]) -> [u8; 15] {
+        [
+            0x01,
+            0x00,
+            0x03,
+            0x29,
+            0x00,
+            0x00,
+            0x04,
+            fll_params[0],
+            fll_params[1],
+            0x07,
+            0x00,
+            0x95,
+            0x01,
+            0x2a,
+            0x03,
+        ]
+    }
+
+    #[test]
+    fn fll_params_high_byte_is_reserved_and_does_not_change_the_payload() {
+        let header = [0x10, 0x06, 0x0f, 0x01, 0x00, 0x00];
+        let zero_high = make_fll_rom(header, &[fll_entry([0xf0, 0x00])]);
+        let ff_high = make_fll_rom(header, &[fll_entry([0xf0, 0xff])]);
+        let domains = ClockDomains::from_rom(&ff_high).unwrap();
+        let mut expected = [0u8; GROUP_BYTES];
+        assert_eq!(serialize_group(&zero_high, &domains, &mut expected), Ok(()));
+        let mut actual = [0u8; GROUP_BYTES];
+        assert_eq!(serialize_group(&ff_high, &domains, &mut actual), Ok(()));
+        assert_eq!(actual, expected);
+
+        let row = &actual[HEADER_BYTES..HEADER_BYTES + RECORD_BYTES];
+        assert_eq!(row[0], 1);
+        assert_eq!(row[4], 3);
+        assert_eq!(row[5], 0x10);
+        assert_eq!(row[6], 0);
+        assert_eq!(row[7], 4);
+        assert_eq!(&row[0x0a..0x0c], &[0x95, 0x01]);
+        assert_eq!(
+            u32::from_le_bytes([row[0x10], row[0x11], row[0x12], row[0x13]]),
+            0x1000
+        );
+        assert_eq!(row[0x14], 1);
+        assert_eq!(row[0x16], 10);
+        assert_eq!(&row[0x1e..0x20], &[0x2a, 0x03]);
+        assert_eq!(row[0x20], 7);
+        assert_eq!(row[0x22], 0);
+        assert_eq!(row[0x23], 1);
+        assert_eq!(row[0x24], 1);
+        assert_eq!(
+            u32::from_le_bytes([actual[0x20], actual[0x21], actual[0x22], actual[0x23]]),
+            1
+        );
+    }
+
+    #[test]
+    fn fll_params_zero_mdiv_is_rejected_with_any_high_byte() {
+        let header = [0x10, 0x06, 0x0f, 0x01, 0x00, 0x00];
+        for high in [0x00, 0xff] {
+            let rom = make_fll_rom(header, &[fll_entry([0xe0, high])]);
+            let domains = ClockDomains::from_rom(&rom).unwrap();
+            let mut out = [0u8; GROUP_BYTES];
+            assert_eq!(
+                serialize_group(&rom, &domains, &mut out),
+                Err(NvStatus::NOT_SUPPORTED)
+            );
+        }
     }
 
     #[test]
