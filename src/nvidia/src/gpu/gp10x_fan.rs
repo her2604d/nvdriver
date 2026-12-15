@@ -8,7 +8,10 @@
 //!   L177261-L177264 register preconditions; L779229-L779518 class 0x16; L780056-L780353 class 0x17;
 //!   L780420-L780690 load; L1110730-L1110995 unload)
 
-use super::{gp10x_mclk_p0::PCI_ID_GTX_1080_TI, pmu_pmgr::write_boardobjgrp_e32_header, rom_bit};
+use super::{
+    gp106_mclk::PCI_ID_P106_090, gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
+    pmu_pmgr::write_boardobjgrp_e32_header, rom_bit,
+};
 use nv_rs_abi::NvStatus;
 
 pub const UNIT_FAN: u8 = 0x12;
@@ -141,7 +144,7 @@ pub struct FanTables {
 }
 
 pub fn is_supported_device(pci_id: u32) -> bool {
-    pci_id == PCI_ID_GTX_1080_TI
+    matches!(pci_id, PCI_ID_GTX_1080_TI | PCI_ID_P106_090)
 }
 
 pub fn is_sane_pwm_period(pwm_period: u32) -> bool {
@@ -997,5 +1000,62 @@ mod tests {
         assert_eq!(FanPmuMode::from_param(2), FanPmuMode::DryRun);
         assert_eq!(FanPmuMode::from_param(3), FanPmuMode::Off);
         assert_eq!(FanPmuMode::from_param(u32::MAX), FanPmuMode::Off);
+    }
+
+    /// Exact Fan Cooler/Policy v1.0 bytes from the P106-090 VBIOS
+    /// (`86.06.5B.00.0A`, `10de:1c09`).
+    const P106_VBIOS_COOLER_TABLE: [u8; 30] = [
+        0x10, 0x04, 0x1a, 0x01, 0x02, 0x00, 0x28, 0x64, 0x3d, 0x02, 0x00, 0x10, 0x00, 0x00, 0x09,
+        0x78, 0x69, 0x00, 0x3a, 0x07, 0x94, 0x11, 0x85, 0x0b, 0x88, 0x13, 0x00, 0x64, 0x00, 0x00,
+    ];
+    const P106_VBIOS_POLICY_TABLE: [u8; 58] = [
+        0x10, 0x05, 0x35, 0x01, 0x00, 0x01, 0x01, 0x00, 0xc8, 0x00, 0x42, 0x00, 0xbe, 0xff, 0x23,
+        0x2b, 0x0a, 0x01, 0x00, 0x02, 0x80, 0x00, 0x28, 0x41, 0x64, 0x00, 0x96, 0x03, 0x3a, 0x07,
+        0x40, 0x06, 0x66, 0x08, 0x00, 0x0a, 0x94, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn p106_090_vbios_fan_tables_parse() {
+        let gpio = [
+            [0x0d, 0x3d, 0x00, 0x18, 0xef],
+            [0x10, 0x09, 0x00, 0x80, 0xbf],
+        ];
+        let rom = build_synthetic_rom(&P106_VBIOS_COOLER_TABLE, &P106_VBIOS_POLICY_TABLE, &gpio);
+        let tables = FanTables::from_rom(
+            &rom,
+            PCI_ID_P106_090,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+        assert_eq!(tables.cooler.pwm_min_pct, 40);
+        assert_eq!(tables.cooler.pwm_max_pct, 100);
+        assert_eq!(tables.cooler.tach_rate, 2);
+        assert_eq!(tables.cooler.tach_pin, 0x0d);
+        assert!(tables.cooler.pwm_inverted);
+        assert_eq!(tables.cooler.pwm_period, 1000);
+        assert_eq!(tables.cooler.rpm_min, 1850);
+        assert_eq!(tables.cooler.rpm_max, 4500);
+        assert_eq!(tables.cooler.prop_gain, 0x0b85);
+        assert_eq!(tables.cooler.max_fan_hold_ms, 5000);
+        assert_eq!(tables.policy.sampling_period_ms, 200);
+        assert_eq!(tables.policy.pwm_low_pct, 40);
+        assert_eq!(tables.policy.pwm_mid_pct, 65);
+        assert_eq!(tables.policy.pwm_high_pct, 100);
+        assert_eq!(tables.policy.tj_low, 918);
+        assert_eq!(tables.policy.tj_mid, 1600);
+        assert_eq!(tables.policy.tj_high, 2560);
+        assert_eq!(tables.policy.rpm_low, 1850);
+        assert_eq!(tables.policy.rpm_mid, 2150);
+        assert_eq!(tables.policy.rpm_high, 4500);
+
+        let mut cooler = std::vec![0u8; COOLER_GROUP_BYTES];
+        let mut policy = std::vec![0u8; POLICY_GROUP_BYTES];
+        tables.serialize_cooler(&mut cooler).unwrap();
+        tables.serialize_policy(&mut policy).unwrap();
+        assert_eq!(le32(&cooler, 0x1c), 1850);
+        assert_eq!(le32(&cooler, 0x2c), 1000);
+        assert_eq!(cooler[0x44], 1);
     }
 }

@@ -25,6 +25,7 @@
 use super::{
     chip_arch::BootId,
     gp104_mclk::{PCI_ID_GTX_1070_TI, PCI_ID_GTX_1080},
+    gp106_mclk::PCI_ID_P106_090,
     gp107_clock_domains::ClockDomains,
     gp107_clock_fll::{self, LUT_POINTS},
     gp107_clock_points::evaluated_point,
@@ -99,6 +100,12 @@ pub const GP104_MIN_POWER_LIMIT_MW: u32 = 90_000;
 pub const GP104_MAX_RATED_POWER_MW: u32 = 180_000;
 pub const GP104_MAX_POWER_LIMIT_MW: u32 = 252_000;
 
+/// P106-090 (`10de:1c09`) TOTAL_GPU power policy bounds. Its VBIOS BIT `P` +0x2c
+/// entry 2 (type 0x21) reads min 60,000 / rated 75,000 / max 75,000 mW.
+pub const GP106_MIN_POWER_LIMIT_MW: u32 = 60_000;
+pub const GP106_MAX_RATED_POWER_MW: u32 = 75_000;
+pub const GP106_MAX_POWER_LIMIT_MW: u32 = 75_000;
+
 /// `(min floor, rated ceiling, max ceiling)` accepted for this board's TOTAL_GPU power policy.
 pub const fn power_policy_bounds(pci_id: u32) -> (u32, u32, u32) {
     if matches!(pci_id, PCI_ID_GTX_1070_TI | PCI_ID_GTX_1080) {
@@ -106,6 +113,12 @@ pub const fn power_policy_bounds(pci_id: u32) -> (u32, u32, u32) {
             GP104_MIN_POWER_LIMIT_MW,
             GP104_MAX_RATED_POWER_MW,
             GP104_MAX_POWER_LIMIT_MW,
+        )
+    } else if pci_id == PCI_ID_P106_090 {
+        (
+            GP106_MIN_POWER_LIMIT_MW,
+            GP106_MAX_RATED_POWER_MW,
+            GP106_MAX_POWER_LIMIT_MW,
         )
     } else {
         (MIN_POWER_LIMIT_MW, MAX_RATED_POWER_MW, MAX_POWER_LIMIT_MW)
@@ -618,9 +631,24 @@ pub const fn gp104_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
     id.boot0_arch == 0x130 && id.boot0_impl == 0x4
 }
 
-/// Boards the Boost 3.0 governor accepts: GP102 GTX 1080 Ti or GP104 GTX 1070 Ti / GTX 1080.
+/// Scope check for P106-090 (`10de:1c09`, `arch == 0x130 && impl == 0x6`).
+/// Its VBIOS BIT `P` tables carry the same ICCSENSE/INA3221, PowerPolicy,
+/// ThermalPolicy, VoltRail and FactoryOC records as the GP102/GP104 boards:
+/// TOTAL_GPU 60/75/75 W, thermal target 83 C, rel_vfe 0, INA3221 port 2 /
+/// 7-bit 0x40 with 5/5/5 mOhm shunts, factory delta 0 kHz.
+pub const fn gp106_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
+    if pci_id != PCI_ID_P106_090 {
+        return false;
+    }
+    let id = BootId::decode(boot0, 0);
+    id.boot0_arch == 0x130 && id.boot0_impl == 0x6
+}
+
+/// Boards the Boost 3.0 governor accepts: GP102 GTX 1080 Ti, GP104 GTX 1070 Ti / GTX 1080 or P106-090.
 pub const fn boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
-    gp102_boost3_in_scope(boot0, pci_id) || gp104_boost3_in_scope(boot0, pci_id)
+    gp102_boost3_in_scope(boot0, pci_id)
+        || gp104_boost3_in_scope(boot0, pci_id)
+        || gp106_boost3_in_scope(boot0, pci_id)
 }
 
 /// Scope check for GP102 GTX 1080 Ti (`10de:1b06`, `arch == 0x130 && impl == 0x2`).
@@ -1496,6 +1524,50 @@ mod tests {
         assert!(!gp104_boost3_in_scope(0x1320_00a1, PCI_ID_GTX_1080));
         assert!(!boost3_in_scope(0x1370_00a1, PCI_ID_GTX_1070_TI));
         assert!(!boost3_in_scope(0x1370_00a1, PCI_ID_GTX_1080));
+    }
+
+    #[test]
+    fn scope_guard_accepts_p106_090_board_only() {
+        assert!(gp106_boost3_in_scope(0x1360_00a1, PCI_ID_P106_090));
+        assert!(boost3_in_scope(0x1360_00a1, PCI_ID_P106_090));
+        assert!(!gp106_boost3_in_scope(0x1320_00a1, PCI_ID_P106_090));
+        assert!(!gp106_boost3_in_scope(0x1360_00a1, 0x1b00_10de));
+        assert!(!gp106_boost3_in_scope(0x1360_00a1, 0x1b06_10de));
+    }
+
+    #[test]
+    fn p106_090_power_policy_bounds_match_vbios() {
+        let mut rom = make_synthetic_gp102_rom(0, 75_000, 83, 5);
+        set_power_policy(&mut rom, 60_000, 75_000, 75_000);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1360_00a1, PCI_ID_P106_090).unwrap();
+        assert_eq!(cfg.factory_delta_khz, 0);
+        assert_eq!(cfg.rel_vfe_idx, 0);
+        assert_eq!(cfg.rated_power_mw, 75_000);
+        assert_eq!(cfg.thermal_target_c, 83);
+        assert_eq!(
+            cfg.ina3221,
+            Ina3221Config {
+                port: 2,
+                addr_7bit: 0x40,
+                shunt_mohm: [5, 5, 5],
+            }
+        );
+        // P106 min floor and rated/max ceiling reject out-of-board policies.
+        set_power_policy(&mut rom, 50_000, 75_000, 75_000);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1360_00a1, PCI_ID_P106_090),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        set_power_policy(&mut rom, 60_000, 75_000, 80_000);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1360_00a1, PCI_ID_P106_090),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        // A GP106 boot id with the GP102/GP104 board id stays out.
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1360_00a1, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::UnsupportedDevice)
+        );
     }
 
     fn set_power_policy(rom: &mut [u8], min_mw: u32, rated_mw: u32, max_mw: u32) {
