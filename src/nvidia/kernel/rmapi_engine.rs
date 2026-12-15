@@ -13317,7 +13317,7 @@ impl Engine for LiveEngine {
         if !self.present(gpu)
             || !matches!(
                 self.arch_mode,
-                EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp107)
+                EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107)
             )
             || !self.has_gp107_graphics()
         {
