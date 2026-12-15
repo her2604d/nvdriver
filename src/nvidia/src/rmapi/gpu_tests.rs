@@ -14059,9 +14059,14 @@ fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
 fn gpu_info_v2_tesla_capability_follows_product_brand() {
     let p106 = GpuFacts::new(0x1360_00a1, 0x1c09_10de, 0, 0xa1);
     let v100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+    let m10 = GpuFacts::new(0x1380_00a1, 0x13bd_10de, 0x1160_10de, 0xa1);
     assert!(!p106.is_tesla_brand());
     assert!(v100.is_tesla_brand());
-    for (facts, expected) in [(p106, 0u32), (v100, 1u32)] {
+    assert!(
+        m10.is_tesla_brand(),
+        "NVIDIA Tesla M10 has the vendor prefix"
+    );
+    for (facts, expected) in [(p106, 0u32), (v100, 1u32), (m10, 1u32)] {
         let mut query = [0u8; 564];
         query[..4].copy_from_slice(&1u32.to_le_bytes());
         query[4..8].copy_from_slice(&0x11u32.to_le_bytes());

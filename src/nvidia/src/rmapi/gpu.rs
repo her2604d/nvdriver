@@ -3257,8 +3257,12 @@ impl GpuFacts {
         let device = (self.pci_device_id >> 16) as u16;
         let subvendor = (self.pci_subsystem_id & 0xffff) as u16;
         let subdevice = (self.pci_subsystem_id >> 16) as u16;
-        crate::hardware::product(device, subvendor, subdevice)
-            .is_some_and(|p| p.name.starts_with("Tesla"))
+        crate::hardware::product(device, subvendor, subdevice).is_some_and(|p| {
+            p.name
+                .strip_prefix("NVIDIA ")
+                .unwrap_or(p.name)
+                .starts_with("Tesla")
+        })
     }
     /// The board's power policy envelope: VBIOS `PWR_POLICY` limits when captured,
     /// falling back to `nvml_ctrl::pwr_limits_for_board`.
