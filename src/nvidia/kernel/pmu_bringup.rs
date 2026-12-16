@@ -2238,9 +2238,12 @@ const NVENC_UCODE_DESC: u32 = 0x114_acd0;
 #[cfg(not(nv_rs_edu_guest))]
 const NVENC_SEGMENTS_DESC: u32 = 0x114_ae08;
 
+/// Staging address for GV100 NVENC ucode at the top of the internal allocator window
+/// (`cursor = top - 48 MiB`, inside the 48 MiB top guard above `[vram_floor, cursor)`).
+/// Uses `gv100_vram_window_live` so all runtime kernel callers share one window source.
 #[cfg(not(nv_rs_edu_guest))]
-const fn nvenc_ucode_vram(vram_usable: u64) -> u64 {
-    let (cursor, _, _) = crate::rmapi_engine::gv100_vram_window(vram_usable);
+fn nvenc_ucode_vram(vram_usable: u64) -> u64 {
+    let (cursor, _, _) = crate::rmapi_engine::gv100_vram_window_live(vram_usable);
     cursor
 }
 

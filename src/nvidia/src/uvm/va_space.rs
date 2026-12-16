@@ -323,7 +323,7 @@ pub trait Backend {
         rm: &RmUserObject,
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable>;
     /// `uvm_gpu_release`.
-    fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable>;
+    fn release_gpu(&mut self, gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable>;
     /// `create_gpu_va_space`: `DupAddressSpace`, the checks of the returned information
     /// and the page tree with its directory.
     fn create_gpu_va_space(
@@ -1474,13 +1474,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         let slot = usize::from(properties.id);
         if slot >= MAX_GPUS {
-            backend.release_gpu(properties.id)?;
+            backend.release_gpu(properties.id, &properties.uuid)?;
             return Err(Unavailable(
                 "the backend reported a GPU id beyond the VA space table",
             ));
         }
         if self.gpus[slot].is_some() {
-            backend.release_gpu(properties.id)?;
+            backend.release_gpu(properties.id, &properties.uuid)?;
             return Ok(status::INVALID_DEVICE);
         }
         let system_wide_atomics_enabled =
@@ -1500,11 +1500,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             else {
                 continue;
             };
-            let result = backend.semaphore_pool_map_kernel(start, properties.id)?;
-            if result != status::OK {
+            let result = backend.semaphore_pool_map_kernel(start, properties.id);
+            if !matches!(result, Ok(status::OK)) {
                 self.gpus[slot] = None;
-                backend.release_gpu(properties.id)?;
-                return Ok(result);
+                backend.release_gpu(properties.id, &properties.uuid)?;
+                return result;
             }
         }
         // uvm_uuid_copy(&params->gpu_uuid, &gpu_instance_uuid) and the NUMA outputs.
@@ -1561,7 +1561,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 _ => {}
             }
         }
-        backend.release_gpu(id)?;
+        backend.release_gpu(id, &gpu.properties.uuid)?;
         Ok(status::OK)
     }
 
@@ -3100,6 +3100,45 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.uvm_api_range_type_check(base, length, false) == ApiRangeType::Managed
     }
 
+    /// `uvm_tools_get_processor_uuid_table_common` (`uvm_tools.c`): `table` (the whole user table,
+    /// [`super::tools::uuid_table_bytes`]) zeroed, the CPU UUID at index 0 and each registered GPU's
+    /// UUID at the index computed from its global UVM parent slot. V1 uses the parent ID and V2
+    /// uses the processor ID for sub-processor 0. The parent and GPU UUIDs are the same without SMC.
+    pub fn fill_processor_uuid_table(
+        &self,
+        command: u32,
+        table: &mut [u8],
+        parent_slot: impl Fn(&[u8; 16]) -> Option<usize>,
+    ) {
+        crate::le::idx::zero(table);
+        crate::le::idx::copy(&mut table[..16], &CPU_UUID);
+        for gpu in self.gpus.iter().flatten() {
+            let Some(slot) = parent_slot(&gpu.properties.uuid)
+                .and_then(|slot| super::tools::uuid_table_slot(command, slot))
+            else {
+                continue;
+            };
+            let at = slot * 16;
+            if let Some(entry) = table.get_mut(at..at + 16) {
+                crate::le::idx::copy(entry, &gpu.properties.uuid);
+            }
+        }
+    }
+
+    /// `uvm_va_block_find_create_managed` for tools access (`uvm_tools.c`
+    /// `tools_access_process_memory`): the page of `address` lies in a managed VA range.
+    pub fn tools_page_is_managed(&self, address: u64) -> bool {
+        self.find(address & !(PAGE_SIZE - 1)).is_some_and(|index| {
+            matches!(
+                self.ranges[index],
+                Some(Range {
+                    kind: RangeKind::Managed { .. },
+                    ..
+                })
+            )
+        })
+    }
+
     /// True iff `[base, base + length - 1]` (non-empty, no overflow) is completely covered
     /// by contiguous `RangeKind::Managed` ranges.
     fn is_managed_byte_range(&self, base: u64, length: u64) -> bool {
@@ -3582,8 +3621,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         self.range_count = 0;
         for (gpu, entry) in self.gpus.iter_mut().enumerate() {
-            if entry.take().is_some() {
-                backend.release_gpu(gpu as u8)?;
+            if let Some(gpu_entry) = entry.take() {
+                backend.release_gpu(gpu as u8, &gpu_entry.properties.uuid)?;
             }
         }
         for map in self.maps.iter_mut() {
@@ -4022,6 +4061,26 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         self.kind == 1
     }
 
+    /// [`VaSpace::fill_processor_uuid_table`]; false when this file is not a VA space.
+    pub fn fill_processor_uuid_table(
+        &self,
+        command: u32,
+        table: &mut [u8],
+        parent_slot: impl Fn(&[u8; 16]) -> Option<usize>,
+    ) -> bool {
+        if !self.is_va_space() {
+            return false;
+        }
+        self.va_space
+            .fill_processor_uuid_table(command, table, parent_slot);
+        true
+    }
+
+    /// [`VaSpace::tools_page_is_managed`]; false when this file is not a VA space.
+    pub fn tools_page_is_managed(&self, address: u64) -> bool {
+        self.is_va_space() && self.va_space.tools_page_is_managed(address)
+    }
+
     pub fn ioctl(
         &mut self,
         environment: &Environment,
@@ -4329,39 +4388,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_ALLOC_SEMAPHORE_POOL => {
                 self.alloc_semaphore_pool(environment, backend, block)?
             }
-            // uvm_tools.c:2440-2619: zero-length transfer succeeds with bytes=0; non-zero
-            // validates user buffer and managed VA block residency.
-            ioctl::UVM_TOOLS_READ_PROCESS_MEMORY | ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY => {
-                let buffer = get64(block, 0);
-                let size = get64(block, 8);
-                let target_va = get64(block, 16);
-                let is_write = command == ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY;
-                put64(block, 24, 0);
-                if size == 0 {
-                    status::OK
-                } else if is_write && buffer == 0 {
-                    status::INVALID_ARGUMENT
-                } else if target_va.checked_add(size).is_none() || buffer == 0 {
-                    status::INVALID_ADDRESS
-                } else {
-                    if self.is_managed_byte_range(target_va, size) {
-                        put64(block, 24, size);
-                        status::OK
-                    } else {
-                        status::INVALID_ADDRESS
-                    }
-                }
-            }
-            // uvm_tools.c:2673-2732: copies CPU + registered GPU UUID table to user tablePtr.
-            ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE
-            | ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2 => {
-                let table_ptr = get64(block, 0);
-                if table_ptr == 0 {
-                    status::INVALID_ADDRESS
-                } else {
-                    status::OK
-                }
-            }
+            // uvm_tools.c tools_access_process_memory and uvm_tools_get_processor_uuid_table_common
+            // copy to and from user memory, which stock does with the VA space lock dropped. Here the
+            // request has passed the route's init check; `uvm::tools::finish` runs it after the
+            // adapter has released its locks and writes the final rmStatus.
+            ioctl::UVM_TOOLS_READ_PROCESS_MEMORY
+            | ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY
+            | ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE
+            | ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2 => status::OK,
             // MPS server/client registration (uvm_ioctl.h UVM_REGISTER_MPS_SERVER / CLIENT).
             ioctl::UVM_REGISTER_MPS_SERVER => {
                 let num_gpus = get32(block, 0x200);

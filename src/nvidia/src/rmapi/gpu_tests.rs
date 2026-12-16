@@ -2695,23 +2695,33 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
         (0x1400_00a1, I2CS_SENSOR),                  // GV100: 0x20400 as before
     ] {
         let node = open(boot);
-        let read: Vec<u32> = (0..ATTACH_REGISTERS.len())
-            .map(|index| node.gpu_attach_register(0, index).unwrap())
+        let read: Vec<Option<u32>> = (0..ATTACH_REGISTERS.len())
+            .map(|index| node.gpu_attach_register(0, index))
             .collect();
         for (index, &register) in read.iter().enumerate() {
+            if index == super::node::ATTACH_VGX_FUSE && boot == 0x1400_00a1 {
+                assert_eq!(register, None);
+                continue;
+            }
             let expected = if index == ATTACH_TEMPERATURE {
                 sensor
             } else {
                 ATTACH_REGISTERS[index]
             };
-            assert_eq!(register, expected, "{boot:#x} index {index}");
+            assert_eq!(register, Some(expected), "{boot:#x} index {index}");
         }
         let sensors = [
             I2CS_SENSOR,
             DieSensor::Single.register(),
             DieSensor::Indexed.register(),
         ];
-        assert_eq!(read.iter().filter(|r| sensors.contains(r)).count(), 1);
+        assert_eq!(
+            read.iter()
+                .flatten()
+                .filter(|r| sensors.contains(r))
+                .count(),
+            1
+        );
         assert_eq!(node.gpu_attach_register(0, ATTACH_REGISTERS.len()), None);
         assert_eq!(node.gpu_attach_register(1, 0), None);
     }
@@ -2735,7 +2745,10 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
     assert_eq!(attach(0x1400_00a1, 0), 0);
     // Only a failed temperature read leaves the rest of the snapshot publishable.
     for index in 0..ATTACH_REGISTERS.len() {
-        assert_eq!(attach_register_optional(index), index == ATTACH_TEMPERATURE);
+        assert_eq!(
+            attach_register_optional(index),
+            index == ATTACH_TEMPERATURE || index == super::node::ATTACH_VGX_FUSE
+        );
     }
     assert_eq!(ATTACH_REGISTERS[ATTACH_TEMPERATURE], I2CS_SENSOR);
 }
@@ -24890,6 +24903,83 @@ fn gp106_graphics_caps_match_stock_in_all_three_layouts() {
             assert_eq!(populated[0x28], 1);
         }
     }
+}
+
+/// Byte 18 bit 7 is bIsVgx in 580.178.04 `_nv032908rm`, populated from BAR0 0x21510 bit 0
+/// by the pre-GSP branding fuse path. The P40, GTX 1080 Ti, and P106-090 observed tables are
+/// reproduced from attach facts; a missing/failed read and exceptional GP100 IDs clear it.
+#[test]
+fn pre_gsp_vgx_caps_follow_attach_fuse() {
+    use super::node::{ATTACH_REGISTERS, ATTACH_VGX_FUSE};
+
+    let verify = |boot: u32, pci: u32, fuse: u32, expected: &str| {
+        let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(boot, pci);
+        let mut values = [0u32; ATTACH_REGISTERS.len()];
+        values[13] = 2; // two active GPCs
+        values[14] = 5; // five TPCs per GPC
+        values[ATTACH_VGX_FUSE] = fuse;
+        node.gpu_attach_registers(0, &values).unwrap();
+        let mut engine = super::channel::NoEngine;
+        let mut params = [0u8; 48];
+        assert_eq!(
+            capability_control(
+                &mut node,
+                &mut engine,
+                &call,
+                [owner, subdevice],
+                CMD_GR_CAPS_V2,
+                &mut params,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        assert_eq!(&params[..23], &hex(expected)[..]);
+    };
+
+    // P40-shaped GP102 (fuse set), GTX 1080 Ti GP102 (clear), GP106 P106-090 (clear).
+    verify(
+        0x1320_00a1,
+        0x1b38_10de,
+        1,
+        "b062000000000001000000100108001010008000048300",
+    );
+    verify(
+        0x1320_00a1,
+        0x1b06_10de,
+        0,
+        "b062000000000001000000100108001010000000048300",
+    );
+    verify(
+        0x1360_00a1,
+        0x1c07_10de,
+        0,
+        "b062000000000001000000100108001010000000048300",
+    );
+    verify(
+        0x1360_00a1,
+        0x1c02_10de,
+        u32::MAX,
+        "b062000000000001000000100108001010000000048300",
+    );
+    verify(
+        0x1360_00a1,
+        0x1c02_10de,
+        0xbadf_5040,
+        "b062000000000001000000100108001010000000048300",
+    );
+    // GP100 device IDs 0x15f0/0x15c1 are hard-coded clear by the stock fuse getter.
+    verify(
+        0x1300_00a1,
+        0x15f0_10de,
+        1,
+        "b062000000000001000000100108001010000000e48000",
+    );
+    verify(
+        0x1300_00a1,
+        0x15c1_10de,
+        1,
+        "b062000000000001000000100108001010000000e48000",
+    );
 }
 
 /// The Maxwell/Pascal chips not checked on a card: tables derived from the stock 580.196.07 caps

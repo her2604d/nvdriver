@@ -9,6 +9,7 @@
 //!   of a captured libcuda run on the original driver, replied byte for byte.
 use super::channel_stop;
 use super::gpu_ops::Unavailable;
+use super::gpu_slots::GpuSlots;
 use super::ioctl::{self, put32, put64, MappingAttributes};
 use super::mmu_v3::{va_indices_4k, NUM_VA_BITS};
 use super::status;
@@ -38,6 +39,8 @@ struct Mock {
     unavailable: Option<&'static str>,
     pool_free_failure: Option<NvStatus>,
     known: Vec<[u8; 16]>,
+    force_minor: Option<u8>,
+    gpu_slots: GpuSlots,
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
@@ -163,15 +166,21 @@ impl Backend for Mock {
                 self.known.len() - 1
             }
         };
+        // `force_minor`: RM gave a retired minor to another GPU.
+        let minor = self.force_minor.unwrap_or(id as u8);
+        if self.gpu_slots.retain(uuid).is_none() {
+            return Ok(Err(status::INSUFFICIENT_RESOURCES));
+        }
         Ok(Ok(GpuProperties::for_arch_impl(
-            id as u8,
+            minor,
             *uuid,
             self.arch,
             self.implementation,
         )))
     }
-    fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
+    fn release_gpu(&mut self, gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable> {
         self.log.push(format!("release_gpu {gpu}"));
+        self.gpu_slots.release(uuid);
         Ok(())
     }
     fn create_gpu_va_space(
@@ -512,6 +521,9 @@ impl Backend for Mock {
         Ok(self.step("pool_alloc", format!("pool_alloc {base:x} {length:x}")))
     }
     fn semaphore_pool_map_kernel(&mut self, base: u64, gpu: u8) -> Result<NvStatus, Unavailable> {
+        if self.unavailable == Some("pool_map_kernel") {
+            return Err(Unavailable("pool_map_kernel"));
+        }
         Ok(self.step("pool_map_kernel", format!("pool_map_kernel {base:x} {gpu}")))
     }
     fn semaphore_pool_map_user(
@@ -886,7 +898,24 @@ fn file_states_follow_uvm_ioctl_and_uvm_api_initialize() {
         ),
         Ok(0)
     );
-    for command in [0u32, 0x20, 0x51, 0x52, 0x53, 0x7fe, 0x3000_0003] {
+    // The legacy uvm_ioctl.h numbers uvm.c does not route take the same path.
+    for command in [
+        0u32,
+        0x20,
+        0x51,
+        0x52,
+        0x53,
+        0x7fe,
+        0x3000_0003,
+        ioctl::UVM_RESERVE_VA,
+        ioctl::UVM_RUN_TEST,
+        ioctl::UVM_ADD_SESSION,
+        ioctl::UVM_CREATE_EVENT_QUEUE,
+        ioctl::UVM_REGISTER_MPS_SERVER,
+        ioctl::UVM_GET_GPU_UUID_TABLE,
+        ioctl::UVM_MEM_MAP,
+        ioctl::UVM_IS_8_SUPPORTED,
+    ] {
         assert_eq!(
             file.ioctl(&ENV, &mut mock, command, &mut none, MmTarget::NotUvm),
             Ok(-38)
@@ -946,55 +975,18 @@ fn file_states_follow_uvm_ioctl_and_uvm_api_initialize() {
         call_in(&broken, &mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0,
         0x71
     );
-    // Tools ioctls (0x3e, 0x3f, 0x40, 0x4d) are all routed and follow uvm_tools.c (45/45 routes).
-    let mut tools_read = [0u8; 0x28];
-    assert_eq!(
-        file.ioctl(
-            &ENV,
-            &mut mock,
-            ioctl::UVM_TOOLS_READ_PROCESS_MEMORY,
-            &mut tools_read,
-            MmTarget::NotUvm
-        ),
-        Ok(0)
-    );
-    assert_eq!(ioctl::get32(&tools_read, 0x20), status::OK.0);
-    ioctl::put64(&mut tools_read, 8, 64);
-    assert_eq!(
-        file.ioctl(
-            &ENV,
-            &mut mock,
-            ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY,
-            &mut tools_read,
-            MmTarget::NotUvm
-        ),
-        Ok(0)
-    );
-    assert_eq!(ioctl::get32(&tools_read, 0x20), status::INVALID_ARGUMENT.0);
-    let mut uuid_tbl = [0u8; 0x10];
-    assert_eq!(
-        file.ioctl(
-            &ENV,
-            &mut mock,
-            ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE,
-            &mut uuid_tbl,
-            MmTarget::NotUvm
-        ),
-        Ok(0)
-    );
-    assert_eq!(ioctl::get32(&uuid_tbl, 0x8), status::INVALID_ADDRESS.0);
-    ioctl::put64(&mut uuid_tbl, 0, 0x7fff_0000);
-    assert_eq!(
-        file.ioctl(
-            &ENV,
-            &mut mock,
-            ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2,
-            &mut uuid_tbl,
-            MmTarget::NotUvm
-        ),
-        Ok(0)
-    );
-    assert_eq!(ioctl::get32(&uuid_tbl, 0x8), status::OK.0);
+    // The tools ioctls that touch user memory (0x3e, 0x3f, 0x40, 0x4d) pass the init check here;
+    // uvm::tools::finish does the transfer with the lock dropped (tools_ioctls_follow_uvm_tools_c).
+    for command in [
+        ioctl::UVM_TOOLS_READ_PROCESS_MEMORY,
+        ioctl::UVM_TOOLS_WRITE_PROCESS_MEMORY,
+        ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE,
+        ioctl::UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2,
+    ] {
+        let (result, block) = call(&mut file, &mut mock, command, &[(0, &64u64.to_le_bytes())]);
+        assert_eq!(result, status::OK.0);
+        assert_eq!(ioctl::get64(&block, 0), 64, "the block is left for finish");
+    }
     // The adapter must pass the routed size.
     let mut block = [0u8; 0x14];
     assert!(file
@@ -2113,6 +2105,78 @@ fn resource(id: u32, alignment: u64, size: u64, page_size: u64) -> ChannelResour
         size,
         page_size,
     }
+}
+
+#[test]
+fn gpu_slot_retains_balance_across_registration_and_teardown() {
+    let (mut first, mut mock) = ready();
+    let mut second = TestFile::open();
+    assert_eq!(
+        call(&mut second, &mut mock, ioctl::UVM_INITIALIZE, &[]).0,
+        0
+    );
+    assert_eq!(register_gpu(&mut second, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_gpu(&mut second, &mut mock, &UUID_A).0, DEVICE);
+
+    assert_eq!(pool(&mut second, &mut mock, 0x10_0000, 0x1000, &[], 0), 0);
+    mock.fail = Some(("pool_map_kernel", status::NO_MEMORY));
+    assert_eq!(
+        register_gpu(&mut second, &mut mock, &UUID_B).0,
+        status::NO_MEMORY.0
+    );
+    assert_eq!(mock.gpu_slots.slot(&UUID_B), None);
+    mock.fail = None;
+
+    mock.unavailable = Some("pool_map_kernel");
+    let command = ioctl::UVM_REGISTER_GPU;
+    let mut block = vec![0u8; ioctl::route_of(command).unwrap().size];
+    block[..16].copy_from_slice(&UUID_B);
+    assert_eq!(
+        second.ioctl(&ENV, &mut mock, command, &mut block, MmTarget::NotUvm),
+        Err(Unavailable("pool_map_kernel"))
+    );
+    assert_eq!(mock.gpu_slots.slot(&UUID_B), None);
+    mock.unavailable = None;
+    assert_eq!(register_gpu(&mut second, &mut mock, &UUID_B).0, 0);
+    assert_eq!(mock.gpu_slots.slot(&UUID_B), Some(1));
+
+    assert_eq!(
+        call(
+            &mut first,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(mock.gpu_slots.slot(&UUID_A), Some(0));
+    assert_eq!(second.release(&mut mock), Ok(()));
+    assert_eq!(mock.gpu_slots.slot(&UUID_A), None);
+    assert_eq!(mock.gpu_slots.slot(&UUID_B), None);
+}
+
+/// RM reassigns a minor to a replacement GPU while an old UVM file still holds the old
+/// registration: the two registrations get different parent slots, and each file's table reports
+/// only its own GPU at its own index.
+#[test]
+fn replacement_gpu_on_a_reused_minor_does_not_share_the_old_parent_slot() {
+    let (mut old, mut mock) = ready();
+    let mut new = TestFile::open();
+    assert_eq!(call(&mut new, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    let old_slot = mock.gpu_slots.slot(&UUID_A);
+    mock.force_minor = Some(0);
+    assert_eq!(register_gpu(&mut new, &mut mock, &UUID_B).0, 0);
+    mock.force_minor = None;
+    let new_slot = mock.gpu_slots.slot(&UUID_B);
+    assert_eq!(old_slot, Some(0));
+    assert_eq!(new_slot, Some(1));
+    // Releasing the old registration frees only its own index.
+    assert_eq!(old.release(&mut mock), Ok(()));
+    assert_eq!(mock.gpu_slots.slot(&UUID_A), None);
+    assert_eq!(mock.gpu_slots.slot(&UUID_B), Some(1));
+    assert_eq!(new.release(&mut mock), Ok(()));
+    assert_eq!(mock.gpu_slots.slot(&UUID_B), None);
 }
 
 #[test]
@@ -5874,8 +5938,12 @@ fn routes_615() {
     assert_eq!(crate::profile::current().uvm.removed, &REMOVED_615[..]);
     for command in REMOVED_615 {
         assert!(ioctl::route_in(Abi::Gmc, command).is_none(), "{command:#x}");
-        assert!(
+        // still in the 580 header inventory; 580 dispatches only what its uvm.c routes (the legacy
+        // RUN_TEST, REMOVE_SESSION and MPS numbers reach uvm_test_ioctl there)
+        assert!(ioctl::route_of(command).is_some(), "{command:#x}");
+        assert_eq!(
             ioctl::route_in(Abi::R580, command).is_some(),
+            ioctl::ROUTES.iter().any(|route| route.command == command),
             "{command:#x}"
         );
     }
@@ -6686,7 +6754,7 @@ mod policy_tests {
                 replayable_faults_supported: true,
             }))
         }
-        fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
+        fn release_gpu(&mut self, _gpu: u8, _uuid: &[u8; 16]) -> Result<(), Unavailable> {
             Ok(())
         }
         fn create_gpu_va_space(
@@ -8066,4 +8134,353 @@ fn external_replace_prepares_whole_interval_including_gap_between_records() {
         1,
         "expected a single whole-interval prepare_external_replace_tables call: {log:?}"
     );
+}
+
+/// User memory at `[TOOLS_USER, TOOLS_USER + user.len())` and the backing of the managed VMA at
+/// `TOOLS_MANAGED`, as `uvm::tools::finish` sees them through the adapter.
+struct ToolsWorld<'a> {
+    file: &'a TestFile,
+    gpu_slots: &'a GpuSlots,
+    user: Vec<u8>,
+    managed: Vec<u8>,
+}
+const TOOLS_USER: u64 = 0x5000_0000;
+const TOOLS_MANAGED: u64 = 0x7f00_0000_0000;
+
+impl ToolsWorld<'_> {
+    fn user_span(&self, user: u64, len: usize) -> Option<core::ops::Range<usize>> {
+        let at = usize::try_from(user.checked_sub(TOOLS_USER)?).ok()?;
+        let end = at.checked_add(len)?;
+        (end <= self.user.len()).then_some(at..end)
+    }
+}
+
+impl super::tools::ToolsIo for ToolsWorld<'_> {
+    fn copy_to_user(&mut self, user: u64, bytes: &[u8]) -> bool {
+        let Some(span) = self.user_span(user, bytes.len()) else {
+            return false;
+        };
+        self.user[span].copy_from_slice(bytes);
+        true
+    }
+    fn copy_from_user(&mut self, bytes: &mut [u8], user: u64) -> bool {
+        let Some(span) = self.user_span(user, bytes.len()) else {
+            return false;
+        };
+        bytes.copy_from_slice(&self.user[span]);
+        true
+    }
+    fn uuid_table(&mut self, command: u32, table: &mut [u8]) {
+        self.file
+            .va_space()
+            .unwrap()
+            .fill_processor_uuid_table(command, table, |uuid| self.gpu_slots.slot(uuid));
+    }
+    fn access_managed(&mut self, target: u64, bytes: &mut [u8], is_write: bool) -> NvStatus {
+        assert!(
+            (target & 0xfff) as usize + bytes.len() <= 0x1000,
+            "one page at a time"
+        );
+        if !self.file.va_space().unwrap().tools_page_is_managed(target) {
+            return status::INVALID_ADDRESS;
+        }
+        let at = (target - TOOLS_MANAGED) as usize;
+        let backing = &mut self.managed[at..at + bytes.len()];
+        if is_write {
+            backing.copy_from_slice(bytes);
+        } else {
+            bytes.copy_from_slice(backing);
+        }
+        status::OK
+    }
+}
+
+/// A tools command as the kernel adapter runs it: the ioctl under the lock, then
+/// `uvm::tools::finish` with a staging buffer (`stage`) or a failed allocation.
+fn tools_call(
+    file: &mut TestFile,
+    mock: &mut Mock,
+    world: (&mut Vec<u8>, &mut Vec<u8>),
+    command: u32,
+    fill: &[(usize, &[u8])],
+    stage: bool,
+) -> (u32, Vec<u8>) {
+    let (result, mut block) = call(file, mock, command, fill);
+    let mut tools = ToolsWorld {
+        file,
+        gpu_slots: &mock.gpu_slots,
+        user: core::mem::take(world.0),
+        managed: core::mem::take(world.1),
+    };
+    let mut staging = vec![0u8; super::tools::STAGE_BYTES];
+    super::tools::finish(
+        &mut tools,
+        command,
+        &mut block,
+        stage.then_some(staging.as_mut_slice()),
+    );
+    *world.0 = tools.user;
+    *world.1 = tools.managed;
+    let after = ioctl::get32(&block, ioctl::route_of(command).unwrap().status);
+    if result != status::OK.0 {
+        assert_eq!(after, result, "finish leaves a failed init check alone");
+    }
+    (after, block)
+}
+
+#[test]
+fn tools_ioctls_follow_uvm_tools_c() {
+    use ioctl::{
+        UVM_TOOLS_GET_PROCESSOR_UUID_TABLE as UUID_V1,
+        UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2 as UUID_V2, UVM_TOOLS_READ_PROCESS_MEMORY as READ,
+        UVM_TOOLS_WRITE_PROCESS_MEMORY as WRITE,
+    };
+    // A file without a VA space: the route's init check answers, nothing is copied.
+    let (mut fresh, mut mock) = (TestFile::open(), Mock::default());
+    let (mut user, mut managed) = (vec![0xeeu8; 0x2000], Vec::new());
+    let table_at = TOOLS_USER.to_le_bytes();
+    for command in [UUID_V1, UUID_V2, READ, WRITE] {
+        let (result, _) = tools_call(
+            &mut fresh,
+            &mut mock,
+            (&mut user, &mut managed),
+            command,
+            &[(0, &table_at), (8, &0x10u64.to_le_bytes())],
+            true,
+        );
+        assert_eq!(result, status::ILLEGAL_ACTION.0);
+    }
+    assert!(user.iter().all(|byte| *byte == 0xee));
+
+    // GPU A has minor 3 but is retained first. GPU B has minor 0 and is retained second.
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            known: vec![UUID_B, UUID_C, [0xd4; 16], UUID_A],
+            ..Mock::default()
+        },
+    );
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    // Version 1: UVM_MAX_PROCESSORS_V1 entries, the GPU at its parent id value (index + 1).
+    let (result, _) = tools_call(
+        &mut file,
+        &mut mock,
+        (&mut user, &mut managed),
+        UUID_V1,
+        &[(0, &table_at)],
+        true,
+    );
+    assert_eq!(result, 0);
+    let mut want = vec![0u8; 33 * 16];
+    want[..16].copy_from_slice(&CPU_UUID);
+    want[16..32].copy_from_slice(&UUID_A);
+    want[32..48].copy_from_slice(&UUID_B);
+    assert_eq!(&user[..want.len()], &want[..]);
+    assert!(user[want.len()..].iter().all(|byte| *byte == 0xee));
+    // Version 2: UVM_ID_MAX_PROCESSORS entries, the GPU at its id value (index * 8 + 1).
+    user.fill(0xee);
+    let (result, _) = tools_call(
+        &mut file,
+        &mut mock,
+        (&mut user, &mut managed),
+        UUID_V2,
+        &[(0, &table_at)],
+        true,
+    );
+    assert_eq!(result, 0);
+    let mut want = vec![0u8; 257 * 16];
+    want[..16].copy_from_slice(&CPU_UUID);
+    want[16..32].copy_from_slice(&UUID_A);
+    want[9 * 16..10 * 16].copy_from_slice(&UUID_B);
+    assert_eq!(&user[..want.len()], &want[..]);
+    assert!(user[want.len()..].iter().all(|byte| *byte == 0xee));
+    // copy_to_user fails: NV_ERR_INVALID_ADDRESS; the kvmalloc fails: NV_ERR_NO_MEMORY.
+    for command in [UUID_V1, UUID_V2] {
+        for at in [0, TOOLS_USER + 0x2000 - 0x100] {
+            let (result, _) = tools_call(
+                &mut file,
+                &mut mock,
+                (&mut user, &mut managed),
+                command,
+                &[(0, &at.to_le_bytes())],
+                true,
+            );
+            assert_eq!(result, ADDRESS);
+        }
+        let (result, _) = tools_call(
+            &mut file,
+            &mut mock,
+            (&mut user, &mut managed),
+            command,
+            &[(0, &table_at)],
+            false,
+        );
+        assert_eq!(result, status::NO_MEMORY.0);
+    }
+
+    // Process memory: a two-page managed VMA backed by CPU pages.
+    let vma = Vma {
+        start: TOOLS_MANAGED,
+        end: TOOLS_MANAGED + 0x2000,
+        offset: TOOLS_MANAGED,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+    managed = (0..0x2000u32).map(|i| (i * 7) as u8).collect();
+    let transfer = |file: &mut TestFile,
+                    mock: &mut Mock,
+                    user: &mut Vec<u8>,
+                    managed: &mut Vec<u8>,
+                    command: u32,
+                    buffer: u64,
+                    size: u64,
+                    target: u64| {
+        let (result, block) = tools_call(
+            file,
+            mock,
+            (user, managed),
+            command,
+            &[
+                (0, &buffer.to_le_bytes()),
+                (8, &size.to_le_bytes()),
+                (16, &target.to_le_bytes()),
+                (24, &0x1234u64.to_le_bytes()),
+            ],
+            true,
+        );
+        (result, ioctl::get64(&block, 24))
+    };
+    // Read across the page boundary.
+    user.fill(0);
+    let start = TOOLS_MANAGED + 0xff0;
+    assert_eq!(
+        transfer(
+            &mut file,
+            &mut mock,
+            &mut user,
+            &mut managed,
+            READ,
+            TOOLS_USER,
+            0x20,
+            start
+        ),
+        (0, 0x20)
+    );
+    assert_eq!(&user[..0x20], &managed[0xff0..0x1010]);
+    // Write, then read it back.
+    for (i, byte) in user[0x100..0x140].iter_mut().enumerate() {
+        *byte = 0xa0 ^ i as u8;
+    }
+    let written = user[0x100..0x140].to_vec();
+    assert_eq!(
+        transfer(
+            &mut file,
+            &mut mock,
+            &mut user,
+            &mut managed,
+            WRITE,
+            TOOLS_USER + 0x100,
+            0x40,
+            TOOLS_MANAGED + 0xfe0
+        ),
+        (0, 0x40)
+    );
+    assert_eq!(&managed[0xfe0..0x1020], &written[..]);
+    assert_eq!(
+        transfer(
+            &mut file,
+            &mut mock,
+            &mut user,
+            &mut managed,
+            READ,
+            TOOLS_USER + 0x800,
+            0x40,
+            TOOLS_MANAGED + 0xfe0
+        ),
+        (0, 0x40)
+    );
+    assert_eq!(&user[0x800..0x840], &written[..]);
+    // Past the end of the managed range: the pages before it are done, then INVALID_ADDRESS.
+    assert_eq!(
+        transfer(
+            &mut file,
+            &mut mock,
+            &mut user,
+            &mut managed,
+            READ,
+            TOOLS_USER,
+            0x30,
+            TOOLS_MANAGED + 0x1fe0
+        ),
+        (ADDRESS, 0x20)
+    );
+    // No managed range there at all.
+    for command in [READ, WRITE] {
+        assert_eq!(
+            transfer(
+                &mut file,
+                &mut mock,
+                &mut user,
+                &mut managed,
+                command,
+                TOOLS_USER,
+                8,
+                0x1000
+            ),
+            (ADDRESS, 0)
+        );
+    }
+    // A user buffer that faults: NV_ERR_INVALID_ARGUMENT, nothing written to the target.
+    let before = managed.clone();
+    for command in [READ, WRITE] {
+        assert_eq!(
+            transfer(
+                &mut file,
+                &mut mock,
+                &mut user,
+                &mut managed,
+                command,
+                0,
+                8,
+                start
+            ),
+            (ARGUMENT, 0)
+        );
+    }
+    assert_eq!(managed, before);
+    // A zero-length transfer succeeds without looking at either address.
+    for command in [READ, WRITE] {
+        assert_eq!(
+            transfer(
+                &mut file,
+                &mut mock,
+                &mut user,
+                &mut managed,
+                command,
+                0,
+                0,
+                0
+            ),
+            (0, 0)
+        );
+    }
+    // The staging allocation fails: NV_ERR_NO_MEMORY with the byte count zeroed.
+    let (result, block) = tools_call(
+        &mut file,
+        &mut mock,
+        (&mut user, &mut managed),
+        READ,
+        &[
+            (0, &TOOLS_USER.to_le_bytes()),
+            (8, &8u64.to_le_bytes()),
+            (16, &start.to_le_bytes()),
+            (24, &0x1234u64.to_le_bytes()),
+        ],
+        false,
+    );
+    assert_eq!((result, ioctl::get64(&block, 24)), (status::NO_MEMORY.0, 0));
 }

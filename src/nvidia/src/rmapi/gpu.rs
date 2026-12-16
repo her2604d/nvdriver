@@ -2686,6 +2686,9 @@ pub struct GpuFacts {
     pub pci_subsystem_id: u32,
     /// GPU+0xcf8: PCI revision, low byte of BAR0 0x88008.
     pub pci_revision: u32,
+    /// BAR0 0x21510 bit 0, the pre-GSP Maxwell/Pascal VGX branding fuse
+    /// (`_nv030821rm` → `_nv032908rm`, fuse id `0xff000021`). Unknown or unreadable is false.
+    pub is_vgx: bool,
     /// PCI class code (base class, sub class, programming interface; config dword 8 >> 8) as the
     /// PCI probe saw it. 0 until the probe supplies it.
     pub pci_class: u32,
@@ -3034,6 +3037,7 @@ impl GpuFacts {
             pci_device_id: device_id,
             pci_subsystem_id: subsystem_id,
             pci_revision: revision as u32,
+            is_vgx: false,
             pci_class: 0,
             display_fuse: None,
             swept: false,
@@ -4831,16 +4835,21 @@ const GR_CAPS_PRE_GSP: [u8; GR_CAPS_TBL_SIZE] = [
 ///   index (`0x158f`: byte 12 bit 0; `0x15a1`/`0x15aa`/`0x15a9`/`0x15b7`/`0x15be`/`0x15bf`: byte
 ///   20; `0x15b8`/`0x15b9`: byte 21), read by emulating the initializer for every index;
 /// - platform bits: `_nv033667rm` sets `0x158b` (byte 1 bit 6) unless the GPU platform property
-///   `0x542b` is set, then `0x1589`/`0x158a` (byte 1 bits 2, 3); `0x542d` sets byte 18 bit 7.
+///   used by that builder is set, then `0x1589`/`0x158a` (byte 1 bits 2, 3). The `0x542b` and
+///   `0x542d` branding offsets below are from 580.196.07; they are not the 580.178.04 fields.
+///   In 580.178.04, `_nv032908rm`
+///   sets byte 18 bit 7 from `OBJGPU.bIsVgx` at +0x541d; `_nv030821rm` sets that field from
+///   fuse id `0xff000021`, whose Maxwell/Pascal getter reads BAR0 0x21510 bit 0.
 ///
 /// [O] Stock tables match on a GTX 850M (GM107, 580.196.11) and a GTX 1060 3GB (GP106, 580.196.07;
-/// both with the platform properties clear), and on GV100, whose bytes 1 and 18 are what the
-/// builder gives with `0x542b`/`0x542d` set
+/// both with the later-version platform properties clear), and on GV100, whose bytes 1 and 18 are
+/// what that later-version builder gives with its `0x542b`/`0x542d` branding properties set
 /// (reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json).
 /// The other chips are derived only; runtime writers of `0x15a0` (`_nv041978rm`) and `0x18e0`
 /// (`_nv031721rm`) were not traced.
 fn pre_gsp_gr_caps(
     chip: Option<&crate::gpu::legacy_hal::chip::ChipProfile>,
+    is_vgx: bool,
 ) -> [u8; GR_CAPS_TBL_SIZE] {
     use crate::gpu::legacy_hal::chip::ChipId;
     // (byte, bits) pairs.
@@ -4855,6 +4864,13 @@ fn pre_gsp_gr_caps(
     let mut caps = GR_CAPS_PRE_GSP;
     for &(byte, mask) in bits {
         caps[byte] |= mask;
+    }
+    // `_nv032908rm` reads OBJGPU+0x541d and sets byte 18 bit 7 for bIsVgx.
+    // The monolithic Maxwell/Pascal writer `_nv030821rm` derives it from fuse
+    // id 0xff000021 (BAR0 0x21510 bit 0). Keep GV100's established table unchanged;
+    // its corresponding writer has not been established by this RE evidence.
+    if chip.is_some() && is_vgx {
+        caps[18] |= 0x80;
     }
     caps
 }
@@ -13597,7 +13613,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     status::INVALID_STATE
                 },
-                &pre_gsp_gr_caps(None),
+                &pre_gsp_gr_caps(None, false),
             ),
             ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2 if gpu.is_gv100() => {
                 // Device V2 (_nv022236rm) skips the copy if a prior subdevice supplied the table.
@@ -13608,14 +13624,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else if populated {
                     status::OK
                 } else {
-                    gr_caps_v2(&pre_gsp_gr_caps(None), params)
+                    gr_caps_v2(&pre_gsp_gr_caps(None, false), params)
                 }
             }
             // Maxwell/Pascal (580.196.07 `_nv022239rm`, `_nv022238rm`, `_nv058167rm` [A]).
             ctrl_ext3::CMD_DEV_GR_1102 | ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2
                 if gpu.maxwell_pascal_chip().is_some() =>
             {
-                let caps = pre_gsp_gr_caps(gpu.maxwell_pascal_chip());
+                let caps = pre_gsp_gr_caps(gpu.maxwell_pascal_chip(), gpu.is_vgx);
                 let ready = if gpu.gr_fs.is_some() {
                     status::OK
                 } else {
@@ -13631,7 +13647,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // Any other GPU keeps the GV100 table it answered before.
             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
-                Some(_) => gr_caps_v2(&pre_gsp_gr_caps(None), params),
+                Some(_) => gr_caps_v2(&pre_gsp_gr_caps(None, false), params),
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {

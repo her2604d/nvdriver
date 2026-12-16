@@ -216,8 +216,8 @@ BIT table 'P' at 0x10c, version 2
 0x04: 0x0410 => MEMORY TIMINGS MAPPING TABLE
 0x0c: 0x0420 => VOLTAGE TABLE
 0x10: 0x0430 => THERMAL TABLE
-0x24: 0x0440 => VENTURA TABLE
 0x28: 0x0450 => POWER SENSE TABLE
+0x2c: 0x0460 => POWER BUDGET TABLE
 
 DCB table at 0x0300 version 4.0 unk16 0x01
 DCB 0: type 2 [TMDS] I2C 0 heads 0 1 CONN 0 [0x30] conntag 0 LOCAL OR 0 links 0 1 HDMI
@@ -244,7 +244,7 @@ def parsed(base=0, ok=True, pmgr0=0, links_crt=0):
            "ccb": [{"idx": 0, "raw": CCB40[0], "pmgr": pmgr0, "aux": -1, "khz": 300},
                    {"idx": 1, "raw": CCB40[1], "pmgr": -1, "aux": 1, "khz": 100}]}
     perf = {"perf": 0x400, "memory_clock": 0x410, "voltage": 0x420, "thermal": 0x430,
-            "power_sensors": 0x440, "power_capping": 0x450}
+            "power_sensors": 0x450, "power_capping": 0x460}
     return {"dcb": dcb if ok else {"ok": False}, "enum": {"count": 2, "same": True},
             "bit": {"offset": base + 0x100, "tokens": [[80, 2, 0x68, 0x200]], "perf": perf}}
 
@@ -367,6 +367,14 @@ class CorpusCheckTests(unittest.TestCase):
         d, b, spec = vcc.envy_dcb(ENVY), vcc.envy_bit(ENVY), vcc.spec_ccb(img)
         good = parsed()
         self.assertEqual(vcc.cmp_dcb(good, d)[0], "agree")
+        skipped_conn = vcc.envy_dcb(ENVY)
+        skipped_conn["entries"] = skipped_conn["entries"][:1]
+        skipped_conn["entries"][0]["ctype"] = 0xff
+        skipped = parsed()
+        skipped["dcb"]["count"] = 1
+        skipped["dcb"]["outputs"] = skipped["dcb"]["outputs"][:1]
+        skipped["dcb"]["outputs"][0]["ctype"] = -1
+        self.assertEqual(vcc.cmp_dcb(skipped, skipped_conn)[0], "agree")
         self.assertEqual(vcc.cmp_dcb(parsed(links_crt=3), d)[0], "agree")       # CRT links not compared
         wrong = parsed()
         wrong["dcb"]["outputs"][0]["heads"] = 1
@@ -381,6 +389,21 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(vcc.cmp_bit(parsed(base=0x600), b, at600)[0], "agree")
         self.assertEqual(vcc.cmp_bit(parsed(base=0x600), b, at0)[0], "semantic-discrepancy")
         self.assertEqual(vcc.cmp_perf(good, b)[0], "agree")
+        self.assertEqual(vcc.PERF_FIELDS[2]["power_sensors"], 0x28)
+        self.assertEqual(vcc.PERF_FIELDS[2]["power_capping"], 0x2c)
+        absent_pointers = parsed()
+        absent_pointers["bit"]["perf"]["power_sensors"] = 0
+        absent_pointers["bit"]["perf"]["power_capping"] = 0
+        no_power_tables = vcc.envy_bit(ENVY.replace(
+            "0x28: 0x0450 => POWER SENSE TABLE\n", ""
+        ).replace("0x2c: 0x0460 => POWER BUDGET TABLE\n", ""))
+        self.assertEqual(vcc.cmp_perf(absent_pointers, no_power_tables)[0], "agree")
+        raw_file = {"image_bases": [0x600], "image_bytes": len(img), "view": "raw-file"}
+        self.assertEqual(
+            vcc.compare("perf", good, raw_file, {"size": len(img), "prefix": 0}, ENVY, "image",
+                        d, b, spec)[0],
+            "no-reference",
+        )
         bad = parsed()
         bad["bit"]["perf"]["thermal"] = 0x420
         self.assertEqual(vcc.cmp_perf(bad, b)[0], "semantic-discrepancy")

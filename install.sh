@@ -218,6 +218,11 @@ if sb_enabled; then
   done
 fi
 
+if [ "$EXTRACT_FIRMWARE" = "1" ]; then
+  source tools/stage_ad102_firmware.sh
+  stage_ad102_firmware /sys/bus/pci/devices /usr/src /lib/firmware "$MODPROBE_ARGS"
+fi
+
 # Two installs that select opposite AUTOLOAD modes must not interleave their
 # policy writes: trial mode removes /etc/modules-load.d/nvdriver.conf, so a
 # concurrent opt-in install could leave the stock blacklist in place with

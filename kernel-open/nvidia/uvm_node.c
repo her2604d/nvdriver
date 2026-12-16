@@ -45,6 +45,7 @@ extern int nv_rs_uvm_file_route_status_offset(const void *file, u32 command, siz
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
                                 bool mm_same, void *mm_other, struct nv_rs_external_map_diagnostic *diagnostic,
                                 bool rm_lock_held);
+extern int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t length);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
@@ -131,6 +132,10 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);
+void nv_rs_uvm_tools_lock(void);
+void nv_rs_uvm_tools_unlock(void);
+size_t nv_rs_uvm_copy_to_user(u64 user, const void *src, size_t len);
+size_t nv_rs_uvm_copy_from_user(void *dst, u64 user, size_t len);
 
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
@@ -509,6 +514,31 @@ void nv_rs_uvm_cond_resched(void)
     cond_resched();
 }
 
+/* The UVM tools commands that copy to or from user memory (nv_rs_uvm_file_tools_copy) run with no
+ * lock held and take nv_rs_uvm_lock only around each look at the VA space, as stock uvm_tools.c
+ * drops the VA space lock around its user copies: a user page fault under nv_rs_uvm_lock would
+ * invert the order nv_rs_uvm_mmap takes (mmap_lock, then nv_rs_uvm_lock). */
+void nv_rs_uvm_tools_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_lock);
+}
+
+void nv_rs_uvm_tools_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+
+/* Bytes not copied, as copy_to_user / copy_from_user. */
+size_t nv_rs_uvm_copy_to_user(u64 user, const void *src, size_t len)
+{
+    return copy_to_user(u64_to_user_ptr(user), src, len);
+}
+
+size_t nv_rs_uvm_copy_from_user(void *dst, u64 user, size_t len)
+{
+    return copy_from_user(dst, u64_to_user_ptr(user), len);
+}
+
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out)
 {
     struct page *p;
@@ -779,7 +809,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     void *mm_other = NULL;
     bool mm_same = false;
     bool need_rm_lock;
-    size_t size = 0;
+    bool log_runtime, have_status = false;
+    size_t size = 0, status_off = 0;
     u8 stack_buf[128];
     u8 *buf = NULL;
     int route, rc;
@@ -828,10 +859,22 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     }
     rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
                               &diagnostic, need_rm_lock);
-    if (nv_rs_runtime_engines()) {
-        size_t status_off = 0;
+    /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
+    log_runtime = nv_rs_runtime_engines();
+    if (log_runtime)
+        have_status = nv_rs_uvm_file_route_status_offset(handle->state, cmd, &status_off) == 0 &&
+                      status_off + sizeof(u32) <= size;
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (need_rm_lock)
+        nv_rs_rmapi_node_unlock();
+    if (target_file)
+        fput(target_file);
+    /* the tools commands that move data through user memory finish here, outside both locks */
+    if (rc == 0)
+        rc = nv_rs_uvm_file_tools_copy(handle->state, cmd, buf, size);
+    if (log_runtime) {
         u32 rm_st = 0;
-        if (nv_rs_uvm_file_route_status_offset(handle->state, cmd, &status_off) == 0 && status_off + 4 <= size)
+        if (have_status)
             memcpy(&rm_st, buf + status_off, sizeof(rm_st));
         /* Skip benign NV_WARN_* status codes (0x10000..=0x1ffff, e.g.
          * NV_WARN_NOTHING_TO_DO 0x10006 from UVM_MM_INITIALIZE when HMM is off)
@@ -855,11 +898,6 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                     cmd, rc, rm_st, (unsigned long long)a0, (unsigned long long)a1);
         }
     }
-    mutex_unlock(&nv_rs_uvm_lock);
-    if (need_rm_lock)
-        nv_rs_rmapi_node_unlock();
-    if (target_file)
-        fput(target_file);
     if (rc == 0 && size && copy_to_user((void __user *)arg, buf, size))
         rc = -EFAULT;
     if (buf != stack_buf)

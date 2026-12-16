@@ -146,7 +146,7 @@ FAMILIES = ((0x0090, 0x009f, "G70"), (0x0290, 0x029f, "G71"), (0x0400, 0x042f, "
             (0x1d00, 0x1d7f, "GP108"), (0x15f0, 0x15ff, "GP100"), (0x1db0, 0x1dbf, "GV100"))
 # parse_bit_perf_ptrs field -> BIT 'P' dword offset, per data version (rom_bit.rs)
 PERF_FIELDS = {2: {"perf": 0x00, "memory_clock": 0x04, "voltage": 0x0c, "thermal": 0x10,
-                   "power_sensors": 0x24, "power_capping": 0x28},
+                   "power_sensors": 0x28, "power_capping": 0x2c},
                1: {"perf": 0x00, "memory_clock": 0x04, "voltage": 0x10, "thermal": 0x0c}}
 
 
@@ -407,7 +407,10 @@ def cmp_dcb(p, envy):
         iss.append(f"entry count envytools {len(ev)}, parser {d['count']}")
     for i, (e, o) in enumerate(zip(ev, outs)):
         for k in ("type", "i2c", "heads", "conn", "ctype", "bus", "loc", "links"):
-            if e[k] != o[k] and not (k == "links" and e["type"] in NO_LINKS):
+            # A 0xff CONN record is the documented skip sentinel; the parser correctly
+            # represents that connector as absent (-1) rather than as a physical connector.
+            skip_connector = k == "ctype" and e[k] == 0xff and o[k] == -1
+            if e[k] != o[k] and not skip_connector and not (k == "links" and e["type"] in NO_LINKS):
                 iss.append(f"out{i} {k}: envytools {e[k]}, parser {o[k]}")
         if e["type"] != 8 and e["or"] != o["or"]:      # envytools prints OR 0 for WFD
             iss.append(f"out{i} or: envytools {e['or']}, parser {o['or']}")
@@ -490,6 +493,8 @@ def compare(c, p, v, rec, t, frame, ed, eb, spec):
     if shift:
         return "no-reference", [("envytools text made on the prefixed file: it reads the DCB pointer and "
                                  "the 'P' pointers in file coordinates; make it from the image")]
+    if c == "perf" and 0 not in v["image_bases"]:
+        return "no-reference", ["P pointer values are image-relative, but this view has no image at offset 0"]
     return cmp_dcb(p, ed) if c == "dcb" else cmp_perf(p, eb)
 
 
