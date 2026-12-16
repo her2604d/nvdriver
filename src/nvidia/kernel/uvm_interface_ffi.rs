@@ -873,6 +873,11 @@ mod test_locks {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rm_api_unlock() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_gpu_dma_bits(_gpu_id: u32) -> u32 {
+        47
+    }
 }
 
 /// Registers a live GPU in the RM↔UVM interface table with its live PCI/BAR0/DMA/PMA metadata.
@@ -930,7 +935,12 @@ unsafe fn register_live_gpu_inner(
             desc.dma_addressable_limit = limit;
         }
         let iface = iface_mut();
-        let _ = iface.add_probed_gpu(desc);
+        // The UVM registry has 16 fixed slots and frees none: a rejected new UUID must
+        // fail registration so the caller takes its rollback path instead of leaving UVM
+        // unable to find the GPU. An update to an existing UUID still succeeds here.
+        if iface.add_probed_gpu(desc).is_err() {
+            return false;
+        }
         // `pma_window` comes from `mmu::vram::uvm_pma_split`: disjoint from the RM user heap
         // and below the internal VRAM pool.
         iface.set_gpu_pma_window(&uuid, pma_window.0, pma_window.1);
@@ -5090,5 +5100,55 @@ mod gsp_root_recovery_tests {
             csl_derive_nonce(&iv, &mask),
             [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x1f, 0x1f, 0x1f]
         );
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod register_live_gpu_tests {
+    use super::*;
+    use nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor;
+
+    #[test]
+    fn register_live_gpu_fails_when_the_uvm_registry_is_full() {
+        unsafe {
+            *test_iface_registry() = new_iface_registry();
+            {
+                let reg = test_iface_registry();
+                for i in 0..16u8 {
+                    let mut desc = UvmGpuDescriptor::tesla_v100([i; 16], 0x1db5 << 16, 16 << 30);
+                    desc.gpu_id = 0x1000 + u32::from(i);
+                    reg.add_probed_gpu(desc).unwrap();
+                }
+            }
+            // A 17th distinct UUID is rejected by the fixed 16-slot registry, so the
+            // registration reports failure instead of silently returning true.
+            assert!(!register_live_gv100(
+                0x2000,
+                [0xaa; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                0,
+                0,
+                0,
+                (0, 0)
+            ));
+            // Updating an existing UUID still succeeds.
+            assert!(register_live_gv100(
+                0x1000,
+                [0; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                0,
+                0,
+                0,
+                (0, 0)
+            ));
+            let (session, _) = test_iface_registry().session_create().unwrap();
+            assert!(test_iface_registry().device_create(session, &[0; 16]).is_ok());
+            assert!(test_iface_registry().device_create(session, &[0xaa; 16]).is_err());
+            *test_iface_registry() = new_iface_registry();
+        }
     }
 }

@@ -12293,6 +12293,13 @@ impl LiveEnginePool {
             if engine.gpu_id != gpu_id || engine.removing_pci.is_null() {
                 continue;
             }
+            // Complete any pending BAR0 gate retirement before the DMA drain and before
+            // `gpu_id` is cleared: the slot identity must stay until the slot is released.
+            if engine.pending_bar0_retire && !register_live_gpu_bar0(engine.gpu_id, 0) {
+                drained = false;
+                continue;
+            }
+            engine.pending_bar0_retire = false;
             if !drain_dma(engine.removing_pci) {
                 drained = false;
                 continue;

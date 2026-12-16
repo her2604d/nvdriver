@@ -3467,7 +3467,9 @@ impl nv_rs_core::gpu::registers::RegisterIo for PciPromRegs {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn pci_dev_and_bar0_vaddr(pci: *mut core::ffi::c_void) -> (usize, usize) {
+unsafe fn pci_dev_and_bar0_vaddr(
+    pci: *mut core::ffi::c_void,
+) -> Result<(usize, usize), i32> {
     unsafe extern "C" {
         fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
         fn nv_rs_pci_bar0_info(
@@ -3480,8 +3482,11 @@ unsafe fn pci_dev_and_bar0_vaddr(pci: *mut core::ffi::c_void) -> (usize, usize) 
     let mut bar0_mapped = 0u64;
     let mut bar0_phys = 0u64;
     let mut bar0_bytes = 0u64;
-    let _ = unsafe { nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes) };
-    (unsafe { nv_rs_pci_pdev(pci) } as usize, bar0_mapped as usize)
+    let status = unsafe { nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes) };
+    if status != 0 {
+        return Err(status);
+    }
+    Ok((unsafe { nv_rs_pci_pdev(pci) } as usize, bar0_mapped as usize))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3986,7 +3991,13 @@ unsafe fn finish_runtime_activation(
             }
         };
         if let Some((uuid, pci_device_id, fault_ring_cpu, fault_ring_size)) = registration {
-            let (pdev_cookie, bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
+            let (pdev_cookie, bar0_vaddr) = match pci_dev_and_bar0_vaddr(pci) {
+                Ok(values) => values,
+                Err(err) => {
+                    let _ = deactivate_runtime(pci);
+                    return Err(err);
+                }
+            };
             if !crate::uvm_interface_ffi::register_live_gv100(
                 gpu_id,
                 uuid,
@@ -4758,7 +4769,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
             } else {
                 nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
             });
-        let (legacy_pdev_cookie, legacy_bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
+        let (legacy_pdev_cookie, legacy_bar0_vaddr) = match pci_dev_and_bar0_vaddr(pci) {
+            Ok(values) => values,
+            Err(err) => {
+                let _ = deactivate_runtime(pci);
+                return Err(err);
+            }
+        };
         let legacy_nvlink_mask = node
             .gpus
             .facts(gpu_id)

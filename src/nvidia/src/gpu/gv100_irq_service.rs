@@ -722,13 +722,19 @@ pub fn service_pbdma_device_methods(
     pbdma: u32,
 ) -> Result<bool, NvStatus> {
     let m_base = PPBDMA_METHOD0_BASE + pbdma * PPBDMA_STRIDE;
-    let mut clear_mask = 0u8;
-    let mut slot0_valid = false;
-    for slot in 0..PPBDMA_METHOD_SLOTS {
-        let m = io.read32(m_base + slot * PPBDMA_METHOD_SLOT_STRIDE)?;
+    // Read all four METHOD slots first: an unreadable slot anywhere (u32::MAX) must keep
+    // DEVICE unacknowledged, even when an earlier valid slot ends the selection scan below.
+    let mut methods = [0u32; PPBDMA_METHOD_SLOTS as usize];
+    for (slot, method_reg) in methods.iter_mut().enumerate() {
+        let m = io.read32(m_base + slot as u32 * PPBDMA_METHOD_SLOT_STRIDE)?;
         if m == u32::MAX {
             return Ok(false);
         }
+        *method_reg = m;
+    }
+    let mut clear_mask = 0u8;
+    let mut slot0_valid = false;
+    for (slot, &m) in methods.iter().enumerate() {
         if (m & PPBDMA_METHOD0_VALID) == 0 {
             continue;
         }
@@ -977,11 +983,16 @@ impl StormGuardedServicer {
         }
     }
 
-    /// Masks all PMC stall and non-stall interrupts and flushes the write.
+    /// Masks all PMC stall and non-stall interrupts, flushes the write, and verifies the
+    /// readback is zero: a remaining enable bit (or an unreadable `u32::MAX` word) fails
+    /// closed with `NV_ERR_INVALID_STATE` (0x40) so callers do not bind/publish a mask
+    /// that is not actually in effect.
     pub fn mask_all(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         io.write32(PMC_INTR_EN_CLEAR_0, u32::MAX)?;
         io.write32(PMC_INTR_EN_CLEAR_1, u32::MAX)?;
-        let _ = io.read32(PMC_INTR_EN_0)?;
+        if io.read32(PMC_INTR_EN_0)? != 0 {
+            return Err(NvStatus(0x40));
+        }
         Ok(())
     }
 
@@ -3427,5 +3438,45 @@ mod tests {
         // The rollup cleared, so the drain is verified and no source is quarantined.
         assert_eq!(out.stuck_mask, 0);
         assert_eq!(gpu.get(PFIFO_INTR_0), 0);
+    }
+
+    #[test]
+    fn mask_all_rejects_a_stuck_enable_readback() {
+        struct StuckPmc;
+        impl RegisterIo for StuckPmc {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(if offset == PMC_INTR_EN_0 {
+                    0x0001_0000
+                } else {
+                    0
+                })
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+        let mut io = StuckPmc;
+        assert_eq!(StormGuardedServicer::mask_all(&mut io), Err(NvStatus(0x40)));
+    }
+
+    #[test]
+    fn pbdma_method_scan_rejects_an_unreadable_later_slot_after_a_low_method() {
+        let mut gpu = FakeGpu::new();
+        // Slot 1 has a low method (ends the selection scan); slot 2 is unreadable
+        // (u32::MAX), so DEVICE must stay unacknowledged and nothing may be rewritten.
+        gpu.set(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE, 0x8000_0004);
+        gpu.set(
+            PPBDMA_METHOD0_BASE + 2 * PPBDMA_METHOD_SLOT_STRIDE,
+            u32::MAX,
+        );
+        assert_eq!(service_pbdma_device_methods(&mut gpu, 0), Ok(false));
+        assert_eq!(
+            gpu.get(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE),
+            0x8000_0004
+        );
+        assert_eq!(
+            gpu.get(PPBDMA_METHOD0_BASE + 2 * PPBDMA_METHOD_SLOT_STRIDE),
+            u32::MAX
+        );
     }
 }
