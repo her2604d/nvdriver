@@ -3393,10 +3393,24 @@ impl GpuFacts {
     pub fn is_volta(&self) -> bool {
         self.is_gv100() || self.is_gv11b()
     }
+    /// P8/P0 cutoff on the live GPC clock (kHz). The 555 MHz value is the
+    /// 7.5 MHz NAFLL step at NDIV 74 (the GP100/GV100 P8 low-power ceiling).
+    /// Keep that NDIV-74 ceiling when the decoded step differs: GP10x uses
+    /// `405 MHz / 32` per NDIV, and an idle desktop GP107 in P8 can request
+    /// NDIV 48 (`607.5 MHz`), which a fixed 555 MHz cutoff misclassifies as P0.
+    pub fn p8_ceiling_khz(boot0: u32) -> u32 {
+        let boot_id = crate::gpu::chip_arch::BootId::decode(boot0, 0);
+        if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl != 0 {
+            74 * 405_000 / 32
+        } else {
+            555_000
+        }
+    }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) derived from the
-    /// idle P-state governor flag and live GPC clock (kHz).
-    pub fn pstate_index_for(low_power: bool, live_gpc_khz: u32) -> u32 {
-        if low_power || (live_gpc_khz > 0 && live_gpc_khz < 555_000) {
+    /// idle P-state governor flag and live GPC clock (kHz). `boot0` selects the
+    /// NAFLL step whose NDIV-74 ceiling bounds P8.
+    pub fn pstate_index_for(low_power: bool, live_gpc_khz: u32, boot0: u32) -> u32 {
+        if low_power || (live_gpc_khz > 0 && live_gpc_khz < Self::p8_ceiling_khz(boot0)) {
             8
         } else {
             0
@@ -3404,7 +3418,7 @@ impl GpuFacts {
     }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) for this GPU.
     pub fn current_pstate_index(&self) -> u32 {
-        Self::pstate_index_for(self.live_pstate_low_power, self.live_gpc_khz)
+        Self::pstate_index_for(self.live_pstate_low_power, self.live_gpc_khz, self.boot0)
     }
 }
 
