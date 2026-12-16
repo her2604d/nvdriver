@@ -3137,8 +3137,17 @@ pub(crate) unsafe fn update_live_telemetry(
             if let Some(khz) = read_nafll_khz(0x13_6e58) {
                 f.live_sys_khz = khz;
             }
-            if let Some(khz) = read_nafll_khz(0x13_6658) {
-                f.live_nvd_khz = khz;
+            // GP10x returns a PRI-error style word at 0x13_6658 instead of a
+            // NAFLL request: [O] P106-090 (GP106) under stock 580.196.07 and
+            // a Tesla P40 (GP102) under stock 580.178.04 both read
+            // 0xbadf5040. The decoder rejects it, but the BAR0 read itself
+            // takes the fault on every telemetry update, so skip the read on
+            // GP10x. GP100 and GV100 keep reading NVD.
+            let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
+            if !boot_id.is_gp10x() {
+                if let Some(khz) = read_nafll_khz(0x13_6658) {
+                    f.live_nvd_khz = khz;
+                }
             }
         }
         let mut invalidate_hwmon_mem_clk = false;

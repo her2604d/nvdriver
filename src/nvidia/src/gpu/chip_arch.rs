@@ -54,6 +54,13 @@ impl BootId {
         Self::decode(pmc_boot_0, pmc_boot_42)
     }
 
+    /// True for GP10x Pascal (GP102–GP108): legacy `PMC_BOOT_0` architecture
+    /// `0x130` with a nonzero implementation. GP100 is also `0x130` but has
+    /// implementation `0`.
+    pub const fn is_gp10x(&self) -> bool {
+        self.boot0_arch == 0x130 && self.boot0_impl != 0
+    }
+
     /// 6-bit `PMC_BOOT_42` architecture number (`(boot42 >> 24) & 0x3f`, e.g. `0x14` for Volta).
     pub const fn boot42_arch(&self) -> u32 {
         self.architecture >> 4
@@ -1022,6 +1029,15 @@ mod tests {
         assert_eq!(id.boot0_major, 0xa);
         assert_eq!(id.boot0_minor, 0x1);
         assert_eq!(id.boot42_arch(), 0x14);
+    }
+
+    #[test]
+    fn gp10x_identity_excludes_gp100_and_volta() {
+        for boot0 in [0x1320_00a1, 0x1360_00a1, 0x1370_00a1] {
+            assert!(BootId::decode(boot0, 0).is_gp10x());
+        }
+        assert!(!BootId::decode(0x1300_00a1, 0).is_gp10x());
+        assert!(!BootId::decode(0x1400_00a1, 0).is_gp10x());
     }
 
     #[test]
