@@ -2186,7 +2186,14 @@ pub(crate) fn prepare_runtime_clock(
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
-    let board = unsafe { pmu::BoardGroups::from_board_rom(pci, &fuses)? };
+    let board = match unsafe { pmu::BoardGroups::from_board_rom(pci, &fuses) } {
+        Ok(board) => board,
+        Err(error) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01a9, error as u32) };
+            let mut guard = unsafe { lease.lock_register_io()? };
+            pmu::BoardGroups::from_prom(&mut guard, &fuses)?
+        }
+    };
     let firmware = unsafe { prepare_image(ChipId::Gp107, pci, shadow, protected, debug, Some(registers))? };
     Ok((firmware, RuntimeClockBoard(board)))
 }

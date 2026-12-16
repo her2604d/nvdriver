@@ -5,7 +5,7 @@
 //! each PWM period from the selected clock source. The PMU-facing record
 //! has a different layout from the host object and the GV100 serializer.
 
-use super::{pmu_pmgr::write_boardobjgrp_e32_header, rom_bit};
+use super::{pmu_pmgr::write_boardobjgrp_e32_header, rom_bit, rom_descriptors, rom_validate};
 use crate::le;
 use nv_rs_abi::NvStatus;
 
@@ -400,6 +400,79 @@ pub fn serialize_groups(rom: &[u8], out: &mut [u8]) -> Result<(), NvStatus> {
     Ok(())
 }
 
+/// Assemble the runtime VBIOS image from a raw BAR0 PROM dump: image 0
+/// followed by the first `0xe0` (NV data) extension image; a `0x03` UEFI
+/// image in between is skipped. That pairing is the one stock `_nv059989rm`
+/// computes in `rom_tail::security_size` (primary `0x00` vs `0xe0` entry),
+/// and it is the layout the board VBIOS parser reads ([O] P106-090).
+///
+/// The image walk is the decoded stock CPU-image parser `_nv060125rm`
+/// (NPDE override `_nv000307rm`) in `rom_descriptors::parse_owned_gv100`,
+/// borrowed in place the way `gr_bringup.rs` uses it so moving the descriptor
+/// list cannot emit a copy routine. The per-image checksum is therefore
+/// stock's (over the PCIR `blocks * 512` length), together with the NPDE
+/// `next_blocks`/`last` override and the `0x70` ISBN extension check. This
+/// function only adds the image-0 vendor/code check and the `0xe0` pairing.
+pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatus> {
+    // Same 7-image storage bound as `gr_bringup.rs`'s `MAX_IMAGES`; larger
+    // `Descriptors<N>` values make the array init/return lower to memset/memcpy,
+    // which the kernel module gate forbids.
+    const MAX_IMAGES: usize = 7;
+    // Borrowed where the parser returned it: moving the list would call the
+    // compiler's copy routine (AGENTS.md section 4 kernel-object constraint).
+    let parsed = rom_descriptors::parse_owned_gv100::<MAX_IMAGES>(prom);
+    let Ok(list) = &parsed else {
+        return Err(invalid());
+    };
+    let entries = list.entries();
+    let Some(image0) = entries.first() else {
+        return Err(invalid());
+    };
+    let base = list.image_base;
+    let base_usize = base as usize;
+    let header = base
+        .checked_add(u32::from(
+            rom_validate::word(prom, base.checked_add(0x18).ok_or_else(invalid)?)
+                .map_err(|_| invalid())?,
+        ))
+        .ok_or_else(invalid)?;
+    let vendor = rom_validate::word(prom, header.checked_add(4).ok_or_else(invalid)?)
+        .map_err(|_| invalid())?;
+    if vendor != 0x10de || image0.code_type != 0 {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    let image0_size = image0.bytes as usize;
+    let image0_end = base_usize.checked_add(image0_size).ok_or_else(invalid)?;
+    let tail_start = match entries.iter().skip(1).find(|entry| entry.code_type == 0xe0) {
+        Some(entry) => Some(
+            base.checked_add(entry.relative_offset)
+                .ok_or_else(invalid)? as usize,
+        ),
+        None => None,
+    };
+    let last = entries.last().ok_or_else(invalid)?;
+    let total_end = base
+        .checked_add(last.relative_offset)
+        .and_then(|start| start.checked_add(last.bytes))
+        .ok_or_else(invalid)? as usize;
+    let tail_len = tail_start.map_or(0, |addr| total_end.saturating_sub(addr));
+    let total = image0_size.checked_add(tail_len).ok_or_else(invalid)?;
+    if total > out.len() {
+        return Err(NvStatus::INSUFFICIENT_RESOURCES);
+    }
+    le::idx::copy(
+        &mut out[..image0_size],
+        prom.get(base_usize..image0_end).ok_or_else(invalid)?,
+    );
+    if let Some(addr) = tail_start {
+        le::idx::copy(
+            &mut out[image0_size..total],
+            prom.get(addr..total_end).ok_or_else(invalid)?,
+        );
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -474,5 +547,146 @@ mod tests {
                 assert_eq!(*actual, stock, "{name} at {offset:#x}");
             }
         }
+    }
+
+    fn fix_checksum(image: &mut [u8]) {
+        let sum = image.iter().fold(0u8, |acc, byte| acc.wrapping_add(*byte));
+        let last = image.len() - 1;
+        image[last] = image[last].wrapping_sub(sum);
+    }
+
+    fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn assemble_prom_image_skips_uefi_and_appends_nv_data() {
+        let mut prom = std::vec![0u8; 4 * 512];
+        // Image 0: PCI legacy image, NPDE next_blocks=1, last stays 0.
+        prom[0..2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        put_u16(&mut prom, 0x18, 0x20);
+        prom[0x20..0x24].copy_from_slice(b"PCIR");
+        prom[0x24..0x28].copy_from_slice(&[0xde, 0x10, 0x09, 0x1c]);
+        put_u16(&mut prom, 0x2a, 0x18);
+        put_u16(&mut prom, 0x30, 1);
+        prom[0x40..0x44].copy_from_slice(b"NPDE");
+        put_u16(&mut prom, 0x44, 0x100);
+        put_u16(&mut prom, 0x46, 0x0b);
+        put_u16(&mut prom, 0x48, 1);
+        prom[0x100] = 0xaa;
+        fix_checksum(&mut prom[..512]);
+
+        let i1 = 512;
+        prom[i1..i1 + 2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        put_u16(&mut prom, i1 + 0x18, 0x20);
+        prom[i1 + 0x20..i1 + 0x24].copy_from_slice(b"PCIR");
+        put_u16(&mut prom, i1 + 0x2a, 0x18);
+        put_u16(&mut prom, i1 + 0x30, 1);
+        prom[i1 + 0x34] = 0x03;
+        prom[i1 + 0x35] = 0x80;
+        prom[i1 + 0x40..i1 + 0x44].copy_from_slice(b"NPDE");
+        put_u16(&mut prom, i1 + 0x44, 0x100);
+        put_u16(&mut prom, i1 + 0x46, 0x0b);
+        put_u16(&mut prom, i1 + 0x48, 1);
+        prom[i1 + 0x100] = 0xbb;
+
+        let i2 = 1024;
+        prom[i2..i2 + 2].copy_from_slice(&0x4e56u16.to_le_bytes());
+        put_u16(&mut prom, i2 + 0x18, 0x20);
+        prom[i2 + 0x20..i2 + 0x24].copy_from_slice(b"NPDS");
+        put_u16(&mut prom, i2 + 0x2a, 0x18);
+        put_u16(&mut prom, i2 + 0x30, 1);
+        prom[i2 + 0x34] = 0xe0;
+        prom[i2 + 0x40..i2 + 0x44].copy_from_slice(b"NPDE");
+        put_u16(&mut prom, i2 + 0x44, 0x100);
+        put_u16(&mut prom, i2 + 0x46, 0x0b);
+        put_u16(&mut prom, i2 + 0x48, 1);
+        prom[i2 + 0x100] = 0xcc;
+        fix_checksum(&mut prom[i2..i2 + 512]);
+
+        let i3 = 1536;
+        prom[i3..i3 + 2].copy_from_slice(&0x4e56u16.to_le_bytes());
+        put_u16(&mut prom, i3 + 0x18, 0x20);
+        prom[i3 + 0x20..i3 + 0x24].copy_from_slice(b"NPDS");
+        put_u16(&mut prom, i3 + 0x2a, 0x18);
+        put_u16(&mut prom, i3 + 0x30, 1);
+        prom[i3 + 0x34] = 0x70;
+        prom[i3 + 0x35] = 0x80;
+        prom[i3 + 0x38..i3 + 0x3c].copy_from_slice(b"ISBN");
+        prom[i3 + 0x100] = 0xdd;
+        fix_checksum(&mut prom[i3..i3 + 512]);
+
+        let mut out = std::vec![0u8; 4 * 512];
+        assert_eq!(assemble_prom_image(&prom, &mut out), Ok(3 * 512));
+        assert_eq!(out[0x100], 0xaa);
+        assert_eq!(out[512 + 0x100], 0xcc);
+        assert_eq!(out[1024 + 0x100], 0xdd);
+    }
+
+    #[test]
+    fn assemble_prom_image_single_image_and_rejects_non_nvidia() {
+        let mut prom = std::vec![0u8; 512];
+        prom[0..2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        put_u16(&mut prom, 0x18, 0x20);
+        prom[0x20..0x24].copy_from_slice(b"PCIR");
+        prom[0x24..0x28].copy_from_slice(&[0xde, 0x10, 0xba, 0x1c]);
+        put_u16(&mut prom, 0x2a, 0x18);
+        put_u16(&mut prom, 0x30, 1);
+        prom[0x35] = 0x80;
+        prom[0x80] = 0x5a;
+        fix_checksum(&mut prom);
+
+        let mut out = std::vec![0u8; 512];
+        assert_eq!(assemble_prom_image(&prom, &mut out), Ok(512));
+        assert_eq!(out[0x80], 0x5a);
+        prom[0x24..0x26].copy_from_slice(&[0x02, 0x10]);
+        fix_checksum(&mut prom);
+        assert_eq!(
+            assemble_prom_image(&prom, &mut out),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+    }
+
+    #[test]
+    fn assemble_prom_image_rejects_bad_image_checksum() {
+        let mut prom = std::vec![0u8; 512];
+        prom[0..2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        put_u16(&mut prom, 0x18, 0x20);
+        prom[0x20..0x24].copy_from_slice(b"PCIR");
+        prom[0x24..0x28].copy_from_slice(&[0xde, 0x10, 0x09, 0x1c]);
+        put_u16(&mut prom, 0x2a, 0x18);
+        put_u16(&mut prom, 0x30, 1);
+        prom[0x35] = 0x80;
+        prom[0x80] = 0x5a;
+        fix_checksum(&mut prom);
+        prom[0x80] ^= 0x01;
+        let mut out = std::vec![0u8; 512];
+        assert_eq!(assemble_prom_image(&prom, &mut out), Err(invalid()));
+    }
+
+    #[test]
+    fn assemble_prom_image_checksums_over_pcir_length() {
+        // PCIR blocks=2 (1024 bytes) but NPDE next_blocks=1 (512): stock
+        // _nv060125rm checksums the image over the PCIR length, so a valid
+        // PCIR-length checksum must be accepted and the descriptor advance
+        // must still follow NPDE next_blocks.
+        let mut prom = std::vec![0u8; 1024];
+        prom[0..2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        put_u16(&mut prom, 0x18, 0x20);
+        prom[0x20..0x24].copy_from_slice(b"PCIR");
+        prom[0x24..0x28].copy_from_slice(&[0xde, 0x10, 0x09, 0x1c]);
+        put_u16(&mut prom, 0x2a, 0x18);
+        put_u16(&mut prom, 0x30, 2);
+        prom[0x40..0x44].copy_from_slice(b"NPDE");
+        put_u16(&mut prom, 0x44, 0x100);
+        put_u16(&mut prom, 0x46, 0x0b);
+        put_u16(&mut prom, 0x48, 1);
+        prom[0x4a] = 0x80;
+        prom[0x80] = 0x5a;
+        fix_checksum(&mut prom);
+
+        let mut out = std::vec![0u8; 1024];
+        assert_eq!(assemble_prom_image(&prom, &mut out), Ok(512));
+        assert_eq!(out[0x80], 0x5a);
     }
 }

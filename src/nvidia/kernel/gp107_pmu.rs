@@ -14,11 +14,13 @@ use nv_rs_core::gpu::gp107_clock_transition::{
     FllClocks, LogicRail, OperatingPoint, VoltageAction, GPC2CLK, SYS2CLK, XBAR2CLK,
 };
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
+use nv_rs_core::le;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
     gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gr_level, pmu_bar2,
     pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
+    vbios_devinit,
 };
 
 use super::{
@@ -299,17 +301,47 @@ impl BoardGroups {
         pci: *mut c_void,
         fuses: &gp107_clock_vin::Fuses,
     ) -> Result<Self, i32> {
-        unsafe {
-            let image = Self::acquire_board_rom(pci)?;
-            let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
-            gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
-            gp107_voltage::ThermalVid::from_groups(voltage.bytes()).map_err(errno)?;
-            let clock = ClockBoard {
-                groups: Self::make_clock_groups(image.bytes(), fuses)?,
-                rom: image,
-            };
-            Ok(Self { voltage, clock })
-        }
+        let image = unsafe { Self::acquire_board_rom(pci)? };
+        Self::from_image(image, fuses)
+    }
+
+    fn from_image(image: ImageBuffer, fuses: &gp107_clock_vin::Fuses) -> Result<Self, i32> {
+        let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
+        gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
+        gp107_voltage::ThermalVid::from_groups(voltage.bytes()).map_err(errno)?;
+        let clock = ClockBoard {
+            groups: Self::make_clock_groups(image.bytes(), fuses)?,
+            rom: image,
+        };
+        Ok(Self { voltage, clock })
+    }
+
+    /// Read the board VBIOS from the BAR0 PROM window and assemble its runtime
+    /// image when the ACPI `_ROM` method is unavailable or fails.
+    ///
+    /// The window is read at the stock `rom::PROM_BASE` (0x300000) straight
+    /// after the BAR0 lock, with no enable step: the decoded `_nv059933rm`
+    /// PROM capture (`rom::PromSelection::capture_range`) also reads
+    /// `PROM_BASE` directly, and on P106-090 the image is readable as soon as
+    /// BAR0 is mapped ([O]). `PromSelection::select` admits only the decoded
+    /// GV100 PF monolithic HAL tuple (`_nv006045rm` chipHal35+198 selects
+    /// `_nv057325rm`; `_nv059975rm` capacity) and the tree has no decoded
+    /// Pascal tuple for that selection, so the GP107 path reads the same
+    /// window through the locked register lease instead.
+    #[inline(never)]
+    pub(super) fn from_prom(
+        guard: &mut LockedGpuRegisters,
+        fuses: &gp107_clock_vin::Fuses,
+    ) -> Result<Self, i32> {
+        let raw = crate::devinit_bringup::capture_prom_window(guard)?;
+        let mut assembled = ImageBuffer::allocate(vbios_devinit::GV100_DEVINIT_PROM_BYTES)?;
+        let len =
+            gp107_voltage::assemble_prom_image(raw.as_slice(), assembled.bytes_mut()).map_err(errno)?;
+        drop(raw);
+        let mut image = ImageBuffer::allocate(len)?;
+        le::idx::copy(image.bytes_mut(), &assembled.bytes()[..len]);
+        drop(assembled);
+        Self::from_image(image, fuses)
     }
 
     unsafe fn acquire_board_rom(pci: *mut c_void) -> Result<ImageBuffer, i32> {

@@ -734,11 +734,11 @@ fn reconcile_gp104_bus(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
 }
 
 #[inline(never)]
-fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<HeapBuf, i32> {
+pub(crate) fn capture_prom_window(guard: &mut LockedGpuRegisters) -> Result<HeapBuf, i32> {
     let mut prom = HeapBuf::alloc(GV100_DEVINIT_PROM_BYTES).ok_or(-12)?;
     for (index, word) in prom.as_mut_slice().chunks_exact_mut(4).enumerate() {
         let value = guard.read(rom::PROM_BASE + index as u32 * 4)?;
-        word.copy_from_slice(&value.to_le_bytes());
+        nv_rs_core::le::idx::put_u32(word, 0, value);
     }
     Ok(prom)
 }
@@ -859,7 +859,7 @@ pub(crate) fn gp104_runtime_vram(
             crate::firmware_pack::Error::Request(status) => *status,
             crate::firmware_pack::Error::Format(_) => -22,
         })?;
-        let prom = capture_gp104_prom(guard)?;
+        let prom = capture_prom_window(guard)?;
         gp104_cold_post(guard, firmware, prom.as_slice())?;
     } else {
         reconcile_gp104_bus(guard)?;
