@@ -4748,9 +4748,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
             });
         let (legacy_pdev_cookie, legacy_bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
-        let legacy_copy_runlists = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)
-            .and_then(|engine| engine.uvm_copy_runlists());
+        let legacy_copy_runlists =
+            if nv_rs_core::gpu::legacy_hal::fifo::copy_runlists_from_ptop(profile.id) {
+                Some(
+                    (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                        .by_gpu_mut(gpu_id)
+                        .and_then(|engine| engine.uvm_copy_runlists())
+                        .unwrap_or([None; 9]),
+                )
+            } else {
+                None
+            };
         crate::uvm_interface_ffi::register_live_legacy_gpu(
             gpu_id,
             legacy_uuid,

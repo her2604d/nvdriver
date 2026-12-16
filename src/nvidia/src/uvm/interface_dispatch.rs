@@ -87,6 +87,26 @@ pub struct UvmGpuDescriptor {
 
 static ECC_ERROR_ZERO: u8 = 0;
 
+fn rm_ce_cap_word_to_uvm_flags(word: u16) -> u16 {
+    const RM_TO_UVM: [(u16, u16); 8] = [
+        (0x0001, ce_cap_bits::GRCE),
+        (0x0002, ce_cap_bits::SHARED),
+        (0x0004, ce_cap_bits::SYSMEM_READ),
+        (0x0008, ce_cap_bits::SYSMEM_WRITE),
+        (0x0010, ce_cap_bits::NVLINK_P2P),
+        (0x0020, ce_cap_bits::SYSMEM),
+        (0x0040, ce_cap_bits::P2P),
+        (0x0400, ce_cap_bits::SECURE),
+    ];
+    let mut flags = ce_cap_bits::SUPPORTED;
+    for (rm_bit, uvm_bit) in RM_TO_UVM {
+        if word & rm_bit != 0 {
+            flags |= uvm_bit;
+        }
+    }
+    flags
+}
+
 const fn copy_gpu_name(src: &[u8]) -> [u8; UVM_GPU_NAME_LENGTH] {
     let mut name = [0u8; UVM_GPU_NAME_LENGTH];
     let mut i = 0;
@@ -2164,33 +2184,42 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             | ArchFamily::Rubin => 10,
         };
         if let Some(table) = g.copy_runlists {
+            let mut present_mask = 0u32;
+            let mut grce_shared_mask = 0u32;
+            for (i, entry) in table.iter().copied().enumerate() {
+                if let Some(rl) = entry {
+                    present_mask |= 1u32 << i;
+                    if i < 2 && rl == 0 {
+                        grce_shared_mask |= 1u32 << i;
+                    }
+                }
+            }
+            let mapping = crate::rmapi::providers::kernel_ce::CeMapping::from_present_mask(
+                present_mask,
+                grce_shared_mask,
+            );
+            let mut rm_caps = [0u8; 20];
+            if present_mask != 0 {
+                let _ = crate::rmapi::gpu::ce_all_caps_for_arch(
+                    [g.gpu_arch, g.gpu_implementation, 0],
+                    0,
+                    &mapping,
+                    &mut rm_caps,
+                );
+            }
             let mut idx = 0usize;
             while idx < caps.copy_engine_caps.len() {
                 if let Some(rl) = table.get(idx).copied().flatten() {
-                    let mut flags = ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P;
+                    let rm_word = crate::le::u16(&rm_caps, 2 * idx);
+                    let mut flags = if rm_word != 0 {
+                        rm_ce_cap_word_to_uvm_flags(rm_word)
+                    } else {
+                        ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P
+                    };
                     if rl == 0 {
                         flags |= ce_cap_bits::GRCE;
                     } else {
-                        // Same per-engine role split as the RM `CE_GET_ALL_CAPS` reply
-                        // (`rmapi::gpu::ce_all_caps_for_arch`, arch 0x130): GP100 PCIe
-                        // CE0=SYSMEM_READ, CE1=SYSMEM_WRITE; GP102..GP108 CE2=SYSMEM_READ,
-                        // CE3=SYSMEM_WRITE. Maxwell async CEs carry no direction bit.
-                        let role = if g.gpu_arch == 0x130 && g.gpu_implementation == 0 {
-                            match idx {
-                                0 => ce_cap_bits::SYSMEM_READ,
-                                1 => ce_cap_bits::SYSMEM_WRITE,
-                                _ => 0,
-                            }
-                        } else if g.gpu_arch == 0x130 {
-                            match idx {
-                                2 => ce_cap_bits::SYSMEM_READ,
-                                3 => ce_cap_bits::SYSMEM_WRITE,
-                                _ => 0,
-                            }
-                        } else {
-                            0
-                        };
-                        flags |= role;
+                        flags &= !ce_cap_bits::GRCE;
                         if idx >= 3 && g.family == ArchFamily::Pascal {
                             flags |= ce_cap_bits::NVLINK_P2P;
                         }
@@ -2298,16 +2327,6 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             return st;
         }
         let (present, words) = gv100_ce_caps(gpu.active_nvlink_mask, &mapping);
-        const RM_TO_UVM: [(u16, u16); 8] = [
-            (0x0001, ce_cap_bits::GRCE),
-            (0x0002, ce_cap_bits::SHARED),
-            (0x0004, ce_cap_bits::SYSMEM_READ),
-            (0x0008, ce_cap_bits::SYSMEM_WRITE),
-            (0x0010, ce_cap_bits::NVLINK_P2P),
-            (0x0020, ce_cap_bits::SYSMEM),
-            (0x0040, ce_cap_bits::P2P),
-            (0x0400, ce_cap_bits::SECURE),
-        ];
         for (lce, slot) in caps.copy_engine_caps.iter_mut().enumerate() {
             let pce_mask = mapping.pce_mask_for_lce(lce);
             let word = match words.get(lce) {
@@ -2321,12 +2340,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 };
                 continue;
             }
-            let mut flags = ce_cap_bits::SUPPORTED;
-            for (rm_bit, uvm_bit) in RM_TO_UVM {
-                if word & rm_bit != 0 {
-                    flags |= uvm_bit;
-                }
-            }
+            let flags = rm_ce_cap_word_to_uvm_flags(word);
             *slot = UvmGpuCopyEngineCaps {
                 flags,
                 ce_pce_mask: pce_mask,
