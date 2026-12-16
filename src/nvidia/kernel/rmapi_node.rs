@@ -3987,7 +3987,7 @@ unsafe fn finish_runtime_activation(
         };
         if let Some((uuid, pci_device_id, fault_ring_cpu, fault_ring_size)) = registration {
             let (pdev_cookie, bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
-            crate::uvm_interface_ffi::register_live_gv100(
+            if !crate::uvm_interface_ffi::register_live_gv100(
                 gpu_id,
                 uuid,
                 pci_device_id,
@@ -3997,7 +3997,10 @@ unsafe fn finish_runtime_activation(
                 fault_ring_cpu,
                 fault_ring_size,
                 pma_window,
-            );
+            ) {
+                let _ = deactivate_runtime(pci);
+                return Err(-16);
+            }
             crate::modeset_ffi::register_live_gpu(gpu_id);
         }
         publish_bios_version(node_ptr, gpu_id, bios);
@@ -4766,7 +4769,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 .and_then(|engine| engine.uvm_copy_runlists())
                 .unwrap_or([None; 9]),
         );
-        crate::uvm_interface_ffi::register_live_legacy_gpu(
+        if !crate::uvm_interface_ffi::register_live_legacy_gpu(
             gpu_id,
             legacy_uuid,
             legacy_pci_dev_id,
@@ -4780,7 +4783,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_pdev_cookie,
             legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),
-        );
+        ) {
+            let _ = deactivate_runtime(pci);
+            return Err(-16);
+        }
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if has_pascal_userd_bar1 {
             nv_rs_rmapi_runtime_userd_ready(gpu_id, false);

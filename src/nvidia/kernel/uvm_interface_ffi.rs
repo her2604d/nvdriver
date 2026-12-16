@@ -765,6 +765,8 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
         let needs_retry = crate::rmapi_node::with_uvm_backing(|engines, _| {
             engines.retry_abandoned_uvm_page_directories()
         });
+        reclaim_engine_backings(iface, true);
+        finish_retiring_tsgs_and_address_spaces(iface);
         schedule_retirement_retry(needs_retry);
     }
     if HAS_PENDING_BACKINGS.load(Ordering::Relaxed) {
@@ -882,6 +884,7 @@ mod test_locks {
 /// Must be called while `nv_rs_rm_api_lock` is already held.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 unsafe fn register_live_gpu_inner(
     gpu_id: u32,
     uuid: [u8; 16],
@@ -900,8 +903,13 @@ unsafe fn register_live_gpu_inner(
     fault_ring_size: u32,
     pma_window: (u64, u64),
     active_nvlink_mask: u32,
-) {
+) -> bool {
     unsafe {
+        if bar0_vaddr != 0
+            && !crate::rmapi_engine::register_live_gpu_bar0(gpu_id, bar0_vaddr as u64)
+        {
+            return false;
+        }
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
         desc.active_nvlink_mask = active_nvlink_mask;
         if let Some((family, gpu_arch, gpu_implementation, ecc_enabled, copy_runlists)) =
@@ -926,7 +934,7 @@ unsafe fn register_live_gpu_inner(
         // `pma_window` comes from `mmu::vram::uvm_pma_split`: disjoint from the RM user heap
         // and below the internal VRAM pool.
         iface.set_gpu_pma_window(&uuid, pma_window.0, pma_window.1);
-        let _ = crate::rmapi_engine::register_live_gpu_bar0(gpu_id, bar0_vaddr as u64);
+        true
     }
 }
 
@@ -941,6 +949,7 @@ unsafe fn register_live_gpu_inner(
 /// lock here would self-deadlock.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 pub(crate) unsafe fn register_live_gv100(
     gpu_id: u32,
     uuid: [u8; 16],
@@ -951,7 +960,7 @@ pub(crate) unsafe fn register_live_gv100(
     fault_ring_cpu: usize,
     fault_ring_size: u32,
     pma_window: (u64, u64),
-) {
+) -> bool {
     unsafe {
         register_live_gpu_inner(
             gpu_id,
@@ -978,6 +987,7 @@ pub(crate) unsafe fn register_live_gv100(
 /// Must be called while `nv_rs_rm_api_lock` is already held.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 pub(crate) unsafe fn register_live_legacy_gpu(
     gpu_id: u32,
     uuid: [u8; 16],
@@ -992,7 +1002,7 @@ pub(crate) unsafe fn register_live_legacy_gpu(
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     pma_window: (u64, u64),
-) {
+) -> bool {
     unsafe {
         register_live_gpu_inner(
             gpu_id,

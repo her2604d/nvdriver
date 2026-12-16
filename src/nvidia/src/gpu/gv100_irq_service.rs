@@ -711,6 +711,51 @@ const PPBDMA_METHOD_CLEAR_NOP: u32 = 0x8040_0008;
 const PPBDMA_INTR_0_DEVICE: u32 = 0x0080_0000;
 const PPBDMA_METHOD0_VALID: u32 = 0x8000_0000;
 const MAX_PFIFO_DRAIN_PASSES: u8 = 64;
+
+/// Services all 4 `NV_PPBDMA_METHOD0..3` slots for `pbdma` matching stock 580
+/// `_nv028256rm` + `_nv027742rm` (`pbdmaClearMethod`): overwrites each valid
+/// SW/SET_OBJECT slot with `PPBDMA_METHOD_CLEAR_NOP` (`0x8040_0008`) and zeros
+/// `PPBDMA_DATA<slot>`. Returns `Ok(false)` when any slot reads `u32::MAX` so
+/// the caller leaves `PPBDMA_INTR_0_DEVICE` (`0x0080_0000`) unacknowledged.
+pub fn service_pbdma_device_methods(
+    io: &mut impl RegisterIo,
+    pbdma: u32,
+) -> Result<bool, NvStatus> {
+    let m_base = PPBDMA_METHOD0_BASE + pbdma * PPBDMA_STRIDE;
+    let mut clear_mask = 0u8;
+    let mut slot0_valid = false;
+    for slot in 0..PPBDMA_METHOD_SLOTS {
+        let m = io.read32(m_base + slot * PPBDMA_METHOD_SLOT_STRIDE)?;
+        if m == u32::MAX {
+            return Ok(false);
+        }
+        if (m & PPBDMA_METHOD0_VALID) == 0 {
+            continue;
+        }
+        if slot == 0 {
+            slot0_valid = true;
+        }
+        let method = m & 0x3ffc;
+        let subch = (m >> 16) & 0x7;
+        if method != 0 && method <= 0x80 {
+            break;
+        }
+        if method == 0 || subch > 4 {
+            clear_mask |= 1u8 << slot;
+        }
+    }
+    if clear_mask == 0 && slot0_valid {
+        clear_mask = 1;
+    }
+    for slot in 0..PPBDMA_METHOD_SLOTS {
+        if (clear_mask & (1u8 << slot)) != 0 {
+            let m_reg = m_base + slot * PPBDMA_METHOD_SLOT_STRIDE;
+            io.write32(m_reg, PPBDMA_METHOD_CLEAR_NOP)?;
+            io.write32(m_reg + 4, 0)?;
+        }
+    }
+    Ok(true)
+}
 /// `NV_PPBDMA_INTR_0(0)` (`0x040108`, stride `0x2000`, `_nv027911rm` / `_nv028348rm`).
 pub const PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
 /// `NV_PPBDMA_INTR_0_DEVICE` (bit 23): SW-class method dispatch (non-fatal; handled as SW method).
@@ -1134,46 +1179,10 @@ impl StormGuardedServicer {
                         let i0 = io.read32(reg0)?;
                         if i0 != 0 && i0 != u32::MAX {
                             let mut i0_clear = i0;
-                            if (i0 & PPBDMA_INTR_0_DEVICE) != 0 {
-                                let m_base = PPBDMA_METHOD0_BASE + p * PPBDMA_STRIDE;
-                                let mut clear_mask = 0u8;
-                                let mut unreadable = false;
-                                let mut slot0_valid = false;
-                                for slot in 0..PPBDMA_METHOD_SLOTS {
-                                    let m = io.read32(m_base + slot * PPBDMA_METHOD_SLOT_STRIDE)?;
-                                    if m == u32::MAX {
-                                        unreadable = true;
-                                        break;
-                                    }
-                                    if (m & PPBDMA_METHOD0_VALID) == 0 {
-                                        continue;
-                                    }
-                                    if slot == 0 {
-                                        slot0_valid = true;
-                                    }
-                                    let method = m & 0x3ffc;
-                                    let subch = (m >> 16) & 0x7;
-                                    if method != 0 && method <= 0x80 {
-                                        break;
-                                    }
-                                    if method == 0 || subch > 4 {
-                                        clear_mask |= 1u8 << slot;
-                                    }
-                                }
-                                if unreadable {
-                                    i0_clear &= !PPBDMA_INTR_0_DEVICE;
-                                } else {
-                                    if clear_mask == 0 && slot0_valid {
-                                        clear_mask = 1;
-                                    }
-                                    for slot in 0..PPBDMA_METHOD_SLOTS {
-                                        if (clear_mask & (1u8 << slot)) != 0 {
-                                            let m_reg = m_base + slot * PPBDMA_METHOD_SLOT_STRIDE;
-                                            io.write32(m_reg, PPBDMA_METHOD_CLEAR_NOP)?;
-                                            io.write32(m_reg + 4, 0)?;
-                                        }
-                                    }
-                                }
+                            if (i0 & PPBDMA_INTR_0_DEVICE) != 0
+                                && !service_pbdma_device_methods(io, p)?
+                            {
+                                i0_clear &= !PPBDMA_INTR_0_DEVICE;
                             }
                             outcome.pbdma_intr0 |= i0_clear;
                             if i0_clear != 0 {
