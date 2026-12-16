@@ -108,11 +108,42 @@ pub const P0_CONFIG_FIXUPS: [(u32, u32); 4] = [
     (0x009a_0344, 0x0060_0008),
 ];
 /// P0 -> P8 restore-side register state (stock P8 snapshot).
-pub const P8_CONFIG_FIXUPS: [(u32, u32); 4] = [
+///
+/// Evidence: the nvgpu-derived `SEQ_STEP32_LS_PG418` script ends on the DRAM
+/// training / retrain values, not on the board's idle P8 timing table. Stock
+/// 580.196.07 ends a P0 -> P8 transition on the full stock P8 values (mmiotrace
+/// `traces/mmiotrace-p106-p0/mmiotrace.txt` reads after the second STEP32
+/// trigger: `9a0248=c4145547`, `9a024c=040521f3`, `9a0290=0410190c`,
+/// `9a0294=24310289`, `9a029c=220018ec`, `9a02a0=d3618032`,
+/// `9a02a4=a6b27092`, `9a0604=201`, `9a0610/0614=30033e77`,
+/// `9a0910/0914=08020000`, `900910..908914=08020000`; the idle P8 snapshot
+/// `snapshots/barregs-snapshot-stock-p8.txt` agrees). Without these writes the
+/// next P8_RETRAIN runs from retrain leftovers and the PMU rejects it with a
+/// non-zero firmware status. PMU DRAM trim outputs (`9a0b04/08/14/18`) are
+/// deliberately not forced here (see skill notes), nor is `9a0210`, which
+/// varies between snapshots.
+pub const P8_CONFIG_FIXUPS: [(u32, u32); 21] = [
+    (0x009a_0248, 0xc414_5547),
+    (0x009a_024c, 0x0405_21f3),
     (0x009a_0250, 0x0000_00a1),
+    (0x009a_0290, 0x0410_190c),
+    (0x009a_0294, 0x2431_0289),
+    (0x009a_029c, 0x2200_18ec),
+    (0x009a_02a0, 0xd361_8032),
     (0x009a_02a4, 0xa6b2_7092),
     (0x009a_033c, 0x0040_06af),
     (0x009a_0344, 0x0060_0008),
+    (0x009a_0604, 0x0000_0201),
+    (0x009a_0610, 0x3003_3e77),
+    (0x009a_0614, 0x3003_3e77),
+    (0x009a_0910, 0x0802_0000),
+    (0x009a_0914, 0x0802_0000),
+    (0x0090_0910, 0x0802_0000),
+    (0x0090_0914, 0x0802_0000),
+    (0x0090_4910, 0x0802_0000),
+    (0x0090_4914, 0x0802_0000),
+    (0x0090_8910, 0x0802_0000),
+    (0x0090_8914, 0x0802_0000),
 ];
 
 /// `0x900050 + fbp*0x4000` values written by the stock driver on P106-090:
@@ -2317,8 +2348,30 @@ mod tests {
             assert!(!(addr == 0x009a_0250 && val == 0x0000_0143));
         }
         assert_eq!(super::P0_CONFIG_FIXUPS.len(), 4);
-        assert_eq!(super::P8_CONFIG_FIXUPS.len(), 4);
+        assert_eq!(super::P8_CONFIG_FIXUPS.len(), 21);
         assert_eq!(super::FBIO_DELAY_TRIMS.len(), 6);
+        // P8 completion: the STEP32 script leaves training values in the timing
+        // table; stock's idle P8 words are restored by the fixups (trims stay).
+        for (addr, val) in [
+            (0x009a_0248u32, 0xc414_5547u32),
+            (0x009a_024c, 0x0405_21f3),
+            (0x009a_0290, 0x0410_190c),
+            (0x009a_0294, 0x2431_0289),
+            (0x009a_029c, 0x2200_18ec),
+            (0x009a_02a0, 0xd361_8032),
+            (0x009a_0604, 0x0000_0201),
+        ] {
+            assert!(
+                super::P8_CONFIG_FIXUPS.contains(&(addr, val)),
+                "P8 fixup {addr:#x}={val:#x}"
+            );
+        }
+        for trim in [0x009a_0b04u32, 0x009a_0b08, 0x009a_0b14, 0x009a_0b18] {
+            assert!(
+                super::P8_CONFIG_FIXUPS.iter().all(|&(a, _)| a != trim),
+                "P8 fixups must not force PMU trim {trim:#x}"
+            );
+        }
     }
 
     #[test]
