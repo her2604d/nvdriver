@@ -2053,12 +2053,25 @@ impl LiveEngine {
 
     /// Returns decoded PTOP copy-engine runlists for pre-Volta GPUs whose CE routing
     /// comes from `NV_PTOP_DEVICE_INFO` (`0x22700`), or `None` for Volta+ (`GV100` rule).
+    ///
+    /// A chip whose CE routing comes from PTOP never falls back to the GV100 runlist map
+    /// when discovery fails: after one retry it publishes an all-absent table, so UVM
+    /// refuses CE allocation instead of binding CE2..CE8 to the wrong runlists. UVM
+    /// registers the descriptor once per open, so a later engine-side retry would not
+    /// update it.
     pub fn uvm_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
         match self.arch_mode {
             EngineArchMode::Maxwell(chip) | EngineArchMode::Pascal(chip)
                 if legacy_fifo::copy_runlists_from_ptop(chip) =>
             {
-                self.ptop_copy_runlists()
+                let mut table = self.ptop_copy_runlists();
+                if table.is_none() {
+                    table = self.read_ptop_copy_runlists();
+                    if table.is_some() {
+                        self.ptop_copy = table;
+                    }
+                }
+                Some(table.unwrap_or([None; 9]))
             }
             _ => None,
         }

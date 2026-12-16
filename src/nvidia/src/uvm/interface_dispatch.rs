@@ -2171,7 +2171,26 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     if rl == 0 {
                         flags |= ce_cap_bits::GRCE;
                     } else {
-                        flags |= ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE;
+                        // Same per-engine role split as the RM `CE_GET_ALL_CAPS` reply
+                        // (`rmapi::gpu::ce_all_caps_for_arch`, arch 0x130): GP100 PCIe
+                        // CE0=SYSMEM_READ, CE1=SYSMEM_WRITE; GP102..GP108 CE2=SYSMEM_READ,
+                        // CE3=SYSMEM_WRITE. Maxwell async CEs carry no direction bit.
+                        let role = if g.gpu_arch == 0x130 && g.gpu_implementation == 0 {
+                            match idx {
+                                0 => ce_cap_bits::SYSMEM_READ,
+                                1 => ce_cap_bits::SYSMEM_WRITE,
+                                _ => 0,
+                            }
+                        } else if g.gpu_arch == 0x130 {
+                            match idx {
+                                2 => ce_cap_bits::SYSMEM_READ,
+                                3 => ce_cap_bits::SYSMEM_WRITE,
+                                _ => 0,
+                            }
+                        } else {
+                            0
+                        };
+                        flags |= role;
                         if idx >= 3 && g.family == ArchFamily::Pascal {
                             flags |= ce_cap_bits::NVLINK_P2P;
                         }
@@ -6610,8 +6629,11 @@ mod tests {
         assert_ne!(caps106.copy_engine_caps[0].flags & ce_cap_bits::GRCE, 0);
         assert_eq!(caps106.copy_engine_caps[1].flags, 0);
         assert_ne!(
-            caps106.copy_engine_caps[2].flags
-                & (ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE),
+            caps106.copy_engine_caps[2].flags & ce_cap_bits::SYSMEM_READ,
+            0
+        );
+        assert_eq!(
+            caps106.copy_engine_caps[2].flags & ce_cap_bits::SYSMEM_WRITE,
             0
         );
         assert_eq!(caps106.copy_engine_caps[3].flags, 0);
@@ -6669,5 +6691,63 @@ mod tests {
             .unwrap();
         assert_eq!(reg.tsg_hw_info(tsg100_ce0).unwrap().5, 6);
         assert_eq!(reg.tsg_hw_info(tsg100_ce2).unwrap().5, 0);
+
+        let caps100 = reg.query_copy_engines_caps(dev100).unwrap();
+        assert_ne!(
+            caps100.copy_engine_caps[0].flags & ce_cap_bits::SYSMEM_READ,
+            0
+        );
+        assert_eq!(
+            caps100.copy_engine_caps[0].flags & ce_cap_bits::SYSMEM_WRITE,
+            0
+        );
+        assert_ne!(
+            caps100.copy_engine_caps[1].flags & ce_cap_bits::SYSMEM_WRITE,
+            0
+        );
+        assert_eq!(
+            caps100.copy_engine_caps[1].flags & ce_cap_bits::SYSMEM_READ,
+            0
+        );
+        assert_ne!(caps100.copy_engine_caps[2].flags & ce_cap_bits::GRCE, 0);
+        assert_eq!(
+            caps100.copy_engine_caps[3].flags
+                & (ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE),
+            0
+        );
+    }
+
+    #[test]
+    fn failed_ptop_discovery_refuses_legacy_ce_allocation() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x33; 16];
+        let mut gpu = UvmGpuDescriptor::tesla_v100(uuid, 0x1c20 << 16, 6 * (1 << 30));
+        gpu.family = ArchFamily::Pascal;
+        gpu.gpu_arch = 0x130;
+        gpu.gpu_implementation = 0x6;
+        gpu.gpu_id = 0x100;
+        gpu.copy_runlists = Some([None; 9]);
+        reg.add_probed_gpu(gpu).unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(session, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(dev, 0, 1 << 40, false).unwrap();
+        for index in 0..9u32 {
+            assert_eq!(
+                reg.tsg_allocate(
+                    vas,
+                    UvmGpuTsgAllocParams {
+                        engine_type: 1,
+                        engine_index: index,
+                    },
+                ),
+                Err(NvStatus::INVALID_ARGUMENT),
+                "CE{index} must not be allocated without a decoded PTOP table"
+            );
+        }
+        let caps = reg.query_copy_engines_caps(dev).unwrap();
+        assert!(caps
+            .copy_engine_caps
+            .iter()
+            .all(|c| c.flags == 0 && c.ce_pce_mask == 0));
     }
 }
