@@ -1455,6 +1455,21 @@ mod tests {
                     let cur = self.get(PMC_INTR_EN_0);
                     self.regs.insert(PMC_INTR_EN_0, cur & !value);
                 }
+                // Subordinate PBDMA interrupt registers are W1C; clearing the last
+                // pending PBDMA bit also drops the PFIFO_INTR_0 rollup bit.
+                offset if offset == PPBDMA_INTR_0_BASE || offset == PPBDMA_INTR_1_BASE => {
+                    let cur = self.get(offset);
+                    self.regs.insert(offset, cur & !value);
+                    let rollup_pending = (0..GV100_PBDMA_COUNT).any(|p| {
+                        self.get(PPBDMA_INTR_0_BASE + p * PPBDMA_STRIDE) != 0
+                            || self.get(PPBDMA_INTR_1_BASE + p * PPBDMA_STRIDE) != 0
+                    });
+                    if !rollup_pending {
+                        let fifo = self.get(PFIFO_INTR_0);
+                        self.regs
+                            .insert(PFIFO_INTR_0, fifo & !PFIFO_INTR_0_PBDMA_INTR);
+                    }
+                }
                 _ => {
                     self.regs.insert(offset, value);
                 }
@@ -3391,10 +3406,17 @@ mod tests {
         gpu.set(PFIFO_INTR_PBDMA_ID, 1);
         gpu.set(PPBDMA_INTR_0_BASE, PPBDMA_INTR_0_DEVICE);
         let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        // FakeGpu models direct register storage; clear rollup after PBDMA clear via drain_masked.
-        let mut no_pending = FakeGpu::new();
-        let out = svc.drain_masked(&mut no_pending).unwrap();
+        let out = svc.drain_masked(&mut gpu).unwrap();
         assert_eq!(out.rearmed_mask, 0);
-        assert_eq!(no_pending.get(PMC_INTR_EN_0), 0);
+        assert_eq!(gpu.get(PMC_INTR_EN_0), 0);
+        assert_eq!(gpu.get(PPBDMA_INTR_0_BASE) & PPBDMA_INTR_0_DEVICE, 0);
+        for slot in 0..PPBDMA_METHOD_SLOTS {
+            let base = PPBDMA_METHOD0_BASE + slot * PPBDMA_METHOD_SLOT_STRIDE;
+            assert_eq!(gpu.get(base), PPBDMA_METHOD_CLEAR_NOP, "slot {slot} method");
+            assert_eq!(gpu.get(base + 4), 0, "slot {slot} data");
+        }
+        // The rollup cleared, so the drain is verified and no source is quarantined.
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(gpu.get(PFIFO_INTR_0), 0);
     }
 }

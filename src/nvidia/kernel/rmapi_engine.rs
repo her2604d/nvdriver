@@ -2534,18 +2534,29 @@ impl LiveEngine {
             return;
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        if let Some(batch) = follow_up {
+        let drained = if let Some(batch) = follow_up {
             batch.set_gpu_id(self.gpu_id);
             let mut outcome = ServiceOutcome::default();
-            let _ = servicer.drain_masked_into_with_sink(self, &mut outcome, batch);
+            servicer
+                .drain_masked_into_with_sink(self, &mut outcome, batch)
+                .is_ok()
         } else {
-            let _ = servicer.drain_masked(self);
-        }
+            servicer.drain_masked(self).is_ok()
+        };
         if (servicer.active_mask & PMC_BIT_PFIFO) == 0 {
             release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
         }
+        if !drained {
+            // Do not publish or bind a mask the drain could not verify; leave the
+            // device masked and the previously verified servicer state in place.
+            let _ = StormGuardedServicer::mask_all(self);
+            release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
+            return;
+        }
         self.irq_servicer = servicer;
-        if self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0 {
+        if self.irq_servicer.active_mask != 0
+            && (self.irq_servicer.active_mask & self.irq_servicer.stuck_mask) == 0
+        {
             irq_ctx.sync_from_engine(
                 self.pci,
                 self.gpu_id,
@@ -2667,20 +2678,32 @@ impl LiveEngine {
         }
         if only_if_stuck
             && self.irq_servicer.active_mask != 0
-            && self.irq_servicer.stuck_mask == 0
+            && (self.irq_servicer.active_mask & self.irq_servicer.stuck_mask) == 0
         {
             return;
         }
         if !claim_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ) {
             return;
         }
+        if StormGuardedServicer::mask_all(self).is_err() {
+            release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
+            return;
+        }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        let _ = StormGuardedServicer::mask_all(self);
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
-        let _ = servicer.drain_masked_into_with_sink(self, &mut outcome, batch);
+        let drained = servicer
+            .drain_masked_into_with_sink(self, &mut outcome, batch)
+            .is_ok();
         if (servicer.active_mask & PMC_BIT_PFIFO) == 0 {
             release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
+        }
+        if !drained {
+            // Keep the previously verified servicer/context and leave the hardware
+            // masked rather than publishing an unverified mask.
+            let _ = StormGuardedServicer::mask_all(self);
+            release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
+            return;
         }
         self.irq_servicer = servicer;
         if let Some(irq_ctx) = self.live_irq_ctx() {
@@ -26958,6 +26981,8 @@ mod tests {
         // Exiting the in-flight bridge poll completes deferred unregister.
         assert!(pbdma_poll_gate_for_bar0(bar0, false));
         assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+        // The final poll exit freed the slot before re-registration.
+        assert_eq!(pfifo_slot_for_gpu(gpu_id, false), None);
 
         // Subsequent re-registration starts clean with bridge polling permitted.
         let bar0_next = 0xdead_0000_5a22u64;
