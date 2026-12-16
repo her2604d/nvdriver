@@ -4748,6 +4748,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
             });
         let (legacy_pdev_cookie, legacy_bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
+        let legacy_nvlink_mask = node
+            .gpus
+            .facts(gpu_id)
+            .map_or(0, |facts| facts.active_nvlink_mask);
         let legacy_copy_runlists =
             if nv_rs_core::gpu::legacy_hal::fifo::copy_runlists_from_ptop(profile.id) {
                 Some(
@@ -4769,6 +4773,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_impl,
             legacy_ecc,
             legacy_copy_runlists,
+            legacy_nvlink_mask,
             legacy_pdev_cookie,
             legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),

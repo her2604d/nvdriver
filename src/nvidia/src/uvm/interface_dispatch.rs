@@ -83,6 +83,9 @@ pub struct UvmGpuDescriptor {
     pub fault_ring_size: u32,
     pub gpu_id: u32,
     pub copy_runlists: Option<[Option<u8>; 9]>,
+    /// Active NVLink link mask recorded from the RM attach (`GpuFacts::active_nvlink_mask`);
+    /// selects the NVLink direction words in `ce_all_caps_for_arch` (GP100).
+    pub active_nvlink_mask: u32,
 }
 
 static ECC_ERROR_ZERO: u8 = 0;
@@ -173,6 +176,7 @@ impl UvmGpuDescriptor {
             fault_ring_size: 0,
             gpu_id: 0,
             copy_runlists: None,
+            active_nvlink_mask: 0,
         }
     }
 
@@ -206,6 +210,7 @@ impl UvmGpuDescriptor {
             fault_ring_size: 0,
             gpu_id: 0,
             copy_runlists: None,
+            active_nvlink_mask: 0,
         }
     }
 
@@ -1940,7 +1945,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         params: UvmGpuTsgAllocParams,
     ) -> Result<u64, NvStatus> {
         self.active_address_space_slot(va_space)?;
-        if params.engine_type == 1
+        // `UVM_GPU_CHANNEL_ENGINE_TYPE_CE` is 2 (`nv_uvm_abi.h:218`); `engine_index` applies
+        // only to CE, so a CE TSG on a PTOP-backed chip must have a decoded runlist entry.
+        if params.engine_type == 2
             && let Some(table) = self.vas_gpu(va_space).and_then(|g| g.copy_runlists)
             && table
                 .get(params.engine_index as usize)
@@ -2202,7 +2209,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             if present_mask != 0 {
                 let _ = crate::rmapi::gpu::ce_all_caps_for_arch(
                     [g.gpu_arch, g.gpu_implementation, 0],
-                    0,
+                    g.active_nvlink_mask,
                     &mapping,
                     &mut rm_caps,
                 );
@@ -3380,9 +3387,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .and_then(|g| g.copy_runlists);
         // Pre-Volta GPUs with PTOP copy-engine routing derive CE0..CE8 runlists from
         // `copy_runlists`; Volta GV100+ maps CE2..CE8 -> runlists 6..=12 and CE0/1 -> 0.
-        let runlist = if t.engine_type == 2 {
-            3
-        } else if let Some(table) = copy_runlists {
+        // A CE TSG carries `engine_type == UVM_GPU_CHANNEL_ENGINE_TYPE_CE` (2, `nv_uvm_abi.h:218`)
+        // and uses its `engine_index` in the table; there is no separate runlist-3 arm.
+        let runlist = if let Some(table) = copy_runlists {
             table
                 .get(t.engine_index as usize)
                 .copied()
@@ -6656,7 +6663,7 @@ mod tests {
             .tsg_allocate(
                 vas106,
                 UvmGpuTsgAllocParams {
-                    engine_type: 1,
+                    engine_type: 2,
                     engine_index: 0,
                 },
             )
@@ -6666,7 +6673,7 @@ mod tests {
             reg.tsg_allocate(
                 vas106,
                 UvmGpuTsgAllocParams {
-                    engine_type: 1,
+                    engine_type: 2,
                     engine_index: 1,
                 },
             ),
@@ -6676,7 +6683,7 @@ mod tests {
             .tsg_allocate(
                 vas106,
                 UvmGpuTsgAllocParams {
-                    engine_type: 1,
+                    engine_type: 2,
                     engine_index: 2,
                 },
             )
@@ -6689,7 +6696,7 @@ mod tests {
             .tsg_allocate(
                 vas100,
                 UvmGpuTsgAllocParams {
-                    engine_type: 1,
+                    engine_type: 2,
                     engine_index: 0,
                 },
             )
@@ -6698,7 +6705,7 @@ mod tests {
             .tsg_allocate(
                 vas100,
                 UvmGpuTsgAllocParams {
-                    engine_type: 1,
+                    engine_type: 2,
                     engine_index: 2,
                 },
             )
@@ -6729,6 +6736,55 @@ mod tests {
                 & (ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE),
             0
         );
+
+        // GP100 with active NVLink selects the NVLink direction words (CE0 = 0x01e1,
+        // no SYSMEM_READ) while the PCIe descriptor above kept CE0 = 0x0364.
+        let uuid_gp100_nvl = [0x31; 16];
+        let mut gp100_nvl = gp100;
+        gp100_nvl.uuid = uuid_gp100_nvl;
+        gp100_nvl.gpu_id = 0x201;
+        gp100_nvl.bar0_vaddr = 0xde00_1000;
+        gp100_nvl.active_nvlink_mask = 1;
+        reg.add_probed_gpu(gp100_nvl).unwrap();
+        let dev_nvl = reg.device_create(session, &uuid_gp100_nvl).unwrap();
+        let caps_nvl = reg.query_copy_engines_caps(dev_nvl).unwrap();
+        assert_eq!(
+            caps_nvl.copy_engine_caps[0].flags & ce_cap_bits::SYSMEM_READ,
+            0
+        );
+    }
+
+    #[test]
+    fn gv100_ce_tsg_uses_the_base_runlist_without_a_ptop_table() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x56; 16];
+        let mut gpu = UvmGpuDescriptor::tesla_v100(uuid, 0x1db5 << 16, 16 * (1 << 30));
+        gpu.gpu_id = 0x300;
+        gpu.bar0_vaddr = 0xda00_0000;
+        reg.add_probed_gpu(gpu).unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(session, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(dev, 0, 1 << 40, false).unwrap();
+        let tsg_ce0 = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 2,
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        let tsg_ce2 = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 2,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(reg.tsg_hw_info(tsg_ce0).unwrap().5, 0);
+        assert_eq!(reg.tsg_hw_info(tsg_ce2).unwrap().5, 6);
     }
 
     #[test]
@@ -6750,7 +6806,7 @@ mod tests {
                 reg.tsg_allocate(
                     vas,
                     UvmGpuTsgAllocParams {
-                        engine_type: 1,
+                        engine_type: 2,
                         engine_index: index,
                     },
                 ),
