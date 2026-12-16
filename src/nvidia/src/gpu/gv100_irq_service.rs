@@ -722,24 +722,43 @@ pub fn service_pbdma_device_methods(
     pbdma: u32,
 ) -> Result<bool, NvStatus> {
     let m_base = PPBDMA_METHOD0_BASE + pbdma * PPBDMA_STRIDE;
-    // Read all four METHOD slots first: an unreadable slot anywhere (u32::MAX) must keep
-    // DEVICE unacknowledged, even when an earlier valid slot ends the selection scan below.
+    // Read all four METHOD and DATA slots first: an unreadable METHOD slot anywhere
+    // (`u32::MAX`) keeps `PPBDMA_INTR_0_DEVICE` unacknowledged even when an earlier
+    // valid slot ends the selection scan below.
     let mut methods = [0u32; PPBDMA_METHOD_SLOTS as usize];
-    for (slot, method_reg) in methods.iter_mut().enumerate() {
-        let m = io.read32(m_base + slot as u32 * PPBDMA_METHOD_SLOT_STRIDE)?;
+    let mut datas = [0u32; PPBDMA_METHOD_SLOTS as usize];
+    for slot in 0..PPBDMA_METHOD_SLOTS {
+        let m_reg = m_base + slot * PPBDMA_METHOD_SLOT_STRIDE;
+        let m = io.read32(m_reg)?;
         if m == u32::MAX {
             return Ok(false);
         }
-        *method_reg = m;
+        methods[slot as usize] = m;
+        datas[slot as usize] = io.read32(m_reg + 4)?;
     }
     let mut clear_mask = 0u8;
-    let mut slot0_valid = false;
-    for (slot, &m) in methods.iter().enumerate() {
+    let mut slot0_unserviced_valid = false;
+    let mut slot0_already_cleared = false;
+    for slot in 0..PPBDMA_METHOD_SLOTS {
+        let m = methods[slot as usize];
+        let d = datas[slot as usize];
         if (m & PPBDMA_METHOD0_VALID) == 0 {
             continue;
         }
+        // A slot already holding `(PPBDMA_METHOD_CLEAR_NOP, 0)` from an earlier
+        // partial pass has completed its clear; skip it without letting its NOP
+        // method (`0x0008 <= 0x80`) stop the scan before remaining slots. If DATA
+        // is still non-zero, schedule it for clearing and keep scanning.
+        if m == PPBDMA_METHOD_CLEAR_NOP {
+            if d != 0 {
+                clear_mask |= 1u8 << slot;
+            } else if slot == 0 {
+                slot0_already_cleared = true;
+            }
+            continue;
+        }
         if slot == 0 {
-            slot0_valid = true;
+            slot0_unserviced_valid = true;
         }
         let method = m & 0x3ffc;
         let subch = (m >> 16) & 0x7;
@@ -750,14 +769,16 @@ pub fn service_pbdma_device_methods(
             clear_mask |= 1u8 << slot;
         }
     }
-    if clear_mask == 0 && slot0_valid {
+    if clear_mask == 0 && slot0_unserviced_valid && !slot0_already_cleared {
         clear_mask = 1;
     }
+    // Clear `DATA` before overwriting `METHOD` with `PPBDMA_METHOD_CLEAR_NOP` so any
+    // failing write leaves the slot retryable until both fields are cleared.
     for slot in 0..PPBDMA_METHOD_SLOTS {
         if (clear_mask & (1u8 << slot)) != 0 {
             let m_reg = m_base + slot * PPBDMA_METHOD_SLOT_STRIDE;
-            io.write32(m_reg, PPBDMA_METHOD_CLEAR_NOP)?;
             io.write32(m_reg + 4, 0)?;
+            io.write32(m_reg, PPBDMA_METHOD_CLEAR_NOP)?;
         }
     }
     Ok(true)
@@ -3478,5 +3499,64 @@ mod tests {
             gpu.get(PPBDMA_METHOD0_BASE + 2 * PPBDMA_METHOD_SLOT_STRIDE),
             u32::MAX
         );
+    }
+
+    #[test]
+    fn pbdma_method_partial_clear_failure_completes_remaining_slots_on_retry() {
+        struct FailOnceIo {
+            inner: FakeGpu,
+            fail_write_reg: Option<u32>,
+        }
+        impl RegisterIo for FailOnceIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if self.fail_write_reg == Some(offset) {
+                    self.fail_write_reg = None;
+                    return Err(NvStatus(0x40));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = FailOnceIo {
+            inner: FakeGpu::new(),
+            // Fail on slot 1 DATA write after slot 0 has already been cleared to NOP.
+            fail_write_reg: Some(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE + 4),
+        };
+        for slot in 0..PPBDMA_METHOD_SLOTS {
+            let reg = PPBDMA_METHOD0_BASE + slot * PPBDMA_METHOD_SLOT_STRIDE;
+            io.inner.set(reg, 0x8005_0100); // valid, subch 5 > 4
+            io.inner.set(reg + 4, 0xdead_0000 | slot);
+        }
+        assert_eq!(
+            service_pbdma_device_methods(&mut io, 0),
+            Err(NvStatus(0x40))
+        );
+        // Slot 0 cleared, slots 1..3 still hold their unserviced methods.
+        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE), PPBDMA_METHOD_CLEAR_NOP);
+        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE + 4), 0);
+        assert_eq!(
+            io.inner
+                .get(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE),
+            0x8005_0100
+        );
+        // Also inject a half-written `(PPBDMA_METHOD_CLEAR_NOP, non-zero DATA)` in slot 2
+        // to verify retry finishes both slot 1, slot 2's DATA, and slot 3.
+        io.inner.set(
+            PPBDMA_METHOD0_BASE + 2 * PPBDMA_METHOD_SLOT_STRIDE,
+            PPBDMA_METHOD_CLEAR_NOP,
+        );
+        assert_eq!(service_pbdma_device_methods(&mut io, 0), Ok(true));
+        for slot in 0..PPBDMA_METHOD_SLOTS {
+            let reg = PPBDMA_METHOD0_BASE + slot * PPBDMA_METHOD_SLOT_STRIDE;
+            assert_eq!(
+                io.inner.get(reg),
+                PPBDMA_METHOD_CLEAR_NOP,
+                "slot {slot} method"
+            );
+            assert_eq!(io.inner.get(reg + 4), 0, "slot {slot} data");
+        }
     }
 }

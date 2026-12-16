@@ -692,7 +692,32 @@ const PFIFO_BRIDGE_MASK: u32 = 0x0fff_ffff;
 static LIVE_GPU_BAR0_GPU: [AtomicU32; MAX_LIVE_GPUS] =
     [const { AtomicU32::new(PFIFO_SLOT_FREE) }; MAX_LIVE_GPUS];
 static LIVE_GPU_BAR0_ADDR: [AtomicU64; MAX_LIVE_GPUS] = [const { AtomicU64::new(0) }; MAX_LIVE_GPUS];
-static LIVE_PFIFO_OWNER: [AtomicU32; MAX_LIVE_GPUS] = [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
+static LIVE_GPU_BAR0_GEN: [AtomicU32; MAX_LIVE_GPUS] = [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
+/// 64-bit generation-bound owner word: `((slot_gen as u64) << 32) | (flags_and_bridge_refs as u64)`.
+/// A free slot holds `0` (`slot_gen == 0`); every live publication holds a unique monotonic
+/// non-zero `slot_gen` so a stale `uvm_bridge` worker cannot increment, overwrite, or underflow
+/// a successor publication's reference count.
+static LIVE_PFIFO_OWNER: [AtomicU64; MAX_LIVE_GPUS] = [const { AtomicU64::new(0) }; MAX_LIVE_GPUS];
+static NEXT_PFIFO_SLOT_GEN: AtomicU32 = AtomicU32::new(1);
+
+#[inline]
+const fn pack_pfifo_owner(slot_gen: u32, low: u32) -> u64 {
+    ((slot_gen as u64) << 32) | (low as u64)
+}
+
+#[inline]
+const fn unpack_pfifo_owner(word: u64) -> (u32, u32) {
+    ((word >> 32) as u32, word as u32)
+}
+
+fn next_pfifo_slot_gen() -> u32 {
+    loop {
+        let g = NEXT_PFIFO_SLOT_GEN.fetch_add(1, Ordering::Relaxed);
+        if g != 0 {
+            return g;
+        }
+    }
+}
 
 /// Deferred post-GR0-reset work tracked by `(gpu_id, pci)` independently of whether a
 /// live or cold IRQ handle is registered, so both deferred IRQ refresh/rearm AND
@@ -849,12 +874,11 @@ fn pfifo_active_slot_for_gpu(gpu_id: u32, create: bool) -> Option<usize> {
         return None;
     }
     for i in 0..MAX_LIVE_GPUS {
-        if LIVE_GPU_BAR0_GPU[i].load(Ordering::Acquire) == gpu_id
-            && (LIVE_PFIFO_OWNER[i].load(Ordering::Acquire)
-                & (PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING))
-                == 0
-        {
-            return Some(i);
+        if LIVE_GPU_BAR0_GPU[i].load(Ordering::Acquire) == gpu_id {
+            let (sgen, low) = unpack_pfifo_owner(LIVE_PFIFO_OWNER[i].load(Ordering::Acquire));
+            if sgen != 0 && (low & (PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING)) == 0 {
+                return Some(i);
+            }
         }
     }
     if !create {
@@ -870,8 +894,10 @@ fn pfifo_active_slot_for_gpu(gpu_id: u32, create: bool) -> Option<usize> {
             )
             .is_ok()
         {
+            let sgen = next_pfifo_slot_gen();
             LIVE_GPU_BAR0_ADDR[i].store(0, Ordering::Release);
-            LIVE_PFIFO_OWNER[i].store(0, Ordering::Release);
+            LIVE_PFIFO_OWNER[i].store(pack_pfifo_owner(sgen, 0), Ordering::Release);
+            LIVE_GPU_BAR0_GEN[i].store(sgen, Ordering::Release);
             LIVE_GPU_BAR0_GPU[i].store(gpu_id, Ordering::Release);
             return Some(i);
         }
@@ -881,28 +907,36 @@ fn pfifo_active_slot_for_gpu(gpu_id: u32, create: bool) -> Option<usize> {
 
 fn wait_bridge_pbdma_quiesced(slot: usize) -> bool {
     for _ in 0..50_000u32 {
-        if (LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire) & PFIFO_BRIDGE_MASK) == 0 {
+        let (_, low) = unpack_pfifo_owner(LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire));
+        if (low & PFIFO_BRIDGE_MASK) == 0 {
             return true;
         }
         pfifo_spin_pause();
     }
-    (LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire) & PFIFO_BRIDGE_MASK) == 0
+    let (_, low) = unpack_pfifo_owner(LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire));
+    (low & PFIFO_BRIDGE_MASK) == 0
 }
 
 fn finish_retiring_pfifo_slot(slot: usize) -> bool {
     let mut cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
-    while (cur & PFIFO_OWNER_RETIRING) != 0
-        && (cur & PFIFO_OWNER_FINALIZING) == 0
-        && (cur & PFIFO_BRIDGE_MASK) == 0
-    {
+    loop {
+        let (sgen, low) = unpack_pfifo_owner(cur);
+        if sgen == 0
+            || (low & PFIFO_OWNER_RETIRING) == 0
+            || (low & PFIFO_OWNER_FINALIZING) != 0
+            || (low & PFIFO_BRIDGE_MASK) != 0
+        {
+            return false;
+        }
         match LIVE_PFIFO_OWNER[slot].compare_exchange_weak(
             cur,
-            PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING,
+            pack_pfifo_owner(sgen, PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING),
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
             Ok(_) => {
                 LIVE_GPU_BAR0_ADDR[slot].store(0, Ordering::Release);
+                LIVE_GPU_BAR0_GEN[slot].store(0, Ordering::Release);
                 LIVE_GPU_BAR0_GPU[slot].store(PFIFO_SLOT_BUSY, Ordering::Release);
                 LIVE_PFIFO_OWNER[slot].store(0, Ordering::Release);
                 LIVE_GPU_BAR0_GPU[slot].store(PFIFO_SLOT_FREE, Ordering::Release);
@@ -913,7 +947,6 @@ fn finish_retiring_pfifo_slot(slot: usize) -> bool {
             Err(next) => cur = next,
         }
     }
-    false
 }
 
 fn wait_pfifo_slot_freed(slot: usize, gpu_id: u32) -> bool {
@@ -921,10 +954,11 @@ fn wait_pfifo_slot_freed(slot: usize, gpu_id: u32) -> bool {
         if LIVE_GPU_BAR0_GPU[slot].load(Ordering::Acquire) != gpu_id {
             return true;
         }
-        let cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
-        if (cur & PFIFO_OWNER_RETIRING) != 0
-            && (cur & PFIFO_OWNER_FINALIZING) == 0
-            && (cur & PFIFO_BRIDGE_MASK) == 0
+        let (sgen, low) = unpack_pfifo_owner(LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire));
+        if sgen != 0
+            && (low & PFIFO_OWNER_RETIRING) != 0
+            && (low & PFIFO_OWNER_FINALIZING) == 0
+            && (low & PFIFO_BRIDGE_MASK) == 0
         {
             let _ = finish_retiring_pfifo_slot(slot);
             if LIVE_GPU_BAR0_GPU[slot].load(Ordering::Acquire) != gpu_id {
@@ -936,6 +970,44 @@ fn wait_pfifo_slot_freed(slot: usize, gpu_id: u32) -> bool {
     LIVE_GPU_BAR0_GPU[slot].load(Ordering::Acquire) != gpu_id
 }
 
+fn pfifo_clear_low_bits(slot: usize, mask: u32) {
+    let mut cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
+    loop {
+        let (sgen, low) = unpack_pfifo_owner(cur);
+        if sgen == 0 || (low & mask) == 0 {
+            return;
+        }
+        match LIVE_PFIFO_OWNER[slot].compare_exchange_weak(
+            cur,
+            pack_pfifo_owner(sgen, low & !mask),
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+fn pfifo_set_low_bits(slot: usize, bits: u32) -> bool {
+    let mut cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
+    loop {
+        let (sgen, low) = unpack_pfifo_owner(cur);
+        if sgen == 0 || (low & PFIFO_OWNER_FINALIZING) != 0 {
+            return false;
+        }
+        match LIVE_PFIFO_OWNER[slot].compare_exchange_weak(
+            cur,
+            pack_pfifo_owner(sgen, low | bits),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
 fn claim_pfifo_owner_bit(gpu_id: u32, bit: u32) -> bool {
     let Some(slot) = pfifo_active_slot_for_gpu(gpu_id, true) else {
         return false;
@@ -943,14 +1015,15 @@ fn claim_pfifo_owner_bit(gpu_id: u32, bit: u32) -> bool {
     if bit == PFIFO_OWNER_IRQ {
         for _ in 0..50_000u32 {
             let cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
-            if (cur & (PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING)) != 0 {
+            let (sgen, low) = unpack_pfifo_owner(cur);
+            if sgen == 0 || (low & (PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING)) != 0 {
                 return false;
             }
-            if (cur & PFIFO_OWNER_SERVICING) == 0 {
+            if (low & PFIFO_OWNER_SERVICING) == 0 {
                 if LIVE_PFIFO_OWNER[slot]
                     .compare_exchange_weak(
                         cur,
-                        cur | PFIFO_OWNER_IRQ,
+                        pack_pfifo_owner(sgen, low | PFIFO_OWNER_IRQ),
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     )
@@ -959,7 +1032,7 @@ fn claim_pfifo_owner_bit(gpu_id: u32, bit: u32) -> bool {
                     if wait_bridge_pbdma_quiesced(slot) {
                         return true;
                     }
-                    LIVE_PFIFO_OWNER[slot].fetch_and(!PFIFO_OWNER_IRQ, Ordering::Release);
+                    pfifo_clear_low_bits(slot, PFIFO_OWNER_IRQ);
                     return false;
                 }
                 continue;
@@ -968,18 +1041,20 @@ fn claim_pfifo_owner_bit(gpu_id: u32, bit: u32) -> bool {
         }
         return false;
     }
-    LIVE_PFIFO_OWNER[slot].fetch_or(bit, Ordering::AcqRel);
+    if !pfifo_set_low_bits(slot, bit) {
+        return false;
+    }
     if wait_bridge_pbdma_quiesced(slot) {
         true
     } else {
-        LIVE_PFIFO_OWNER[slot].fetch_and(!bit, Ordering::Release);
+        pfifo_clear_low_bits(slot, bit);
         false
     }
 }
 
 fn release_pfifo_owner_bit(gpu_id: u32, bit: u32) {
     if let Some(slot) = pfifo_active_slot_for_gpu(gpu_id, false) {
-        LIVE_PFIFO_OWNER[slot].fetch_and(!bit, Ordering::Release);
+        pfifo_clear_low_bits(slot, bit);
     }
 }
 
@@ -1001,12 +1076,13 @@ fn claim_pfifo_servicing_when_unowned(gpu_id: u32) -> Option<PfifoOwnerGuard> {
     let slot = pfifo_active_slot_for_gpu(gpu_id, true)?;
     let mut cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
     loop {
-        if (cur & PFIFO_RM_MASK) != 0 {
+        let (sgen, low) = unpack_pfifo_owner(cur);
+        if sgen == 0 || (low & PFIFO_RM_MASK) != 0 {
             return None;
         }
         match LIVE_PFIFO_OWNER[slot].compare_exchange_weak(
             cur,
-            cur | PFIFO_OWNER_SERVICING,
+            pack_pfifo_owner(sgen, low | PFIFO_OWNER_SERVICING),
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
@@ -1017,7 +1093,7 @@ fn claim_pfifo_servicing_when_unowned(gpu_id: u32) -> Option<PfifoOwnerGuard> {
                         bit: PFIFO_OWNER_SERVICING,
                     });
                 }
-                LIVE_PFIFO_OWNER[slot].fetch_and(!PFIFO_OWNER_SERVICING, Ordering::Release);
+                pfifo_clear_low_bits(slot, PFIFO_OWNER_SERVICING);
                 return None;
             }
             Err(next) => cur = next,
@@ -1038,26 +1114,56 @@ pub(crate) fn register_live_gpu_bar0(gpu_id: u32, bar0: u64) -> bool {
     }
     if bar0 != 0 {
         for i in 0..MAX_LIVE_GPUS {
-            if LIVE_GPU_BAR0_GPU[i].load(Ordering::Acquire) == gpu_id
-                && (LIVE_PFIFO_OWNER[i].load(Ordering::Acquire)
-                    & (PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING))
-                    != 0
-                && !wait_pfifo_slot_freed(i, gpu_id)
-            {
-                return false;
+            if LIVE_GPU_BAR0_GPU[i].load(Ordering::Acquire) == gpu_id {
+                let (_, low) = unpack_pfifo_owner(LIVE_PFIFO_OWNER[i].load(Ordering::Acquire));
+                if (low & (PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING)) != 0
+                    && !wait_pfifo_slot_freed(i, gpu_id)
+                {
+                    return false;
+                }
             }
         }
         if let Some(slot) = pfifo_active_slot_for_gpu(gpu_id, false) {
             if !wait_bridge_pbdma_quiesced(slot) {
                 return false;
             }
-            if LIVE_GPU_BAR0_GPU[slot].load(Ordering::Acquire) == gpu_id
-                && (LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire)
-                    & (PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING))
-                    == 0
-            {
-                LIVE_GPU_BAR0_ADDR[slot].store(bar0, Ordering::Release);
+            let old_bar0 = LIVE_GPU_BAR0_ADDR[slot].load(Ordering::Acquire);
+            if old_bar0 == bar0 && LIVE_GPU_BAR0_GPU[slot].load(Ordering::Acquire) == gpu_id {
                 return true;
+            }
+            // Rotate generation atomically while `bridge_refs == 0` (preserving any RM bits such
+            // as `PFIFO_OWNER_IRQ`) so an entrant that read the old BAR0/generation cannot touch
+            // the new publication.
+            let new_gen = next_pfifo_slot_gen();
+            let mut cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
+            loop {
+                let (sgen, low) = unpack_pfifo_owner(cur);
+                if sgen == 0
+                    || LIVE_GPU_BAR0_GPU[slot].load(Ordering::Acquire) != gpu_id
+                    || (low & (PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING)) != 0
+                {
+                    break;
+                }
+                if (low & PFIFO_BRIDGE_MASK) != 0 {
+                    if !wait_bridge_pbdma_quiesced(slot) {
+                        return false;
+                    }
+                    cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
+                    continue;
+                }
+                match LIVE_PFIFO_OWNER[slot].compare_exchange_weak(
+                    cur,
+                    pack_pfifo_owner(new_gen, low),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        LIVE_GPU_BAR0_ADDR[slot].store(bar0, Ordering::Release);
+                        LIVE_GPU_BAR0_GEN[slot].store(new_gen, Ordering::Release);
+                        return true;
+                    }
+                    Err(next) => cur = next,
+                }
             }
         }
         for i in 0..MAX_LIVE_GPUS {
@@ -1070,8 +1176,10 @@ pub(crate) fn register_live_gpu_bar0(gpu_id: u32, bar0: u64) -> bool {
                 )
                 .is_ok()
             {
-                LIVE_PFIFO_OWNER[i].store(0, Ordering::Release);
+                let sgen = next_pfifo_slot_gen();
+                LIVE_PFIFO_OWNER[i].store(pack_pfifo_owner(sgen, 0), Ordering::Release);
                 LIVE_GPU_BAR0_ADDR[i].store(bar0, Ordering::Release);
+                LIVE_GPU_BAR0_GEN[i].store(sgen, Ordering::Release);
                 LIVE_GPU_BAR0_GPU[i].store(gpu_id, Ordering::Release);
                 return true;
             }
@@ -1080,7 +1188,7 @@ pub(crate) fn register_live_gpu_bar0(gpu_id: u32, bar0: u64) -> bool {
     }
     for i in 0..MAX_LIVE_GPUS {
         if LIVE_GPU_BAR0_GPU[i].load(Ordering::Acquire) == gpu_id {
-            LIVE_PFIFO_OWNER[i].fetch_or(PFIFO_OWNER_RETIRING, Ordering::AcqRel);
+            let _ = pfifo_set_low_bits(i, PFIFO_OWNER_RETIRING);
             if !wait_bridge_pbdma_quiesced(i) {
                 return false;
             }
@@ -1093,6 +1201,77 @@ pub(crate) fn register_live_gpu_bar0(gpu_id: u32, bar0: u64) -> bool {
     !has_live_pfifo_slot(gpu_id)
 }
 
+fn release_pfifo_bridge_ref(slot: usize, expected_gen: u32) -> bool {
+    if expected_gen == 0 {
+        return false;
+    }
+    let mut cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
+    loop {
+        let (sgen, low) = unpack_pfifo_owner(cur);
+        if sgen != expected_gen || (low & PFIFO_BRIDGE_MASK) == 0 {
+            return false;
+        }
+        let next_low = low - 1;
+        match LIVE_PFIFO_OWNER[slot].compare_exchange_weak(
+            cur,
+            pack_pfifo_owner(expected_gen, next_low),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                if (next_low & PFIFO_BRIDGE_MASK) == 0 && (next_low & PFIFO_OWNER_RETIRING) != 0 {
+                    let _ = finish_retiring_pfifo_slot(slot);
+                }
+                return true;
+            }
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn try_enter_pfifo_bridge_ref(slot: usize, bar0: u64, expected_owner_gpu: u32, expected_gen: u32) -> bool {
+    if expected_gen == 0
+        || expected_owner_gpu == PFIFO_SLOT_FREE
+        || expected_owner_gpu == PFIFO_SLOT_BUSY
+    {
+        return false;
+    }
+    let mut cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
+    loop {
+        let (sgen, low) = unpack_pfifo_owner(cur);
+        if sgen != expected_gen
+            || (low & PFIFO_RM_MASK) != 0
+            || (low & PFIFO_BRIDGE_MASK) == PFIFO_BRIDGE_MASK
+        {
+            return false;
+        }
+        match LIVE_PFIFO_OWNER[slot].compare_exchange_weak(
+            cur,
+            pack_pfifo_owner(expected_gen, low + 1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                let post_gpu = LIVE_GPU_BAR0_GPU[slot].load(Ordering::Acquire);
+                let post_gen = LIVE_GPU_BAR0_GEN[slot].load(Ordering::Acquire);
+                let (owner_gen, post_low) =
+                    unpack_pfifo_owner(LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire));
+                if LIVE_GPU_BAR0_ADDR[slot].load(Ordering::Acquire) == bar0
+                    && post_gpu == expected_owner_gpu
+                    && post_gen == expected_gen
+                    && owner_gen == expected_gen
+                    && (post_low & PFIFO_RM_MASK) == 0
+                {
+                    return true;
+                }
+                let _ = release_pfifo_bridge_ref(slot, expected_gen);
+                return false;
+            }
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 pub(crate) fn pbdma_poll_gate_for_bar0(bar0: u64, enter: bool) -> bool {
     if bar0 == 0 {
         return false;
@@ -1102,63 +1281,14 @@ pub(crate) fn pbdma_poll_gate_for_bar0(bar0: u64, enter: bool) -> bool {
             continue;
         }
         let owner_gpu = LIVE_GPU_BAR0_GPU[i].load(Ordering::Acquire);
-        if owner_gpu == PFIFO_SLOT_FREE || owner_gpu == PFIFO_SLOT_BUSY {
+        let expected_gen = LIVE_GPU_BAR0_GEN[i].load(Ordering::Acquire);
+        if owner_gpu == PFIFO_SLOT_FREE || owner_gpu == PFIFO_SLOT_BUSY || expected_gen == 0 {
             continue;
         }
         if !enter {
-            let mut cur = LIVE_PFIFO_OWNER[i].load(Ordering::Acquire);
-            loop {
-                if (cur & PFIFO_BRIDGE_MASK) == 0 {
-                    return false;
-                }
-                let next = cur - 1;
-                match LIVE_PFIFO_OWNER[i].compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        if (next & PFIFO_BRIDGE_MASK) == 0 && (next & PFIFO_OWNER_RETIRING) != 0 {
-                            let _ = finish_retiring_pfifo_slot(i);
-                        }
-                        return true;
-                    }
-                    Err(observed) => cur = observed,
-                }
-            }
+            return release_pfifo_bridge_ref(i, expected_gen);
         }
-        let mut cur = LIVE_PFIFO_OWNER[i].load(Ordering::Acquire);
-        loop {
-            if (cur & PFIFO_RM_MASK) != 0 || (cur & PFIFO_BRIDGE_MASK) == PFIFO_BRIDGE_MASK {
-                return false;
-            }
-            match LIVE_PFIFO_OWNER[i].compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    let post_gpu = LIVE_GPU_BAR0_GPU[i].load(Ordering::Acquire);
-                    let post_owner = LIVE_PFIFO_OWNER[i].load(Ordering::Acquire);
-                    if LIVE_GPU_BAR0_ADDR[i].load(Ordering::Acquire) == bar0
-                        && post_gpu != PFIFO_SLOT_FREE
-                        && post_gpu != PFIFO_SLOT_BUSY
-                        && (post_owner & PFIFO_RM_MASK) == 0
-                    {
-                        return true;
-                    }
-                    let prev = LIVE_PFIFO_OWNER[i].fetch_sub(1, Ordering::AcqRel);
-                    let after = prev - 1;
-                    if (after & PFIFO_BRIDGE_MASK) == 0 && (after & PFIFO_OWNER_RETIRING) != 0 {
-                        let _ = finish_retiring_pfifo_slot(i);
-                    }
-                    return false;
-                }
-                Err(observed) => cur = observed,
-            }
-        }
+        return try_enter_pfifo_bridge_ref(i, bar0, owner_gpu, expected_gen);
     }
     false
 }
@@ -1258,20 +1388,22 @@ struct IrqTopIo(*mut c_void);
 
 impl RegisterIo for IrqTopIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.0.is_null() {
+            return Err(status::INVALID_STATE);
+        }
         let mut val = 0u32;
-        if !self.0.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut val);
-            }
+        if unsafe { nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut val) } != 0 {
+            return Err(status::INVALID_STATE);
         }
         Ok(val)
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_write32_irq(self.0, u64::from(offset), value);
-            }
+        if self.0.is_null() {
+            return Err(status::INVALID_STATE);
+        }
+        if unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) } != 0 {
+            return Err(status::INVALID_STATE);
         }
         Ok(())
     }
@@ -1306,8 +1438,12 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
             return -5;
         }
         let mut irq_io = IrqTopIo(pci);
-        let _ = irq_io.write32(XVE_EOI, 0);
-        let _ = irq_io.write32(PMC_INTR_EN_SET_0, active);
+        if irq_io.write32(XVE_EOI, 0).is_err()
+            || irq_io.write32(PMC_INTR_EN_SET_0, active).is_err()
+        {
+            irq.armed.store(false, Ordering::SeqCst);
+            return -5;
+        }
         irq.armed.store(true, Ordering::SeqCst);
         0
     }
@@ -2839,9 +2975,10 @@ impl LiveEngine {
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
         }
+        let target_mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
         if only_if_stuck
-            && self.irq_servicer.active_mask != 0
-            && (self.irq_servicer.active_mask & self.irq_servicer.stuck_mask) == 0
+            && self.irq_servicer.stuck_mask == 0
+            && (self.irq_servicer.active_mask & target_mask) == target_mask
         {
             return;
         }
@@ -27216,5 +27353,43 @@ mod tests {
         assert!(pbdma_poll_gate_for_bar0(bar0_next, true));
         assert!(pbdma_poll_gate_for_bar0(bar0_next, false));
         assert!(register_live_gpu_bar0(gpu_id, 0));
+    }
+
+    #[test]
+    fn pbdma_poll_gate_stale_generation_cannot_increment_or_underflow_reused_slot() {
+        let gpu_a = 0x5b11u32;
+        let bar0_a = 0xdead_0000_5b11u64;
+        assert!(register_live_gpu_bar0(gpu_a, bar0_a));
+        let slot = pfifo_active_slot_for_gpu(gpu_a, false).expect("slot for gpu_a");
+        let stale_gen = LIVE_GPU_BAR0_GEN[slot].load(Ordering::Acquire);
+        assert_ne!(stale_gen, 0);
+        assert!(register_live_gpu_bar0(gpu_a, 0));
+
+        // Reuse slots with a successor publication at the same slot index.
+        let gpu_b = 0x5b22u32;
+        let bar0_b = 0xdead_0000_5b22u64;
+        assert!(register_live_gpu_bar0(gpu_b, bar0_b));
+        let slot_b = pfifo_active_slot_for_gpu(gpu_b, false).expect("slot for gpu_b");
+        let new_gen = LIVE_GPU_BAR0_GEN[slot_b].load(Ordering::Acquire);
+        assert_ne!(new_gen, stale_gen);
+
+        // A stale worker carrying `(bar0_a, gpu_a, stale_gen)` or even `(bar0_b, gpu_b, stale_gen)`
+        // cannot increment or decrement `slot_b`'s reference count.
+        assert!(!try_enter_pfifo_bridge_ref(slot_b, bar0_a, gpu_a, stale_gen));
+        assert!(!try_enter_pfifo_bridge_ref(slot_b, bar0_b, gpu_b, stale_gen));
+        assert!(!release_pfifo_bridge_ref(slot_b, stale_gen));
+        assert_eq!(
+            LIVE_PFIFO_OWNER[slot_b].load(Ordering::Acquire),
+            pack_pfifo_owner(new_gen, 0)
+        );
+        // Legitimate entrant on `bar0_b` still enters, exits, and retires cleanly.
+        assert!(pbdma_poll_gate_for_bar0(bar0_b, true));
+        assert!(!release_pfifo_bridge_ref(slot_b, stale_gen));
+        assert_eq!(
+            unpack_pfifo_owner(LIVE_PFIFO_OWNER[slot_b].load(Ordering::Acquire)),
+            (new_gen, 1)
+        );
+        assert!(pbdma_poll_gate_for_bar0(bar0_b, false));
+        assert!(register_live_gpu_bar0(gpu_b, 0));
     }
 }

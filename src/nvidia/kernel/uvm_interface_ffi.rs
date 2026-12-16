@@ -765,7 +765,7 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
         let needs_retry = crate::rmapi_node::with_uvm_backing(|engines, _| {
             engines.retry_abandoned_uvm_page_directories()
         });
-        reclaim_engine_backings(iface, true);
+        reclaim_engine_backings(iface, false);
         finish_retiring_tsgs_and_address_spaces(iface);
         schedule_retirement_retry(needs_retry);
     }
@@ -939,6 +939,9 @@ unsafe fn register_live_gpu_inner(
         // fail registration so the caller takes its rollback path instead of leaving UVM
         // unable to find the GPU. An update to an existing UUID still succeeds here.
         if iface.add_probed_gpu(desc).is_err() {
+            if bar0_vaddr != 0 {
+                let _ = crate::rmapi_engine::register_live_gpu_bar0(gpu_id, 0);
+            }
             return false;
         }
         // `pma_window` comes from `mmu::vram::uvm_pma_split`: disjoint from the RM user heap
@@ -5110,6 +5113,7 @@ mod register_live_gpu_tests {
 
     #[test]
     fn register_live_gpu_fails_when_the_uvm_registry_is_full() {
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
         unsafe {
             *test_iface_registry() = new_iface_registry();
             {

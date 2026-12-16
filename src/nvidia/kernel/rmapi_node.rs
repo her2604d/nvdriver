@@ -3483,8 +3483,8 @@ unsafe fn pci_dev_and_bar0_vaddr(
     let mut bar0_phys = 0u64;
     let mut bar0_bytes = 0u64;
     let status = unsafe { nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes) };
-    if status != 0 {
-        return Err(status);
+    if status != 0 || bar0_mapped == 0 {
+        return Err(if status != 0 { status } else { -5 });
     }
     Ok((unsafe { nv_rs_pci_pdev(pci) } as usize, bar0_mapped as usize))
 }
