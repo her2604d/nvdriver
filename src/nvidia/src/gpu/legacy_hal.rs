@@ -1909,6 +1909,14 @@ pub mod fifo {
         )
     }
 
+    /// Copy-engine runlist table for non-PTOP Maxwell chips (`GM108`, `GM200`, `GM204`,
+    /// `GM206`): only `CE2` (the graphics-shared GRCE on runlist 0, matching
+    /// `LiveEngine::engine_runlist(11) == Some(0)`) is established without PTOP, so UVM
+    /// advertises and binds `CE2` on runlist 0 and refuses unestablished async CE routes.
+    pub const fn non_ptop_maxwell_copy_runlists() -> [Option<u8>; 9] {
+        [None, None, Some(0), None, None, None, None, None, None]
+    }
+
     /// Build a bitmask of runlists confirmed to host copy engines by the PTOP table.
     pub fn copy_runlist_mask(copy: [Option<u8>; 9]) -> u32 {
         copy.into_iter().flatten().fold(0, |mask, runlist| {

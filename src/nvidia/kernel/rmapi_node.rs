@@ -4752,17 +4752,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .gpus
             .facts(gpu_id)
             .map_or(0, |facts| facts.active_nvlink_mask);
-        let legacy_copy_runlists =
-            if nv_rs_core::gpu::legacy_hal::fifo::copy_runlists_from_ptop(profile.id) {
-                Some(
-                    (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-                        .by_gpu_mut(gpu_id)
-                        .and_then(|engine| engine.uvm_copy_runlists())
-                        .unwrap_or([None; 9]),
-                )
-            } else {
-                None
-            };
+        let legacy_copy_runlists = Some(
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                .by_gpu_mut(gpu_id)
+                .and_then(|engine| engine.uvm_copy_runlists())
+                .unwrap_or([None; 9]),
+        );
         crate::uvm_interface_ffi::register_live_legacy_gpu(
             gpu_id,
             legacy_uuid,
