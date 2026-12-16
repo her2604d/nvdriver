@@ -10,6 +10,7 @@ use core::{
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::gp107_boost;
+use nv_rs_core::le;
 use nv_rs_core::gpu::gp107_clock_transition::{
     FllClocks, LogicRail, OperatingPoint, VoltageAction, GPC2CLK, SYS2CLK, XBAR2CLK,
 };
@@ -38,6 +39,9 @@ const LTC_FLUSH: u32 = 0x7_0010;
 // Controller IDs 3 and 4 (GPC), 2 (XBAR), and 0 (SYS).
 const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
 const FLL_READBACK: [(u32, u8); 4] = [(GPC2CLK, 3), (GPC2CLK, 4), (XBAR2CLK, 2), (SYS2CLK, 0)];
+// P106-090 (GP106, 5 SM) has a single GPC: controller 4 is present, controller 3 is absent.
+const GP106_FLL_BASES: [u32; 3] = [0x1e0600, 0x136400, 0x136e00];
+const GP106_FLL_READBACK: [(u32, u8); 3] = [(GPC2CLK, 4), (XBAR2CLK, 2), (SYS2CLK, 0)];
 const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
 const LIVE_ROLLBACK_RETRIES: u8 = 2;
 
@@ -45,7 +49,10 @@ const LIVE_ROLLBACK_RETRIES: u8 = 2;
 /// optional firmware policy. Keep the raw requests for comparison even when a
 /// controller has not been initialized by the PMU yet.
 #[inline(never)]
-pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters) -> Result<[u32; 10], NvStatus> {
+pub(super) fn read_clock_state(
+    guard: &mut LockedGpuRegisters,
+    gp106: bool,
+) -> Result<[u32; 10], NvStatus> {
     let read = |guard: &mut LockedGpuRegisters, register| {
         let value = guard.read(register).map_err(|_| IO_ERROR)?;
         if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
@@ -56,7 +63,8 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters) -> Result<[u32; 1
     let mut state = [0; 10];
     state[0] = read(guard, gp107_voltage::VID_PERIOD_REGISTER)?;
     state[1] = read(guard, gp107_voltage::VID_DUTY_REGISTER)?;
-    for (pair, base) in state[2..].chunks_exact_mut(2).zip(FLL_BASES) {
+    let bases: &[u32] = if gp106 { &GP106_FLL_BASES } else { &FLL_BASES };
+    for (pair, &base) in state[2..].chunks_exact_mut(2).zip(bases) {
         pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
         pair[1] = read(guard, base + 0x58)?;
     }
@@ -67,8 +75,9 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters) -> Result<[u32; 1
 pub(super) fn verify_clock_state(
     guard: &mut LockedGpuRegisters,
     state: &[u32; 10],
+    gp106: bool,
 ) -> Result<(), NvStatus> {
-    let observed = read_clock_state(guard)?;
+    let observed = read_clock_state(guard, gp106)?;
     for (actual, expected) in observed.iter().zip(state) {
         // Compare individual words so LLVM does not emit a kernel GOT memcmp.
         if unsafe { core::ptr::read_volatile(actual) } != *expected {
@@ -172,6 +181,8 @@ pub(super) fn read_vin_fuses(
 pub(super) struct BoardGroups {
     voltage: ImageBuffer,
     clock: ClockBoard,
+    gp106: bool,
+    p106_090: bool,
 }
 
 struct ClockBoard {
@@ -203,6 +214,7 @@ struct BoostOwner {
 
 struct ClockHardware {
     fll: ImageBuffer,
+    gp106: bool,
     vid: gp107_voltage::ThermalVid,
     baseline: OperatingPoint,
     peak: OperatingPoint,
@@ -298,18 +310,47 @@ impl BoardGroups {
     pub(super) unsafe fn from_board_rom(
         pci: *mut c_void,
         fuses: &gp107_clock_vin::Fuses,
+        gp106: bool,
+        p106_090: bool,
     ) -> Result<Self, i32> {
         unsafe {
             let image = Self::acquire_board_rom(pci)?;
-            let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
-            gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
-            gp107_voltage::ThermalVid::from_groups(voltage.bytes()).map_err(errno)?;
-            let clock = ClockBoard {
-                groups: Self::make_clock_groups(image.bytes(), fuses)?,
-                rom: image,
-            };
-            Ok(Self { voltage, clock })
+            Self::from_image(image, fuses, gp106, p106_090)
         }
+    }
+
+    fn from_image(
+        image: ImageBuffer,
+        fuses: &gp107_clock_vin::Fuses,
+        gp106: bool,
+        p106_090: bool,
+    ) -> Result<Self, i32> {
+        let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
+        gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
+        gp107_voltage::ThermalVid::from_groups(voltage.bytes()).map_err(errno)?;
+        let clock = ClockBoard {
+            groups: Self::make_clock_groups(image.bytes(), fuses, gp106)?,
+            rom: image,
+        };
+        // One board identity check: `prepare_runtime_clock` derives the flag
+        // from the PCI device id (`10de:1c09`) before the ACPI `_ROM` call and
+        // the VBIOS parse, and passes it down (no second id read here).
+        Ok(Self {
+            voltage,
+            clock,
+            gp106,
+            p106_090,
+        })
+    }
+
+    pub(super) fn is_gp106(&self) -> bool {
+        self.gp106
+    }
+
+    /// One board check, read from the VBIOS PCIR device id and passed down to
+    /// the boost-point selection instead of checking BAR0 `0x88000` separately.
+    pub(super) fn is_p106_090(&self) -> bool {
+        self.p106_090
     }
 
     unsafe fn acquire_board_rom(pci: *mut c_void) -> Result<ImageBuffer, i32> {
@@ -366,13 +407,17 @@ impl BoardGroups {
     }
 
     fn board_rom_size(header: &[u8], device: u16) -> Result<usize, i32> {
-        if header.get(..2) != Some(&[0x55, 0xaa]) {
+        if !header
+            .get(..2)
+            .is_some_and(|magic| le::idx::eq(magic, &[0x55, 0xaa]))
+        {
             return Err(-22);
         }
         let offset = header.get(0x18..0x1a).ok_or(-22)?;
         let offset = usize::from(u16::from_le_bytes([offset[0], offset[1]]));
         let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
-        if pcir[..6] != *b"PCIR\xde\x10"
+        let signature = pcir.get(..6).ok_or(-22)?;
+        if !le::idx::eq(signature, b"PCIR\xde\x10")
             || u16::from_le_bytes([pcir[6], pcir[7]]) != device
             || pcir[0x14] != 0
         {
@@ -388,7 +433,11 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn make_clock_groups(rom: &[u8], fuses: &gp107_clock_vin::Fuses) -> Result<ImageBuffer, i32> {
+    fn make_clock_groups(
+        rom: &[u8],
+        fuses: &gp107_clock_vin::Fuses,
+        gp106: bool,
+    ) -> Result<ImageBuffer, i32> {
         let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
         let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
         let vfe_bytes = VFE_GROUPS.iter().map(|group| group.bytes).sum();
@@ -407,14 +456,30 @@ impl BoardGroups {
                 2 => programs.serialize_group(&domains, gp107_clock_fll::LUT_POINTS, payload),
                 3 => gp107_clock_vin::serialize_group(rom, fuses, payload),
                 4 => {
-                    gp107_clock_fll::serialize_group(rom, &domains, payload).map_err(errno)?;
-                    for (domain, id) in FLL_READBACK {
+                    if gp106 {
+                        gp107_clock_fll::serialize_group_gp106(rom, &domains, payload)
+                            .map_err(errno)?;
+                    } else {
+                        gp107_clock_fll::serialize_group(rom, &domains, payload).map_err(errno)?;
+                    }
+                    let readback: &[(u32, u8)] = if gp106 {
+                        &GP106_FLL_READBACK
+                    } else {
+                        &FLL_READBACK
+                    };
+                    for &(domain, id) in readback {
                         gp107_clock_fll::frequency_scale(payload, domain, Some(id)).map_err(errno)?;
                     }
                     Ok(())
                 }
                 5 => gp107_clock_points::serialize_group(&programs, &domains, payload),
-                6 => gp107_clock_control::serialize_group(rom, &domains, payload),
+                6 => {
+                    if gp106 {
+                        gp107_clock_control::serialize_group_gp106(rom, &domains, payload)
+                    } else {
+                        gp107_clock_control::serialize_group(rom, &domains, payload)
+                    }
+                }
                 _ => Err(INVALID_STATE),
             }
             .map_err(errno)?;
@@ -527,7 +592,9 @@ impl BoardGroups {
                 payload,
                 0x4c47_0190 + u32::from(group.class),
             )?;
-            if group.class == 5 {
+            if group.class == 5 && !self.gp106 {
+                // [O] P106-090: CLK_LOAD subtype 2 (`load_vin`) faults the PMU with
+                // external error 0x85022f1a (bring-up note 4c4702d6); skip it on GP106.
                 Self::load_vin(io, transport)?;
             }
             match group.class {
@@ -549,8 +616,10 @@ impl BoardGroups {
         rom: &[u8],
         fll: &[u8],
         status: &[u8],
+        static_boost: bool,
     ) -> Result<OperatingPoint, NvStatus> {
-        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)?;
+        let point =
+            gp107_clock_transition::boost_operating_point(rom, fll, status, static_boost)?;
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);
@@ -605,10 +674,15 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn verify_fll(io: &mut PmuIo<'_, '_>, fll: &[u8], expected: FllClocks) -> Result<(), NvStatus> {
+    fn verify_fll(
+        io: &mut PmuIo<'_, '_>,
+        fll: &[u8],
+        expected: FllClocks,
+        gp106: bool,
+    ) -> Result<(), NvStatus> {
         let start = io.clock.monotonic_ns();
         loop {
-            let observed = Self::read_fll_requests(io, fll);
+            let observed = Self::read_fll_requests(io, fll, gp106);
             if observed == Ok(expected) {
                 return Ok(());
             }
@@ -631,18 +705,20 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn read_fll_requests(io: &mut PmuIo<'_, '_>, fll: &[u8]) -> Result<FllClocks, NvStatus> {
+    fn read_fll_requests(
+        io: &mut PmuIo<'_, '_>,
+        fll: &[u8],
+        gp106: bool,
+    ) -> Result<FllClocks, NvStatus> {
         // Controller IDs 3, 4, 2 and 0 in the signed GP107 firmware's
         // register table. Match the class-04 descriptors before sampling.
-        let read = |io: &mut PmuIo<'_, '_>, index: usize| {
-            let (domain, id) = FLL_READBACK[index];
-            let base = FLL_BASES[index];
+        let read_one = |io: &mut PmuIo<'_, '_>, domain: u32, id: u8, base: u32, required: u32| {
             let scale = gp107_clock_fll::frequency_scale(fll, domain, Some(id))?;
             let control = super::read_pri_status(io.aperture.guard, base).map_err(|_| IO_ERROR)?;
             let request =
                 super::read_pri_status(io.aperture.guard, base + 0x58).map_err(|_| IO_ERROR)?;
             let coefficient = ((request >> 4) & 0x1ff) as u16;
-            if control & FLL_LOCK_ENABLED != FLL_LOCK_ENABLED
+            if control & required != required
                 || coefficient == 0
                 || !matches!((request >> 2) & 3, 1 | 3)
             {
@@ -652,6 +728,31 @@ impl BoardGroups {
                 .coefficient_mhz(coefficient)
                 .checked_mul(1000)
                 .ok_or(INVALID_STATE)
+        };
+        if gp106 {
+            // [O] P106-090 has one GPC (controller 4) and the GP106 baseline
+            // control word on all three sampled domains is 1 (no
+            // FLL_LOCK_ENABLED yet); the live GP106 path read them with the
+            // `control & 1` requirement. Use the GP106 tables instead of
+            // repeating their addresses here.
+            let mut values = [0u32; 3];
+            for (slot, ((domain, id), base)) in GP106_FLL_READBACK
+                .into_iter()
+                .zip(GP106_FLL_BASES)
+                .enumerate()
+            {
+                values[slot] = read_one(io, domain, id, base, 1)?;
+            }
+            return Ok(FllClocks {
+                gpc_khz: values[0],
+                xbar_khz: values[1],
+                sys_khz: values[2],
+            });
+        }
+        let read = |io: &mut PmuIo<'_, '_>, index: usize| {
+            let (domain, id) = FLL_READBACK[index];
+            let base = FLL_BASES[index];
+            read_one(io, domain, id, base, FLL_LOCK_ENABLED)
         };
         let gpc_khz = read(io, 0)?;
         if gpc_khz != read(io, 1)? {
@@ -911,6 +1012,9 @@ pub(super) struct Session {
     transport: pmu_fbq::Transport,
     gating: [u32; GATING_REGISTERS.len()],
     reset_on_stop: bool,
+    /// True only after `prepare()` stored all four gating words; the restore
+    /// path must not write the zero-initialized array otherwise.
+    gating_saved: bool,
 }
 
 pub(super) struct SessionStorage(ImageBuffer);
@@ -951,12 +1055,14 @@ impl Session {
             transport: pmu_fbq::Transport::for_gp107(),
             gating: [0; GATING_REGISTERS.len()],
             reset_on_stop: false,
+            gating_saved: false,
         }
     }
 
     #[inline(never)]
     pub(super) fn start(&mut self, aperture: &mut Aperture<'_>) -> Result<(), StartError> {
         let tables = prepare(aperture, self.framebuffer, &mut self.gating)?;
+        self.gating_saved = true;
         let mut io = PmuIo {
             aperture,
             framebuffer: self.framebuffer,
@@ -1005,7 +1111,7 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        let baseline = read_clock_state(io.aperture.guard)
+        let baseline = read_clock_state(io.aperture.guard, board.is_gp106())
             .map_err(|status| StartError::Init(errno(status)))?;
         let mut vfe_touched = false;
         let result =
@@ -1025,8 +1131,9 @@ impl Session {
                     io.note(0x4c47_01b5, error as u32);
                     return Err(StartError::Init(error));
                 }
-                let cleanup =
-                    cleanup.and_then(|()| verify_clock_state(io.aperture.guard, &baseline));
+                let cleanup = cleanup.and_then(|()| {
+                    verify_clock_state(io.aperture.guard, &baseline, board.is_gp106())
+                });
                 if let Err(status) = cleanup {
                     io.note(0x4c47_01b6, status.0);
                     // Reset the Falcon and let the outer transaction verify its
@@ -1063,11 +1170,21 @@ impl Session {
         status: &mut [u8],
     ) -> Result<RuntimeClock, NvStatus> {
         BoardGroups::read_clock_curve(io, transport, status)?;
-        let point = BoardGroups::note_operating_point(io, tables.rom, tables.fll, status)?;
+        unsafe extern "C" {
+            fn nv_rs_gp106_static_boost() -> bool;
+        }
+        let static_boost = board.is_p106_090() && unsafe { nv_rs_gp106_static_boost() };
+        let point = BoardGroups::note_operating_point(
+            io,
+            tables.rom,
+            tables.fll,
+            status,
+            static_boost,
+        )?;
         let vid = gp107_voltage::ThermalVid::from_groups(board.voltage.bytes())?;
         vid.expected_duty(point.rail.target_uv)?;
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
-        let initial = BoardGroups::read_fll_requests(io, tables.fll)?;
+        let initial = BoardGroups::read_fll_requests(io, tables.fll, board.is_gp106())?;
         if initial_uv != BoardGroups::read_logic_voltage(io, transport)?
             || initial_uv < point.rail.minimum_uv
             || initial_uv >= point.rail.target_uv
@@ -1088,7 +1205,14 @@ impl Session {
             return Err(INVALID_STATE);
         }
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
-        RuntimeClock::allocate(tables.fll, vid, baseline, point, levels.highest_target())
+        RuntimeClock::allocate(
+            tables.fll,
+            vid,
+            baseline,
+            point,
+            levels.highest_target(),
+            board.is_gp106(),
+        )
     }
 
     #[inline(never)]
@@ -1111,8 +1235,13 @@ impl Session {
             }
             // A lost reply may follow a completed transition. Confirm the
             // FLL requests and regulator without issuing another PMU command.
-            BoardGroups::verify_fll(&mut io, hardware.fll.bytes(), hardware.baseline.clocks)
-                .map_err(errno)?;
+            BoardGroups::verify_fll(
+                &mut io,
+                hardware.fll.bytes(),
+                hardware.baseline.clocks,
+                hardware.gp106,
+            )
+            .map_err(errno)?;
             let uv = hardware.baseline.rail.target_uv;
             let duty = hardware.vid.expected_duty(uv).map_err(errno)?;
             if BoardGroups::read_vid(&mut io, &hardware.vid).map_err(errno)? != (duty, uv) {
@@ -1237,6 +1366,20 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn restore_gating(&mut self, aperture: &mut Aperture<'_>) -> Result<(), NvStatus> {
+        if !self.gating_saved {
+            return Ok(());
+        }
+        let mut io = PmuIo {
+            aperture,
+            framebuffer: self.framebuffer,
+            tables: &[],
+            saved_gating: self.gating,
+            clock: LinuxClock,
+        };
+        io.restore_saved_gating()
+    }
+
     #[inline(never)]
     pub(super) fn stop(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         let mut io = PmuIo {
@@ -1283,6 +1426,7 @@ impl RuntimeClock {
         baseline: OperatingPoint,
         peak: OperatingPoint,
         highest_target: u32,
+        gp106: bool,
     ) -> Result<Self, NvStatus> {
         let allocation =
             |bytes| ImageBuffer::allocate(bytes).map_err(|_| NvStatus::INSUFFICIENT_RESOURCES);
@@ -1298,6 +1442,7 @@ impl RuntimeClock {
         unsafe {
             let hardware = core::ptr::addr_of_mut!((*data).hardware);
             core::ptr::addr_of_mut!((*hardware).fll).write(fll_group);
+            core::ptr::addr_of_mut!((*hardware).gp106).write(gp106);
             core::ptr::addr_of_mut!((*hardware).vid).write(vid);
             core::ptr::addr_of_mut!((*hardware).baseline).write(baseline);
             core::ptr::addr_of_mut!((*hardware).peak).write(peak);
@@ -1347,7 +1492,7 @@ impl ClockHardware {
             .try_into()
             .map_err(|_| INVALID_STATE)?;
         let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
-        let clocks = BoardGroups::read_fll_requests(io, self.fll.bytes())?;
+        let clocks = BoardGroups::read_fll_requests(io, self.fll.bytes(), self.gp106)?;
         if self.vid.expected_duty(actual_uv)? != duty
             || actual_uv != BoardGroups::read_logic_voltage(io, transport)?
             || actual_uv < self.peak.rail.minimum_uv
@@ -1379,7 +1524,7 @@ impl ClockHardware {
             io.note(0x4c47_01aa, 1);
             self.clock_changed = true;
             BoardGroups::request_fll(io, transport, self.peak, true, packet)?;
-            BoardGroups::verify_fll(io, self.fll.bytes(), self.peak.clocks)?;
+            BoardGroups::verify_fll(io, self.fll.bytes(), self.peak.clocks, self.gp106)?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -1454,7 +1599,7 @@ impl ClockHardware {
                 BoardGroups::request_fll(io, transport, self.baseline, false, packet)?;
                 self.fll_restore_accepted = true;
             }
-            BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks)
+            BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp106)
                 .inspect_err(|status| io.note(0x4c47_01b9, status.0))?;
             self.clock_changed = false;
             self.fll_restore_accepted = false;
@@ -1464,7 +1609,7 @@ impl ClockHardware {
             // A previous restore attempt may have reached the FLL baseline
             // before failing to lower the rail. Verify it is still there.
             if !fll_needed_restore {
-                BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks)
+                BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp106)
                     .inspect_err(|status| io.note(0x4c47_01b9, status.0))?;
             }
             let target = self.baseline.rail.target_uv;
@@ -1569,7 +1714,14 @@ impl PmuIo<'_, '_> {
         if !detached {
             self.stop_partial_start()?;
         }
+        self.restore_saved_gating()
+    }
+
+    fn restore_saved_gating(&mut self) -> Result<(), NvStatus> {
         for (register, value) in GATING_REGISTERS.into_iter().zip(self.saved_gating) {
+            if self.register(register)? == value {
+                continue;
+            }
             self.write_register(register, value)?;
             if self.register(register)? != value {
                 return Err(IO_ERROR);

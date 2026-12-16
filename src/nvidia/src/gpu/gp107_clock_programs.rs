@@ -1,8 +1,8 @@
 //! Pascal clock programs for the legacy CLK unit's class 0x02 group.
 
 use super::{
-    gp107_clock_domains::ClockDomains, gp107_clock_points::VF_POINT_CAPACITY,
-    gp107_clock_vfe::ClockVfe, rom_bit,
+    gp107_clock_domains::ClockDomains, gp107_clock_fll::LUT_STEP_UV,
+    gp107_clock_points::VF_POINT_CAPACITY, gp107_clock_vfe::ClockVfe, rom_bit,
 };
 use nv_rs_abi::NvStatus;
 
@@ -11,6 +11,11 @@ const ROM_HEADER_BYTES: usize = 8;
 const ROM_PROGRAM_BYTES: usize = 27;
 const ROM_SLAVES_OFFSET: usize = 13;
 const ROM_VFE_INDEX_OFFSET: usize = 25;
+// "1b1w2b2d" entry (_nv013019rm): the two dwords at 5..13 are kept only for
+// FLL sources (params +0xb0, copied by the 1x master constructor _nv020765rm).
+const ROM_FLL_DATA_OFFSET: usize = 5;
+// 1x master export _nv020771rm writes master +0x40..+0x4c at row 0x0c + 0x44.
+const ROW_FLL_DATA_OFFSET: usize = 0x50;
 const SLAVE_COUNT: u8 = 4;
 const VF_ENTRY_COUNT: u8 = 1;
 
@@ -94,7 +99,10 @@ impl<'a> ClockPrograms<'a> {
         for record in records {
             if record[0] & 0x0f > SLAVE
                 || clock_source(record[0]) > FLL
-                || record[5..ROM_SLAVES_OFFSET].iter().any(|&byte| byte != 0)
+                || (clock_source(record[0]) != FLL
+                    && record[ROM_FLL_DATA_OFFSET..ROM_SLAVES_OFFSET]
+                        .iter()
+                        .any(|&byte| byte != 0))
             {
                 return Err(NvStatus::NOT_SUPPORTED);
             }
@@ -192,6 +200,27 @@ impl<'a> ClockPrograms<'a> {
         Ok(())
     }
 
+    /// [A] _nv020765rm: master +0x40/+0x44 = the two dwords, and the u16 at
+    /// +0x48 = (dword1 * FLL LUT step in uV) >> 12 (step: GP10x HAL
+    /// _nv019795rm = 10000, selected for GP102/GP104/GP107 by _nv005866rm).
+    /// GP106 shares the GP10x clock HAL in _nv005866rm (no GP106-specific
+    /// clock step entry), and [O] the live P106-090 PMU evaluation with
+    /// 10000 uV produced the stock boost/V/F points (4c4701a1/a4). The upper
+    /// u16 at +0x4a stays zero (params +0xba is never set). [A] _nv020771rm
+    /// exports them at row 0x50.
+    fn write_fll_data(&self, record: &[u8; ROM_PROGRAM_BYTES], row: &mut [u8]) {
+        let data = &record[ROM_FLL_DATA_OFFSET..ROM_SLAVES_OFFSET];
+        for (dst, &src) in row[ROW_FLL_DATA_OFFSET..ROW_FLL_DATA_OFFSET + 8]
+            .iter_mut()
+            .zip(data)
+        {
+            *dst = core::hint::black_box(src);
+        }
+        let dword1 = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+        let scaled = (u64::from(dword1) * u64::from(LUT_STEP_UV)) >> 12;
+        write_u16(row, ROW_FLL_DATA_OFFSET + 8, scaled as u16);
+    }
+
     pub fn serialize_group(
         &self,
         domains: &ClockDomains<'_>,
@@ -233,6 +262,9 @@ impl<'a> ClockPrograms<'a> {
                 continue;
             }
             row[0x0d] = record[0] >> 7;
+            if row[6] == FLL {
+                self.write_fll_data(record, row);
+            }
             row[0x0e] = record[ROM_VFE_INDEX_OFFSET];
             // The firmware consumes a byte-sized VFE index and two aligned
             // 16-bit V/F point indices. Byte 0x0f is alignment padding.

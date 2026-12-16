@@ -104,6 +104,7 @@ bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci);
 bool nv_rs_gp107_prepare_remove_quarantine_error(int stop_status, bool quarantined,
                                                  int runtime_error, int *out_error);
 bool nv_rs_gp107_pmu_runtime_clock_control(void);
+bool nv_rs_gp106_static_boost(void);
 void nv_rs_runtime_stop_from_worker(struct nv_rs_pci *pci);
 unsigned int nv_rs_gp102_events(void);
 void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available);

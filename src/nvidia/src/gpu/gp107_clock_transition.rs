@@ -6,6 +6,7 @@ use super::{
     gp107_clock_points::{evaluated_point, VfPair},
     gp107_clock_programs::ClockPrograms,
     gp107_clock_pstate::{ClockBounds, ClockPstates},
+    gp107_clock_vfe::ClockVfe,
 };
 use nv_rs_abi::NvStatus;
 
@@ -158,6 +159,96 @@ fn point_at_or_above(
     chosen.ok_or(NvStatus::NOT_SUPPORTED)
 }
 
+fn highest_point_at_or_below(
+    domains: &ClockDomains<'_>,
+    programs: &ClockPrograms<'_>,
+    status: &[u8],
+    domain_index: u8,
+    max_mhz: u16,
+    max_uv: u32,
+) -> Result<(u8, VfPair), NvStatus> {
+    let (first, last) = domains
+        .domains()
+        .find(|domain| domain.index == domain_index)
+        .and_then(|domain| domain.program_range)
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let mut chosen = None;
+    programs.visit_vf_programs(domains, LUT_POINTS, |program| {
+        if !(first..=last).contains(&program.program_index) {
+            return Ok(());
+        }
+        for index in program.first..=program.last {
+            let point = evaluated_point(status, usize::from(index))?;
+            if point.frequency_mhz <= max_mhz
+                && point.voltage_uv <= max_uv
+                && chosen.is_none_or(|(_, old): (u8, VfPair)| {
+                    (point.frequency_mhz > old.frequency_mhz)
+                        || (point.frequency_mhz == old.frequency_mhz
+                            && point.voltage_uv < old.voltage_uv)
+                })
+            {
+                chosen = Some((program.program_index, point));
+            }
+        }
+        Ok(())
+    })?;
+    chosen.ok_or(NvStatus::NOT_SUPPORTED)
+}
+
+/// Stock `VoltRail[0].rel_vfe` ceiling from the board VBIOS.
+///
+/// [A] `_nv000184rm`-side PERF parsing keeps the VoltRail table pointer at
+/// BIT P `+0x68`; rail 0 byte 4 is the VFE equation index. [A] The VFE
+/// equation stores its upper voltage bound as f32 in bytes 7..11; on P106-090
+/// eq 0 that is 1,068,750 uV ([O]/[A] VBIOS 86.06.5B.00.0A). [T] Stock GP102
+/// mmiotrace L809692 returns the same 0x00104ece value for `rel_vfe`.
+fn vfe_rel_limit_uv(rom: &[u8]) -> Result<u32, NvStatus> {
+    let bit = crate::gpu::rom_bit::locate(rom, 0).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    if bit.status != NvStatus::OK {
+        return Err(bit.status);
+    }
+    let perf = crate::gpu::rom_bit::find_bit_token(
+        rom,
+        bit.offset,
+        crate::gpu::rom_bit::BitTokenId::Perf,
+    )?
+    .filter(|token| token.data_version == 2)
+    .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let start = perf.data_ptr as usize;
+    let end = start
+        .checked_add(usize::from(perf.data_size))
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    let perf = rom.get(start..end).ok_or(NvStatus::INVALID_ARGUMENT)?;
+    if perf.len() < 0x6c {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    let pointer = crate::le::idx::u32(perf, 0x68) as usize;
+    let table = rom
+        .get(pointer..)
+        .filter(|_| pointer != 0)
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    if table.len() < 5 || table[0] != 0x10 || table[1] < 5 || table[2] < 11 || table[3] == 0 {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    let header = usize::from(table[1]);
+    let record = usize::from(table[2]);
+    let rail0 = table
+        .get(
+            header
+                ..header
+                    .checked_add(record)
+                    .ok_or(NvStatus::INVALID_ARGUMENT)?,
+        )
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    let equation = rail0[4];
+    if equation == u8::MAX {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    ClockVfe::from_rom(rom)?
+        .equation_voltage_ceiling_uv(equation)
+        .ok_or(NvStatus::NOT_SUPPORTED)
+}
+
 fn slave_frequency(
     fll: &[u8],
     mask: u32,
@@ -178,10 +269,15 @@ fn slave_frequency(
 
 /// Derive GP107's active FLL target using the board's boost request and
 /// the actual signed-firmware results. This does not program a clock.
+/// `static_boost` gates the P106-090 static top point: it is set only for the
+/// P106-090 board with the `gp106_static_boost` module parameter enabled.
+/// Otherwise the VBIOS boost row is used, as on GP107 (no fixed top clock
+/// without power or thermal control).
 pub fn boost_operating_point(
     rom: &[u8],
     fll: &[u8],
     status: &[u8],
+    static_boost: bool,
 ) -> Result<OperatingPoint, NvStatus> {
     let pstates = ClockPstates::from_rom(rom)?;
     let boost = pstates.boost_clock(0).ok_or(NvStatus::NOT_SUPPORTED)?;
@@ -191,11 +287,29 @@ pub fn boost_operating_point(
     let domains = ClockDomains::from_rom(rom)?;
     let programs = ClockPrograms::from_rom(rom)?;
     let gpc = active.clocks[usize::from(GPC_DOMAIN)];
-    let requested_mhz = u16::try_from(boost.frequency_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?;
-    if !(gpc.min_mhz..=gpc.max_mhz).contains(&requested_mhz) {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
-    let gpc_point = point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?;
+    // [O] P106-090 exposes GPU Boost headroom above the recorded boost row
+    // (VBIOS boost row ~1354 MHz, stock under sustained FMA load ~1885 MHz
+    // with `SW Power Cap: Active`). Target the highest evaluated V/F point at
+    // or below P0 max and the VBIOS `VoltRail[0].rel_vfe` ceiling (eq 0 =
+    // 1,068,750 uV on this board) instead of the lower base-boost entry.
+    let gpc_point = if static_boost {
+        let ceiling_uv = vfe_rel_limit_uv(rom)?;
+        highest_point_at_or_below(
+            &domains,
+            &programs,
+            status,
+            GPC_DOMAIN,
+            gpc.max_mhz,
+            ceiling_uv,
+        )?
+    } else {
+        let requested_mhz =
+            u16::try_from(boost.frequency_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?;
+        if !(gpc.min_mhz..=gpc.max_mhz).contains(&requested_mhz) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?
+    };
     if gpc_point.1.frequency_mhz > gpc.max_mhz {
         return Err(NvStatus::NOT_SUPPORTED);
     }
@@ -333,6 +447,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires P106_090_BOARD_ROM to point at the assembled P106-090 runtime VBIOS image"]
+    fn p106_090_vfe_rel_limit_matches_vbios() {
+        let rom = std::fs::read(std::env::var("P106_090_BOARD_ROM").unwrap()).unwrap();
+        assert_eq!(vfe_rel_limit_uv(&rom), Ok(1_068_750));
+    }
+
+    #[test]
     #[ignore = "requires the board ROM, the NVIDIA FLL group, and evaluated clock fixture"]
     fn gp107_boost_operating_point_matches_stock() {
         let file = |name| std::fs::read(std::env::var_os(name).unwrap()).unwrap();
@@ -341,7 +462,7 @@ mod tests {
         let groups =
             std::path::PathBuf::from(std::env::var_os("GP107_STOCK_BOARD_GROUPS").unwrap());
         let fll = std::fs::read(groups.join("group_0d_04_07ebc0.bin")).unwrap();
-        let point = boost_operating_point(&rom, &fll, &status).unwrap();
+        let point = boost_operating_point(&rom, &fll, &status, false).unwrap();
         let requests =
             std::path::PathBuf::from(std::env::var_os("GP107_STOCK_CLOCK_REQUESTS").unwrap());
         let expected = std::fs::read(requests.join("rpc-018-0d-0b.bin")).unwrap();
@@ -368,7 +489,7 @@ mod tests {
         let xbar_master = clocks_table_ptr as usize + 7 + usize::from(XBAR_DOMAIN) * 9 + 3;
         rom[xbar_master] = MEMORY_DOMAIN;
         assert_eq!(
-            boost_operating_point(&rom, &fll, &status),
+            boost_operating_point(&rom, &fll, &status, false),
             Err(NvStatus::NOT_SUPPORTED)
         );
 
@@ -379,7 +500,7 @@ mod tests {
         let ratio = program + 13;
         let memory_ratio = 60;
         rom[ratio..ratio + 3].copy_from_slice(&[XBAR_DOMAIN, memory_ratio, 0]);
-        let updated = boost_operating_point(&rom, &fll, &status).unwrap();
+        let updated = boost_operating_point(&rom, &fll, &status, false).unwrap();
         assert_ne!(updated.clocks.xbar_khz, point.clocks.xbar_khz);
         assert_eq!(updated.clocks.gpc_khz, point.clocks.gpc_khz);
         assert_eq!(updated.clocks.sys_khz, point.clocks.sys_khz);

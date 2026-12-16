@@ -9627,7 +9627,14 @@ impl Engine for LiveEngine {
     }
 
     fn has_cuda_boost_provider(&self, _gpu: u32) -> bool {
+        // Board-level gate matching the clock path: Gp107RuntimeResources sets
+        // cuda_boost only when the signed runtime clock started on a GP107 or
+        // on the P106-090 (10de:1c09) board.
         self.arch_mode.has_cuda_boost_provider()
+            && self
+                .gp107_graphics
+                .as_ref()
+                .is_some_and(|resources| resources.cuda_boost)
     }
 
     fn gp107_cuda_boost(

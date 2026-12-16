@@ -2168,26 +2168,49 @@ impl From<i32> for Gp107ClockRunError {
 
 pub(crate) struct RuntimeClockBoard(pmu::BoardGroups);
 
+/// P106-090 (`10de:1c09`) PCI device id: the signed-PMU clock path parses the
+/// GP106 board image and is wired for this board only.
+const P106_090_PCI_DEVICE: u16 = 0x1c09;
+
 /// Load clock inputs in sleepable context. Prefer the board ACPI _ROM method and use
 /// the PCI expansion ROM when that method is absent.
 #[inline(never)]
 pub(crate) fn prepare_runtime_clock(
     lease: &GpuLease,
     shadow: u64,
+    chip: ChipId,
 ) -> Result<(PreparedFirmware, RuntimeClockBoard), i32> {
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
+    let gp106 = chip == ChipId::Gp106;
+    // Check the board id before the ACPI `_ROM` call and the VBIOS parse: a
+    // GP106 board that is not the P106-090 (10de:1c09) cannot use this path,
+    // and non-P106 GP106 boards should not spend the ROM acquisition/parse.
+    let device = lease.device()?;
+    if gp106 && device != P106_090_PCI_DEVICE {
+        return Err(-95);
+    }
+    let p106_090 = gp106 && device == P106_090_PCI_DEVICE;
     let fuses = pmu::read_vin_fuses(&mut guard)?;
     let debug = read_pri_status(&mut guard, PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
         pmu_hwcfg: read_pri_status(&mut guard, PMU + 0x108)?,
         sec2_hwcfg: read_pri_status(&mut guard, SEC2 + 0x108)?,
-        dpu_hwcfg: read_pri_status(&mut guard, 0x62_7108)?,
+        // [O] P106-090 reads the DPU Falcon HWCFG word (0x627108) as the PRI
+        // error 0xbadf1301; the checked helper turns that into -5. Raw-read
+        // only this word on GP106 so the debug fuse and the other HWCFG words
+        // stay checked (a PRI error cannot set the debug-board bit 20).
+        dpu_hwcfg: if gp106 {
+            guard.read(0x62_7108)?
+        } else {
+            read_pri_status(&mut guard, 0x62_7108)?
+        },
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
-    let board = unsafe { pmu::BoardGroups::from_board_rom(pci, &fuses)? };
-    let firmware = unsafe { prepare_image(ChipId::Gp107, pci, shadow, protected, debug, Some(registers))? };
+    let board =
+        unsafe { pmu::BoardGroups::from_board_rom(pci, &fuses, gp106, p106_090)? };
+    let firmware = unsafe { prepare_image(chip, pci, shadow, protected, debug, Some(registers))? };
     Ok((firmware, RuntimeClockBoard(board)))
 }
 
@@ -2351,8 +2374,13 @@ impl PreparedFirmware {
         let encoder_bytes = encoder.as_ref().and_then(|fw| fw.image.bytes()).map_or(0, <[u8]>::len);
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
         let mut guard = unsafe { lease.lock_register_io() }.map_err(Fatal)?;
+        let pmu_gp106 = board.is_some_and(|board| board.0.is_gp106());
+        let pmu_p106_090 = board.is_some_and(|board| board.0.is_p106_090());
         let pmu_baseline = if board.is_some() {
-            Some(pmu::read_clock_state(&mut guard).map_err(|error| Fallback(pmu::errno(error)))?)
+            Some(
+                pmu::read_clock_state(&mut guard, pmu_gp106)
+                    .map_err(|error| Fallback(pmu::errno(error)))?,
+            )
         } else {
             None
         };
@@ -2367,6 +2395,8 @@ impl PreparedFirmware {
                 encoder_bytes,
                 owner_lease,
                 pmu_baseline,
+                pmu_gp106,
+                pmu_p106_090,
             )
         } {
             let original = aperture.original;
@@ -2550,6 +2580,8 @@ struct ActiveAcrCycle {
     pmu_running: bool,
     clock: Option<pmu::RuntimeClock>,
     pmu_baseline: Option<[u32; 10]>,
+    pmu_gp106: bool,
+    pmu_p106_090: bool,
     restore_selector: Option<u32>,
     _owner_lease: GpuLease,
 }
@@ -2565,6 +2597,8 @@ impl ActiveAcrCycle {
         encoder_bytes: usize,
         owner_lease: GpuLease,
         pmu_baseline: Option<[u32; 10]>,
+        pmu_gp106: bool,
+        pmu_p106_090: bool,
     ) -> Result<(), Gp107ClockRunError> {
         let staged = core::mem::ManuallyDrop::new(Self::prepare(
             firmware,
@@ -2574,6 +2608,8 @@ impl ActiveAcrCycle {
             encoder_bytes,
             owner_lease,
             pmu_baseline,
+            pmu_gp106,
+            pmu_p106_090,
         ));
         match &*staged {
             Ok(cycle) => unsafe {
@@ -2606,6 +2642,8 @@ impl ActiveAcrCycle {
         encoder_bytes: usize,
         owner_lease: GpuLease,
         pmu_baseline: Option<[u32; 10]>,
+        pmu_gp106: bool,
+        pmu_p106_090: bool,
     ) -> Result<Self, Gp107ClockRunError> {
         let with_pmu = pmu_baseline.is_some();
         let region = if with_pmu {
@@ -2701,6 +2739,8 @@ impl ActiveAcrCycle {
             pmu_running: false,
             clock: None,
             pmu_baseline,
+            pmu_gp106,
+            pmu_p106_090,
             restore_selector: None,
             _owner_lease: owner_lease,
         })
@@ -2817,6 +2857,10 @@ impl ActiveAcrCycle {
             graphics_runlist: channel.runlist,
             floorsweeping: self.state.floorsweeping.ok_or(-5)?,
             pes_masks: self.state.pes_masks.ok_or(-5)?,
+            // Board-level gate matching the clock path: only a board whose
+            // signed runtime clock started (GP107 or P106-090 1c09) exposes
+            // the CUDA boost provider.
+            cuda_boost: self.clock.is_some() && (!self.pmu_gp106 || self.pmu_p106_090),
         })
     }
 
@@ -2878,8 +2922,14 @@ impl ActiveAcrCycle {
                 return Err(-5);
             }
         }
+        if let Some(session) = self.pmu.as_mut() {
+            session
+                .get()
+                .restore_gating(aperture)
+                .map_err(pmu::errno)?;
+        }
         if let Some(baseline) = &self.pmu_baseline {
-            let status = pmu::verify_clock_state(aperture.guard, baseline);
+            let status = pmu::verify_clock_state(aperture.guard, baseline, self.pmu_gp106);
             unsafe {
                 nv_rs_bringup_note(
                     aperture.guard.pci_token(),
@@ -2918,6 +2968,7 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) template_bytes: u64,
     globals: u64,
     pub(crate) encoder_ready: bool,
+    pub(crate) cuda_boost: bool,
     global_bytes: u64,
     pub(crate) graphics_runlist: u32,
     pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
@@ -2933,6 +2984,7 @@ impl Gp107RuntimeResources {
             template_bytes: 0,
             globals: 0,
             encoder_ready: false,
+            cuda_boost: true,
             global_bytes: 0,
             graphics_runlist: 0,
             floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping::from_registers(&[0; 9]),

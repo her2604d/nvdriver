@@ -83,6 +83,40 @@ pub fn serialize_group(
     domains: &ClockDomains<'_>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
+    serialize_group_inner(rom, domains, out, false)
+}
+
+/// P106-090 (GP106, 5 SM) exposes only GPC FLL controller 4; the VBIOS table
+/// still lists the absent controller 3 as the GPC master.
+///
+/// [O] P106-090 BIST/strap exposes a single GPC (5 SM) and the PMU rejects a
+/// group naming controller 3. Drop that row, compact the surviving slots and
+/// re-master the domain. [O] Verified live on P106-090: class 4 loads, class 6
+/// boost reads back the requested FLL point (`4c4701b3`).
+pub fn serialize_group_gp106(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    serialize_group_inner(rom, domains, out, true)
+}
+
+fn index_for_slot(single_gpc: bool, record_index: usize, next_index: &mut usize) -> usize {
+    if single_gpc {
+        let index = *next_index;
+        *next_index += 1;
+        index
+    } else {
+        record_index
+    }
+}
+
+fn serialize_group_inner(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    out: &mut [u8],
+    single_gpc: bool,
+) -> Result<(), NvStatus> {
     if out.len() != GROUP_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -105,7 +139,8 @@ pub fn serialize_group(
     let mut controller_ids = 0u32;
     let mut domain_master = [u8::MAX; 32];
     let mut broadcast = [0u32; 32];
-    for (index, record) in records.chunks_exact(stride).enumerate() {
+    let mut next_index = 0usize;
+    for (record_index, record) in records.chunks_exact(stride).enumerate() {
         if record[0] == 0 {
             continue;
         }
@@ -123,6 +158,12 @@ pub fn serialize_group(
         if !matches!(domain_index, 0 | 1 | 3) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        if single_gpc && record[2] == 3 {
+            continue;
+        }
+        // GP107 keeps the VBIOS entry index for every row (including gaps);
+        // GP106 compacts after dropping controller 3.
+        let index = index_for_slot(single_gpc, record_index, &mut next_index);
         let domain = domains
             .domains()
             .find(|d| d.index == domain_index)
@@ -218,6 +259,78 @@ mod tests {
         assert_eq!(scale.round_down(1022), 1022);
         assert_eq!(scale.round_down(1024), 1022);
         assert_eq!(scale.round_down(u16::MAX), 1022);
+    }
+
+    #[test]
+    fn gp106_fll_group_drops_absent_gpc_controller_3() {
+        let mut rom = std::vec![0u8; 0x600];
+        let bit = 0x100usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 1;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+        let tok = bit + 12;
+        rom[tok] = b'C';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x20u16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+        // Clocks table @ 0x300, FLL table @ 0x400.
+        rom[0x208..0x20c].copy_from_slice(&0x0300u32.to_le_bytes());
+        rom[0x210..0x214].copy_from_slice(&0x0400u32.to_le_bytes());
+        rom[0x300..0x307].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xc8, 0x00]);
+        let usages = [1u8, 2, 1, 2, 2, 0, 0, 1, 2];
+        for (idx, usage) in usages.into_iter().enumerate() {
+            let off = 0x307 + idx * 9;
+            rom[off] = usage;
+            if usage != 0 {
+                rom[off + 1] = 0;
+                rom[off + 2] = 1;
+            }
+        }
+        // FLL table v0x10: 6-byte header, two 15-byte records for controllers
+        // 3 (absent) and 4 (present), both on GPC domain 0.
+        rom[0x400..0x406].copy_from_slice(&[0x10, 6, 15, 2, 0, 0]);
+        for (row, controller) in [(0usize, 3u8), (1, 4)] {
+            let rec = 0x406 + row * 15;
+            rom[rec] = 1;
+            rom[rec + 1] = 0;
+            rom[rec + 2] = controller;
+            rom[rec + 3] = 1;
+            rom[rec + 5] = 1;
+            rom[rec + 6] = 1;
+            rom[rec + 7] = 3;
+            rom[rec + 8] = 0;
+            rom[rec + 9] = 0x22;
+            rom[rec + 10] = 0x33;
+            rom[rec + 11] = 0x40;
+            rom[rec + 12] = 0x00;
+            rom[rec + 13] = 0x10;
+            rom[rec + 14] = 0x27;
+        }
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let mut full = [0u8; GROUP_BYTES];
+        assert_eq!(serialize_group(&rom, &domains, &mut full), Ok(()));
+        assert_eq!(full[4], 2);
+        assert_eq!(full[HEADER_BYTES + 4], 3);
+        assert_eq!(full[HEADER_BYTES + RECORD_BYTES + 4], 4);
+        assert!(frequency_scale(&full, 0x1000, Some(3)).is_ok());
+        assert!(frequency_scale(&full, 0x1000, Some(4)).is_ok());
+
+        let mut gp106 = [0u8; GROUP_BYTES];
+        assert_eq!(serialize_group_gp106(&rom, &domains, &mut gp106), Ok(()));
+        assert_eq!(gp106[4], 1);
+        assert_eq!(gp106[HEADER_BYTES + 4], 4);
+        assert_eq!(gp106[HEADER_BYTES + RECORD_BYTES], 0);
+        assert!(frequency_scale(&gp106, 0x1000, Some(3)).is_err());
+        assert!(frequency_scale(&gp106, 0x1000, Some(4)).is_ok());
+        // The surviving GPC controller is re-mastered and broadcasts to itself.
+        assert_eq!(gp106[HEADER_BYTES + 0x28], 1);
+        assert_eq!(gp106[0x0c], 1);
     }
 
     #[test]

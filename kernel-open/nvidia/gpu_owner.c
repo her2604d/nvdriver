@@ -210,6 +210,10 @@ static bool gp107_pmu_runtime_clock_control = true;
 module_param(gp107_pmu_runtime_clock_control, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable GP107 PMU clock control for CUDA boost");
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
+static bool gp106_static_boost;
+module_param(gp106_static_boost, bool, 0400);
+MODULE_PARM_DESC(gp106_static_boost, "P106-090 signed-PMU clock path: target the static top V/F point at the VBIOS VFE ceiling instead of the recorded boost row (default: 0)");
+bool nv_rs_gp106_static_boost(void) { return gp106_static_boost; }
 static unsigned int gp102_events = 3;
 module_param(gp102_events, uint, 0444);
 MODULE_PARM_DESC(gp102_events, "GP102 runtime interrupts on an MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled)");

@@ -89,6 +89,46 @@ fn field_rows<const ROW_BYTES: usize>(
         .0)
 }
 
+/// [A] Quadratic equation rows store two voltage bounds as f32 in bytes
+/// 3..11; the second (bytes 7..11) is the ceiling. Stock `VoltRail[0].rel_vfe`
+/// names the equation and its monitor returns that upper bound (`eq[0]` ->
+/// 1,068,750 uV: [T] GP102 stock mmiotrace L809692, [O]/[A] P106-090 VBIOS
+/// eq 0 stores 1068750.0).
+impl<'a> ClockVfe<'a> {
+    pub fn equation_voltage_ceiling_uv(&self, index: u8) -> Option<u32> {
+        let equation = self.equations.get(usize::from(index))?;
+        if equation[0] != QUADRATIC {
+            return None;
+        }
+        let bits = u32::from_le_bytes([equation[7], equation[8], equation[9], equation[10]]);
+        f32_integer_u32(bits)
+    }
+}
+
+/// Integer conversion for positive integral IEEE-754 f32 values without FP
+/// instructions (kernel code must not use SSE/FP registers).
+fn f32_integer_u32(bits: u32) -> Option<u32> {
+    if bits >> 31 != 0 {
+        return None;
+    }
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let mantissa = (bits & 0x7f_ffff) | 0x80_0000;
+    let shift = exponent - 127 - 23;
+    if shift >= 0 {
+        if shift > 8 {
+            return None;
+        }
+        let value = u64::from(mantissa) << (shift as u32);
+        return u32::try_from(value).ok().filter(|value| *value != 0);
+    }
+    let right = (-shift) as u32;
+    if right >= 24 || mantissa & ((1u32 << right) - 1) != 0 {
+        return None;
+    }
+    let value = mantissa >> right;
+    (value != 0).then_some(value)
+}
+
 fn write_bytes(out: &mut [u8], offset: usize, bytes: &[u8]) {
     for (dst, &src) in out[offset..offset + bytes.len()].iter_mut().zip(bytes) {
         *dst = core::hint::black_box(src);
@@ -438,6 +478,16 @@ mod tests {
 
     use super::*;
     use crate::gpu::gp107_clock_programs::ClockPrograms;
+
+    #[test]
+    fn f32_integer_conversion_matches_p106_ceiling_bits() {
+        assert_eq!(f32_integer_u32(0x49827670), Some(1_068_750));
+        assert_eq!(f32_integer_u32(0x497a3e80), Some(1_025_000));
+        assert_eq!(f32_integer_u32(0x3f800000), Some(1));
+        assert_eq!(f32_integer_u32(0xbf800000), None);
+        assert_eq!(f32_integer_u32(0x3f000000), None);
+        assert_eq!(f32_integer_u32(0), None);
+    }
 
     #[test]
     #[ignore = "requires the GP107 board ROM and a PMU capture from NVIDIA's drivers"]
