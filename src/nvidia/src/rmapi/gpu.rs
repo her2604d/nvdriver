@@ -3259,15 +3259,22 @@ impl GpuFacts {
     /// unmodified `libnvidia-ml` report `Product Brand: Tesla` on V100/P100 and `GeForce`
     /// on a P106-090 (`10de:1c09`) instead of branding every GPU as Tesla.
     pub fn is_tesla_brand(&self) -> bool {
+        use crate::le::idx::eq;
         let device = (self.pci_device_id >> 16) as u16;
         let subvendor = (self.pci_subsystem_id & 0xffff) as u16;
         let subdevice = (self.pci_subsystem_id >> 16) as u16;
-        crate::hardware::product(device, subvendor, subdevice).is_some_and(|p| {
-            p.name
-                .strip_prefix("NVIDIA ")
-                .unwrap_or(p.name)
-                .starts_with("Tesla")
-        })
+        let Some(product) = crate::hardware::product(device, subvendor, subdevice) else {
+            return false;
+        };
+        let name = product.name.as_bytes();
+        let name = match name.get(..7) {
+            Some(prefix) if eq(prefix, b"NVIDIA ") => &name[7..],
+            _ => name,
+        };
+        match name.get(..5) {
+            Some(prefix) => eq(prefix, b"Tesla"),
+            None => false,
+        }
     }
     /// The board's power policy envelope: VBIOS `PWR_POLICY` limits when captured,
     /// falling back to `nvml_ctrl::pwr_limits_for_board`.
