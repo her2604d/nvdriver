@@ -1630,7 +1630,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         || self
                             .gpus
                             .facts(channel.gpu)
-                            .is_some_and(|gpu| matches!(gpu.arch(), [0x130, 0 | 4, _]))
+                            .is_some_and(|gpu| matches!(gpu.arch(), [0x130, 0 | 4 | 6, _]))
                     {
                         // Only the driver-owned Pascal pool has an established BAR1 route.
                         return status::NOT_SUPPORTED;

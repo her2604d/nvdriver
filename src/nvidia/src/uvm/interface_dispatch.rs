@@ -3389,14 +3389,18 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         // `copy_runlists`; Volta GV100+ maps CE2..CE8 -> runlists 6..=12 and CE0/1 -> 0.
         // A CE TSG carries `engine_type == UVM_GPU_CHANNEL_ENGINE_TYPE_CE` (2, `nv_uvm_abi.h:218`)
         // and uses its `engine_index` in the table; there is no separate runlist-3 arm.
-        let runlist = if let Some(table) = copy_runlists {
-            table
-                .get(t.engine_index as usize)
-                .copied()
-                .flatten()
-                .map(u32::from)?
-        } else if t.engine_index >= 2 && t.engine_index <= 8 {
-            t.engine_index + 4
+        let runlist = if t.engine_type == 2 {
+            if let Some(table) = copy_runlists {
+                table
+                    .get(t.engine_index as usize)
+                    .copied()
+                    .flatten()
+                    .map(u32::from)?
+            } else if t.engine_index >= 2 && t.engine_index <= 8 {
+                t.engine_index + 4
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -6712,6 +6716,17 @@ mod tests {
             .unwrap();
         assert_eq!(reg.tsg_hw_info(tsg100_ce0).unwrap().5, 6);
         assert_eq!(reg.tsg_hw_info(tsg100_ce2).unwrap().5, 0);
+        // GR TSG (`engine_type == 1`) on GP100 ignores `copy_runlists[0] == Some(6)` and stays on GR0 runlist 0.
+        let tsg100_gr = reg
+            .tsg_allocate(
+                vas100,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(reg.tsg_hw_info(tsg100_gr).unwrap().5, 0);
 
         let caps100 = reg.query_copy_engines_caps(dev100).unwrap();
         assert_ne!(

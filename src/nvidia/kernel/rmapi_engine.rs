@@ -1631,6 +1631,11 @@ pub struct LiveEngine {
     /// so `method_buffers_free` recycles them on immediate free, deferred teardown, and rollback.
     pub raw_method_bufs: KernelVec<(u32, [u64; RUNQUEUES])>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
+    /// Explicit degraded-admission marker on GP100/GP104/GP106 when `activate_legacy`
+    /// ran without `legacy_userd_eligible` (`vram_probed == false`, e.g. `< 256 MiB`
+    /// administrative clamp): caller-supplied USERD remains admitted while
+    /// driver-allocated USERD fails closed with `NOT_SUPPORTED`.
+    pub pascal_driver_userd_degraded: bool,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -1913,6 +1918,7 @@ impl LiveEngine {
             method_bufs: KernelVec::new(),
             raw_method_bufs: KernelVec::new(),
             pascal_userd_bar1: None,
+            pascal_driver_userd_degraded: false,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_cursor_init: 0x7_fd00_0000,
@@ -8729,6 +8735,11 @@ impl LiveEngine {
         self.pascal_userd_bar1.is_some()
     }
 
+    #[allow(dead_code)]
+    pub const fn is_pascal_driver_userd_degraded(&self) -> bool {
+        self.pascal_driver_userd_degraded
+    }
+
     fn live_pascal_userd(&self) -> Option<PascalUserdBar1> {
         use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
 
@@ -8828,26 +8839,28 @@ impl LiveEngine {
         self.vram_cursor = cursor;
         self.vram_cursor_init = cursor;
         self.free_blocks.clear_and_free();
+        self.pascal_driver_userd_degraded = false;
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
-                // On an uncertain rollback, abort before publishing the engine.
                 if self.has_pascal_userd_bar1() {
                     let _ = self.restore_pascal_userd_bar1();
-                    self.pci = core::ptr::null_mut();
-                    if self.pascal_userd_bar1.is_none() {
-                        self.gpu_id = 0;
-                    }
-                    return Err(error);
                 }
+                self.pci = core::ptr::null_mut();
+                if self.pascal_userd_bar1.is_none() {
+                    self.gpu_id = 0;
+                }
+                return Err(error);
             }
         }
         if matches!(profile.id, ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp106)
             && !self.has_pascal_userd_bar1()
         {
-            // Explicitly surface unavailable dedicated BAR1 USERD capability at
-            // startup (whether `vram_probed` was false or setup rolled back cleanly).
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_0077, u32::from(vram_probed)) };
+            // Explicit degraded admission when `vram_probed` (`legacy_userd_eligible`) is
+            // false (e.g. administrative `< 256 MiB` clamp): caller-supplied USERD stays
+            // available while driver-allocated USERD fails closed with `NOT_SUPPORTED`.
+            self.pascal_driver_userd_degraded = true;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0077, 1) };
         }
         self.reset_mig_and_pmu_defaults(true);
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
@@ -24926,6 +24939,33 @@ mod tests {
         let (gv_cursor, _, _) = gv100_vram_window(12 * 1024 * 1024);
         assert_eq!(gv100.vram_cursor, gv_cursor - 0x1000);
         assert!(gv100.runlist_bufs.iter().flatten().all(|&a| a == 0));
+    }
+
+    #[test]
+    fn pascal_userd_bar1_clean_rollback_fails_probed_activation_and_marks_unprobed_degraded() {
+        let mock = MockPraminGuard::install();
+        let gp106 = legacy_hal::chip::profile_for_chip(ChipId::Gp106);
+        let mut eng = LiveEngine::new();
+        // With PFIFO bit cleared in mock `PMC_ENABLE` (`0`), `init_pascal_userd_bar1`
+        // fails cleanly (`pascal_userd_bar1 == None`): probed activation must fail
+        // instead of publishing an engine that cannot serve driver-allocated USERD.
+        assert_eq!(
+            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true),
+            Err(-95)
+        );
+        assert!(!eng.active);
+        assert!(eng.pci.is_null());
+        assert_eq!(eng.gpu_id, 0);
+
+        // Unprobed / `< 256 MiB`-clamped admission explicitly marks degraded driver-USERD mode.
+        assert_eq!(
+            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false),
+            Ok(())
+        );
+        assert!(eng.active);
+        assert!(eng.is_pascal_driver_userd_degraded());
+        assert_eq!(eng.pascal_userd_slot(72, 0), Err(status::NOT_SUPPORTED));
+        eng.clear_and_free();
     }
 
     #[test]

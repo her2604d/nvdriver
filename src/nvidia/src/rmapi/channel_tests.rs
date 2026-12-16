@@ -5537,7 +5537,7 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
 
 #[test]
 fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
-    for boot0 in [0x1300_00a1, 0x1340_00a1] {
+    for boot0 in [0x1300_00a1, 0x1340_00a1, 0x1360_00a1] {
         let mut world = World::bare();
         let mut facts = GpuFacts::new(boot0, 0x15f8_10de, 0x0000_10de, 0xa1);
         facts.video = v100().facts.unwrap().video;
