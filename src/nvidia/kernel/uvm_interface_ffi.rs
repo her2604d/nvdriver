@@ -926,6 +926,7 @@ unsafe fn register_live_gpu_inner(
         // `pma_window` comes from `mmu::vram::uvm_pma_split`: disjoint from the RM user heap
         // and below the internal VRAM pool.
         iface.set_gpu_pma_window(&uuid, pma_window.0, pma_window.1);
+        let _ = crate::rmapi_engine::register_live_gpu_bar0(gpu_id, bar0_vaddr as u64);
     }
 }
 
@@ -4870,6 +4871,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_deregister_uvm_events() {
         let _guard = LockGuard::acquire();
         iface_mut().deregister_uvm_events();
     }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_uvm_iface_pbdma_poll_gate(bar0_vaddr: u64, enter: bool) -> bool {
+    crate::rmapi_engine::pbdma_poll_gate_for_bar0(bar0_vaddr, enter)
 }
 
 #[cfg(test)]

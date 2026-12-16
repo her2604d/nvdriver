@@ -108,6 +108,7 @@ extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 mode
 						u64 *current_bits_out, u32 *count_out);
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
+extern bool nv_rs_uvm_iface_pbdma_poll_gate(u64 bar0_vaddr, bool enter);
 
 static UvmPmaStatistics g_pma_stats;
 static bool debug_trace;
@@ -289,38 +290,45 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 
 	for (k = 0; k < count; k++) {
 		void __iomem *b = (void __iomem *)(uintptr_t)g_pbdma_poll_active_gpus[k].bar0;
-		u32 pbdma_id = readl(b + 0x25a0);
-		u32 i;
+		bool skip_fault_poll = false;
 
-		if (pbdma_id == U32_MAX)
-			continue;
-		if (pbdma_id) {
-			for (i = 0; i < 16; i++) {
-				if (pbdma_id & (1u << i)) {
-					u32 pi0 = readl(b + 0x40108 + i * 0x2000);
-					if (pi0 == U32_MAX)
-						continue;
-					if (pi0 & 0x00800000u) {
-						/* Acknowledge PBDMA SW_METHOD (e.g. GP100_UVM_SW 0xc076
-						 * SET_OBJECT on subchannel 5) by clearing METHOD0.VALID
-						 * and W1Cing NV_PPBDMA_INTR_0_DEVICE (bit 23). */
-						u32 pm0 = readl(b + 0x400c0 + i * 0x2000);
-						if (pm0 != U32_MAX) {
-							writel(pm0 & ~0x80000000u, b + 0x400c0 + i * 0x2000);
-							writel(0x00800000u, b + 0x40108 + i * 0x2000);
-						}
-					} else if (pi0 && debug_trace) {
-						if (pi0 != READ_ONCE(g_bridge_gpus[g_pbdma_poll_active_gpus[k].idx].last_pi0[i])) {
-							WRITE_ONCE(g_bridge_gpus[g_pbdma_poll_active_gpus[k].idx].last_pi0[i], pi0);
-							pr_info("uvm_bridge: GPU[%d] PBDMA[%u] intr0=0x%x fifo_intr=0x%x m0=0x%x d0=0x%x\n",
-								g_pbdma_poll_active_gpus[k].idx, i, pi0, readl(b + 0x2100),
-								readl(b + 0x400c0 + i * 0x2000),
-								readl(b + 0x400c4 + i * 0x2000));
+		if (nv_rs_uvm_iface_pbdma_poll_gate(g_pbdma_poll_active_gpus[k].bar0, true)) {
+			u32 pbdma_id = readl(b + 0x25a0);
+			u32 i;
+
+			if (pbdma_id == U32_MAX) {
+				skip_fault_poll = true;
+			} else if (pbdma_id) {
+				for (i = 0; i < 16; i++) {
+					if (pbdma_id & (1u << i)) {
+						u32 pi0 = readl(b + 0x40108 + i * 0x2000);
+						if (pi0 == U32_MAX)
+							continue;
+						if (pi0 & 0x00800000u) {
+							/* Acknowledge PBDMA SW_METHOD (e.g. GP100_UVM_SW 0xc076
+							 * SET_OBJECT on subchannel 5) by clearing METHOD0.VALID
+							 * and W1Cing NV_PPBDMA_INTR_0_DEVICE (bit 23). */
+							u32 pm0 = readl(b + 0x400c0 + i * 0x2000);
+							if (pm0 != U32_MAX) {
+								writel(pm0 & ~0x80000000u, b + 0x400c0 + i * 0x2000);
+								writel(0x00800000u, b + 0x40108 + i * 0x2000);
+							}
+						} else if (pi0 && debug_trace) {
+							if (pi0 != READ_ONCE(g_bridge_gpus[g_pbdma_poll_active_gpus[k].idx].last_pi0[i])) {
+								WRITE_ONCE(g_bridge_gpus[g_pbdma_poll_active_gpus[k].idx].last_pi0[i], pi0);
+								pr_info("uvm_bridge: GPU[%d] PBDMA[%u] intr0=0x%x fifo_intr=0x%x m0=0x%x d0=0x%x\n",
+									g_pbdma_poll_active_gpus[k].idx, i, pi0, readl(b + 0x2100),
+									readl(b + 0x400c0 + i * 0x2000),
+									readl(b + 0x400c4 + i * 0x2000));
+							}
 						}
 					}
 				}
 			}
+			nv_rs_uvm_iface_pbdma_poll_gate(g_pbdma_poll_active_gpus[k].bar0, false);
 		}
+		if (skip_fault_poll)
+			continue;
 		/* Dispatch GV100 replayable MMU page fault notifications to stock nvidia-uvm.ko's
 		 * registered isrTopHalf callback whenever fault buffer GET != PUT or the replayable
 		 * fault interrupt bit (0x08000000 in 0x100a20) is asserted. */
