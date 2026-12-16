@@ -1021,8 +1021,10 @@ pub const FBPA_04XX_SAFE_GTX_1080: [(u32, u32); 6] = super::gp10x_mclk_p0::FBPA_
 pub const FBPA_04XX_P0_GTX_1080: [(u32, u32); 6] = super::gp10x_mclk_p0::FBPA_04XX_P0;
 pub const FBPA_04XX_P5_GTX_1080: [(u32, u32); 6] = super::gp10x_mclk_p0::FBPA_04XX_P5;
 
-/// P8 -> P0 on the GTX 1080: two traced scripts (PLL step A, then the final 5005 MHz lock).
-pub const UP_P8_TO_P0_GTX_1080: [Step; 16] = [
+/// P8 -> P0 on the GTX 1080: `SEQ_1080_P8_TO_P0_A` locks true P0 (`5005 MHz`,
+/// `0x132024 = 0x00053301`, `0x132004 = 0x00011201`). `SEQ_1080_P8_TO_P0_B` is the stock
+/// CUDA P2 step-down (`5005 -> 4513 MHz`, twin of GTX 1070 Ti `SEQ_P0_TO_P2`) moved to teardown.
+pub const UP_P8_TO_P0_GTX_1080: [Step; 9] = [
     Step::Fbpa050(false),
     Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
     Step::Write(0x0013_2000, 0x9801_0000),
@@ -1032,6 +1034,11 @@ pub const UP_P8_TO_P0_GTX_1080: [Step; 16] = [
     Step::Pairs(&FBPA_04XX_P0_GTX_1080),
     Step::Write(0x0013_7270, 0x8710_0003),
     Step::Fbpa050(true),
+];
+
+/// P0 (5005 MHz) -> CUDA P2 (4513 MHz, `SEQ_1080_P8_TO_P0_B`), P2 -> P5 (trace 29332310-29334311),
+/// and P5 -> P8 (30606740-30615397) on the GTX 1080.
+pub const DOWN_P0_TO_P8_GTX_1080: [Step; 23] = [
     Step::Fbpa050(false),
     Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
     W137300,
@@ -1039,10 +1046,6 @@ pub const UP_P8_TO_P0_GTX_1080: [Step; 16] = [
     Step::CheckTraining,
     Step::Pairs(&FBPA_04XX_P0_GTX_1080),
     Step::Fbpa050(true),
-];
-
-/// P0 -> P5 (trace 29332310-29334311) and P5 -> P8 (30606740-30615397) on the GTX 1080.
-pub const DOWN_P0_TO_P8_GTX_1080: [Step; 16] = [
     Step::Fbpa050(false),
     Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
     W137300,
@@ -1097,10 +1100,10 @@ pub fn patch_pad_cal(words: &mut [u32], mut read: impl FnMut(u32) -> Option<u32>
     Some(())
 }
 
-/// Cold P8 -> P0 on the GTX 1080 (stock driver's first load after power-on, cold trace lines
-/// 3079661-3519644), then step B of the warm switch so the card ends in the same P0 state the
-/// warm path and `DOWN_P0_TO_P8_GTX_1080` start from.
-pub const UP_COLD_P8_TO_P0_GTX_1080: [Step; 33] = [
+/// Cold P8 -> P0 (`5005 MHz`) on the GTX 1080 (stock driver's first load after power-on,
+/// cold trace lines 3079661-3519644), ending in true P0 `5005 MHz` matching `UP_P8_TO_P0_GTX_1080`
+/// and the entry state of `DOWN_P0_TO_P8_GTX_1080`.
+pub const UP_COLD_P8_TO_P0_GTX_1080: [Step; 26] = [
     Step::WriteIf(0x0013_71c8, 0x0000_0002, 0x0000_0000),
     Step::WriteIf(0x0013_7c00, 0x0000_0104, 0x0000_00c4),
     Step::WriteIf(0x0013_7450, 0x8000_032a, 0x0000_032a),
@@ -1126,13 +1129,6 @@ pub const UP_COLD_P8_TO_P0_GTX_1080: [Step; 33] = [
     Step::CheckTraining,
     Step::Pairs(&FBPA_04XX_P0_GTX_1080),
     Step::Write(0x0013_7270, 0x8710_0003),
-    Step::Fbpa050(true),
-    Step::Fbpa050(false),
-    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
-    W137300,
-    Step::SeqPad(&SEQ_1080_P8_TO_P0_B, 0x52),
-    Step::CheckTraining,
-    Step::Pairs(&FBPA_04XX_P0_GTX_1080),
     Step::Fbpa050(true),
 ];
 
@@ -1182,7 +1178,7 @@ pub fn board_for(pci_id: u32) -> Option<&'static Board> {
     BOARDS.iter().find(|board| board.pci_id == pci_id)
 }
 
-/// Headless GTX 1080 `SEQ_1080_P8_TO_P0_A`: P8 405 MHz -> P0 PLL step A (trace lines 24498515-24503007, script at 24502091).
+/// Headless GTX 1080 `SEQ_1080_P8_TO_P0_A`: P8 (405 MHz) -> P0 (`5005 MHz`) (trace lines 24498515-24503007, script at 24502091).
 pub const SEQ_1080_P8_TO_P0_A: [u32; 281] = [
     0x00030020, 0x00000001, 0x00000000, 0x00070021, 0x009a0330, 0x00100014, 0x0000d638, 0x00006000,
     0x0000d604, 0x00000001, 0x0002002e, 0x00004e20, 0x00090021, 0x009a0200, 0x028f9002, 0x009a0910,
@@ -1222,7 +1218,7 @@ pub const SEQ_1080_P8_TO_P0_A: [u32; 281] = [
     0x00000000,
 ];
 
-/// Headless GTX 1080 `SEQ_1080_P8_TO_P0_B`: P0 PLL step B, final 5005 MHz (trace lines 24507144-24508996, script at 24508479).
+/// Headless GTX 1080 `SEQ_1080_P8_TO_P0_B`: P0 (`5005 MHz`) -> CUDA P2 (`4513 MHz`) (trace lines 24507144-24508996, script at 24508479).
 pub const SEQ_1080_P8_TO_P0_B: [u32; 186] = [
     0x00030020, 0x00000001, 0x00000000, 0x00070021, 0x009a0910, 0x240c0000, 0x009a0914, 0x240c0000,
     0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021, 0x009a0310, 0x00000001, 0x0002002e,
@@ -1250,7 +1246,7 @@ pub const SEQ_1080_P8_TO_P0_B: [u32; 186] = [
     0x00020016, 0x00000000,
 ];
 
-/// Headless GTX 1080 `SEQ_1080_P0_TO_P5`: P0 -> P5 810 MHz (trace lines 29332310-29334311, script at 29332553).
+/// Headless GTX 1080 `SEQ_1080_P0_TO_P5`: CUDA P2 (`4513 MHz`) -> P5 (`810 MHz`) (trace lines 29332310-29334311, script at 29332553).
 pub const SEQ_1080_P0_TO_P5: [u32; 279] = [
     0x00030020, 0x00000001, 0x00000000, 0x00070021, 0x009a0910, 0x240c0000, 0x009a0914, 0x240c0000,
     0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021, 0x009a0310, 0x00000001, 0x0002002e,
@@ -1674,5 +1670,19 @@ mod gtx1080_tests {
                 power_on(r)
             }
         ));
+    }
+
+    #[test]
+    fn gtx_1080_up_stays_at_true_p0_and_down_steps_through_p2() {
+        let check = |steps: &[Step], expected: &[u32]| {
+            let actual = steps.iter().filter_map(|s| match *s {
+                Step::Seq(_, id) | Step::SeqPad(_, id) => Some(id),
+                _ => None,
+            });
+            assert!(actual.eq(expected.iter().copied()));
+        };
+        check(&UP_P8_TO_P0_GTX_1080, &[0x51]);
+        check(&UP_COLD_P8_TO_P0_GTX_1080, &[0x55, 0x56]);
+        check(&DOWN_P0_TO_P8_GTX_1080, &[0x52, 0x53, 0x54]);
     }
 }
