@@ -688,8 +688,7 @@ mod tests {
         prom[0x424..0x428].copy_from_slice(&[0xde, 0x10, 0x09, 0x1c]);
         put_u16(&mut prom, 0x42a, 0x18);
         put_u16(&mut prom, 0x430, 1);
-        put_u16(&mut prom, 0x30, 1);
-        prom[0x35] = 0x80;
+        prom[0x435] = 0x80;
         fix_checksum(&mut prom[..512]);
         let mut out = std::vec![0u8; 512];
         assert_eq!(assemble_prom_image(&prom, &mut out, 0x1c09), Err(invalid()));
