@@ -1,15 +1,18 @@
-//! Live memory clock readback for Maxwell (`GM107`–`GM206`) and GP106.
+//! Live memory clock readback for Maxwell (`GM107`–`GM206`), GP106 and GP102.
 //!
 //! In stock 580.178.04 `nv-kernel.o_binary`, `_nv005865rm+0x1387` (`0xb401f7`,
 //! chip-tag bitmask `0x1f00_0000` = `0x18..=0x1c`) wires all five Maxwell chips
 //! (`GM107`, `GM108`, `GM200`, `GM204`, `GM206`) to the same MCLK PLL register
 //! reader `_nv020507rm` (`0x132000`/`0x132004`, `0x132020..=0x132030`).
 //!
-//! GP106 shares that crystal/reference/memory PLL block: [O] on a P106-090
-//! (`10de:1c09`, VBIOS `86.06.5B.00.0A`) under stock 580.196.07 the same
-//! registers decode to `nvidia-smi`'s idle P8 `405 MHz` and P0 `4006 MHz`
-//! memory reads (vectors in the tests below). The other GP10x chips
-//! (GP102/GP104/GP107/GP108) stay on the architecture seed until sampled.
+//! GP106 and GP102 share that crystal/reference/memory PLL block: [O] on a
+//! P106-090 (`10de:1c09`, VBIOS `86.06.5B.00.0A`) under stock 580.196.07 the
+//! same registers decode to `nvidia-smi`'s idle P8 `405 MHz` and P0 `4006 MHz`
+//! memory reads, and on a Tesla P40 (`10de:1b38`, VBIOS `86.02.23.00.01`)
+//! under stock 580.178.04 to `405 MHz` in P8 and `3615 MHz` in P0 (vectors in
+//! the tests below; the P40 pair was sampled through a read-only BAR0 mapping
+//! and reported in #1186). The remaining GP10x chips (GP104/GP107/GP108) stay
+//! on the architecture seed until sampled.
 
 use super::legacy_hal::chip::ChipId;
 
@@ -24,6 +27,7 @@ pub const fn uses_pll_mclk_readback(chip: ChipId) -> bool {
             | ChipId::Gm204
             | ChipId::Gm206
             | ChipId::Gp106
+            | ChipId::Gp102
     )
 }
 
@@ -380,8 +384,67 @@ mod tests {
         );
     }
 
+    // [O] Tesla P40 (GP102, 10de:1b38, VBIOS 86.02.23.00.01), stock 580.178.04,
+    // KVM passthrough, read-only BAR0 mapping, two passes per state bracketed by
+    // nvidia-smi: idle P8 reported 405 MHz memory, P0 under cuBLAS SGEMM 3615 MHz.
+    // Sample reported in issue #1186 (nine words read in live_mclk_state order,
+    // with the closing 0x1373f4 selector re-read matching).
+    const P40_STOCK_P8: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x1111),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0004_3b01),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x1000_0006),
+        (MEMORY_PLL_CONTROL, 0x9801_0002),
+        (MEMORY_PLL_COEFF, 0x0001_0d01),
+    ];
+    const P40_STOCK_P0: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x12),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0005_3301),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x0000_0004),
+        (MEMORY_PLL_CONTROL, 0x9803_0001),
+        (MEMORY_PLL_COEFF, 0x0001_0d01),
+    ];
+
     #[test]
-    fn gp106_uses_pll_readback_without_widening_sibling_chips() {
+    fn p40_stock_idle_p8_reference_route_reports_405_mhz() {
+        assert_eq!(sample(&P40_STOCK_P8), Some(405_000));
+    }
+
+    #[test]
+    fn p40_stock_p0_cascaded_route_reports_3615_mhz() {
+        // P0 fraction word 0x0000_0004 has a zero upper half, so the numerator
+        // is integer 51 plus the fixed half-step only: 27 000 * 51.5 / 5 =
+        // 278 100 kHz reference; the memory PLL multiplies by 13.
+        assert_eq!(sample(&P40_STOCK_P0), Some(3_615_300));
+        assert_eq!(
+            state(&P40_STOCK_P0),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::CascadedMemoryPll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x12,
+                reference_source: 0,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0005_3301,
+                reference_pll_mode: 0x300,
+                reference_pll_fraction: Some(0x0000_0004),
+                memory_pll_control: Some(0x9803_0001),
+                memory_pll_coeff: Some(0x0001_0d01),
+                crystal_khz: 27_000,
+                reference_khz: 278_100,
+                mclk_khz: 3_615_300,
+            })
+        );
+    }
+
+    #[test]
+    fn pll_readback_covers_gm10x_gp106_and_gp102_only() {
         for chip in [
             ChipId::Gm107,
             ChipId::Gm108,
@@ -389,16 +452,11 @@ mod tests {
             ChipId::Gm204,
             ChipId::Gm206,
             ChipId::Gp106,
+            ChipId::Gp102,
         ] {
             assert!(uses_pll_mclk_readback(chip), "{chip:?}");
         }
-        for chip in [
-            ChipId::Gp100,
-            ChipId::Gp102,
-            ChipId::Gp104,
-            ChipId::Gp107,
-            ChipId::Gp108,
-        ] {
+        for chip in [ChipId::Gp100, ChipId::Gp104, ChipId::Gp107, ChipId::Gp108] {
             assert!(!uses_pll_mclk_readback(chip), "{chip:?}");
         }
     }
