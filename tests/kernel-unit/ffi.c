@@ -732,10 +732,25 @@ int nv_rs_irq_quiesce(void *ptr)
         int err = s->ops.mask(s->context);
         if (err) {
             s->armed = true;
+            (void)s->ops.unmask(s->context);
             return err;
         }
     }
     return 0;
+}
+
+unsigned long nv_rs_irq_top_lock(void *ptr)
+{
+    if (ptr)
+        (void)as_test_irq(ptr);
+    return 0;
+}
+
+void nv_rs_irq_top_unlock(void *ptr, unsigned long flags)
+{
+    (void)flags;
+    if (ptr)
+        (void)as_test_irq(ptr);
 }
 
 int nv_rs_irq_close_notify(void *ptr, void (*retire)(void *))

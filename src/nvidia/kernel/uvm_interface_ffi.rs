@@ -868,11 +868,8 @@ pub unsafe extern "C" fn nv_rs_uvm_reclaim_backings() {
         reclaim_backings(iface_mut(), true);
     }
     let deferred_irq_pending = crate::irq::retry_all_deferred_cold_irq_closes();
-    schedule_retirement_retry(
-        retry_unpins
-            || deferred_irq_pending
-            || crate::gsp_bringup::retry_access_bits_buf_frees(),
-    );
+    let access_bits_pending = crate::gsp_bringup::retry_access_bits_buf_frees();
+    schedule_retirement_retry(retry_unpins || deferred_irq_pending || access_bits_pending);
     finish_retiring_parents();
 }
 
@@ -951,13 +948,12 @@ unsafe fn register_live_gpu_inner(
         }
         let iface = iface_mut();
         // The UVM registry has 16 fixed slots (reclaiming retired RM descriptors once
-        // zero UVM references remain): a rejected new UUID must fail registration so the
-        // caller takes its rollback path instead of leaving UVM unable to find the GPU.
-        // An update to an existing UUID still succeeds here.
+        // zero UVM references remain). If all 16 slots are still pinned by other GPUs'
+        // open UVM handles, UVM descriptor admission fails closed (`false`, so UVM
+        // attachment for this UUID returns `NV_ERR_GPU_UUID_NOT_FOUND`), while keeping
+        // any RM BAR0 PFIFO ownership slot published so RM-only GPU activation remains
+        // independent of other GPUs' UVM state.
         if iface.add_probed_gpu(desc).is_err() {
-            if bar0_vaddr != 0 {
-                let _ = crate::rmapi_engine::register_live_gpu_bar0(gpu_id, 0);
-            }
             return false;
         }
         // `pma_window` comes from `mmu::vram::uvm_pma_split`: disjoint from the RM user heap

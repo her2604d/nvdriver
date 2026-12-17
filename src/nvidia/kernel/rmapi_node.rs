@@ -4003,7 +4003,16 @@ unsafe fn finish_runtime_activation(
                     return Err(err);
                 }
             };
-            if !crate::uvm_interface_ffi::register_live_gv100(
+            if bar0_vaddr != 0
+                && !crate::rmapi_engine::register_live_gpu_bar0(gpu_id, bar0_vaddr as u64)
+            {
+                let _ = deactivate_runtime(pci);
+                return Err(-16);
+            }
+            // Publish UVM metadata best-effort: RM-only GPU activation stays available even if
+            // all 16 UVM descriptor slots are pinned by other GPUs' open UVM handles (UVM
+            // attachment for an unrecorded UUID fails closed with `NV_ERR_GPU_UUID_NOT_FOUND`).
+            let _ = crate::uvm_interface_ffi::register_live_gv100(
                 gpu_id,
                 uuid,
                 pci_device_id,
@@ -4013,10 +4022,7 @@ unsafe fn finish_runtime_activation(
                 fault_ring_cpu,
                 fault_ring_size,
                 pma_window,
-            ) {
-                let _ = deactivate_runtime(pci);
-                return Err(-16);
-            }
+            );
             if let Err(err) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).arm_runtime_irq(gpu_id) {
                 let _ = deactivate_runtime(pci);
                 return Err(err);
@@ -4795,7 +4801,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 .and_then(|engine| engine.uvm_copy_runlists())
                 .unwrap_or([None; 9]),
         );
-        if !crate::uvm_interface_ffi::register_live_legacy_gpu(
+        if legacy_bar0_vaddr != 0
+            && !crate::rmapi_engine::register_live_gpu_bar0(gpu_id, legacy_bar0_vaddr as u64)
+        {
+            let _ = deactivate_runtime(pci);
+            return Err(-16);
+        }
+        // Keep RM-only activation independent of other GPUs' UVM descriptor exhaustion.
+        let _ = crate::uvm_interface_ffi::register_live_legacy_gpu(
             gpu_id,
             legacy_uuid,
             legacy_pci_dev_id,
@@ -4809,10 +4822,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_pdev_cookie,
             legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),
-        ) {
-            let _ = deactivate_runtime(pci);
-            return Err(-16);
-        }
+        );
         if let Err(err) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).arm_runtime_irq(gpu_id) {
             let _ = deactivate_runtime(pci);
             return Err(err);
