@@ -3007,6 +3007,10 @@ pub(crate) unsafe fn activate_runtime(
                 let _ = deactivate_runtime(pci);
                 return Err(-16);
             }
+            if let Err(err) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).arm_runtime_irq(gpu_id) {
+                let _ = deactivate_runtime(pci);
+                return Err(err);
+            }
             crate::modeset_ffi::register_live_gpu(gpu_id);
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
@@ -3608,6 +3612,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
             let _ = deactivate_runtime(pci);
             return Err(-16);
         }
+        if let Err(err) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).arm_runtime_irq(gpu_id) {
+            let _ = deactivate_runtime(pci);
+            return Err(err);
+        }
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
@@ -4082,6 +4090,15 @@ impl Drop for RmapiNodeLockGuard {
         }
         unsafe { nv_rs_rmapi_node_unlock() };
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn on_irq_owner_closed(owner: *mut core::ffi::c_void) {
+    if owner.is_null() {
+        return;
+    }
+    let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).on_irq_owner_closed(owner) };
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]

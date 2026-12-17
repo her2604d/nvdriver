@@ -56,6 +56,10 @@ unsafe extern "C" {
     fn nv_rs_ga10x_events_enabled() -> bool;
 }
 
+pub(crate) fn events_enabled() -> bool {
+    unsafe { nv_rs_ga10x_events_enabled() }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
     unsafe extern "C" {

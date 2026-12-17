@@ -367,9 +367,12 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
 {
     unsigned int i;
     int error = 0;
+    bool was_armed, was_lines_enabled;
     if (!owner) return -EINVAL;
     mutex_lock(&owner->transition);
-    if (hardware_live && owner->armed && !nv_rs_pci_is_removed(owner->pci)) {
+    was_armed = owner->armed;
+    was_lines_enabled = owner->lines_enabled;
+    if (hardware_live && was_armed && !nv_rs_pci_is_removed(owner->pci)) {
         error = owner->ops.mask(owner->context);
         if (error) goto done;
     }
@@ -379,6 +382,16 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
         owner->lines_enabled = false;
     }
     for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
+    if (hardware_live && was_armed && !nv_rs_pci_is_removed(owner->pci)) {
+        error = owner->ops.mask(owner->context);
+        if (error && !nv_rs_pci_is_removed(owner->pci)) {
+            if (was_lines_enabled) {
+                for (i = 0; i < owner->count; i++) enable_irq(owner->vectors[i].linux_irq);
+                owner->lines_enabled = true;
+            }
+            smp_store_release(&owner->armed, true);
+        }
+    }
 done:
     mutex_unlock(&owner->transition);
     return error;

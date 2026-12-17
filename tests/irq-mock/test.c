@@ -5,8 +5,8 @@ bool nv_rs_pci_get(struct nv_rs_pci*p){if(!p||p->refs<=0)return false;p->refs++;
 void nv_rs_pci_put(struct nv_rs_pci*p){p->refs--;assert(p->refs>=1);}
 struct device*nv_rs_pci_device(struct nv_rs_pci*p){return &p->pdev.dev;}
 bool nv_rs_pci_is_removed(struct nv_rs_pci*p){return !p||p->removed;}
-struct ctx {int mask_error,unmask_error,top_result,masks,unmasks,tops,threads;};
-static int mask(void*x){struct ctx*c=x;c->masks++;return c->mask_error;}
+struct ctx {int mask_error,post_sync_mask_error,unmask_error,top_result,masks,unmasks,tops,threads;};
+static int mask(void*x){struct ctx*c=x;c->masks++;if(c->post_sync_mask_error&&c->masks>=2){int e=c->post_sync_mask_error;c->post_sync_mask_error=0;return e;}return c->mask_error;}
 static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>0);return c->unmask_error;}
 static unsigned int top(void*x,unsigned int i){struct ctx*c=x;(void)i;c->tops++;return c->top_result;}
 static void thread(void*x,unsigned int i){struct ctx*c=x;(void)i;c->threads++;}
@@ -166,8 +166,20 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_close_lost(irq));
  assert(c.masks == masks && disables == 2 && syncs >= 2);
  assert(pci.refs == 1 && requested_handlers == 0 && allocated_vectors == 0);
+ c.mask_error = 0;
  tests++;
 
  reset();
- return tests == 24 ? 0 : 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ c.masks = 0;
+ c.post_sync_mask_error = -EIO;
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ assert(c.masks == 2);
+ assert(!nv_rs_irq_quiesce(irq));
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ reset();
+ return tests == 25 ? 0 : 1;
 }

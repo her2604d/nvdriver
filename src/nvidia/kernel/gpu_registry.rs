@@ -127,6 +127,20 @@ pub(crate) fn generation_for_pci(pci: *mut c_void) -> Option<u64> {
         .map(|slot| slot.generation)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn acquire_for_generation(generation: u64) -> Option<GpuLease> {
+    if generation == 0 {
+        return None;
+    }
+    let mut lock = Locked::acquire();
+    let slot = lock
+        .state()
+        .slots
+        .iter()
+        .find(|slot| !slot.gpu.is_null() && slot.generation == generation)?;
+    unsafe { GpuLease::acquire_pinned(slot.gpu).ok() }
+}
+
 /// # Safety
 /// Caller executes in an active module context and obeys GpuLease's final-Drop
 /// context contract. In IRQ context a separately retained registration owner

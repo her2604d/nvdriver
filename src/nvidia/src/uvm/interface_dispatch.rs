@@ -1251,6 +1251,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     pub fn register_gpu(&mut self, uuid: &[u8; 16]) -> Result<UvmGpuPlatformInfo, NvStatus> {
         let idx = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
         let gpu = self.gpus[idx].as_mut().ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
+        if !gpu.rm_live {
+            return Err(NV_ERR_GPU_UUID_NOT_FOUND);
+        }
         gpu.refcount = gpu.refcount.saturating_add(1);
         Ok(UvmGpuPlatformInfo {
             pci_dev_cookie: gpu.desc.pci_dev_cookie,
@@ -1379,6 +1382,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             return Err(status::INVALID_STATE);
         }
         let gpu_index = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
+        if !self.gpus[gpu_index].as_ref().is_some_and(|g| g.rm_live) {
+            return Err(NV_ERR_GPU_UUID_NOT_FOUND);
+        }
         let handle = self.alloc_handle();
         for slot in &mut self.devices {
             if slot.is_none() {
@@ -6602,5 +6608,38 @@ mod tests {
         assert_eq!(lower, [8 * GIB]);
         assert_eq!(reg.pma_free_pages(device, &lower, GIB), NvStatus::OK);
         assert_eq!(reg.pma_free_pages(device, &upper, PAGE_2M), NvStatus::OK);
+    }
+
+    #[test]
+    fn retired_gpu_descriptor_rejects_new_register_gpu_and_device_create_until_reprobed() {
+        const GIB: u64 = 1 << 30;
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x91; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 * GIB))
+            .unwrap();
+        let _info = reg.register_gpu(&uuid).unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let existing_dev = reg.device_create(session, &uuid).unwrap();
+        assert_eq!(reg.gpu_refcount(&uuid), 1);
+
+        // Retire while UVM still holds 1 registration and 1 device handle.
+        reg.retire_probed_gpu(&uuid);
+        assert_eq!(reg.register_gpu(&uuid), Err(NV_ERR_GPU_UUID_NOT_FOUND));
+        assert_eq!(
+            reg.device_create(session, &uuid),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+        assert_eq!(reg.gpu_refcount(&uuid), 1);
+
+        // Existing handles and unregister still work cleanly.
+        reg.device_destroy(existing_dev, |_| {});
+        reg.unregister_gpu(&uuid);
+        assert_eq!(reg.gpu_refcount(&uuid), 0);
+
+        // Re-probing marks the descriptor live again so new UVM attachments succeed.
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 * GIB))
+            .unwrap();
+        assert!(reg.register_gpu(&uuid).is_ok());
+        assert!(reg.device_create(session, &uuid).is_ok());
     }
 }
