@@ -13332,8 +13332,16 @@ impl Engine for LiveEngine {
                 return status;
             }
         }
+        let wait_sync = match self.arch_mode {
+            EngineArchMode::Pascal(chip) => {
+                nv_rs_core::gpu::gp107_boost::waits_for_clock_transition(chip)
+            }
+            _ => false,
+        };
         NvStatus(unsafe {
-            nv_rs_runtime_request_clock(self.pci, client, handle, flags, duration, destroy)
+            nv_rs_runtime_request_clock(
+                self.pci, client, handle, flags, duration, destroy, wait_sync,
+            )
         })
     }
 

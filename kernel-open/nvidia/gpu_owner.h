@@ -164,7 +164,7 @@ bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci);
 bool nv_rs_runtime_get_clock_request(struct nv_rs_pci *pci, u32 *args);
 void nv_rs_runtime_complete_clock_request(struct nv_rs_pci *pci, u32 status);
 u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
-                                u32 flags, u32 duration, bool destroy);
+                                u32 flags, u32 duration, bool destroy, bool wait_sync);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 /* Set while the runtime worker is parked: it holds its GpuLease, but no runtime-PM reference. The
  * worker clears it before it drops the lease, so read it after the reference count. */

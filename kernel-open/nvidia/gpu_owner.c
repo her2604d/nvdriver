@@ -2159,9 +2159,12 @@ void nv_rs_runtime_complete_clock_request(struct nv_rs_pci *pci, u32 status)
  * so CUDA context startup does not block on the PMU clock transition.
  * Destroy/teardown requests wait synchronously so all prior queued requests
  * for the closing Subdevice and its owner-table removal finish before the
- * handle can be recycled or runtime teardown proceeds. */
+ * handle can be recycled or runtime teardown proceeds.
+ * GP106 (P106-090) also needs wait_sync on acquire: an asynchronous reply lets
+ * the next RM control (GR_SET_CTXSW_PREEMPTION_MODE) reach the GPU while the
+ * PMU STEP28 raise is still running, and cuCtxCreate then spins in libcuda. */
 u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
-                                u32 flags, u32 duration, bool destroy)
+                                u32 flags, u32 duration, bool destroy, bool wait_sync)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     DECLARE_COMPLETION_ONSTACK(done);
@@ -2177,7 +2180,7 @@ u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
     req.args[3] = duration;
     req.args[4] = destroy ? 1u : 0u;
 
-    if (!destroy) {
+    if (!destroy && !wait_sync) {
         req.done = NULL;
         req.status_out = NULL;
         mutex_lock(&owner->runtime_clock_lock);
