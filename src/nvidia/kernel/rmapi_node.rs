@@ -4012,6 +4012,10 @@ unsafe fn finish_runtime_activation(
                 let _ = deactivate_runtime(pci);
                 return Err(-16);
             }
+            if let Err(err) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).arm_runtime_irq(gpu_id) {
+                let _ = deactivate_runtime(pci);
+                return Err(err);
+            }
             crate::modeset_ffi::register_live_gpu(gpu_id);
         }
         publish_bios_version(node_ptr, gpu_id, bios);
@@ -4804,6 +4808,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
             let _ = deactivate_runtime(pci);
             return Err(-16);
         }
+        if let Err(err) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).arm_runtime_irq(gpu_id) {
+            let _ = deactivate_runtime(pci);
+            return Err(err);
+        }
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if has_pascal_userd_bar1 {
             nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
@@ -5310,6 +5318,15 @@ impl Drop for RmapiNodeLockGuard {
         // SAFETY: A guard is constructed only after acquiring the node mutex on this task.
         unsafe { nv_rs_rmapi_node_unlock() };
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn on_irq_owner_closed(owner: *mut core::ffi::c_void) {
+    if owner.is_null() {
+        return;
+    }
+    let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).on_irq_owner_closed(owner) };
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]

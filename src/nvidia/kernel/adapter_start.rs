@@ -2059,6 +2059,55 @@ impl PublishedColdIrq {
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
+fn restore_legacy_memory_baselines(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    disable_pascal_fault_intr: bool,
+) -> Option<i32> {
+    let has_gp100_hbm = lease.gp100_hbm_baseline().is_some();
+    let has_gddr5x = load_retained_gddr5x_baseline(pci).is_some();
+    if !has_gp100_hbm && !has_gddr5x && !disable_pascal_fault_intr {
+        return None;
+    }
+    let mut restore_err: Option<i32> = None;
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut g) => {
+            if let Some(base) = lease.gp100_hbm_baseline() {
+                if restore_gp100_hbm_baseline(pci, &mut g, base) {
+                    lease.clear_gp100_hbm_baseline();
+                } else {
+                    restore_err = Some(-5);
+                }
+            }
+            if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap).is_ok() {
+                    clear_retained_gddr5x_baseline(pci);
+                } else if restore_err.is_none() {
+                    restore_err = Some(-5);
+                }
+            }
+            if disable_pascal_fault_intr
+                && let Ok(op) = nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::fault_intr_mmio(
+                    nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
+                    false,
+                )
+            {
+                let _ = exec_legacy_mmio_ops(&mut g, &[op]);
+            }
+        }
+        Err(err) => {
+            if has_gp100_hbm {
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32) };
+                restore_err = Some(err);
+            }
+            if has_gddr5x && restore_err.is_none() {
+                restore_err = Some(err);
+            }
+        }
+    }
+    restore_err
+}
+
 struct LegacyAcrScratch {
     ws: nv_rs_core::gpu::firmware_unpack::Workspace,
     image: [u8; LEGACY_ACR_MAX_IMAGE],
@@ -3075,15 +3124,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
+<<<<<<< HEAD
             if let Err(act_err) = crate::rmapi_node::activate_legacy_runtime(
+=======
+            if let Err(err) = crate::rmapi_node::activate_legacy_runtime(
+>>>>>>> 20f6c291 (gpu/irq, kernel, uvm: harden IRQ quiesce/retire ordering, redrain budgets, and retired UVM UUID gating)
                 pci,
                 profile,
                 main_ctx_size,
                 vram_bytes,
                 userd_eligible,
             ) {
+<<<<<<< HEAD
                 let _ = restore_legacy_memory_baselines(pci, lease, profile.id.is_pascal());
                 return Err(act_err);
+=======
+                let _ = restore_legacy_memory_baselines(lease, pci, profile.id.is_pascal());
+                return Err(err);
+>>>>>>> 20f6c291 (gpu/irq, kernel, uvm: harden IRQ quiesce/retire ordering, redrain budgets, and retired UVM UUID gating)
             }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let init_power_mw = match legacy_ina3221 {
@@ -3151,15 +3209,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
             // Invalidate live power telemetry on legacy runtime retirement so a stopped
             // producer never leaves a stale reading in RMAPI GPU facts.
+<<<<<<< HEAD
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
             let restore_err =
                 restore_legacy_memory_baselines(pci, lease, profile.id.is_pascal());
+=======
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            let restore_err = restore_legacy_memory_baselines(lease, pci, profile.id.is_pascal());
+>>>>>>> 20f6c291 (gpu/irq, kernel, uvm: harden IRQ quiesce/retire ordering, redrain budgets, and retired UVM UUID gating)
             let retired = crate::rmapi_node::deactivate_runtime(pci);
             return restore_err.or(park_err).map_or(retired, Err);
         }
     }
 
+<<<<<<< HEAD
     let restore_err = restore_legacy_memory_baselines(pci, lease, false);
+=======
+    let restore_err = restore_legacy_memory_baselines(lease, pci, false);
+>>>>>>> 20f6c291 (gpu/irq, kernel, uvm: harden IRQ quiesce/retire ordering, redrain budgets, and retired UVM UUID gating)
 
     if let Some(err) = restore_err {
         Err(err)

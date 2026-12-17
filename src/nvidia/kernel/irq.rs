@@ -347,6 +347,7 @@ impl LinuxIrq {
         #[cfg(not(nv_rs_edu_guest))]
         extern "C" fn retire(owner: *mut c_void) {
             crate::ga10x_events::gv100_owner_closed(owner);
+            crate::rmapi_node::on_irq_owner_closed(owner);
         }
         #[cfg(not(nv_rs_edu_guest))]
         let status = unsafe { nv_rs_irq_close_notify(raw.as_ptr(), retire) };

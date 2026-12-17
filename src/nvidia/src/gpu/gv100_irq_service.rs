@@ -1051,6 +1051,9 @@ impl StormGuardedServicer {
 
     /// Hardirq top-half: checks `NV_PMC_INTR_0 & active_mask`; if non-zero, masks
     /// `active_mask` in `0x180`, flushes `0x140`, and returns `true` to wake thread.
+    /// If the clear write succeeds after confirming a pending managed interrupt, an
+    /// uncertain post-write `0x140` readback retries the clear once and wakes the IRQ
+    /// thread for bounded recovery rather than dropping the wake with sources masked.
     pub fn top_half(&self, io: &mut impl RegisterIo) -> Result<bool, NvStatus> {
         if self.active_mask == 0 {
             return Ok(false);
@@ -1062,8 +1065,15 @@ impl StormGuardedServicer {
         if (intr & self.active_mask) == 0 {
             return Ok(false);
         }
-        Self::mask_stall(io, self.active_mask)?;
-        Ok(true)
+        io.write32(PMC_INTR_EN_CLEAR_0, self.active_mask)?;
+        match io.read32(PMC_INTR_EN_0) {
+            Ok(en) if en != u32::MAX && (en & self.active_mask) == 0 => Ok(true),
+            _ => {
+                let _ = io.write32(PMC_INTR_EN_CLEAR_0, self.active_mask);
+                let _ = io.read32(PMC_INTR_EN_0);
+                Ok(true)
+            }
+        }
     }
 
     /// Bottom-half threaded service with mandatory post-service storm breaker:
@@ -1075,29 +1085,39 @@ impl StormGuardedServicer {
         Ok(outcome)
     }
 
-    /// Drains pending `PGRAPH_INTR` bits (up to 64 iterations). Returns `Ok((drained, deferred))`
-    /// where `drained` is `true` when `PGRAPH_INTR` read `0` before the cap, and `deferred` is
-    /// `true` when draining stopped BEFORE clearing a pending `PGRAPH_INTR_EXCEPTION` because
-    /// `can_accept_fatal` reported the caller's batch is full (leaving the exception uncleared
-    /// in hardware for the next IRQ pass so no cleared fatal fault is ever dropped).
+    /// Drains pending `PGRAPH_INTR` bits using at most `*budget` passes. Returns
+    /// `Ok((drained, deferred))` where `drained` is `true` when `PGRAPH_INTR` read `0`
+    /// within budget, and `deferred` is `true` when draining stopped BEFORE clearing a
+    /// pending `PGRAPH_INTR_EXCEPTION` because `can_accept_fatal` reported the caller's
+    /// batch is full (leaving the exception uncleared in hardware for the next IRQ pass
+    /// so no cleared fatal fault is ever dropped).
     fn drain_pgraph_intr(
         &self,
         io: &mut impl RegisterIo,
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
+        budget: &mut u8,
     ) -> Result<(bool, bool), NvStatus> {
+<<<<<<< HEAD
         // Only a read of zero proves completion. Keep the flag on deferral,
         // the iteration cap or I/O error, even if a later drain succeeds.
         let mut incomplete = core::mem::replace(&mut outcome.pgraph_incomplete, true);
         for _ in 0..64 {
+=======
+        while *budget != 0 {
+>>>>>>> 20f6c291 (gpu/irq, kernel, uvm: harden IRQ quiesce/retire ordering, redrain budgets, and retired UVM UUID gating)
             let gr_intr = io.read32(PGRAPH_INTR)?;
             if gr_intr == 0 {
                 outcome.pgraph_incomplete = incomplete;
                 return Ok((true, false));
             }
+            if gr_intr == u32::MAX {
+                return Err(NvStatus(0x40));
+            }
             if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 && !sink.can_accept() {
                 return Ok((false, true));
             }
+            *budget -= 1;
             outcome.pgraph_serviced |= gr_intr;
             if (gr_intr & PGRAPH_INTR_SW_METHOD) != 0 {
                 let trap_addr = io.read32(PGRAPH_TRAPPED_ADDR)?;
@@ -1183,7 +1203,11 @@ impl StormGuardedServicer {
                 io.write32(PGRAPH_FIFO, ctl | 1)?;
             }
         }
-        Ok((false, false))
+        let tail = io.read32(PGRAPH_INTR)?;
+        if tail == u32::MAX {
+            return Err(NvStatus(0x40));
+        }
+        Ok((tail == 0, false))
     }
 
     /// Accumulates serviced interrupt and exception telemetry into `outcome` as each source is
@@ -1275,6 +1299,9 @@ impl StormGuardedServicer {
             let mut defer_sched_bit = false;
             if (fifo & 0x0000_0100) != 0 {
                 let sched_err = io.read32(PFIFO_INTR_SCHED_ERROR)?;
+                if sched_err == u32::MAX {
+                    return Err(NvStatus(0x40));
+                }
                 outcome.pfifo_sched_error = sched_err;
                 if (sched_err & 0xff) == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT {
                     if !sink.can_accept() {
@@ -1352,26 +1379,27 @@ impl StormGuardedServicer {
         pfifo_deferred_for_batch: &mut bool,
         pfifo_budget: &mut u8,
     ) -> Result<(), NvStatus> {
-        if (*remaining & PMC_BIT_PFIFO) == 0 {
-            return Ok(());
-        }
-        if *pfifo_deferred_for_batch {
-            *remaining &= !PMC_BIT_PFIFO;
-            return Ok(());
-        }
-        if *pfifo_drained && *pfifo_budget != 0 {
+        while (*remaining & PMC_BIT_PFIFO) != 0 {
+            if *pfifo_deferred_for_batch {
+                *remaining &= !PMC_BIT_PFIFO;
+                return Ok(());
+            }
+            if !*pfifo_drained || *pfifo_budget == 0 {
+                break;
+            }
+            let fresh_fifo = io.read32(PFIFO_INTR_0)?;
+            if fresh_fifo == u32::MAX {
+                return Err(NvStatus(0x40));
+            }
+            if fresh_fifo == 0 {
+                // Parent rollup remained asserted without serviceable leaf work.
+                *pfifo_drained = false;
+                break;
+            }
             let (drained2, deferred2) = self.drain_pfifo_intr(io, outcome, sink, pfifo_budget)?;
             *pfifo_drained = drained2;
             *pfifo_deferred_for_batch = deferred2;
             *remaining = self.read_remaining_pmc(io)?;
-            if (*remaining & PMC_BIT_PFIFO) != 0 {
-                if *pfifo_deferred_for_batch {
-                    *remaining &= !PMC_BIT_PFIFO;
-                } else {
-                    // Rollup stayed asserted even after leaf drain; prevent further redrains.
-                    *pfifo_drained = false;
-                }
-            }
         }
         Ok(())
     }
@@ -1417,6 +1445,12 @@ impl StormGuardedServicer {
         sink: &mut impl FatalFaultSink,
         rearm_hw: bool,
     ) -> Result<(), NvStatus> {
+        if rearm_hw && self.active_mask != 0 {
+            let en = io.read32(PMC_INTR_EN_0)?;
+            if en == u32::MAX || (en & self.active_mask) != 0 {
+                Self::mask_stall(io, self.active_mask)?;
+            }
+        }
         let mut pfifo_budget = MAX_PFIFO_DRAIN_PASSES;
         let (mut pfifo_drained, mut pfifo_deferred_for_batch) =
             if (self.active_mask & PMC_BIT_PFIFO) != 0 {
@@ -1425,9 +1459,10 @@ impl StormGuardedServicer {
                 (false, false)
             };
 
-        let (pgraph_drained, mut pgraph_deferred_for_batch) =
+        let mut pgraph_budget = MAX_PFIFO_DRAIN_PASSES;
+        let (mut pgraph_drained, mut pgraph_deferred_for_batch) =
             if (self.active_mask & PMC_BIT_PGRAPH) != 0 {
-                self.drain_pgraph_intr(io, outcome, sink)?
+                self.drain_pgraph_intr(io, outcome, sink, &mut pgraph_budget)?
             } else {
                 (false, false)
             };
@@ -1459,47 +1494,37 @@ impl StormGuardedServicer {
         // capacity (to be drained on the immediate next IRQ pass), or a racing PGRAPH/PFIFO
         // interrupt arriving after its leaf already drained to 0 within remaining budget.
         let mut remaining = self.read_remaining_pmc(io)?;
-        self.evaluate_remaining_pfifo(
-            io,
-            outcome,
-            sink,
-            &mut remaining,
-            &mut pfifo_drained,
-            &mut pfifo_deferred_for_batch,
-            &mut pfifo_budget,
-        )?;
-        if (remaining & PMC_BIT_PGRAPH) != 0 {
-            if pgraph_deferred_for_batch {
-                remaining &= !PMC_BIT_PGRAPH;
-            } else {
-                let mut fresh_gr = io.read32(PGRAPH_INTR)?;
-                if fresh_gr == PGRAPH_INTR_SW_METHOD {
+        loop {
+            self.evaluate_remaining_pfifo(
+                io,
+                outcome,
+                sink,
+                &mut remaining,
+                &mut pfifo_drained,
+                &mut pfifo_deferred_for_batch,
+                &mut pfifo_budget,
+            )?;
+            if (remaining & PMC_BIT_PGRAPH) != 0 {
+                if pgraph_deferred_for_batch {
                     remaining &= !PMC_BIT_PGRAPH;
-                } else if pgraph_drained && fresh_gr != 0 {
-                    let (_, deferred2) = self.drain_pgraph_intr(io, outcome, sink)?;
-                    pgraph_deferred_for_batch = deferred2;
-                    remaining = self.read_remaining_pmc(io)?;
-                    self.evaluate_remaining_pfifo(
-                        io,
-                        outcome,
-                        sink,
-                        &mut remaining,
-                        &mut pfifo_drained,
-                        &mut pfifo_deferred_for_batch,
-                        &mut pfifo_budget,
-                    )?;
-                    if (remaining & PMC_BIT_PGRAPH) != 0 {
-                        if pgraph_deferred_for_batch {
-                            remaining &= !PMC_BIT_PGRAPH;
-                        } else {
-                            fresh_gr = io.read32(PGRAPH_INTR)?;
-                            if fresh_gr == PGRAPH_INTR_SW_METHOD {
-                                remaining &= !PMC_BIT_PGRAPH;
-                            }
-                        }
+                } else {
+                    let fresh_gr = io.read32(PGRAPH_INTR)?;
+                    if fresh_gr == u32::MAX {
+                        return Err(NvStatus(0x40));
+                    }
+                    if fresh_gr == PGRAPH_INTR_SW_METHOD {
+                        remaining &= !PMC_BIT_PGRAPH;
+                    } else if fresh_gr != 0 && pgraph_drained && pgraph_budget != 0 {
+                        let (drained2, deferred2) =
+                            self.drain_pgraph_intr(io, outcome, sink, &mut pgraph_budget)?;
+                        pgraph_drained = drained2;
+                        pgraph_deferred_for_batch = deferred2;
+                        remaining = self.read_remaining_pmc(io)?;
+                        continue;
                     }
                 }
             }
+            break;
         }
         if remaining != 0 {
             Self::mask_stall(io, remaining)?;
@@ -1565,6 +1590,7 @@ mod tests {
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match offset {
+<<<<<<< HEAD
                 PFIFO_INTR_0 | PFIFO_INTR_RUNLIST | PGRAPH_INTR => {
                     let cur = self.get(offset);
                     self.regs.insert(offset, cur & !value);
@@ -1575,6 +1601,27 @@ mod tests {
                         self.set(PGRAPH_INTR, intr);
                         self.set(PGRAPH_TRAPPED_ADDR, addr);
                     }
+=======
+                PFIFO_INTR_0 => {
+                    let cur = self.get(PFIFO_INTR_0);
+                    let ro_rollups = PFIFO_INTR_0_RUNLIST_EVENT | PFIFO_INTR_0_PBDMA_INTR;
+                    self.regs.insert(PFIFO_INTR_0, cur & !(value & !ro_rollups));
+                }
+                PFIFO_INTR_RUNLIST => {
+                    let next = self.get(PFIFO_INTR_RUNLIST) & !value;
+                    self.regs.insert(PFIFO_INTR_RUNLIST, next);
+                    let fifo = self.get(PFIFO_INTR_0);
+                    let next_fifo = if next == 0 {
+                        fifo & !PFIFO_INTR_0_RUNLIST_EVENT
+                    } else {
+                        fifo | PFIFO_INTR_0_RUNLIST_EVENT
+                    };
+                    self.regs.insert(PFIFO_INTR_0, next_fifo);
+                }
+                PGRAPH_INTR => {
+                    let cur = self.get(PGRAPH_INTR);
+                    self.regs.insert(PGRAPH_INTR, cur & !value);
+>>>>>>> 20f6c291 (gpu/irq, kernel, uvm: harden IRQ quiesce/retire ordering, redrain budgets, and retired UVM UUID gating)
                 }
                 PMC_INTR_EN_SET_0 => {
                     let cur = self.get(PMC_INTR_EN_0);
@@ -3808,5 +3855,133 @@ mod tests {
             Ok(())
         );
         assert_eq!(gpu.get(PMC_INTR_EN_0), 0x200);
+    }
+
+    #[test]
+    fn top_half_wakes_thread_on_uncertain_post_clear_readback_and_thread_recovers() {
+        struct TransientAllOnesEnRead {
+            inner: FakeGpu,
+            en_reads_left_all_ones: u32,
+        }
+        impl RegisterIo for TransientAllOnesEnRead {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PMC_INTR_EN_0 && self.en_reads_left_all_ones > 0 {
+                    self.en_reads_left_all_ones -= 1;
+                    return Ok(u32::MAX);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = TransientAllOnesEnRead {
+            inner: FakeGpu::new(),
+            en_reads_left_all_ones: 2,
+        };
+        io.inner
+            .set(PMC_INTR_EN_0, 0x200 | PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        io.inner.set(PFIFO_INTR_0, PFIFO_INTR_0_RUNLIST_EVENT);
+        io.inner.set(PFIFO_INTR_RUNLIST, 1);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        // `PMC_INTR_0` confirmed pending PFIFO and the clear write took effect, even though
+        // both top-half `PMC_INTR_EN_0` readbacks returned `u32::MAX`: `top_half` wakes the
+        // IRQ thread so the pending interrupt is serviced and rearmed cleanly.
+        assert_eq!(svc.top_half(&mut io), Ok(true));
+        assert_eq!(io.inner.get(PMC_INTR_EN_0), 0x200);
+        let out = svc.thread_service(&mut io).expect("thread recovers");
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.pfifo_serviced, PFIFO_INTR_0_RUNLIST_EVENT);
+        assert_eq!(
+            io.inner.get(PMC_INTR_EN_0),
+            0x200 | PMC_BIT_PFIFO | PMC_BIT_PGRAPH
+        );
+    }
+
+    #[test]
+    fn pfifo_sched_error_all_ones_is_rejected_before_w1c_so_retry_captures_xid8() {
+        struct TransientSchedAllOnes {
+            inner: FakeGpu,
+            first_sched_read: bool,
+        }
+        impl RegisterIo for TransientSchedAllOnes {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PFIFO_INTR_SCHED_ERROR && self.first_sched_read {
+                    self.first_sched_read = false;
+                    return Ok(u32::MAX);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = TransientSchedAllOnes {
+            inner: FakeGpu::new(),
+            first_sched_read: true,
+        };
+        io.inner.set(PFIFO_INTR_0, 0x0000_0100);
+        io.inner
+            .set(PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT);
+        io.inner.set(FECS_CURRENT_CTX, 0x8000_1234);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        assert_eq!(svc.drain_masked(&mut io), Err(NvStatus(0x40)));
+        // Bit 0x100 was NOT W1C-cleared on the unreadable reason, so retry captures Xid 8.
+        assert_eq!(io.inner.get(PFIFO_INTR_0), 0x0000_0100);
+        let out = svc.drain_masked(&mut io).expect("retry succeeds");
+        assert_eq!(out.fatal_xid, XID_FIFO_CTXSW_TIMEOUT);
+        assert_eq!(io.inner.get(PFIFO_INTR_0), 0);
+    }
+
+    #[test]
+    fn second_pfifo_arrival_and_fresh_pgraph_during_pfifo_redrain_are_serviced_without_quarantine()
+    {
+        struct MultiWaveRace {
+            inner: FakeGpu,
+            pmc_reads: u32,
+        }
+        impl RegisterIo for MultiWaveRace {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PMC_INTR_0 {
+                    self.pmc_reads += 1;
+                    match self.pmc_reads {
+                        1 => {
+                            // First wave: late PFIFO runlist event #1 after initial drains saw 0.
+                            self.inner.set(PFIFO_INTR_0, PFIFO_INTR_0_RUNLIST_EVENT);
+                            self.inner.set(PFIFO_INTR_RUNLIST, 1);
+                        }
+                        2 => {
+                            // Second wave: another PFIFO runlist event #2 PLUS a fresh PGRAPH
+                            // interrupt arrive right before the PFIFO redrain's PMC reread!
+                            self.inner.set(PFIFO_INTR_0, PFIFO_INTR_0_RUNLIST_EVENT);
+                            self.inner.set(PFIFO_INTR_RUNLIST, 2);
+                            self.inner.set(PGRAPH_INTR, 0x0000_0001);
+                        }
+                        _ => {}
+                    }
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = MultiWaveRace {
+            inner: FakeGpu::new(),
+            pmc_reads: 0,
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let out = svc
+            .drain_masked(&mut io)
+            .expect("multi-wave drain succeeds");
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(svc.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        assert_eq!(io.inner.get(PFIFO_INTR_0), 0);
+        assert_eq!(io.inner.get(PGRAPH_INTR), 0);
     }
 }

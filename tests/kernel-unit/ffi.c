@@ -45,7 +45,12 @@ void fixture_gpu_owner_retry(void *owner) { (void)owner; }
 int fixture_gpu_owner_lock(void *owner) { (void)owner; return 0; }
 void fixture_gpu_owner_unlock(void *owner) { (void)owner; }
 
-struct nv_rs_irq_ops;
+struct nv_rs_irq_ops {
+    int (*mask)(void *context);
+    int (*unmask)(void *context);
+    unsigned int (*top)(void *context, unsigned int vector);
+    void (*thread)(void *context, unsigned int vector);
+};
 struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -645,11 +650,112 @@ int nv_rs_runtime_request_gr_reset(void *pci)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *, u32 *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
+struct nv_rs_test_irq_slot {
+    bool allocated;
+    bool armed;
+    struct nv_rs_irq_ops ops;
+    void *context;
+};
+#define NV_RS_TEST_IRQ_SLOTS 8u
+static struct nv_rs_test_irq_slot test_irq_slots[NV_RS_TEST_IRQ_SLOTS];
+
+static struct nv_rs_test_irq_slot *as_test_irq(void *ptr)
+{
+    for (unsigned i = 0; i < NV_RS_TEST_IRQ_SLOTS; i++) {
+        if (&test_irq_slots[i] == ptr && test_irq_slots[i].allocated)
+            return &test_irq_slots[i];
+    }
+    abort();
+}
+
+void *nv_rs_test_irq_alloc(void)
+{
+    for (unsigned i = 0; i < NV_RS_TEST_IRQ_SLOTS; i++) {
+        if (!test_irq_slots[i].allocated) {
+            test_irq_slots[i] = (struct nv_rs_test_irq_slot){ .allocated = true };
+            return &test_irq_slots[i];
+        }
+    }
+    abort();
+}
+
+void nv_rs_test_irq_free_raw(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    *s = (struct nv_rs_test_irq_slot){ 0 };
+}
+
+int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (!ops || !context || !ops->mask || !ops->unmask || !ops->top || !ops->thread)
+        return -EINVAL;
+    if (s->context)
+        return -EBUSY;
+    int err = ops->mask(context);
+    if (!err) {
+        s->ops = *ops;
+        s->context = context;
+    }
+    return err;
+}
+
+int nv_rs_irq_arm(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (s->armed)
+        return -EBUSY;
+    if (!s->context)
+        return -EOPNOTSUPP;
+    s->armed = true;
+    int err = s->ops.unmask(s->context);
+    if (err) {
+        int merr = s->ops.mask(s->context);
+        if (merr)
+            return merr;
+        s->armed = false;
+    }
+    return err;
+}
+
+int nv_rs_irq_quiesce(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    bool was_armed = s->armed;
+    if (was_armed) {
+        int err = s->ops.mask(s->context);
+        if (err)
+            return err;
+    }
+    s->armed = false;
+    if (was_armed) {
+        int err = s->ops.mask(s->context);
+        if (err) {
+            s->armed = true;
+            return err;
+        }
+    }
+    return 0;
+}
+
+int nv_rs_irq_close_notify(void *ptr, void (*retire)(void *))
+{
+    int err = nv_rs_irq_quiesce(ptr);
+    if (err)
+        return err;
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (retire)
+        retire(ptr);
+    *s = (struct nv_rs_test_irq_slot){ 0 };
+    return 0;
+}
+
+int nv_rs_irq_close(void *ptr)
+{
+    return nv_rs_irq_close_notify(ptr, NULL);
+}
+
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
