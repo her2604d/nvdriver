@@ -432,12 +432,21 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8], device: u16) -> Result<u
     };
     let base = list.image_base;
     let base_usize = base as usize;
+    let image0_size = image0.bytes as usize;
+    let image0_end = base_usize.checked_add(image0_size).ok_or_else(invalid)?;
     let header = base
         .checked_add(u32::from(
             rom_validate::word(prom, base.checked_add(0x18).ok_or_else(invalid)?)
                 .map_err(|_| invalid())?,
         ))
         .ok_or_else(invalid)?;
+    // The identity header must lie inside the primary image copied below, the
+    // way the merge-base ROM path rejects a header outside the legacy image.
+    let header_usize = header as usize;
+    let header_end = header_usize.checked_add(0x18).ok_or_else(invalid)?;
+    if header_usize < base_usize || header_end > image0_end {
+        return Err(invalid());
+    }
     let vendor = rom_validate::word(prom, header.checked_add(4).ok_or_else(invalid)?)
         .map_err(|_| invalid())?;
     let pci_device = rom_validate::word(prom, header.checked_add(6).ok_or_else(invalid)?)
@@ -445,8 +454,6 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8], device: u16) -> Result<u
     if vendor != 0x10de || pci_device != device || image0.code_type != 0 {
         return Err(NvStatus::NOT_SUPPORTED);
     }
-    let image0_size = image0.bytes as usize;
-    let image0_end = base_usize.checked_add(image0_size).ok_or_else(invalid)?;
     let tail_start = match entries.iter().skip(1).find(|entry| entry.code_type == 0xe0) {
         Some(entry) => Some(
             base.checked_add(entry.relative_offset)
@@ -669,6 +676,23 @@ mod tests {
             Err(NvStatus::NOT_SUPPORTED)
         );
         assert_eq!(assemble_prom_image(&prom, &mut out, 0x1cba), Ok(512));
+    }
+
+    #[test]
+    fn assemble_prom_image_rejects_header_outside_primary_image() {
+        let mut prom = std::vec![0u8; 2048];
+        prom[0..2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        // PCIR header at 0x420, beyond the 512-byte image 0 declared below.
+        put_u16(&mut prom, 0x18, 0x420);
+        prom[0x420..0x424].copy_from_slice(b"PCIR");
+        prom[0x424..0x428].copy_from_slice(&[0xde, 0x10, 0x09, 0x1c]);
+        put_u16(&mut prom, 0x42a, 0x18);
+        put_u16(&mut prom, 0x430, 1);
+        put_u16(&mut prom, 0x30, 1);
+        prom[0x35] = 0x80;
+        fix_checksum(&mut prom[..512]);
+        let mut out = std::vec![0u8; 512];
+        assert_eq!(assemble_prom_image(&prom, &mut out, 0x1c09), Err(invalid()));
     }
 
     #[test]
