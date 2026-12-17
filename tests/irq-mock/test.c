@@ -6,8 +6,8 @@ void nv_rs_pci_put(struct nv_rs_pci*p){p->refs--;assert(p->refs>=1);}
 struct device*nv_rs_pci_device(struct nv_rs_pci*p){return &p->pdev.dev;}
 bool nv_rs_pci_is_removed(struct nv_rs_pci*p){return !p||p->removed;}
 static struct nv_rs_irq *expected_retired;
-struct ctx {int mask_error,post_sync_mask_error,unmask_error,top_result,masks,unmasks,tops,threads;bool remove_on_mask;};
-static int mask(void*x){struct ctx*c=x;c->masks++;if(c->remove_on_mask)expected_retired->pci->removed=true;if(c->post_sync_mask_error&&c->masks>=2){int e=c->post_sync_mask_error;c->post_sync_mask_error=0;return e;}return c->mask_error;}
+struct ctx {int mask_error,post_sync_mask_error,unmask_error,top_result,masks,unmasks,tops,threads;bool remove_on_mask,remove_on_post_sync_mask;};
+static int mask(void*x){struct ctx*c=x;c->masks++;if(c->remove_on_mask)expected_retired->pci->removed=true;if(c->post_sync_mask_error&&c->masks>=2){if(c->remove_on_post_sync_mask)expected_retired->pci->removed=true;int e=c->post_sync_mask_error;c->post_sync_mask_error=0;return e;}return c->mask_error;}
 static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>0);return c->unmask_error;}
 static unsigned int top(void*x,unsigned int i){struct ctx*c=x;(void)i;c->tops++;return c->top_result;}
 static void thread(void*x,unsigned int i){struct ctx*c=x;(void)i;c->threads++;}
@@ -193,10 +193,27 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  c.remove_on_mask = true;
  syncs = 0;
  disables = 0;
- assert(nv_rs_irq_quiesce(irq) == -EIO);
+ assert(!nv_rs_irq_quiesce(irq));
  assert(disables == 2 && syncs == 2);
  c.remove_on_mask = false;
  c.mask_error = 0;
+ pci.removed = false;
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ reset();
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ expected_retired = irq;
+ c.masks = 0;
+ c.unmasks = 0;
+ c.post_sync_mask_error = -EIO;
+ c.remove_on_post_sync_mask = true;
+ syncs = 0;
+ disables = 0;
+ assert(!nv_rs_irq_quiesce(irq));
+ assert(c.masks == 2 && c.unmasks == 0 && disables == 2 && syncs == 2);
+ c.remove_on_post_sync_mask = false;
  pci.removed = false;
  assert(!nv_rs_irq_close(irq));
  tests++;
@@ -218,5 +235,5 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  tests++;
 
  reset();
- return tests == 27 ? 0 : 1;
+ return tests == 28 ? 0 : 1;
 }
