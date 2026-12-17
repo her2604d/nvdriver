@@ -3261,6 +3261,10 @@ pub(crate) unsafe fn stop_channel_context(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_void) -> bool {
     let _guard = unsafe { RmapiNodeLockGuard::acquire() };
+    if crate::irq::has_deferred_cold_irq_closes_for_pci(pci) {
+        #[cfg(not(feature = "host"))]
+        crate::uvm_interface_ffi::queue_backing_reclaim();
+    }
     let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
         return false;
     };
@@ -3599,6 +3603,7 @@ fn retired_pages_that_the_allocator_refuses_are_not_published() {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+    crate::irq::retry_deferred_cold_irq_closes_for_pci(pci)?;
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     let generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
     let recovered =
@@ -4835,6 +4840,7 @@ unsafe fn with_runtime_bar1_engines<T>(run: impl FnOnce(&mut LiveEnginePool) -> 
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn reserve_runtime_bar1(pci: *mut core::ffi::c_void) -> Result<usize, i32> {
+    crate::irq::retry_deferred_cold_irq_closes_for_pci(pci)?;
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     if gpu_id == u32::MAX {
         return Err(-19);
@@ -4918,6 +4924,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             clear_live_fan_slot(facts, gpu_id);
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
+            crate::uvm_interface_ffi::mark_live_gpu_stopping(gpu_id, !retired);
             if !retired {
                 return Err(-5);
             }
@@ -10369,6 +10376,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             nv_rs_rmapi_drain_uvm_unpins();
             #[cfg(not(nv_rs_edu_guest))]
             {
+                if crate::irq::retry_all_deferred_cold_irq_closes() {
+                    return EBUSY;
+                }
                 if !(&mut *ptr::addr_of_mut!(LIVE_ENGINES)).shutdown_quiesced() {
                     return EBUSY;
                 }

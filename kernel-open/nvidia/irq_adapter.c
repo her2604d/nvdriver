@@ -385,11 +385,11 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
     if (hardware_live && was_armed && !nv_rs_pci_is_removed(owner->pci)) {
         error = owner->ops.mask(owner->context);
         if (error && !nv_rs_pci_is_removed(owner->pci)) {
+            smp_store_release(&owner->armed, true);
             if (was_lines_enabled) {
                 for (i = 0; i < owner->count; i++) enable_irq(owner->vectors[i].linux_irq);
                 owner->lines_enabled = true;
             }
-            smp_store_release(&owner->armed, true);
         }
     }
 done:

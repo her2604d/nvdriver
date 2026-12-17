@@ -670,7 +670,10 @@ fn reclaim_engine_backings(iface: &mut UvmInterfaceRegistry, retry_unmap: bool) 
             }
             outcome
         });
-        iface.sync_rm_live_gpus(|gpu_id| engines.retains_gpu(gpu_id));
+        iface.sync_rm_live_gpus_with_retention(
+            |gpu_id| engines.by_gpu(gpu_id).is_some() || crate::ga10x::get(gpu_id).is_some(),
+            |gpu_id| engines.retains_gpu(gpu_id) || crate::ga10x::get(gpu_id).is_some(),
+        );
         retry
     });
     schedule_retirement_retry(retry);
@@ -710,6 +713,11 @@ fn retire_channel_batch(iface: &mut UvmInterfaceRegistry, scope: Option<UvmChann
     }
     schedule_retirement_retry(first_error != NvStatus::OK);
     first_error
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn mark_live_gpu_stopping(gpu_id: u32, retained: bool) {
+    unsafe { iface_mut().mark_gpu_stopping_by_id(gpu_id, retained) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -859,7 +867,12 @@ pub unsafe extern "C" fn nv_rs_uvm_reclaim_backings() {
         }
         reclaim_backings(iface_mut(), true);
     }
-    schedule_retirement_retry(retry_unpins || crate::gsp_bringup::retry_access_bits_buf_frees());
+    let deferred_irq_pending = crate::irq::retry_all_deferred_cold_irq_closes();
+    schedule_retirement_retry(
+        retry_unpins
+            || deferred_irq_pending
+            || crate::gsp_bringup::retry_access_bits_buf_frees(),
+    );
     finish_retiring_parents();
 }
 

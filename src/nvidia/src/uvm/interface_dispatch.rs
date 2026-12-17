@@ -584,6 +584,7 @@ impl<S: PmaStorage> PmaRanges<S> {
 struct RegisteredGpu {
     desc: UvmGpuDescriptor,
     rm_live: bool,
+    rm_retained: bool,
     refcount: u32,
     pma_floor: u64,
     pma_next_phys: u64,
@@ -1185,6 +1186,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             if let Some(slot) = self.gpus[idx].as_mut() {
                 slot.desc = desc;
                 slot.rm_live = true;
+                slot.rm_retained = false;
                 return Ok(idx);
             }
         }
@@ -1194,6 +1196,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 *slot = Some(RegisteredGpu {
                     desc,
                     rm_live: true,
+                    rm_retained: false,
                     refcount: 0,
                     pma_floor: self.pma_floor,
                     pma_next_phys: self.pma_floor,
@@ -1209,7 +1212,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         let Some(g) = self.gpus[idx].as_ref() else {
             return false;
         };
-        if g.rm_live || g.refcount != 0 || !self.pma.is_gpu_empty(idx) {
+        if g.rm_live || g.rm_retained || g.refcount != 0 || !self.pma.is_gpu_empty(idx) {
             return false;
         }
         if self.devices.iter().flatten().any(|d| d.gpu_index == idx) {
@@ -1249,10 +1252,29 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if let Some(idx) = self.find_gpu_index(uuid) {
             if let Some(gpu) = self.gpus[idx].as_mut() {
                 gpu.rm_live = false;
+                gpu.rm_retained = false;
             }
             if self.can_reclaim_gpu_slot(idx) {
                 self.gpus[idx] = None;
             }
+        }
+    }
+
+    /// Marks any descriptor with `desc.gpu_id == gpu_id` (`gpu_id != 0`) as stopping/inactive
+    /// on the RM side (`rm_live = false`, `rm_retained = retained`), blocking new `register_gpu`
+    /// and `device_create` attachments while keeping existing UVM handles valid.
+    pub fn mark_gpu_stopping_by_id(&mut self, gpu_id: u32, retained: bool) {
+        if gpu_id == 0 {
+            return;
+        }
+        for gpu in self.gpus.iter_mut().flatten() {
+            if gpu.desc.gpu_id == gpu_id {
+                gpu.rm_live = false;
+                gpu.rm_retained = retained;
+            }
+        }
+        if !retained {
+            self.reclaim_retired_gpu_slots();
         }
     }
 
@@ -1266,10 +1288,26 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     /// Synchronizes `rm_live` across all descriptors with `desc.gpu_id != 0` against the live
     /// RM engine table and reclaims any retired slots that have no remaining UVM references.
-    pub fn sync_rm_live_gpus(&mut self, mut is_rm_live: impl FnMut(u32) -> bool) {
+    pub fn sync_rm_live_gpus(&mut self, is_rm_live: impl FnMut(u32) -> bool) {
+        self.sync_rm_live_gpus_with_retention(is_rm_live, |_| false);
+    }
+
+    /// Synchronizes `rm_live` (attachment eligibility) separately from RM slot retention so an
+    /// inactive GPU retained for deferred IRQ/MMU teardown immediately rejects new UVM
+    /// attachments (`!is_rm_live(id)`) while keeping its descriptor slot reserved until both RM
+    /// retention (`!is_rm_retaining(id)`) and all existing UVM references have finished.
+    pub fn sync_rm_live_gpus_with_retention(
+        &mut self,
+        mut is_rm_live: impl FnMut(u32) -> bool,
+        mut is_rm_retaining: impl FnMut(u32) -> bool,
+    ) {
         for gpu in self.gpus.iter_mut().flatten() {
-            if gpu.desc.gpu_id != 0 && !is_rm_live(gpu.desc.gpu_id) {
-                gpu.rm_live = false;
+            if gpu.desc.gpu_id != 0 {
+                let id = gpu.desc.gpu_id;
+                if !is_rm_live(id) {
+                    gpu.rm_live = false;
+                }
+                gpu.rm_retained = !gpu.rm_live && is_rm_retaining(id);
             }
         }
         self.reclaim_retired_gpu_slots();
@@ -7137,5 +7175,50 @@ mod tests {
             .unwrap();
         assert!(reg.register_gpu(&uuid).is_ok());
         assert!(reg.device_create(session, &uuid).is_ok());
+    }
+
+    #[test]
+    fn stopped_retained_gpu_rejects_new_attachments_while_preserving_cleanup_and_slot_retention() {
+        const GIB: u64 = 1 << 30;
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let retained_id = 0x5100u32;
+        let retained_uuid = [0x51; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100(retained_uuid, 0x1db1 << 16, 16 * GIB);
+        desc.gpu_id = retained_id;
+        reg.add_probed_gpu(desc).unwrap();
+        for i in 1..MAX_UVM_GPUS {
+            let mut extra = UvmGpuDescriptor::tesla_v100([i as u8; 16], 0x1db1 << 16, 16 * GIB);
+            extra.gpu_id = 0x6000 + i as u32;
+            reg.add_probed_gpu(extra).unwrap();
+        }
+
+        let _info = reg.register_gpu(&retained_uuid).unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let existing_dev = reg.device_create(session, &retained_uuid).unwrap();
+
+        // Simulate failed IRQ-disarm teardown: GPU engine is inactive (`!is_rm_live`)
+        // while RM still retains the engine slot (`is_rm_retaining`).
+        reg.sync_rm_live_gpus_with_retention(|id| id != retained_id, |_| true);
+        assert_eq!(
+            reg.register_gpu(&retained_uuid),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+        assert_eq!(
+            reg.device_create(session, &retained_uuid),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+
+        // Existing UVM handles clean up cleanly while RM still retains the slot.
+        reg.device_destroy(existing_dev, |_| {});
+        reg.unregister_gpu(&retained_uuid);
+        assert_eq!(reg.gpu_refcount(&retained_uuid), 0);
+        reg.sync_rm_live_gpus_with_retention(|id| id != retained_id, |_| true);
+        let mut overflow = UvmGpuDescriptor::tesla_v100([0xfe; 16], 0x1db1 << 16, 16 * GIB);
+        overflow.gpu_id = 0x7777;
+        assert!(reg.add_probed_gpu(overflow).is_err());
+
+        // Once RM retention also clears, the unreferenced slot is reclaimed.
+        reg.sync_rm_live_gpus_with_retention(|id| id != retained_id, |id| id != retained_id);
+        assert!(reg.add_probed_gpu(overflow).is_ok());
     }
 }
