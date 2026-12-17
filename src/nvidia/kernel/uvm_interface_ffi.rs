@@ -651,7 +651,7 @@ fn reclaim_retained_bridge_chan_pages(iface: &UvmInterfaceRegistry) {
 fn reclaim_engine_backings(iface: &mut UvmInterfaceRegistry, retry_unmap: bool) {
     let retry = crate::rmapi_node::with_uvm_backing(|engines, _| {
         iface.retire_engine_channels(|lifetime| engines.uvm_lifetime_retired(lifetime));
-        iface.reclaim_sysmem(|backing, va, bytes, active_pde3, can_retry| {
+        let retry = iface.reclaim_sysmem(|backing, va, bytes, active_pde3, can_retry| {
             let outcome = if engines.uvm_lifetime_retired(backing.lifetime) {
                 UvmSysmemReclaim::Released
             } else if retry_unmap
@@ -669,7 +669,9 @@ fn reclaim_engine_backings(iface: &mut UvmInterfaceRegistry, retry_unmap: bool) 
                 free_owned_sysmem(backing.cpu_ptr);
             }
             outcome
-        })
+        });
+        iface.sync_rm_live_gpus(|gpu_id| engines.retains_gpu(gpu_id));
+        retry
     });
     schedule_retirement_retry(retry);
     reclaim_retained_bridge_chan_pages(iface);
@@ -935,9 +937,10 @@ unsafe fn register_live_gpu_inner(
             desc.dma_addressable_limit = limit;
         }
         let iface = iface_mut();
-        // The UVM registry has 16 fixed slots and frees none: a rejected new UUID must
-        // fail registration so the caller takes its rollback path instead of leaving UVM
-        // unable to find the GPU. An update to an existing UUID still succeeds here.
+        // The UVM registry has 16 fixed slots (reclaiming retired RM descriptors once
+        // zero UVM references remain): a rejected new UUID must fail registration so the
+        // caller takes its rollback path instead of leaving UVM unable to find the GPU.
+        // An update to an existing UUID still succeeds here.
         if iface.add_probed_gpu(desc).is_err() {
             if bar0_vaddr != 0 {
                 let _ = crate::rmapi_engine::register_live_gpu_bar0(gpu_id, 0);
@@ -4902,6 +4905,34 @@ pub extern "C" fn nv_rs_uvm_iface_pbdma_poll_gate(bar0_vaddr: u64, enter: bool) 
     crate::rmapi_engine::pbdma_poll_gate_for_bar0(bar0_vaddr, enter)
 }
 
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_uvm_iface_fault_poll_gate(bar0_vaddr: u64, enter: bool) -> bool {
+    crate::rmapi_engine::fault_poll_gate_for_bar0(bar0_vaddr, enter)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nv_rs_uvm_iface_select_pbdma_device_clear_mask(
+    m0: u32,
+    m1: u32,
+    m2: u32,
+    m3: u32,
+    d0: u32,
+    d1: u32,
+    d2: u32,
+    d3: u32,
+) -> i32 {
+    match nv_rs_core::gpu::gv100_irq_service::select_pbdma_device_clear_mask(
+        &[m0, m1, m2, m3],
+        &[d0, d1, d2, d3],
+    ) {
+        Some(mask) => i32::from(mask),
+        None => -1,
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn pma_bulk_free_preserves_split_capacity_under_memory_pressure() {
@@ -5113,6 +5144,7 @@ mod register_live_gpu_tests {
 
     #[test]
     fn register_live_gpu_fails_when_the_uvm_registry_is_full() {
+        let _pool_guard = crate::rmapi_node::lock_test_engine_pool();
         let _qguard = crate::gsp_bringup::test_quarantine_lock();
         unsafe {
             *test_iface_registry() = new_iface_registry();
@@ -5124,7 +5156,7 @@ mod register_live_gpu_tests {
                     reg.add_probed_gpu(desc).unwrap();
                 }
             }
-            // A 17th distinct UUID is rejected by the fixed 16-slot registry, so the
+            // A 17th distinct UUID is rejected when all 16 slots are live in RM, so the
             // registration reports failure instead of silently returning true.
             assert!(!register_live_gv100(
                 0x2000,
@@ -5150,8 +5182,39 @@ mod register_live_gpu_tests {
                 (0, 0)
             ));
             let (session, _) = test_iface_registry().session_create().unwrap();
-            assert!(test_iface_registry().device_create(session, &[0; 16]).is_ok());
+            let dev0 = test_iface_registry().device_create(session, &[0; 16]).unwrap();
             assert!(test_iface_registry().device_create(session, &[0xaa; 16]).is_err());
+
+            // Retiring slot 0 in RM while UVM still holds `dev0` (or `register_gpu`) keeps
+            // slot 0 alive so a 17th UUID is still refused; once UVM destroys `dev0`, slot 0
+            // is reclaimed and the 17th UUID succeeds.
+            test_iface_registry().register_gpu(&[0; 16]).unwrap();
+            test_iface_registry().retire_probed_gpu_by_id(0x1000);
+            assert!(!register_live_gv100(
+                0x2000,
+                [0xaa; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                0,
+                0,
+                0,
+                (0, 0)
+            ));
+            test_iface_registry().device_destroy(dev0, |_| {});
+            test_iface_registry().unregister_gpu(&[0; 16]);
+            assert!(register_live_gv100(
+                0x2000,
+                [0xaa; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                0,
+                0,
+                0,
+                (0, 0)
+            ));
+            assert!(test_iface_registry().device_create(session, &[0xaa; 16]).is_ok());
             *test_iface_registry() = new_iface_registry();
         }
     }

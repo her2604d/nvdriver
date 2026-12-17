@@ -109,6 +109,9 @@ extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 mode
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
 extern bool nv_rs_uvm_iface_pbdma_poll_gate(u64 bar0_vaddr, bool enter);
+extern bool nv_rs_uvm_iface_fault_poll_gate(u64 bar0_vaddr, bool enter);
+extern s32 nv_rs_uvm_iface_select_pbdma_device_clear_mask(u32 m0, u32 m1, u32 m2, u32 m3,
+							  u32 d0, u32 d1, u32 d2, u32 d3);
 
 static UvmPmaStatistics g_pma_stats;
 static bool debug_trace;
@@ -305,12 +308,25 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 						if (pi0 == U32_MAX)
 							continue;
 						if (pi0 & 0x00800000u) {
-							/* Acknowledge PBDMA SW_METHOD (e.g. GP100_UVM_SW 0xc076
-							 * SET_OBJECT on subchannel 5) by clearing METHOD0.VALID
-							 * and W1Cing NV_PPBDMA_INTR_0_DEVICE (bit 23). */
-							u32 pm0 = readl(b + 0x400c0 + i * 0x2000);
-							if (pm0 != U32_MAX) {
-								writel(pm0 & ~0x80000000u, b + 0x400c0 + i * 0x2000);
+							/* Service all 4 PBDMA METHOD/DATA slots using RM's exact
+							 * completion rule before W1Cing NV_PPBDMA_INTR_0_DEVICE (bit 23). */
+							u32 pm[4], pd[4], s;
+							s32 clear_mask;
+
+							for (s = 0; s < 4; s++) {
+								pm[s] = readl(b + 0x400c0 + i * 0x2000 + s * 8);
+								pd[s] = readl(b + 0x400c4 + i * 0x2000 + s * 8);
+							}
+							clear_mask = nv_rs_uvm_iface_select_pbdma_device_clear_mask(
+								pm[0], pm[1], pm[2], pm[3],
+								pd[0], pd[1], pd[2], pd[3]);
+							if (clear_mask >= 0) {
+								for (s = 0; s < 4; s++) {
+									if ((u32)clear_mask & (1u << s)) {
+										writel(0, b + 0x400c4 + i * 0x2000 + s * 8);
+										writel(0x80400008u, b + 0x400c0 + i * 0x2000 + s * 8);
+									}
+								}
 								writel(0x00800000u, b + 0x40108 + i * 0x2000);
 							}
 						} else if (pi0 && debug_trace) {
@@ -331,17 +347,28 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 			continue;
 		/* Dispatch GV100 replayable MMU page fault notifications to stock nvidia-uvm.ko's
 		 * registered isrTopHalf callback whenever fault buffer GET != PUT or the replayable
-		 * fault interrupt bit (0x08000000 in 0x100a20) is asserted. */
+		 * fault interrupt bit (0x08000000 in 0x100a20) is asserted. Fault polling uses its
+		 * own BAR0 mapping-lifetime gate and NV_PMC_BOOT_0 accessibility check rather than
+		 * inheriting PBDMA ownership denial. */
 		if (atomic_read(&g_uvm_ops_valid)) {
 			smp_rmb();
 			if (g_uvm_ops.isrTopHalf) {
-				u32 fget = readl(b + 0x100e40);
-				u32 fput = readl(b + 0x100e44);
-				u32 pmc_mmu = readl(b + 0x100a20);
-				if (fget != U32_MAX && fput != U32_MAX && pmc_mmu != U32_MAX &&
-				    (fget != fput || (pmc_mmu & 0x08000000u))) {
-					g_uvm_ops.isrTopHalf(&g_pbdma_poll_active_gpus[k].uuid);
+				bool notify_fault = false;
+
+				if (nv_rs_uvm_iface_fault_poll_gate(g_pbdma_poll_active_gpus[k].bar0, true)) {
+					if (readl(b + 0x000000) != U32_MAX) {
+						u32 fget = readl(b + 0x100e40);
+						u32 fput = readl(b + 0x100e44);
+						u32 pmc_mmu = readl(b + 0x100a20);
+						if (fget != U32_MAX && fput != U32_MAX && pmc_mmu != U32_MAX &&
+						    (fget != fput || (pmc_mmu & 0x08000000u))) {
+							notify_fault = true;
+						}
+					}
+					nv_rs_uvm_iface_fault_poll_gate(g_pbdma_poll_active_gpus[k].bar0, false);
 				}
+				if (notify_fault)
+					g_uvm_ops.isrTopHalf(&g_pbdma_poll_active_gpus[k].uuid);
 			}
 		}
 	}

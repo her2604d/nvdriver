@@ -6281,7 +6281,7 @@ unsafe fn rc_recover_fault_inner(
         ) = {
             let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
                 if irq_quiesced {
-                    let _ = crate::rmapi_engine::rearm_irq_handle(irq_handle);
+                    let _ = crate::rmapi_engine::rearm_irq_for_gpu(gpu_id, irq_handle);
                 }
                 if deferred && !stale_out.is_null() {
                     ptr::write(stale_out, true);
@@ -6433,7 +6433,7 @@ unsafe fn rc_recover_fault_inner(
                     crate::rmapi_engine::notify_gr_reset_complete(pci_for_note);
                 }
             } else {
-                let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
+                let rearm_err = crate::rmapi_engine::rearm_irq_for_gpu(gpu_id, irq_handle);
                 if rearm_err != 0 {
                     crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
                 }
@@ -6661,7 +6661,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             &mut follow_up_faults,
         );
         if irq_quiesced {
-            let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
+            let rearm_err = crate::rmapi_engine::rearm_irq_for_gpu(gpu_id, irq_handle);
             if rearm_err != 0 {
                 crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
             }
@@ -6936,7 +6936,7 @@ pub(crate) fn check_uvm_kinds(
     });
 }
 
-#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) fn lock_test_engine_pool() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     // A failed test poisons the lock; the tests after it must still run their own checks.

@@ -16,8 +16,8 @@ use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
     PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
-    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE,
-    XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
+    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_CLEAR_0,
+    PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE, XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -602,25 +602,34 @@ impl LiveIrqContext {
             };
             log_gv100_service_outcome(gpu_id, &outcome, final_servicer.active_mask, 0, pmc0);
             // If `live_irq_mask` raced concurrently with `thread_service_into_with_sink`
-            // during `nv_rs_irq_quiesce`, re-mask only the stall bank (`PMC_INTR_EN_CLEAR_0`)
-            // before returning so `synchronize_irq` guarantees stall interrupts stay masked
-            // without disabling healthy non-stall completion interrupts on PGRAPH quarantine
-            // (the chained mask callback handles non-stall quiesce independently).
+            // during `nv_rs_irq_quiesce`, re-mask only the managed stall bits
+            // (`PMC_INTR_EN_CLEAR_0`) before returning so `synchronize_irq` guarantees
+            // stall interrupts stay masked without disabling Pascal HUB (`0x200`) or
+            // healthy non-stall completion interrupts on PGRAPH quarantine.
+            let mut remask_failed = false;
             if !self.armed.load(Ordering::SeqCst) {
                 let mut top_io = IrqTopIo(pci);
-                let _ = StormGuardedServicer::mask_stall(&mut top_io, base_servicer.active_mask);
+                if !pci_is_removed(pci)
+                    && StormGuardedServicer::mask_stall(&mut top_io, base_servicer.active_mask)
+                        .is_err()
+                {
+                    remask_failed = true;
+                }
             }
-            if (final_servicer.active_mask & PMC_BIT_PFIFO) == 0 {
+            if (final_servicer.active_mask & PMC_BIT_PFIFO) == 0 && !remask_failed {
                 release_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ);
             }
             return (gpu_id, runtime_gen);
         }
         let failed_mask = base_servicer.active_mask;
+        let mask_confirmed =
+            pci_is_removed(pci) || StormGuardedServicer::mask_stall(&mut io, failed_mask).is_ok();
         self.stuck_mask.fetch_or(failed_mask, Ordering::AcqRel);
-        self.active_mask.store(0, Ordering::Release);
-        let _ = StormGuardedServicer::mask_stall(&mut io, failed_mask);
-        self.armed.store(false, Ordering::SeqCst);
-        release_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ);
+        if mask_confirmed {
+            self.active_mask.store(0, Ordering::Release);
+            self.armed.store(false, Ordering::SeqCst);
+            release_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ);
+        }
         let pmc0 = pci_read32_checked(pci, u64::from(PMC_INTR_0)).unwrap_or(u32::MAX);
         outcome.stuck_mask |= failed_mask;
         log_gv100_service_outcome(
@@ -669,25 +678,50 @@ static LIVE_IRQ_GPU: [AtomicU32; MAX_LIVE_GPUS] = [const { AtomicU32::new(0) }; 
 static LIVE_IRQ_HANDLE: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
 
-/// Lock-free per-GPU PFIFO/PBDMA ownership gate shared between RM IRQ/runtime servicing
-/// and `uvm_bridge` polling (`nv_rs_uvm_iface_pbdma_poll_gate`):
-/// - `PFIFO_OWNER_IRQ` (bit 31): held by RM from `arm_pgraph_irq` across temporary
-///   `quiesce_irq_handle`/`rearm_irq_handle` passes until `disarm_pgraph_irq` or PFIFO
-///   storm quarantine.
+const MANAGED_STALL_IRQ_MASK: u32 = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+
+fn pci_is_removed(pci: *mut c_void) -> bool {
+    if pci.is_null() {
+        return true;
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+    #[cfg(all(not(nv_rs_edu_guest), test))]
+    {
+        tests::mock_pci_removed(pci).unwrap_or_else(|| unsafe { nv_rs_pci_is_removed(pci) })
+    }
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    {
+        unsafe { nv_rs_pci_is_removed(pci) }
+    }
+}
+
+/// Lock-free per-GPU PFIFO/PBDMA & BAR0 ownership gate shared between RM IRQ/runtime
+/// servicing and `uvm_bridge` polling (`nv_rs_uvm_iface_pbdma_poll_gate` /
+/// `nv_rs_uvm_iface_fault_poll_gate`):
+/// - `PFIFO_OWNER_IRQ` (bit 31): held by RM while the IRQ servicer owns PFIFO.
 /// - `PFIFO_OWNER_SERVICING` (bit 30): held across synchronous `clear_pfifo_pbdma_intrs`.
 /// - `PFIFO_OWNER_RETIRING` (bit 29): asserted by `register_live_gpu_bar0(gpu_id, 0)` so
-///   an outlasting bridge poll blocks new entries and completes the deferred slot clear
-///   on exit without stranding `PFIFO_OWNER_SERVICING`.
-/// - bits `0..29` (`PFIFO_BRIDGE_MASK`): in-flight `uvm_bridge` PBDMA poll refcount.
+///   any outlasting bridge PBDMA or fault poll blocks new entries and completes the
+///   deferred slot clear on exit without stranding RM owner bits.
+/// - bits `0..14` (`PFIFO_PBDMA_REF_MASK`): in-flight `uvm_bridge` PBDMA poll refcount.
+/// - bits `14..28` (`PFIFO_FAULT_REF_MASK`): in-flight `uvm_bridge` replayable-fault BAR0 refcount.
 const PFIFO_SLOT_FREE: u32 = 0;
 const PFIFO_SLOT_BUSY: u32 = u32::MAX;
 const PFIFO_OWNER_IRQ: u32 = 1 << 31;
 const PFIFO_OWNER_SERVICING: u32 = 1 << 30;
 const PFIFO_OWNER_RETIRING: u32 = 1 << 29;
 const PFIFO_OWNER_FINALIZING: u32 = 1 << 28;
+const PFIFO_RETIRING_MASK: u32 = PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING;
 const PFIFO_RM_MASK: u32 =
     PFIFO_OWNER_IRQ | PFIFO_OWNER_SERVICING | PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING;
-const PFIFO_BRIDGE_MASK: u32 = 0x0fff_ffff;
+const PFIFO_PBDMA_REF_UNIT: u32 = 1;
+const PFIFO_PBDMA_REF_MASK: u32 = 0x0000_3fff;
+const PFIFO_FAULT_REF_UNIT: u32 = 1 << 14;
+const PFIFO_FAULT_REF_MASK: u32 = 0x0fff_c000;
+const PFIFO_ALL_BRIDGE_REFS_MASK: u32 = PFIFO_PBDMA_REF_MASK | PFIFO_FAULT_REF_MASK;
 
 static LIVE_GPU_BAR0_GPU: [AtomicU32; MAX_LIVE_GPUS] =
     [const { AtomicU32::new(PFIFO_SLOT_FREE) }; MAX_LIVE_GPUS];
@@ -905,16 +939,24 @@ fn pfifo_active_slot_for_gpu(gpu_id: u32, create: bool) -> Option<usize> {
     None
 }
 
-fn wait_bridge_pbdma_quiesced(slot: usize) -> bool {
+fn wait_bridge_mask_quiesced(slot: usize, mask: u32) -> bool {
     for _ in 0..50_000u32 {
         let (_, low) = unpack_pfifo_owner(LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire));
-        if (low & PFIFO_BRIDGE_MASK) == 0 {
+        if (low & mask) == 0 {
             return true;
         }
         pfifo_spin_pause();
     }
     let (_, low) = unpack_pfifo_owner(LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire));
-    (low & PFIFO_BRIDGE_MASK) == 0
+    (low & mask) == 0
+}
+
+fn wait_bridge_pbdma_quiesced(slot: usize) -> bool {
+    wait_bridge_mask_quiesced(slot, PFIFO_PBDMA_REF_MASK)
+}
+
+fn wait_all_bridge_bar0_quiesced(slot: usize) -> bool {
+    wait_bridge_mask_quiesced(slot, PFIFO_ALL_BRIDGE_REFS_MASK)
 }
 
 fn finish_retiring_pfifo_slot(slot: usize) -> bool {
@@ -924,7 +966,7 @@ fn finish_retiring_pfifo_slot(slot: usize) -> bool {
         if sgen == 0
             || (low & PFIFO_OWNER_RETIRING) == 0
             || (low & PFIFO_OWNER_FINALIZING) != 0
-            || (low & PFIFO_BRIDGE_MASK) != 0
+            || (low & PFIFO_ALL_BRIDGE_REFS_MASK) != 0
         {
             return false;
         }
@@ -958,7 +1000,7 @@ fn wait_pfifo_slot_freed(slot: usize, gpu_id: u32) -> bool {
         if sgen != 0
             && (low & PFIFO_OWNER_RETIRING) != 0
             && (low & PFIFO_OWNER_FINALIZING) == 0
-            && (low & PFIFO_BRIDGE_MASK) == 0
+            && (low & PFIFO_ALL_BRIDGE_REFS_MASK) == 0
         {
             let _ = finish_retiring_pfifo_slot(slot);
             if LIVE_GPU_BAR0_GPU[slot].load(Ordering::Acquire) != gpu_id {
@@ -1124,7 +1166,7 @@ pub(crate) fn register_live_gpu_bar0(gpu_id: u32, bar0: u64) -> bool {
             }
         }
         if let Some(slot) = pfifo_active_slot_for_gpu(gpu_id, false) {
-            if !wait_bridge_pbdma_quiesced(slot) {
+            if !wait_all_bridge_bar0_quiesced(slot) {
                 return false;
             }
             let old_bar0 = LIVE_GPU_BAR0_ADDR[slot].load(Ordering::Acquire);
@@ -1140,12 +1182,12 @@ pub(crate) fn register_live_gpu_bar0(gpu_id: u32, bar0: u64) -> bool {
                 let (sgen, low) = unpack_pfifo_owner(cur);
                 if sgen == 0
                     || LIVE_GPU_BAR0_GPU[slot].load(Ordering::Acquire) != gpu_id
-                    || (low & (PFIFO_OWNER_RETIRING | PFIFO_OWNER_FINALIZING)) != 0
+                    || (low & PFIFO_RETIRING_MASK) != 0
                 {
                     break;
                 }
-                if (low & PFIFO_BRIDGE_MASK) != 0 {
-                    if !wait_bridge_pbdma_quiesced(slot) {
+                if (low & PFIFO_ALL_BRIDGE_REFS_MASK) != 0 {
+                    if !wait_all_bridge_bar0_quiesced(slot) {
                         return false;
                     }
                     cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
@@ -1189,7 +1231,7 @@ pub(crate) fn register_live_gpu_bar0(gpu_id: u32, bar0: u64) -> bool {
     for i in 0..MAX_LIVE_GPUS {
         if LIVE_GPU_BAR0_GPU[i].load(Ordering::Acquire) == gpu_id {
             let _ = pfifo_set_low_bits(i, PFIFO_OWNER_RETIRING);
-            if !wait_bridge_pbdma_quiesced(i) {
+            if !wait_all_bridge_bar0_quiesced(i) {
                 return false;
             }
             let _ = finish_retiring_pfifo_slot(i);
@@ -1201,17 +1243,17 @@ pub(crate) fn register_live_gpu_bar0(gpu_id: u32, bar0: u64) -> bool {
     !has_live_pfifo_slot(gpu_id)
 }
 
-fn release_pfifo_bridge_ref(slot: usize, expected_gen: u32) -> bool {
+fn release_bar0_bridge_ref(slot: usize, expected_gen: u32, unit: u32, field_mask: u32) -> bool {
     if expected_gen == 0 {
         return false;
     }
     let mut cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
     loop {
         let (sgen, low) = unpack_pfifo_owner(cur);
-        if sgen != expected_gen || (low & PFIFO_BRIDGE_MASK) == 0 {
+        if sgen != expected_gen || (low & field_mask) < unit {
             return false;
         }
-        let next_low = low - 1;
+        let next_low = low - unit;
         match LIVE_PFIFO_OWNER[slot].compare_exchange_weak(
             cur,
             pack_pfifo_owner(expected_gen, next_low),
@@ -1219,7 +1261,9 @@ fn release_pfifo_bridge_ref(slot: usize, expected_gen: u32) -> bool {
             Ordering::Acquire,
         ) {
             Ok(_) => {
-                if (next_low & PFIFO_BRIDGE_MASK) == 0 && (next_low & PFIFO_OWNER_RETIRING) != 0 {
+                if (next_low & PFIFO_ALL_BRIDGE_REFS_MASK) == 0
+                    && (next_low & PFIFO_OWNER_RETIRING) != 0
+                {
                     let _ = finish_retiring_pfifo_slot(slot);
                 }
                 return true;
@@ -1229,7 +1273,15 @@ fn release_pfifo_bridge_ref(slot: usize, expected_gen: u32) -> bool {
     }
 }
 
-fn try_enter_pfifo_bridge_ref(slot: usize, bar0: u64, expected_owner_gpu: u32, expected_gen: u32) -> bool {
+fn try_enter_bar0_bridge_ref(
+    slot: usize,
+    bar0: u64,
+    expected_owner_gpu: u32,
+    expected_gen: u32,
+    deny_mask: u32,
+    unit: u32,
+    field_mask: u32,
+) -> bool {
     if expected_gen == 0
         || expected_owner_gpu == PFIFO_SLOT_FREE
         || expected_owner_gpu == PFIFO_SLOT_BUSY
@@ -1239,15 +1291,12 @@ fn try_enter_pfifo_bridge_ref(slot: usize, bar0: u64, expected_owner_gpu: u32, e
     let mut cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
     loop {
         let (sgen, low) = unpack_pfifo_owner(cur);
-        if sgen != expected_gen
-            || (low & PFIFO_RM_MASK) != 0
-            || (low & PFIFO_BRIDGE_MASK) == PFIFO_BRIDGE_MASK
-        {
+        if sgen != expected_gen || (low & deny_mask) != 0 || (low & field_mask) == field_mask {
             return false;
         }
         match LIVE_PFIFO_OWNER[slot].compare_exchange_weak(
             cur,
-            pack_pfifo_owner(expected_gen, low + 1),
+            pack_pfifo_owner(expected_gen, low + unit),
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
@@ -1260,11 +1309,11 @@ fn try_enter_pfifo_bridge_ref(slot: usize, bar0: u64, expected_owner_gpu: u32, e
                     && post_gpu == expected_owner_gpu
                     && post_gen == expected_gen
                     && owner_gen == expected_gen
-                    && (post_low & PFIFO_RM_MASK) == 0
+                    && (post_low & deny_mask) == 0
                 {
                     return true;
                 }
-                let _ = release_pfifo_bridge_ref(slot, expected_gen);
+                let _ = release_bar0_bridge_ref(slot, expected_gen, unit, field_mask);
                 return false;
             }
             Err(observed) => cur = observed,
@@ -1272,7 +1321,36 @@ fn try_enter_pfifo_bridge_ref(slot: usize, bar0: u64, expected_owner_gpu: u32, e
     }
 }
 
-pub(crate) fn pbdma_poll_gate_for_bar0(bar0: u64, enter: bool) -> bool {
+#[cfg(test)]
+fn release_pfifo_bridge_ref(slot: usize, expected_gen: u32) -> bool {
+    release_bar0_bridge_ref(slot, expected_gen, PFIFO_PBDMA_REF_UNIT, PFIFO_PBDMA_REF_MASK)
+}
+
+#[cfg(test)]
+fn try_enter_pfifo_bridge_ref(
+    slot: usize,
+    bar0: u64,
+    expected_owner_gpu: u32,
+    expected_gen: u32,
+) -> bool {
+    try_enter_bar0_bridge_ref(
+        slot,
+        bar0,
+        expected_owner_gpu,
+        expected_gen,
+        PFIFO_RM_MASK,
+        PFIFO_PBDMA_REF_UNIT,
+        PFIFO_PBDMA_REF_MASK,
+    )
+}
+
+fn bar0_poll_gate_inner(
+    bar0: u64,
+    enter: bool,
+    deny_mask: u32,
+    unit: u32,
+    field_mask: u32,
+) -> bool {
     if bar0 == 0 {
         return false;
     }
@@ -1286,11 +1364,39 @@ pub(crate) fn pbdma_poll_gate_for_bar0(bar0: u64, enter: bool) -> bool {
             continue;
         }
         if !enter {
-            return release_pfifo_bridge_ref(i, expected_gen);
+            return release_bar0_bridge_ref(i, expected_gen, unit, field_mask);
         }
-        return try_enter_pfifo_bridge_ref(i, bar0, owner_gpu, expected_gen);
+        return try_enter_bar0_bridge_ref(
+            i,
+            bar0,
+            owner_gpu,
+            expected_gen,
+            deny_mask,
+            unit,
+            field_mask,
+        );
     }
     false
+}
+
+pub(crate) fn pbdma_poll_gate_for_bar0(bar0: u64, enter: bool) -> bool {
+    bar0_poll_gate_inner(
+        bar0,
+        enter,
+        PFIFO_RM_MASK,
+        PFIFO_PBDMA_REF_UNIT,
+        PFIFO_PBDMA_REF_MASK,
+    )
+}
+
+pub(crate) fn fault_poll_gate_for_bar0(bar0: u64, enter: bool) -> bool {
+    bar0_poll_gate_inner(
+        bar0,
+        enter,
+        PFIFO_RETIRING_MASK,
+        PFIFO_FAULT_REF_UNIT,
+        PFIFO_FAULT_REF_MASK,
+    )
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1314,12 +1420,22 @@ pub(crate) unsafe fn quiesce_irq_handle(handle: *mut c_void) -> i32 {
     unsafe { nv_rs_irq_quiesce(handle) }
 }
 
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn rearm_irq_handle(handle: *mut c_void) -> i32 {
+fn is_live_irq_ctx_armed_for_gpu(gpu_id: u32) -> bool {
+    gpu_id != 0
+        && LIVE_IRQ_CONTEXTS.iter().any(|ctx| {
+            ctx.gpu_id.load(Ordering::Acquire) == gpu_id && ctx.armed.load(Ordering::Acquire)
+        })
+}
+
+pub(crate) unsafe fn rearm_irq_for_gpu(gpu_id: u32, handle: *mut c_void) -> i32 {
     if handle.is_null() {
         return 0;
     }
-    unsafe { nv_rs_irq_arm(handle) }
+    let err = unsafe { nv_rs_irq_arm(handle) };
+    if err != 0 && !is_live_irq_ctx_armed_for_gpu(gpu_id) {
+        release_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ);
+    }
+    err
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1391,6 +1507,10 @@ impl RegisterIo for IrqTopIo {
         if self.0.is_null() {
             return Err(status::INVALID_STATE);
         }
+        #[cfg(test)]
+        if let Some(res) = tests::mock_pci_read32(self.0, u64::from(offset)) {
+            return res;
+        }
         let mut val = 0u32;
         if unsafe { nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut val) } != 0 {
             return Err(status::INVALID_STATE);
@@ -1401,6 +1521,10 @@ impl RegisterIo for IrqTopIo {
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         if self.0.is_null() {
             return Err(status::INVALID_STATE);
+        }
+        #[cfg(test)]
+        if let Some(res) = tests::mock_pci_write32(self.0, u64::from(offset), value) {
+            return res;
         }
         if unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) } != 0 {
             return Err(status::INVALID_STATE);
@@ -1415,12 +1539,14 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
             return -22;
         }
         let irq = &*ctx.cast::<LiveIrqContext>();
-        irq.armed.store(false, Ordering::SeqCst);
         let pci = irq.pci.load(Ordering::Acquire);
-        if !pci.is_null() {
+        if !pci.is_null() && !pci_is_removed(pci) {
             let mut irq_io = IrqTopIo(pci);
-            let _ = StormGuardedServicer::mask_all(&mut irq_io);
+            if StormGuardedServicer::mask_stall(&mut irq_io, MANAGED_STALL_IRQ_MASK).is_err() {
+                return -5;
+            }
         }
+        irq.armed.store(false, Ordering::SeqCst);
         0
     }
 }
@@ -1437,14 +1563,19 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         if pci.is_null() || active == 0 || (active & stuck) != 0 {
             return -5;
         }
+        if (active & PMC_BIT_PFIFO) != 0 {
+            let gpu_id = irq.gpu_id.load(Ordering::Acquire);
+            if !claim_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ) {
+                return -5;
+            }
+        }
+        irq.armed.store(true, Ordering::SeqCst);
         let mut irq_io = IrqTopIo(pci);
         if irq_io.write32(XVE_EOI, 0).is_err()
             || irq_io.write32(PMC_INTR_EN_SET_0, active).is_err()
         {
-            irq.armed.store(false, Ordering::SeqCst);
             return -5;
         }
-        irq.armed.store(true, Ordering::SeqCst);
         0
     }
 }
@@ -2119,6 +2250,7 @@ pub struct LiveEngine {
     deferred_bar1: Option<crate::bar1_bringup::DeferredRuntimeHold>,
     runtime_bar1_reserved: bool,
     pending_bar0_retire: bool,
+    pending_irq_disarm: bool,
     #[cfg(not(nv_rs_edu_guest))]
     removing_pci: *mut c_void,
     uvm_lifetime: u64,
@@ -2413,6 +2545,7 @@ impl LiveEngine {
             deferred_bar1: None,
             runtime_bar1_reserved: false,
             pending_bar0_retire: false,
+            pending_irq_disarm: false,
             #[cfg(not(nv_rs_edu_guest))]
             removing_pci: core::ptr::null_mut(),
             uvm_lifetime: 0,
@@ -2817,7 +2950,9 @@ impl LiveEngine {
         {
             return;
         }
-        self.disarm_pgraph_irq();
+        if !self.disarm_pgraph_irq_checked() {
+            return;
+        }
         let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
         if raw.is_null() || r#gen == 0 {
             return;
@@ -2828,11 +2963,11 @@ impl LiveEngine {
         if !claim_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ) {
             return;
         }
-        if StormGuardedServicer::mask_all(self).is_err() {
+        if StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_err() {
             release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
             return;
         }
-        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut servicer = StormGuardedServicer::new(MANAGED_STALL_IRQ_MASK);
         let drained = if let Some(batch) = follow_up {
             batch.set_gpu_id(self.gpu_id);
             let mut outcome = ServiceOutcome::default();
@@ -2842,15 +2977,18 @@ impl LiveEngine {
         } else {
             servicer.drain_masked(self).is_ok()
         };
+        if !drained {
+            // Do not publish or bind a mask the drain could not verify; confirm managed
+            // stall bits are masked (or PCI removed) before releasing PFIFO ownership.
+            if pci_is_removed(self.pci)
+                || StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_ok()
+            {
+                release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
+            }
+            return;
+        }
         if (servicer.active_mask & PMC_BIT_PFIFO) == 0 {
             release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
-        }
-        if !drained {
-            // Do not publish or bind a mask the drain could not verify; leave the
-            // device masked and the previously verified servicer state in place.
-            let _ = StormGuardedServicer::mask_all(self);
-            release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
-            return;
         }
         self.irq_servicer = servicer;
         if self.irq_servicer.active_mask != 0
@@ -2894,17 +3032,20 @@ impl LiveEngine {
                 self.bound_irq_gen = r#gen;
                 self.irq_handle = raw;
                 register_live_irq_handle(self.gpu_id, raw);
-                let arm_err = unsafe { nv_rs_irq_arm(raw) };
+                let arm_err = unsafe { rearm_irq_for_gpu(self.gpu_id, raw) };
                 if arm_err != 0 {
                     unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, arm_err as u32) };
-                    self.disarm_pgraph_irq();
+                    let _ = self.disarm_pgraph_irq_checked();
                 } else {
                     self.irq_armed = irq_ctx.armed.load(Ordering::Acquire);
                 }
             } else {
-                let _ = StormGuardedServicer::mask_all(self);
-                irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
-                release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
+                if pci_is_removed(self.pci)
+                    || StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_ok()
+                {
+                    irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+                    release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
+                }
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, err as u32) };
             }
         } else {
@@ -2931,28 +3072,53 @@ impl LiveEngine {
         LIVE_IRQ_CONTEXTS.get(slot)
     }
 
-    /// Disarms all PMC interrupts and quiesces the bound Linux IRQ handle before teardown.
+    /// Disarms managed PFIFO/PGRAPH PMC stall interrupts and quiesces the bound Linux IRQ
+    /// handle before teardown, retaining the IRQ context and `PFIFO_OWNER_IRQ` if masking
+    /// fails while PCI remains present.
     #[inline(never)]
     pub fn disarm_pgraph_irq(&mut self) {
-        register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
-        clear_gr_reset_deferred(self.gpu_id);
+        let _ = self.disarm_pgraph_irq_checked();
+    }
+
+    #[inline(never)]
+    fn disarm_pgraph_irq_checked(&mut self) -> bool {
+        let removed = pci_is_removed(self.pci);
         if !self.irq_handle.is_null() {
             let handle = self.irq_handle;
-            self.irq_handle = core::ptr::null_mut();
-            unsafe {
-                let _ = nv_rs_irq_quiesce(handle);
+            let mut q_err = unsafe { nv_rs_irq_quiesce(handle) };
+            if q_err != 0 && !removed {
+                if StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_ok() {
+                    q_err = unsafe { nv_rs_irq_quiesce(handle) };
+                }
+                if q_err != 0 && !pci_is_removed(self.pci) {
+                    self.pending_irq_disarm = true;
+                    return false;
+                }
             }
+            self.irq_handle = core::ptr::null_mut();
         }
+        let ctx_was_armed = self
+            .live_irq_ctx()
+            .is_some_and(|ctx| ctx.armed.load(Ordering::Acquire));
+        if (self.irq_armed || ctx_was_armed)
+            && !self.pci.is_null()
+            && !pci_is_removed(self.pci)
+            && StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_err()
+        {
+            self.pending_irq_disarm = true;
+            return false;
+        }
+        register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
+        clear_gr_reset_deferred(self.gpu_id);
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
-            self.irq_armed = irq_ctx.armed.swap(false, Ordering::AcqRel) || self.irq_armed;
+            let _ = irq_ctx.armed.swap(false, Ordering::AcqRel);
             irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
         }
-        if self.irq_armed && !self.pci.is_null() {
-            let _ = StormGuardedServicer::mask_all(self);
-        }
         self.irq_armed = false;
+        self.pending_irq_disarm = false;
         release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
+        true
     }
 
     /// Rebuilds the storm-guarded PGRAPH servicer state while the Linux IRQ line is
@@ -2975,7 +3141,7 @@ impl LiveEngine {
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
         }
-        let target_mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+        let target_mask = MANAGED_STALL_IRQ_MASK;
         if only_if_stuck
             && self.irq_servicer.stuck_mask == 0
             && (self.irq_servicer.active_mask & target_mask) == target_mask
@@ -2985,32 +3151,36 @@ impl LiveEngine {
         if !claim_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ) {
             return;
         }
-        let mask_ok = StormGuardedServicer::mask_all(self).is_ok();
-        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mask_ok = StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_ok();
+        let mut servicer = StormGuardedServicer::new(MANAGED_STALL_IRQ_MASK);
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
         let drained = mask_ok
             && servicer
                 .drain_masked_into_with_sink(self, &mut outcome, batch)
                 .is_ok();
-        if (servicer.active_mask & PMC_BIT_PFIFO) == 0 {
-            release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
-        }
         if !drained {
-            // Leave the hardware masked and sync `active_mask = 0` so `irq_ctx`
-            // matches the masked PMC bits and released `PFIFO_OWNER_IRQ`.
-            let _ = StormGuardedServicer::mask_all(self);
-            release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
-            self.irq_servicer.active_mask = 0;
-            if let Some(irq_ctx) = self.live_irq_ctx() {
-                irq_ctx.sync_from_engine(
-                    self.pci,
-                    self.gpu_id,
-                    self.runtime_gen,
-                    self.irq_servicer,
-                );
+            // Confirm managed stall bits are masked (or PCI removed) before dropping
+            // `PFIFO_OWNER_IRQ` or zeroing `active_mask` in `irq_ctx`; otherwise retain
+            // the previous IRQ context and PFIFO ownership.
+            if pci_is_removed(self.pci)
+                || StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_ok()
+            {
+                release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
+                self.irq_servicer.active_mask = 0;
+                if let Some(irq_ctx) = self.live_irq_ctx() {
+                    irq_ctx.sync_from_engine(
+                        self.pci,
+                        self.gpu_id,
+                        self.runtime_gen,
+                        self.irq_servicer,
+                    );
+                }
             }
             return;
+        }
+        if (servicer.active_mask & PMC_BIT_PFIFO) == 0 {
+            release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
         }
         self.irq_servicer = servicer;
         if let Some(irq_ctx) = self.live_irq_ctx() {
@@ -8371,6 +8541,7 @@ impl LiveEngine {
             return true;
         }
         self.pending_bar0_retire
+            || self.pending_irq_disarm
             || self.pt_quiescence_unconfirmed()
             || self.has_pascal_userd_bar1()
             || self.has_bar1_pinned_vram()
@@ -8378,6 +8549,14 @@ impl LiveEngine {
 
     #[cfg(not(nv_rs_edu_guest))]
     fn retry_retirement(&mut self, pci: *mut c_void) -> bool {
+        if self.pending_irq_disarm {
+            self.pci = pci;
+            let irq_ok = self.disarm_pgraph_irq_checked();
+            self.pci = core::ptr::null_mut();
+            if !irq_ok {
+                return false;
+            }
+        }
         if self.pending_bar0_retire {
             if !register_live_gpu_bar0(self.gpu_id, 0) {
                 return false;
@@ -8413,7 +8592,7 @@ impl LiveEngine {
         let ext_bar1_clean = self.restore_bar1_extended_pde1().is_ok();
         let gv100_bar1_clean = dyn_bar1_clean && ext_bar1_clean;
         self.disable_replayable_fault_buffer();
-        self.disarm_pgraph_irq();
+        let _ = self.disarm_pgraph_irq_checked();
         let mut runlist_clean = self.used_runlists == 0 || (self.active && !self.pci.is_null());
         let mut scheduler_clean = true;
         let mut channels_clean = self.tracked_channels.is_empty();
@@ -8612,7 +8791,7 @@ impl LiveEngine {
             self.bar2_plan = None;
             self.bar2_hidden_next = 0;
         }
-        self.disarm_pgraph_irq();
+        let irq_clean = self.disarm_pgraph_irq_checked();
         // Keep `bound_irq_handle` intact across deactivate/reactivate: `irq_adapter`
         // keeps `owner->context` bound to this `LiveEngine` slot and returns `-EBUSY`
         // on a second `nv_rs_irq_bind()` for the same handle (`arm_pgraph_irq` compares
@@ -8789,8 +8968,10 @@ impl LiveEngine {
         if !self.runtime_bar1_reserved && !self.has_retirement_work() {
             self.gpu_id = 0;
         }
-        self.pci = core::ptr::null_mut();
-        let retired = pt_clean && hw_clean && bar1_clean && bar0_gate_clean;
+        if irq_clean {
+            self.pci = core::ptr::null_mut();
+        }
+        let retired = pt_clean && hw_clean && bar1_clean && bar0_gate_clean && irq_clean;
         if retired {
             self.uvm_lifetime = 0;
         }
@@ -12364,17 +12545,14 @@ impl LiveEnginePool {
         self.engines.iter().any(|engine| Self::retains_recovery(engine, gpu_id))
     }
 
+    pub(crate) fn retains_gpu(&self, gpu_id: u32) -> bool {
+        gpu_id != 0 && self.engines.iter().any(|e| e.gpu_id == gpu_id)
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     pub(crate) fn retry_retained_recovery(&mut self, gpu_id: u32, pci: *mut c_void, generation: u64) -> bool {
-        if pci.is_null() || generation == 0 {
-            return false;
-        }
-        #[cfg(test)]
-        let removed = tests::mock_pci_removed(pci).unwrap_or_else(|| unsafe { nv_rs_pci_is_removed(pci) });
-        #[cfg(not(test))]
-        let removed = unsafe { nv_rs_pci_is_removed(pci) };
-        if removed {
+        if pci.is_null() || generation == 0 || pci_is_removed(pci) {
             return false;
         }
         let mut clean = true;
@@ -12430,6 +12608,15 @@ impl LiveEnginePool {
             if engine.gpu_id != gpu_id || engine.removing_pci.is_null() {
                 continue;
             }
+            if engine.pending_irq_disarm {
+                engine.pci = engine.removing_pci;
+                let irq_ok = engine.disarm_pgraph_irq_checked();
+                engine.pci = core::ptr::null_mut();
+                if !irq_ok {
+                    drained = false;
+                    continue;
+                }
+            }
             // Complete any pending BAR0 gate retirement before the DMA drain and before
             // `gpu_id` is cleared: the slot identity must stay until the slot is released.
             if engine.pending_bar0_retire && !register_live_gpu_bar0(engine.gpu_id, 0) {
@@ -12454,6 +12641,8 @@ impl LiveEnginePool {
             engine.uvm_lifetime = 0;
             engine.removing_pci = core::ptr::null_mut();
             engine.gpu_id = 0;
+            #[cfg(all(not(nv_rs_edu_guest), not(feature = "host"), not(test)))]
+            crate::uvm_interface_ffi::queue_backing_reclaim();
         }
         drained
     }
@@ -12492,15 +12681,32 @@ impl LiveEnginePool {
         for engine in self.engines.iter_mut() {
             if engine.active {
                 pending |= engine.retry_abandoned_page_directories() != status::OK;
-            } else if engine.pending_bar0_retire {
-                if register_live_gpu_bar0(engine.gpu_id, 0) {
-                    engine.pending_bar0_retire = false;
-                    if !engine.runtime_bar1_reserved && !engine.has_retirement_work() {
-                        engine.uvm_lifetime = 0;
-                        engine.gpu_id = 0;
+            } else {
+                if engine.pending_irq_disarm {
+                    if engine.disarm_pgraph_irq_checked() {
+                        engine.pci = core::ptr::null_mut();
+                        if !engine.pending_bar0_retire
+                            && !engine.runtime_bar1_reserved
+                            && !engine.has_retirement_work()
+                        {
+                            engine.uvm_lifetime = 0;
+                            engine.gpu_id = 0;
+                        }
+                    } else {
+                        pending = true;
+                        continue;
                     }
-                } else {
-                    pending = true;
+                }
+                if engine.pending_bar0_retire {
+                    if register_live_gpu_bar0(engine.gpu_id, 0) {
+                        engine.pending_bar0_retire = false;
+                        if !engine.runtime_bar1_reserved && !engine.has_retirement_work() {
+                            engine.uvm_lifetime = 0;
+                            engine.gpu_id = 0;
+                        }
+                    } else {
+                        pending = true;
+                    }
                 }
             }
         }
@@ -15165,6 +15371,8 @@ mod tests {
         fail_gr_cur_ctx_read: bool,
         forward_pci_command: bool,
         fail_sysmem_flush_write_val: Option<u32>,
+        pmc_intr_en0: u32,
+        pmc_stuck_en0: u32,
     }
 
     impl MockPramin {
@@ -15241,6 +15449,8 @@ mod tests {
                 fail_gr_cur_ctx_read: false,
                 forward_pci_command: false,
                 fail_sysmem_flush_write_val: None,
+                pmc_intr_en0: 0,
+                pmc_stuck_en0: 0,
             }
         }
 
@@ -15261,6 +15471,9 @@ mod tests {
             }
             if let Some(&v) = self.plain_regs.get(&offset) {
                 return Ok(v);
+            }
+            if offset == u64::from(PMC_INTR_EN_0) {
+                return Ok(self.pmc_intr_en0);
             }
             if offset == PRAMIN_WIN_REG {
                 if self.fail_pramin_win_read_armed {
@@ -15403,6 +15616,14 @@ mod tests {
             }
             if self.latching_regs.contains(&offset) {
                 self.plain_regs.insert(offset, val);
+            }
+            if offset == u64::from(PMC_INTR_EN_SET_0) {
+                self.pmc_intr_en0 |= val;
+                return Ok(());
+            }
+            if offset == u64::from(PMC_INTR_EN_CLEAR_0) {
+                self.pmc_intr_en0 = (self.pmc_intr_en0 & !val) | self.pmc_stuck_en0;
+                return Ok(());
             }
             if offset as u32 == gg::FECS_METHOD_PUSH {
                 self.fecs_last_method = val;
@@ -27391,5 +27612,94 @@ mod tests {
         );
         assert!(pbdma_poll_gate_for_bar0(bar0_b, false));
         assert!(register_live_gpu_bar0(gpu_b, 0));
+    }
+
+    #[test]
+    fn fault_poll_gate_admits_during_rm_pfifo_ownership_and_blocks_bar0_retire() {
+        let gpu_id = 0x5c11u32;
+        let bar0 = 0xdead_0000_5c11u64;
+        assert!(register_live_gpu_bar0(gpu_id, bar0));
+        assert!(claim_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ));
+
+        // While RM owns PFIFO, PBDMA polling is denied, but replayable-fault BAR0
+        // polling has its own mapping-lifetime gate and is admitted.
+        assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+        assert!(fault_poll_gate_for_bar0(bar0, true));
+
+        // An in-flight fault poll blocks BAR0 retirement until it exits, and retirement
+        // blocks new fault-poll entries immediately.
+        release_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ);
+        assert!(!register_live_gpu_bar0(gpu_id, 0));
+        assert!(!fault_poll_gate_for_bar0(bar0, true));
+        assert!(fault_poll_gate_for_bar0(bar0, false));
+        assert!(!has_live_pfifo_slot(gpu_id));
+    }
+
+    #[test]
+    fn failed_rearm_and_mask_preserve_hub_enable_and_sync_pfifo_ownership() {
+        let mock = MockPraminGuard::install();
+        let pci = mock.pci();
+        let gpu_id = 0x5d11u32;
+        let bar0 = 0xdead_0000_5d11u64;
+        assert!(register_live_gpu_bar0(gpu_id, bar0));
+
+        // Pascal startup sets HUB replayable-fault stall enable (`0x200`).
+        mock.with(|m| {
+            m.pmc_intr_en0 = 0x200;
+        });
+        let irq_ctx = &LIVE_IRQ_CONTEXTS[0];
+        irq_ctx.sync_from_engine(
+            pci,
+            gpu_id,
+            1,
+            StormGuardedServicer::new(MANAGED_STALL_IRQ_MASK),
+        );
+        let ctx_ptr = (irq_ctx as *const LiveIrqContext)
+            .cast_mut()
+            .cast::<c_void>();
+
+        // Unmask acquires `PFIFO_OWNER_IRQ` and enables PFIFO|PGRAPH while keeping HUB `0x200`.
+        assert_eq!(unsafe { live_irq_unmask(ctx_ptr) }, 0);
+        assert!(irq_ctx.armed.load(Ordering::Acquire));
+        assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+        assert_eq!(
+            mock.with(|m| m.pmc_intr_en0),
+            0x200 | MANAGED_STALL_IRQ_MASK
+        );
+
+        // Mask clears only PFIFO|PGRAPH, preserving HUB `0x200`.
+        assert_eq!(unsafe { live_irq_mask(ctx_ptr) }, 0);
+        assert!(!irq_ctx.armed.load(Ordering::Acquire));
+        assert_eq!(mock.with(|m| m.pmc_intr_en0), 0x200);
+
+        // If `PMC_INTR_EN_0` still reports a managed stall bit stuck (`PMC_BIT_PFIFO`),
+        // `live_irq_mask` fails (`-5`) instead of reporting success.
+        irq_ctx.armed.store(true, Ordering::SeqCst);
+        mock.with(|m| {
+            m.pmc_intr_en0 = 0x200 | PMC_BIT_PFIFO;
+            m.pmc_stuck_en0 = PMC_BIT_PFIFO;
+        });
+        assert_eq!(unsafe { live_irq_mask(ctx_ptr) }, -5);
+        assert!(irq_ctx.armed.load(Ordering::Acquire));
+
+        // Once masking succeeds, a failed rearm releases `PFIFO_OWNER_IRQ` so PBDMA
+        // fallback can resume, and the next unmask reacquires `PFIFO_OWNER_IRQ`.
+        mock.with(|m| {
+            m.pmc_stuck_en0 = 0;
+        });
+        assert_eq!(unsafe { live_irq_mask(ctx_ptr) }, 0);
+        if !is_live_irq_ctx_armed_for_gpu(gpu_id) {
+            release_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ);
+        }
+        assert!(pbdma_poll_gate_for_bar0(bar0, true));
+        assert!(pbdma_poll_gate_for_bar0(bar0, false));
+        assert_eq!(unsafe { live_irq_unmask(ctx_ptr) }, 0);
+        assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+
+        assert_eq!(unsafe { live_irq_mask(ctx_ptr) }, 0);
+        irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+        irq_ctx.gpu_id.store(0, Ordering::Release);
+        release_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ);
+        assert!(register_live_gpu_bar0(gpu_id, 0));
     }
 }
