@@ -868,8 +868,11 @@ pub unsafe extern "C" fn nv_rs_uvm_reclaim_backings() {
         reclaim_backings(iface_mut(), true);
     }
     let deferred_irq_pending = crate::irq::retry_all_deferred_cold_irq_closes();
+    let irq_pfifo_pending = crate::rmapi_engine::retry_pending_irq_pfifo_releases();
     let access_bits_pending = crate::gsp_bringup::retry_access_bits_buf_frees();
-    schedule_retirement_retry(retry_unpins || deferred_irq_pending || access_bits_pending);
+    schedule_retirement_retry(
+        retry_unpins || deferred_irq_pending || irq_pfifo_pending || access_bits_pending,
+    );
     finish_retiring_parents();
 }
 
@@ -922,11 +925,6 @@ unsafe fn register_live_gpu_inner(
     active_nvlink_mask: u32,
 ) -> bool {
     unsafe {
-        if bar0_vaddr != 0
-            && !crate::rmapi_engine::register_live_gpu_bar0(gpu_id, bar0_vaddr as u64)
-        {
-            return false;
-        }
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
         desc.active_nvlink_mask = active_nvlink_mask;
         if let Some((family, gpu_arch, gpu_implementation, ecc_enabled, copy_runlists)) =
@@ -5224,6 +5222,38 @@ mod register_live_gpu_tests {
                 (0, 0)
             ));
             assert!(test_iface_registry().device_create(session, &[0xaa; 16]).is_ok());
+
+            // An active BAR0 bridge reader entered AFTER `register_live_gpu_bar0` published
+            // `(gpu_id, bar0)` must NOT prevent `register_live_gv100` from updating `rm_live`
+            // on an existing descriptor during reopen.
+            let reopen_gpu = 0x1001u32;
+            let reopen_bar0 = 0xdc00_0000usize;
+            test_iface_registry().retire_probed_gpu_by_id(reopen_gpu);
+            assert!(crate::rmapi_engine::register_live_gpu_bar0(
+                reopen_gpu,
+                reopen_bar0 as u64
+            ));
+            assert!(crate::rmapi_engine::pbdma_poll_gate_for_bar0(
+                reopen_bar0 as u64,
+                true
+            ));
+            assert!(register_live_gv100(
+                reopen_gpu,
+                [1; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                reopen_bar0,
+                0,
+                0,
+                (0, 0)
+            ));
+            assert!(test_iface_registry().device_create(session, &[1; 16]).is_ok());
+            assert!(crate::rmapi_engine::pbdma_poll_gate_for_bar0(
+                reopen_bar0 as u64,
+                false
+            ));
+            assert!(crate::rmapi_engine::register_live_gpu_bar0(reopen_gpu, 0));
             *test_iface_registry() = new_iface_registry();
         }
     }

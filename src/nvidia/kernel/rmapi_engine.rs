@@ -473,11 +473,13 @@ fn log_gv100_service_outcome(
 /// `LiveEngine` so `irq_adapter.c` callbacks (`mask`, `unmask`, `top`, `thread`)
 /// NEVER borrow `&mut LiveEngine` or `&LiveEngine`, eliminating aliasing UB with
 /// concurrent IRQ threads, `nv_rs_irq_quiesce`, and RMAPI ioctls.
-struct LiveIrqInFlightGuard<'a>(&'a AtomicU32);
+struct LiveIrqInFlightGuard<'a>(&'a LiveIrqContext);
 
 impl Drop for LiveIrqInFlightGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        if self.0.in_flight_callbacks.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.try_complete_pending_pfifo_release();
+        }
     }
 }
 
@@ -487,6 +489,7 @@ struct LiveIrqContext {
     gpu_id: AtomicU32,
     runtime_gen: AtomicU64,
     armed: AtomicBool,
+    pending_pfifo_release: AtomicBool,
     in_flight_callbacks: AtomicU32,
     active_mask: AtomicU32,
     stuck_mask: AtomicU32,
@@ -502,6 +505,7 @@ impl LiveIrqContext {
             gpu_id: AtomicU32::new(0),
             runtime_gen: AtomicU64::new(0),
             armed: AtomicBool::new(false),
+            pending_pfifo_release: AtomicBool::new(false),
             in_flight_callbacks: AtomicU32::new(0),
             active_mask: AtomicU32::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             stuck_mask: AtomicU32::new(0),
@@ -524,7 +528,43 @@ impl LiveIrqContext {
         self.total_serviced
             .store(servicer.total_serviced, Ordering::Release);
         self.last_unmask_error.store(0, Ordering::Release);
+        self.pending_pfifo_release.store(false, Ordering::SeqCst);
         self.pci.store(pci, Ordering::Release);
+    }
+
+    fn enter_callback(&self) -> LiveIrqInFlightGuard<'_> {
+        self.in_flight_callbacks.fetch_add(1, Ordering::SeqCst);
+        LiveIrqInFlightGuard(self)
+    }
+
+    /// Completes a deferred `PFIFO_OWNER_IRQ` handoff once all admitted callbacks have exited
+    /// (`in_flight_callbacks == 0`) AND managed PFIFO stall servicing is confirmed disarmed
+    /// (`!self.armed` or `(self.active_mask & PMC_BIT_PFIFO) == 0`). Uses `SeqCst` ordering
+    /// symmetrically with `LiveIrqInFlightGuard::drop` so a late callback exiting after the
+    /// bounded drain wait in `rearm_irq_for_gpu` deterministically completes the handoff, while
+    /// retaining `PFIFO_OWNER_IRQ` if a callback failed its final remask and restored `armed`.
+    fn try_complete_pending_pfifo_release(&self) {
+        if !self.pending_pfifo_release.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.in_flight_callbacks.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        let still_owns_pfifo = self.armed.load(Ordering::SeqCst)
+            && (self.active_mask.load(Ordering::SeqCst) & PMC_BIT_PFIFO) != 0;
+        if still_owns_pfifo {
+            return;
+        }
+        if self
+            .pending_pfifo_release
+            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let gpu_id = self.gpu_id.load(Ordering::Acquire);
+            if gpu_id != 0 {
+                release_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ);
+            }
+        }
     }
 
     fn load_servicer(&self) -> StormGuardedServicer {
@@ -552,8 +592,7 @@ impl LiveIrqContext {
     }
 
     fn top_half(&self) -> bool {
-        self.in_flight_callbacks.fetch_add(1, Ordering::SeqCst);
-        let _in_flight = LiveIrqInFlightGuard(&self.in_flight_callbacks);
+        let _in_flight = self.enter_callback();
         if !self.armed.load(Ordering::SeqCst) {
             return false;
         }
@@ -574,8 +613,7 @@ impl LiveIrqContext {
     /// while `armed` stays true.
     #[inline(never)]
     fn thread_service(&self, batch: &mut FatalFaultBatch) -> (u32, u64) {
-        self.in_flight_callbacks.fetch_add(1, Ordering::SeqCst);
-        let _in_flight = LiveIrqInFlightGuard(&self.in_flight_callbacks);
+        let _in_flight = self.enter_callback();
         if !self.armed.load(Ordering::SeqCst) {
             return (0, 0);
         }
@@ -1520,11 +1558,33 @@ fn take_live_irq_unmask_error_for_gpu(gpu_id: u32) -> i32 {
     err
 }
 
+#[cfg(test)]
+static TEST_IRQ_DRAIN_MAX_POLLS: AtomicU32 = AtomicU32::new(100_000);
+
+fn is_pfifo_irq_owner_held_for_gpu(gpu_id: u32) -> bool {
+    if gpu_id == PFIFO_SLOT_FREE || gpu_id == PFIFO_SLOT_BUSY {
+        return false;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if LIVE_GPU_BAR0_GPU[i].load(Ordering::Acquire) == gpu_id {
+            let (sgen, low) = unpack_pfifo_owner(LIVE_PFIFO_OWNER[i].load(Ordering::Acquire));
+            if sgen != 0 && (low & PFIFO_OWNER_IRQ) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn wait_live_irq_callbacks_drained_for_gpu(gpu_id: u32) -> bool {
     if gpu_id == 0 {
         return true;
     }
-    for _ in 0..100_000u32 {
+    #[cfg(test)]
+    let max_polls = TEST_IRQ_DRAIN_MAX_POLLS.load(Ordering::Relaxed);
+    #[cfg(not(test))]
+    let max_polls = 100_000u32;
+    for _ in 0..max_polls {
         let busy = LIVE_IRQ_CONTEXTS.iter().any(|ctx| {
             ctx.gpu_id.load(Ordering::Acquire) == gpu_id
                 && ctx.in_flight_callbacks.load(Ordering::SeqCst) != 0
@@ -1540,6 +1600,30 @@ fn wait_live_irq_callbacks_drained_for_gpu(gpu_id: u32) -> bool {
     })
 }
 
+pub(crate) fn retry_pending_irq_pfifo_releases() -> bool {
+    let mut pending = false;
+    for ctx in &LIVE_IRQ_CONTEXTS {
+        if !ctx.pending_pfifo_release.load(Ordering::SeqCst) {
+            continue;
+        }
+        if ctx.armed.load(Ordering::SeqCst) {
+            let pci = ctx.pci.load(Ordering::Acquire);
+            let masked = pci.is_null()
+                || pci_is_removed(pci)
+                || StormGuardedServicer::mask_stall(&mut IrqTopIo(pci), MANAGED_STALL_IRQ_MASK)
+                    .is_ok();
+            if masked {
+                ctx.armed.store(false, Ordering::SeqCst);
+            }
+        }
+        ctx.try_complete_pending_pfifo_release();
+        if ctx.pending_pfifo_release.load(Ordering::SeqCst) {
+            pending = true;
+        }
+    }
+    pending
+}
+
 pub(crate) unsafe fn rearm_irq_for_gpu(gpu_id: u32, handle: *mut c_void) -> i32 {
     if handle.is_null() {
         return 0;
@@ -1553,11 +1637,30 @@ pub(crate) unsafe fn rearm_irq_for_gpu(gpu_id: u32, handle: *mut c_void) -> i32 
     let err = unsafe { nv_rs_irq_arm(handle) };
     let managed_err = take_live_irq_unmask_error_for_gpu(gpu_id);
     let final_err = if err != 0 { err } else { managed_err };
-    if final_err != 0
-        && !is_live_irq_ctx_armed_for_gpu(gpu_id)
-        && wait_live_irq_callbacks_drained_for_gpu(gpu_id)
-    {
-        release_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ);
+    if final_err != 0 {
+        let drained = wait_live_irq_callbacks_drained_for_gpu(gpu_id);
+        let mut need_retry = !drained;
+        for ctx in &LIVE_IRQ_CONTEXTS {
+            if ctx.gpu_id.load(Ordering::Acquire) != gpu_id {
+                continue;
+            }
+            // Recheck `armed` AFTER waiting for callbacks to drain: if a completing callback
+            // restored `armed = true` because its final remask failed, retain `PFIFO_OWNER_IRQ`
+            // until masking is confirmed; if a late callback outlasted the bounded drain wait,
+            // leave `pending_pfifo_release` armed so `LiveIrqInFlightGuard::drop` (or background
+            // reclaim) completes the handoff when the callback exits.
+            if !ctx.armed.load(Ordering::SeqCst) && is_pfifo_irq_owner_held_for_gpu(gpu_id) {
+                ctx.pending_pfifo_release.store(true, Ordering::SeqCst);
+            }
+            ctx.try_complete_pending_pfifo_release();
+            if ctx.pending_pfifo_release.load(Ordering::SeqCst) {
+                need_retry = true;
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if need_retry {
+            crate::uvm_interface_ffi::queue_backing_reclaim();
+        }
     }
     final_err
 }
@@ -1684,7 +1787,11 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
                 return -5;
             }
         }
-        irq.armed.store(false, Ordering::SeqCst);
+        let was_armed = irq.armed.swap(false, Ordering::SeqCst);
+        if was_armed && (irq.active_mask.load(Ordering::SeqCst) & PMC_BIT_PFIFO) != 0 {
+            irq.pending_pfifo_release.store(true, Ordering::SeqCst);
+        }
+        irq.try_complete_pending_pfifo_release();
         0
     }
 }
@@ -1713,16 +1820,22 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
             irq.last_unmask_error.store(-5, Ordering::Release);
             return -5;
         }
+        if claimed_pfifo {
+            irq.pending_pfifo_release.store(false, Ordering::SeqCst);
+        }
         irq.armed.store(true, Ordering::SeqCst);
         let mut irq_io = IrqTopIo(pci);
         let enabled = irq.enable_managed_stall_under_top_lock(pci, active).is_ok();
         if !enabled {
+            if claimed_pfifo {
+                irq.pending_pfifo_release.store(true, Ordering::SeqCst);
+            }
             if pci_is_removed(pci)
                 || StormGuardedServicer::mask_stall(&mut irq_io, MANAGED_STALL_IRQ_MASK).is_ok()
             {
                 irq.armed.store(false, Ordering::SeqCst);
-                if claimed_pfifo && irq.in_flight_callbacks.load(Ordering::SeqCst) == 0 {
-                    release_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ);
+                if claimed_pfifo {
+                    irq.try_complete_pending_pfifo_release();
                 }
             }
             irq.last_unmask_error.store(-5, Ordering::Release);
@@ -28187,25 +28300,52 @@ mod tests {
         assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, 0);
         assert_eq!(unsafe { rearm_irq_for_gpu(gpu_id, cold_irq) }, 0);
 
-        // If an admitted managed callback (`in_flight_callbacks > 0`) is still running when
-        // `live_irq_unmask` fails and masks the device, `PFIFO_OWNER_IRQ` remains held so
-        // `uvm_bridge` cannot access PBDMA concurrently until the callback finishes.
+        // If an admitted managed callback (`in_flight_callbacks > 0`) outlasts the bounded drain
+        // wait in `rearm_irq_for_gpu` after a failed managed arm, `PFIFO_OWNER_IRQ` remains held
+        // across the timeout and `LiveIrqInFlightGuard::drop` completes the PFIFO handoff
+        // automatically when the late callback exits (unless the callback failed its final remask
+        // and restored `armed = true`, in which case ownership stays held until retry masks it).
+        assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, 0);
         irq_ctx.active_mask.store(MANAGED_STALL_IRQ_MASK, Ordering::Release);
         irq_ctx.stuck_mask.store(0, Ordering::Release);
-        irq_ctx.in_flight_callbacks.store(1, Ordering::SeqCst);
+        TEST_IRQ_DRAIN_MAX_POLLS.store(4, Ordering::Relaxed);
         mock.with(|m| {
             m.drop_pmc_en_set_bits = PMC_BIT_PGRAPH;
         });
-        let ctx_ptr = (irq_ctx as *const LiveIrqContext)
-            .cast_mut()
-            .cast::<c_void>();
-        assert_eq!(unsafe { live_irq_unmask(ctx_ptr) }, -5);
-        assert!(!irq_ctx.armed.load(Ordering::Acquire));
-        assert!(!pbdma_poll_gate_for_bar0(bar0, true));
-        irq_ctx.in_flight_callbacks.store(0, Ordering::SeqCst);
-        release_pfifo_owner_bit(gpu_id, PFIFO_OWNER_IRQ);
+        {
+            let _late_cb = irq_ctx.enter_callback();
+            assert_eq!(unsafe { rearm_irq_for_gpu(gpu_id, cold_irq) }, -5);
+            assert!(!irq_ctx.armed.load(Ordering::Acquire));
+            assert!(irq_ctx.pending_pfifo_release.load(Ordering::SeqCst));
+            // Callback is still running after `rearm_irq_for_gpu` timed out: bridge stays blocked!
+            assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+        }
+        // Dropping `_late_cb` invokes `LiveIrqInFlightGuard::drop`, completing the deferred handoff!
+        assert!(!irq_ctx.pending_pfifo_release.load(Ordering::SeqCst));
         assert!(pbdma_poll_gate_for_bar0(bar0, true));
         assert!(pbdma_poll_gate_for_bar0(bar0, false));
+
+        // Now verify the remask-failure case: if the late callback restores `armed = true` before
+        // exiting because its final remask failed, `LiveIrqInFlightGuard::drop` MUST retain
+        // `PFIFO_OWNER_IRQ` until `retry_pending_irq_pfifo_releases()` confirms masking!
+        assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, 0);
+        {
+            let _remask_fail_cb = irq_ctx.enter_callback();
+            assert_eq!(unsafe { rearm_irq_for_gpu(gpu_id, cold_irq) }, -5);
+            assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+            // Simulate callback failing its final remask before exit.
+            irq_ctx.armed.store(true, Ordering::SeqCst);
+        }
+        // Callback exited with `armed == true`: `PFIFO_OWNER_IRQ` must remain held!
+        assert!(irq_ctx.pending_pfifo_release.load(Ordering::SeqCst));
+        assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+        // Background retry confirms hardware mask, clears `armed`, and completes the handoff!
+        assert!(!retry_pending_irq_pfifo_releases());
+        assert!(!irq_ctx.armed.load(Ordering::Acquire));
+        assert!(!irq_ctx.pending_pfifo_release.load(Ordering::SeqCst));
+        assert!(pbdma_poll_gate_for_bar0(bar0, true));
+        assert!(pbdma_poll_gate_for_bar0(bar0, false));
+        TEST_IRQ_DRAIN_MAX_POLLS.store(100_000, Ordering::Relaxed);
 
         // When only PGRAPH is armed (`PFIFO_OWNER_IRQ` is not held), synchronous
         // `clear_pfifo_pbdma_intrs` is admitted via `claim_pfifo_servicing_when_unowned`.
