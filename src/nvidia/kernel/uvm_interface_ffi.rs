@@ -4875,14 +4875,40 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_deregister_uvm_events() {
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_uvm_iface_pbdma_poll_gate(bar0_vaddr: u64, enter: bool) -> bool {
-    crate::rmapi_engine::pbdma_poll_gate_for_bar0(bar0_vaddr, enter)
+pub unsafe extern "C" fn nv_rs_uvm_iface_bar0_pub_gen(
+    uuid: *const [u8; 16],
+    bar0_vaddr: u64,
+) -> u32 {
+    if uuid.is_null() || bar0_vaddr == 0 {
+        return 0;
+    }
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let Some(gpu_id) = iface_mut().live_gpu_id_for_uuid_and_bar0(&*uuid, bar0_vaddr) else {
+            return 0;
+        };
+        crate::rmapi_engine::live_bar0_gen_for_gpu(gpu_id, bar0_vaddr)
+    }
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_uvm_iface_fault_poll_gate(bar0_vaddr: u64, enter: bool) -> bool {
-    crate::rmapi_engine::fault_poll_gate_for_bar0(bar0_vaddr, enter)
+pub extern "C" fn nv_rs_uvm_iface_pbdma_poll_gate(
+    bar0_vaddr: u64,
+    pub_gen: u32,
+    enter: bool,
+) -> bool {
+    crate::rmapi_engine::pbdma_poll_gate_for_bar0_gen(bar0_vaddr, pub_gen, enter)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_uvm_iface_fault_poll_gate(
+    bar0_vaddr: u64,
+    pub_gen: u32,
+    enter: bool,
+) -> bool {
+    crate::rmapi_engine::fault_poll_gate_for_bar0_gen(bar0_vaddr, pub_gen, enter)
 }
 
 #[unsafe(no_mangle)]

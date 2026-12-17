@@ -2915,6 +2915,21 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .map(|g| g.desc.uuid)
     }
 
+    /// Returns the live RM `gpu_id` for `uuid` when `rm_live` is true and its
+    /// published descriptor `bar0_vaddr` matches `bar0_vaddr`.
+    pub fn live_gpu_id_for_uuid_and_bar0(&self, uuid: &[u8; 16], bar0_vaddr: u64) -> Option<u32> {
+        if bar0_vaddr == 0 {
+            return None;
+        }
+        let idx = self.find_gpu_index(uuid)?;
+        let gpu = self.gpus[idx].as_ref()?;
+        if gpu.rm_live && gpu.desc.gpu_id != 0 && (gpu.desc.bar0_vaddr as u64) == bar0_vaddr {
+            Some(gpu.desc.gpu_id)
+        } else {
+            None
+        }
+    }
+
     /// `nvUvmInterfaceDupAllocation` (`nv_uvm_interface.c:726-750`).
     pub fn dup_allocation(
         &mut self,

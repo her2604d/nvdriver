@@ -961,6 +961,8 @@ const PFIFO_PBDMA_REF_MASK: u32 = 0x0000_3fff;
 const PFIFO_FAULT_REF_UNIT: u32 = 1 << 14;
 const PFIFO_FAULT_REF_MASK: u32 = 0x0fff_c000;
 const PFIFO_ALL_BRIDGE_REFS_MASK: u32 = PFIFO_PBDMA_REF_MASK | PFIFO_FAULT_REF_MASK;
+const PFIFO_SLOT_RETIRE_BLOCKERS: u32 =
+    PFIFO_ALL_BRIDGE_REFS_MASK | PFIFO_OWNER_IRQ | PFIFO_OWNER_SERVICING;
 
 static LIVE_GPU_BAR0_GPU: [AtomicU32; MAX_LIVE_GPUS] =
     [const { AtomicU32::new(PFIFO_SLOT_FREE) }; MAX_LIVE_GPUS];
@@ -1202,8 +1204,7 @@ fn finish_retiring_pfifo_slot(slot: usize) -> bool {
         if sgen == 0
             || (low & PFIFO_OWNER_RETIRING) == 0
             || (low & PFIFO_OWNER_FINALIZING) != 0
-            || (low & PFIFO_ALL_BRIDGE_REFS_MASK) != 0
-            || (low & PFIFO_OWNER_IRQ) != 0
+            || (low & PFIFO_SLOT_RETIRE_BLOCKERS) != 0
         {
             return false;
         }
@@ -1241,7 +1242,7 @@ fn wait_pfifo_slot_freed(slot: usize, gpu_id: u32) -> bool {
         if sgen != 0
             && (low & PFIFO_OWNER_RETIRING) != 0
             && (low & PFIFO_OWNER_FINALIZING) == 0
-            && (low & PFIFO_ALL_BRIDGE_REFS_MASK) == 0
+            && (low & PFIFO_SLOT_RETIRE_BLOCKERS) == 0
         {
             let _ = finish_retiring_pfifo_slot(slot);
             if LIVE_GPU_BAR0_GPU[slot].load(Ordering::Acquire) != gpu_id {
@@ -1257,7 +1258,7 @@ fn pfifo_clear_low_bits(slot: usize, mask: u32) {
     let mut cur = LIVE_PFIFO_OWNER[slot].load(Ordering::Acquire);
     loop {
         let (sgen, low) = unpack_pfifo_owner(cur);
-        if sgen == 0 || (low & mask) == 0 {
+        if sgen == 0 || (low & PFIFO_OWNER_FINALIZING) != 0 || (low & mask) == 0 {
             return;
         }
         let next_low = low & !mask;
@@ -1269,7 +1270,7 @@ fn pfifo_clear_low_bits(slot: usize, mask: u32) {
         ) {
             Ok(_) => {
                 if (next_low & PFIFO_OWNER_RETIRING) != 0
-                    && (next_low & (PFIFO_ALL_BRIDGE_REFS_MASK | PFIFO_OWNER_IRQ)) == 0
+                    && (next_low & PFIFO_SLOT_RETIRE_BLOCKERS) == 0
                 {
                     let _ = finish_retiring_pfifo_slot(slot);
                 }
@@ -1476,13 +1477,13 @@ fn release_pfifo_owner_bit(gpu_id: u32, bit: u32) {
 }
 
 struct PfifoOwnerGuard {
-    gpu_id: u32,
+    slot: usize,
     bit: u32,
 }
 
 impl Drop for PfifoOwnerGuard {
     fn drop(&mut self) {
-        release_pfifo_owner_bit(self.gpu_id, self.bit);
+        pfifo_clear_low_bits(self.slot, self.bit);
     }
 }
 
@@ -1506,7 +1507,7 @@ fn claim_pfifo_servicing_when_unowned(gpu_id: u32) -> Option<PfifoOwnerGuard> {
             Ok(_) => {
                 if wait_bridge_pbdma_quiesced(slot) {
                     return Some(PfifoOwnerGuard {
-                        gpu_id,
+                        slot,
                         bit: PFIFO_OWNER_SERVICING,
                     });
                 }
@@ -1636,7 +1637,7 @@ fn release_bar0_bridge_ref(slot: usize, expected_gen: u32, unit: u32, field_mask
             Ordering::Acquire,
         ) {
             Ok(_) => {
-                if (next_low & PFIFO_ALL_BRIDGE_REFS_MASK) == 0
+                if (next_low & PFIFO_SLOT_RETIRE_BLOCKERS) == 0
                     && (next_low & PFIFO_OWNER_RETIRING) != 0
                 {
                     let _ = finish_retiring_pfifo_slot(slot);
@@ -1719,23 +1720,48 @@ fn try_enter_pfifo_bridge_ref(
     )
 }
 
+pub(crate) fn live_bar0_gen_for_gpu(gpu_id: u32, bar0: u64) -> u32 {
+    if gpu_id == PFIFO_SLOT_FREE || gpu_id == PFIFO_SLOT_BUSY || bar0 == 0 {
+        return 0;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if LIVE_GPU_BAR0_GPU[i].load(Ordering::Acquire) == gpu_id
+            && LIVE_GPU_BAR0_ADDR[i].load(Ordering::Acquire) == bar0
+        {
+            let (sgen, low) = unpack_pfifo_owner(LIVE_PFIFO_OWNER[i].load(Ordering::Acquire));
+            let pub_gen = LIVE_GPU_BAR0_GEN[i].load(Ordering::Acquire);
+            if sgen != 0
+                && sgen == pub_gen
+                && (low & PFIFO_RETIRING_MASK) == 0
+                && LIVE_GPU_BAR0_GPU[i].load(Ordering::Acquire) == gpu_id
+                && LIVE_GPU_BAR0_ADDR[i].load(Ordering::Acquire) == bar0
+            {
+                return pub_gen;
+            }
+        }
+    }
+    0
+}
+
 fn bar0_poll_gate_inner(
     bar0: u64,
+    expected_gen: u32,
     enter: bool,
     deny_mask: u32,
     unit: u32,
     field_mask: u32,
 ) -> bool {
-    if bar0 == 0 {
+    if bar0 == 0 || expected_gen == 0 {
         return false;
     }
     for i in 0..MAX_LIVE_GPUS {
-        if LIVE_GPU_BAR0_ADDR[i].load(Ordering::Acquire) != bar0 {
+        if LIVE_GPU_BAR0_ADDR[i].load(Ordering::Acquire) != bar0
+            || LIVE_GPU_BAR0_GEN[i].load(Ordering::Acquire) != expected_gen
+        {
             continue;
         }
         let owner_gpu = LIVE_GPU_BAR0_GPU[i].load(Ordering::Acquire);
-        let expected_gen = LIVE_GPU_BAR0_GEN[i].load(Ordering::Acquire);
-        if owner_gpu == PFIFO_SLOT_FREE || owner_gpu == PFIFO_SLOT_BUSY || expected_gen == 0 {
+        if owner_gpu == PFIFO_SLOT_FREE || owner_gpu == PFIFO_SLOT_BUSY {
             continue;
         }
         if !enter {
@@ -1754,9 +1780,10 @@ fn bar0_poll_gate_inner(
     false
 }
 
-pub(crate) fn pbdma_poll_gate_for_bar0(bar0: u64, enter: bool) -> bool {
+pub(crate) fn pbdma_poll_gate_for_bar0_gen(bar0: u64, expected_gen: u32, enter: bool) -> bool {
     bar0_poll_gate_inner(
         bar0,
+        expected_gen,
         enter,
         PFIFO_RM_MASK,
         PFIFO_PBDMA_REF_UNIT,
@@ -1764,14 +1791,41 @@ pub(crate) fn pbdma_poll_gate_for_bar0(bar0: u64, enter: bool) -> bool {
     )
 }
 
-pub(crate) fn fault_poll_gate_for_bar0(bar0: u64, enter: bool) -> bool {
+pub(crate) fn fault_poll_gate_for_bar0_gen(bar0: u64, expected_gen: u32, enter: bool) -> bool {
     bar0_poll_gate_inner(
         bar0,
+        expected_gen,
         enter,
         PFIFO_RETIRING_MASK,
         PFIFO_FAULT_REF_UNIT,
         PFIFO_FAULT_REF_MASK,
     )
+}
+
+#[cfg(test)]
+fn active_bar0_gen(bar0: u64) -> u32 {
+    if bar0 == 0 {
+        return 0;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if LIVE_GPU_BAR0_ADDR[i].load(Ordering::Acquire) == bar0 {
+            let g = LIVE_GPU_BAR0_GEN[i].load(Ordering::Acquire);
+            if g != 0 {
+                return g;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+pub(crate) fn pbdma_poll_gate_for_bar0(bar0: u64, enter: bool) -> bool {
+    pbdma_poll_gate_for_bar0_gen(bar0, active_bar0_gen(bar0), enter)
+}
+
+#[cfg(test)]
+pub(crate) fn fault_poll_gate_for_bar0(bar0: u64, enter: bool) -> bool {
+    fault_poll_gate_for_bar0_gen(bar0, active_bar0_gen(bar0), enter)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -27220,5 +27274,70 @@ mod tests {
         assert!(pbdma_poll_gate_for_bar0(BAR0_B, true));
         assert!(pbdma_poll_gate_for_bar0(BAR0_B, false));
         assert!(register_live_gpu_bar0(GPU_B, 0));
+    }
+
+    #[test]
+    fn bar0_retirement_defers_slot_finalization_while_pfifo_servicing_guard_is_active() {
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        const GPU_ID: u32 = 0x5150;
+        const BAR0_OLD: u64 = 0x5150_0000;
+        const BAR0_NEW: u64 = 0x5151_0000;
+
+        assert!(register_live_gpu_bar0(GPU_ID, BAR0_OLD));
+        let guard = claim_pfifo_servicing_when_unowned(GPU_ID).expect("initial servicing claim");
+        // Overlapping BAR0 retirement must mark RETIRING without freeing or republishing
+        // the slot while the synchronous servicing guard is still active.
+        assert!(!register_live_gpu_bar0(GPU_ID, 0));
+        assert!(has_live_pfifo_slot(GPU_ID));
+        assert!(claim_pfifo_servicing_when_unowned(GPU_ID).is_none());
+        assert!(!register_live_gpu_bar0(GPU_ID, BAR0_NEW));
+        assert!(has_live_pfifo_slot(GPU_ID));
+
+        // Dropping the guard clears PFIFO_OWNER_SERVICING and immediately completes the
+        // deferred slot finalization, allowing clean re-registration and servicing.
+        drop(guard);
+        assert!(!has_live_pfifo_slot(GPU_ID));
+        assert!(register_live_gpu_bar0(GPU_ID, BAR0_NEW));
+        let next_guard =
+            claim_pfifo_servicing_when_unowned(GPU_ID).expect("re-registered servicing claim");
+        drop(next_guard);
+        assert!(register_live_gpu_bar0(GPU_ID, 0));
+        assert!(!has_live_pfifo_slot(GPU_ID));
+    }
+
+    #[test]
+    fn recycled_bar0_address_rejects_stale_bridge_snapshot_generation() {
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        const GPU_OLD: u32 = 0x5160;
+        const GPU_NEW: u32 = 0x5161;
+        const RECYCLED_BAR0: u64 = 0x5160_0000;
+
+        assert!(register_live_gpu_bar0(GPU_OLD, RECYCLED_BAR0));
+        let old_gen = live_bar0_gen_for_gpu(GPU_OLD, RECYCLED_BAR0);
+        assert_ne!(old_gen, 0);
+        assert_eq!(live_bar0_gen_for_gpu(GPU_NEW, RECYCLED_BAR0), 0);
+
+        // Tear down GPU_OLD and reactivate a polling-mode successor GPU_NEW at the
+        // exact same BAR0 virtual address.
+        assert!(register_live_gpu_bar0(GPU_OLD, 0));
+        assert!(register_live_gpu_bar0(GPU_NEW, RECYCLED_BAR0));
+        let new_gen = live_bar0_gen_for_gpu(GPU_NEW, RECYCLED_BAR0);
+        assert_ne!(new_gen, 0);
+        assert_ne!(new_gen, old_gen);
+
+        // A stale bridge snapshot carrying (RECYCLED_BAR0, old_gen) MUST be refused
+        // for both PBDMA and replayable-fault polling on GPU_NEW, while the
+        // successor's own publication token succeeds cleanly.
+        assert!(!pbdma_poll_gate_for_bar0_gen(RECYCLED_BAR0, old_gen, true));
+        assert!(!fault_poll_gate_for_bar0_gen(RECYCLED_BAR0, old_gen, true));
+        assert!(!pbdma_poll_gate_for_bar0_gen(RECYCLED_BAR0, old_gen, false));
+        assert!(!fault_poll_gate_for_bar0_gen(RECYCLED_BAR0, old_gen, false));
+        assert!(!pbdma_poll_gate_for_bar0_gen(RECYCLED_BAR0, 0, true));
+
+        assert!(pbdma_poll_gate_for_bar0_gen(RECYCLED_BAR0, new_gen, true));
+        assert!(pbdma_poll_gate_for_bar0_gen(RECYCLED_BAR0, new_gen, false));
+        assert!(fault_poll_gate_for_bar0_gen(RECYCLED_BAR0, new_gen, true));
+        assert!(fault_poll_gate_for_bar0_gen(RECYCLED_BAR0, new_gen, false));
+        assert!(register_live_gpu_bar0(GPU_NEW, 0));
     }
 }
