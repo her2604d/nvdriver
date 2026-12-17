@@ -513,6 +513,7 @@ struct LiveIrqContext {
     state_lock: AtomicBool,
     claiming_pfifo: AtomicBool,
     unconfirmed_mask_bits: AtomicU32,
+    pending_reenable_bits: AtomicU32,
     armed: AtomicBool,
     active_pfifo_claim_seq: AtomicU64,
     pending_pfifo_release_seq: AtomicU64,
@@ -535,6 +536,7 @@ impl LiveIrqContext {
             state_lock: AtomicBool::new(false),
             claiming_pfifo: AtomicBool::new(false),
             unconfirmed_mask_bits: AtomicU32::new(0),
+            pending_reenable_bits: AtomicU32::new(0),
             armed: AtomicBool::new(false),
             active_pfifo_claim_seq: AtomicU64::new(0),
             pending_pfifo_release_seq: AtomicU64::new(0),
@@ -592,6 +594,7 @@ impl LiveIrqContext {
             .store(servicer.total_serviced, Ordering::Release);
         self.last_unmask_error.store(0, Ordering::Release);
         self.unconfirmed_mask_bits.store(0, Ordering::SeqCst);
+        self.pending_reenable_bits.store(0, Ordering::SeqCst);
         self.active_pfifo_claim_seq
             .store(preclaimed_seq, Ordering::SeqCst);
         self.pending_pfifo_release_seq.store(0, Ordering::SeqCst);
@@ -687,6 +690,9 @@ impl LiveIrqContext {
     }
 
     fn enable_managed_stall_under_top_lock(&self, pci: *mut c_void, req: u32) -> Result<(), NvStatus> {
+        if pci.is_null() || pci_is_removed(pci) {
+            return Err(status::INVALID_STATE);
+        }
         let owner_ptr = self.irq_owner.load(Ordering::Acquire);
         let flags = unsafe { nv_rs_irq_top_lock(owner_ptr) };
         let mut top_io = IrqTopIo(pci);
@@ -804,6 +810,7 @@ impl LiveIrqContext {
                 unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, outcome.stuck_mask) };
                 if final_servicer.active_mask == 0 {
                     self.armed.store(false, Ordering::SeqCst);
+                    self.pending_reenable_bits.store(0, Ordering::SeqCst);
                 }
             }
             let pmc0 = if outcome.stuck_mask != 0 {
@@ -839,27 +846,14 @@ impl LiveIrqContext {
                 if (final_servicer.active_mask & PMC_BIT_PFIFO) == 0
                     && !remask_failed
                     && thread_claim_seq != 0
+                    && same_claim
                 {
-                    if self.claiming_pfifo.load(Ordering::SeqCst) {
-                        if same_claim {
-                            self.pending_pfifo_release_seq
-                                .store(thread_claim_seq, Ordering::SeqCst);
-                        }
-                    } else {
-                        let _ = release_pfifo_irq_owner_for_seq(gpu_id, thread_claim_seq);
-                        let _ = self.pending_pfifo_release_seq.compare_exchange(
-                            thread_claim_seq,
-                            0,
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        );
-                        let _ = self.active_pfifo_claim_seq.compare_exchange(
-                            thread_claim_seq,
-                            0,
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        );
-                    }
+                    // Defer PFIFO ownership release through `try_complete_pending_pfifo_release`
+                    // (invoked by `LiveIrqInFlightGuard::drop` on callback exit and by background
+                    // reclaim) so a PGRAPH callback cannot drop `PFIFO_OWNER_IRQ` while PFIFO
+                    // mask confirmation remains pending in `unconfirmed_mask_bits`.
+                    self.pending_pfifo_release_seq
+                        .store(thread_claim_seq, Ordering::SeqCst);
                 }
             }
             return (gpu_id, runtime_gen);
@@ -879,25 +873,14 @@ impl LiveIrqContext {
                     || self.active_pfifo_claim_seq.load(Ordering::SeqCst) == thread_claim_seq
                 {
                     self.armed.store(false, Ordering::SeqCst);
+                    self.pending_reenable_bits.store(0, Ordering::SeqCst);
                     if thread_claim_seq != 0 {
-                        if self.claiming_pfifo.load(Ordering::SeqCst) {
-                            self.pending_pfifo_release_seq
-                                .store(thread_claim_seq, Ordering::SeqCst);
-                        } else {
-                            let _ = release_pfifo_irq_owner_for_seq(gpu_id, thread_claim_seq);
-                            let _ = self.pending_pfifo_release_seq.compare_exchange(
-                                thread_claim_seq,
-                                0,
-                                Ordering::SeqCst,
-                                Ordering::SeqCst,
-                            );
-                            let _ = self.active_pfifo_claim_seq.compare_exchange(
-                                thread_claim_seq,
-                                0,
-                                Ordering::SeqCst,
-                                Ordering::SeqCst,
-                            );
-                        }
+                        // Defer release through `LiveIrqInFlightGuard::drop` ->
+                        // `try_complete_pending_pfifo_release` so any unconfirmed PFIFO mask bit
+                        // (e.g. from a prior partial PGRAPH-only rearm) keeps PFIFO owned until
+                        // hardware masking is confirmed.
+                        self.pending_pfifo_release_seq
+                            .store(thread_claim_seq, Ordering::SeqCst);
                     }
                 }
             }
@@ -1929,7 +1912,8 @@ pub(crate) fn retry_pending_irq_pfifo_releases() -> bool {
         let has_valid_pfifo_seq =
             seq != 0 && ctx.active_pfifo_claim_seq.load(Ordering::SeqCst) == seq;
         let unconfirmed = ctx.unconfirmed_mask_bits.load(Ordering::SeqCst);
-        if !has_valid_pfifo_seq && unconfirmed == 0 {
+        let pending_reenable = ctx.pending_reenable_bits.load(Ordering::SeqCst);
+        if !has_valid_pfifo_seq && unconfirmed == 0 && pending_reenable == 0 {
             continue;
         }
         let is_armed = ctx.armed.load(Ordering::SeqCst);
@@ -1947,8 +1931,8 @@ pub(crate) fn retry_pending_irq_pfifo_releases() -> bool {
             // verify masking for the unconfirmed bits without touching PFIFO ownership.
             unconfirmed
         };
+        let pci = ctx.pci.load(Ordering::Acquire);
         if mask_bits != 0 {
-            let pci = ctx.pci.load(Ordering::Acquire);
             if ctx.mask_managed_stall_under_top_lock(pci, mask_bits).is_ok() {
                 let remaining = ctx
                     .unconfirmed_mask_bits
@@ -1959,15 +1943,37 @@ pub(crate) fn retry_pending_irq_pfifo_releases() -> bool {
                         || (active != 0 && (mask_bits & active) == active))
                 {
                     ctx.armed.store(false, Ordering::SeqCst);
+                    ctx.pending_reenable_bits.store(0, Ordering::SeqCst);
                 }
             }
         }
         if has_valid_pfifo_seq {
             ctx.try_complete_pending_pfifo_release();
         }
+        let is_armed_now = ctx.armed.load(Ordering::SeqCst);
+        if !is_armed_now || pci.is_null() || pci_is_removed(pci) {
+            ctx.pending_reenable_bits.store(0, Ordering::SeqCst);
+        } else {
+            let active_now = ctx.active_mask.load(Ordering::Acquire);
+            let stuck_now = ctx.stuck_mask.load(Ordering::Acquire);
+            let unconfirmed_now = ctx.unconfirmed_mask_bits.load(Ordering::SeqCst);
+            let eligible = active_now & !stuck_now;
+            ctx.pending_reenable_bits
+                .fetch_and(eligible, Ordering::SeqCst);
+            let restore_bits = ctx.pending_reenable_bits.load(Ordering::SeqCst) & !unconfirmed_now;
+            if restore_bits != 0
+                && ctx
+                    .enable_managed_stall_under_top_lock(pci, restore_bits)
+                    .is_ok()
+            {
+                ctx.pending_reenable_bits
+                    .fetch_and(!restore_bits, Ordering::SeqCst);
+            }
+        }
         let rem_seq = ctx.pending_pfifo_release_seq.load(Ordering::SeqCst);
         if (rem_seq != 0 && ctx.active_pfifo_claim_seq.load(Ordering::SeqCst) == rem_seq)
             || ctx.unconfirmed_mask_bits.load(Ordering::SeqCst) != 0
+            || ctx.pending_reenable_bits.load(Ordering::SeqCst) != 0
         {
             pending = true;
         }
@@ -2136,14 +2142,42 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
         let irq = &*ctx.cast::<LiveIrqContext>();
         let _state = irq.lock_state();
         let pci = irq.pci.load(Ordering::Acquire);
+        let was_armed_before = irq.armed.load(Ordering::SeqCst);
+        let active = irq.active_mask.load(Ordering::Acquire);
+        let stuck = irq.stuck_mask.load(Ordering::Acquire);
+        let unconfirmed_before = irq.unconfirmed_mask_bits.load(Ordering::SeqCst);
         if irq
             .mask_managed_stall_under_top_lock(pci, MANAGED_STALL_IRQ_MASK)
             .is_err()
         {
+            // Clearing all managed stall bits can mask an already-armed healthy source
+            // (such as PGRAPH after partial rearm) before a stuck PFIFO readback fails
+            // the quiesce. Restore healthy confirmed-enabled bits immediately, or track
+            // them for background retry, while preserving the quiesce error and PFIFO debt.
+            let healthy_restore = if was_armed_before {
+                active & !stuck & !unconfirmed_before
+            } else {
+                0
+            };
+            if healthy_restore != 0 {
+                if irq
+                    .enable_managed_stall_under_top_lock(pci, healthy_restore)
+                    .is_ok()
+                {
+                    irq.pending_reenable_bits
+                        .fetch_and(!healthy_restore, Ordering::SeqCst);
+                } else {
+                    irq.pending_reenable_bits
+                        .fetch_or(healthy_restore, Ordering::SeqCst);
+                    #[cfg(not(nv_rs_edu_guest))]
+                    crate::uvm_interface_ffi::queue_backing_reclaim();
+                }
+            }
             return -5;
         }
         let was_armed = irq.armed.swap(false, Ordering::SeqCst);
         irq.unconfirmed_mask_bits.store(0, Ordering::SeqCst);
+        irq.pending_reenable_bits.store(0, Ordering::SeqCst);
         let seq = irq.active_pfifo_claim_seq.load(Ordering::SeqCst);
         if seq != 0
             && (was_armed || irq.pending_pfifo_release_seq.load(Ordering::SeqCst) != 0)
@@ -2252,6 +2286,7 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
                 .is_ok()
             {
                 irq.armed.store(false, Ordering::SeqCst);
+                irq.pending_reenable_bits.store(0, Ordering::SeqCst);
                 irq.unconfirmed_mask_bits
                     .fetch_and(!rollback_mask, Ordering::SeqCst);
                 if claimed_seq != 0 || pfifo_mask_err {
@@ -2267,6 +2302,8 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
             return -5;
         }
         irq.unconfirmed_mask_bits
+            .fetch_and(!active, Ordering::SeqCst);
+        irq.pending_reenable_bits
             .fetch_and(!active, Ordering::SeqCst);
         if pfifo_mask_err {
             // Keep healthy `active` (PGRAPH-only) delivery armed while surfacing the
@@ -3705,9 +3742,12 @@ impl LiveEngine {
             let _ = self.release_or_retain_pfifo_claim_after_mask_fail(claim_seq, false);
             return Err(-5);
         }
-        if (servicer.active_mask & PMC_BIT_PFIFO) == 0 {
+        let retained_claim_seq = if (servicer.active_mask & PMC_BIT_PFIFO) == 0 {
             release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
-        }
+            0
+        } else {
+            claim_seq
+        };
         self.irq_servicer = servicer;
         if self.irq_servicer.active_mask != 0
             && (self.irq_servicer.active_mask & self.irq_servicer.stuck_mask) == 0
@@ -3760,9 +3800,17 @@ impl LiveEngine {
                 self.irq_armed = irq_ctx.armed.load(Ordering::Acquire);
                 Ok(())
             } else {
-                let _ = self.release_or_retain_pfifo_claim_after_mask_fail(claim_seq, true);
+                let contained = self
+                    .release_or_retain_pfifo_claim_after_mask_fail(retained_claim_seq, true);
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, err as u32) };
-                Err(if err < 0 { err } else { -5 })
+                if contained && self.arch_mode.is_pascal() {
+                    // Pascal cold-IRQ allocation failures already fall back to polling;
+                    // when a bind failure is fully contained (masking confirmed, unbound
+                    // owner detached, and PFIFO claim released), preserve polling fallback.
+                    Ok(())
+                } else {
+                    Err(if err < 0 { err } else { -5 })
+                }
             }
         } else {
             release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
@@ -3812,33 +3860,50 @@ impl LiveEngine {
             if clear_irq_owner
                 && let Some(irq_ctx) = self.live_irq_ctx()
             {
+                let _state = irq_ctx.lock_state();
                 irq_ctx
                     .irq_owner
                     .store(core::ptr::null_mut(), Ordering::Release);
                 irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
             }
-            release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
+            if claim_seq != 0 {
+                release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
+            }
             true
         } else {
-            if claim_seq != 0
-                && let Some(irq_ctx) = self.live_irq_ctx()
-            {
-                {
+            if let Some(irq_ctx) = self.live_irq_ctx() {
+                let should_reclaim = {
                     let _state = irq_ctx.lock_state();
-                    irq_ctx.gpu_id.store(self.gpu_id, Ordering::Release);
-                    irq_ctx.pci.store(self.pci, Ordering::Release);
-                    irq_ctx
-                        .active_pfifo_claim_seq
-                        .store(claim_seq, Ordering::SeqCst);
-                    irq_ctx
-                        .pending_pfifo_release_seq
-                        .store(claim_seq, Ordering::SeqCst);
-                    irq_ctx
-                        .unconfirmed_mask_bits
-                        .fetch_or(MANAGED_STALL_IRQ_MASK, Ordering::SeqCst);
+                    if clear_irq_owner {
+                        // C did not install the callback on a failed bind and will free
+                        // this owner without notifying Rust; detach it before retry work.
+                        irq_ctx
+                            .irq_owner
+                            .store(core::ptr::null_mut(), Ordering::Release);
+                    }
+                    if claim_seq != 0 || clear_irq_owner {
+                        irq_ctx.gpu_id.store(self.gpu_id, Ordering::Release);
+                        irq_ctx.pci.store(self.pci, Ordering::Release);
+                        if claim_seq != 0 {
+                            irq_ctx
+                                .active_pfifo_claim_seq
+                                .store(claim_seq, Ordering::SeqCst);
+                            irq_ctx
+                                .pending_pfifo_release_seq
+                                .store(claim_seq, Ordering::SeqCst);
+                        }
+                        irq_ctx
+                            .unconfirmed_mask_bits
+                            .fetch_or(MANAGED_STALL_IRQ_MASK, Ordering::SeqCst);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_reclaim {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    crate::uvm_interface_ffi::queue_backing_reclaim();
                 }
-                #[cfg(not(nv_rs_edu_guest))]
-                crate::uvm_interface_ffi::queue_backing_reclaim();
             }
             false
         }
@@ -3859,6 +3924,7 @@ impl LiveEngine {
         if let Some(irq_ctx) = self.live_irq_ctx() {
             let _state = irq_ctx.lock_state();
             irq_ctx.unconfirmed_mask_bits.store(0, Ordering::SeqCst);
+            irq_ctx.pending_reenable_bits.store(0, Ordering::SeqCst);
             irq_ctx.pending_pfifo_release_seq.store(0, Ordering::SeqCst);
             irq_ctx.active_pfifo_claim_seq.store(0, Ordering::SeqCst);
             irq_ctx.irq_owner.store(core::ptr::null_mut(), Ordering::Release);
@@ -28997,11 +29063,60 @@ mod tests {
             PMC_BIT_PFIFO
         );
         assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+
+        // Round-13 (Finding 2a): a healthy PGRAPH `thread_service` callback running while PFIFO
+        // mask confirmation is still pending must NOT release `PFIFO_OWNER_IRQ` directly.
+        let mut pgraph_cb_batch = FatalFaultBatch::new(0);
+        let _ = irq_ctx.thread_service(&mut pgraph_cb_batch);
+        assert!(irq_ctx.armed.load(Ordering::SeqCst));
+        assert_ne!(irq_ctx.active_pfifo_claim_seq.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            irq_ctx.pending_pfifo_release_seq.load(Ordering::SeqCst),
+            irq_ctx.active_pfifo_claim_seq.load(Ordering::SeqCst)
+        );
+        assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+
+        // Round-13 (Finding 1a): an explicit service-poll `nv_rs_irq_quiesce` that fails because
+        // PFIFO remains stuck must immediately restore healthy PGRAPH delivery while returning
+        // `-5` and keeping `PFIFO_OWNER_IRQ` claimed.
+        assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, -5);
+        assert!(irq_ctx.armed.load(Ordering::SeqCst));
+        assert_eq!(
+            mock.with(|m| m.pmc_intr_en0 & PMC_BIT_PGRAPH),
+            PMC_BIT_PGRAPH,
+            "failed quiesce left healthy PGRAPH masked instead of restoring it"
+        );
+        assert_eq!(irq_ctx.pending_reenable_bits.load(Ordering::SeqCst), 0);
+        assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+
+        // Round-13 (Finding 1b): if restoring PGRAPH inside failed `live_irq_mask` ALSO fails
+        // transiently, record `pending_reenable_bits = PMC_BIT_PGRAPH` and queue reclaim; once
+        // hardware recovers, `retry_pending_irq_pfifo_releases()` confirms PFIFO masking,
+        // releases `PFIFO_OWNER_IRQ`, AND re-enables PGRAPH!
+        let queued_before_quiesce_fail =
+            crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get());
+        mock.with(|m| {
+            m.drop_pmc_en_set_bits = PMC_BIT_PGRAPH;
+        });
+        assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, -5);
+        assert_eq!(mock.with(|m| m.pmc_intr_en0 & PMC_BIT_PGRAPH), 0);
+        assert_eq!(
+            irq_ctx.pending_reenable_bits.load(Ordering::SeqCst),
+            PMC_BIT_PGRAPH
+        );
+        assert!(
+            crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get())
+                > queued_before_quiesce_fail,
+            "failed PGRAPH restore during quiesce must schedule background reclaim"
+        );
+        assert!(!pbdma_poll_gate_for_bar0(bar0, true));
         mock.with(|m| {
             m.pmc_stuck_en0 = 0;
+            m.drop_pmc_en_set_bits = 0;
         });
         assert!(!retry_pending_irq_pfifo_releases());
         assert_eq!(irq_ctx.unconfirmed_mask_bits.load(Ordering::SeqCst), 0);
+        assert_eq!(irq_ctx.pending_reenable_bits.load(Ordering::SeqCst), 0);
         assert!(irq_ctx.armed.load(Ordering::SeqCst));
         assert_eq!(mock.with(|m| m.pmc_intr_en0 & PMC_BIT_PGRAPH), PMC_BIT_PGRAPH);
         assert_eq!(irq_ctx.pending_pfifo_release_seq.load(Ordering::SeqCst), 0);
@@ -29010,10 +29125,48 @@ mod tests {
         assert!(claim_pfifo_servicing_when_unowned(gpu_id).is_some());
         assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, 0);
 
+        // Round-13 (Finding 2b): exhausted-retry PGRAPH `thread_service` failure while PFIFO
+        // mask confirmation is still pending must likewise keep `PFIFO_OWNER_IRQ` held until
+        // PFIFO masking is confirmed by `retry_pending_irq_pfifo_releases()`.
+        irq_ctx.active_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
+        irq_ctx.stuck_mask.store(0, Ordering::Release);
+        mock.with(|m| {
+            m.pmc_stuck_en0 = PMC_BIT_PFIFO;
+        });
+        pool.engines[0].refresh_pgraph_irq_servicer(false, &mut refresh_batch);
+        assert_eq!(unsafe { rearm_irq_for_gpu(gpu_id, cold_irq) }, -5);
+        assert!(irq_ctx.armed.load(Ordering::SeqCst));
+        assert_eq!(
+            irq_ctx.unconfirmed_mask_bits.load(Ordering::SeqCst),
+            PMC_BIT_PFIFO
+        );
+        mock.with(|m| {
+            m.drop_pmc_en_set_bits = PMC_BIT_PGRAPH;
+        });
+        let _ = irq_ctx.thread_service(&mut pgraph_cb_batch);
+        assert!(!irq_ctx.armed.load(Ordering::SeqCst));
+        assert_eq!(
+            irq_ctx.unconfirmed_mask_bits.load(Ordering::SeqCst),
+            PMC_BIT_PFIFO
+        );
+        assert_ne!(irq_ctx.pending_pfifo_release_seq.load(Ordering::SeqCst), 0);
+        assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+        mock.with(|m| {
+            m.drop_pmc_en_set_bits = 0;
+            m.pmc_stuck_en0 = 0;
+        });
+        assert!(!retry_pending_irq_pfifo_releases());
+        assert_eq!(irq_ctx.unconfirmed_mask_bits.load(Ordering::SeqCst), 0);
+        assert_eq!(irq_ctx.pending_pfifo_release_seq.load(Ordering::SeqCst), 0);
+        assert!(pbdma_poll_gate_for_bar0(bar0, true));
+        assert!(pbdma_poll_gate_for_bar0(bar0, false));
+        assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, 0);
+
         // Round-12 (Finding 2): failed PGRAPH-only rollback without any PFIFO claim (`seq == 0`)
         // tracks `PMC_BIT_PGRAPH` in `unconfirmed_mask_bits` and is retried/verified by
         // `retry_pending_irq_pfifo_releases()` without touching PFIFO ownership.
         irq_ctx.active_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
+        irq_ctx.stuck_mask.store(0, Ordering::Release);
         irq_ctx.active_pfifo_claim_seq.store(0, Ordering::SeqCst);
         irq_ctx.pending_pfifo_release_seq.store(0, Ordering::SeqCst);
         irq_ctx.unconfirmed_mask_bits.store(0, Ordering::SeqCst);
@@ -29072,6 +29225,59 @@ mod tests {
         assert_eq!(irq_ctx.pending_pfifo_release_seq.load(Ordering::SeqCst), 0);
         assert!(pbdma_poll_gate_for_bar0(bar0, true));
         assert!(pbdma_poll_gate_for_bar0(bar0, false));
+
+        // Round-13 (Finding 3 + Pascal contained bind fallback):
+        // (a) When a bind failure's cleanup mask also fails, `release_or_retain_pfifo_claim_after_mask_fail`
+        //     must detach the unbound `irq_owner` pointer before queuing retry so closing/freeing
+        //     the cold IRQ handle cannot leave a dangling pointer for `retry_pending_irq_pfifo_releases()`.
+        let unbound_irq = unsafe { nv_rs_test_irq_alloc() };
+        let bind_fail_seq = {
+            let (claimed, _state) = irq_ctx.claim_pfifo_with_state_guard(gpu_id);
+            claimed.expect("PFIFO claim for bind-failure detach check")
+        };
+        irq_ctx.irq_owner.store(unbound_irq, Ordering::Release);
+        mock.with(|m| {
+            m.pmc_stuck_en0 = PMC_BIT_PFIFO;
+        });
+        assert!(!pool.engines[0].release_or_retain_pfifo_claim_after_mask_fail(bind_fail_seq, true));
+        assert!(
+            irq_ctx.irq_owner.load(Ordering::Acquire).is_null(),
+            "failed bind cleanup retained unbound irq_owner pointer for retry"
+        );
+        assert_eq!(
+            irq_ctx.unconfirmed_mask_bits.load(Ordering::SeqCst),
+            MANAGED_STALL_IRQ_MASK
+        );
+        assert_eq!(
+            irq_ctx.pending_pfifo_release_seq.load(Ordering::SeqCst),
+            bind_fail_seq
+        );
+        // Free the unbound owner BEFORE retry runs: null-owner retry must complete cleanly!
+        unsafe { nv_rs_test_irq_free_raw(unbound_irq) };
+        mock.with(|m| {
+            m.pmc_stuck_en0 = 0;
+        });
+        assert!(!retry_pending_irq_pfifo_releases());
+        assert_eq!(irq_ctx.unconfirmed_mask_bits.load(Ordering::SeqCst), 0);
+        assert_eq!(irq_ctx.pending_pfifo_release_seq.load(Ordering::SeqCst), 0);
+        assert!(pbdma_poll_gate_for_bar0(bar0, true));
+        assert!(pbdma_poll_gate_for_bar0(bar0, false));
+
+        // (b) On Pascal, a fully contained bind failure (e.g. `cold_irq` already bound -> `-EBUSY`,
+        //     mask confirmed and PFIFO released) falls back to polling (`Ok(())`) with `irq_owner`
+        //     detached and `PFIFO_OWNER_IRQ` released.
+        pool.engines[0].arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        pool.engines[0].bound_irq_handle = core::ptr::null_mut();
+        pool.engines[0].bound_irq_gen = 0;
+        pool.engines[0].irq_handle = core::ptr::null_mut();
+        pool.engines[0].irq_armed = false;
+        assert_eq!(pool.arm_runtime_irq(gpu_id), Ok(()));
+        assert!(!pool.engines[0].irq_armed);
+        assert!(pool.engines[0].irq_handle.is_null());
+        assert!(irq_ctx.irq_owner.load(Ordering::Acquire).is_null());
+        assert!(pbdma_poll_gate_for_bar0(bar0, true));
+        assert!(pbdma_poll_gate_for_bar0(bar0, false));
+        pool.engines[0].arch_mode = EngineArchMode::VoltaGv100;
 
         set_cold_irq_handle(pci, core::ptr::null_mut());
         assert!(pool.deactivate_gpu(gpu_id));
