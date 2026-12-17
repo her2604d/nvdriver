@@ -506,6 +506,10 @@ impl<S: PmaStorage> PmaRanges<S> {
         self.live_pages -= 1;
     }
 
+    fn is_gpu_empty(&self, gpu: usize) -> bool {
+        self.heads[gpu] == 0
+    }
+
     fn clear(&mut self) {
         self.storage.clear();
         for head in &mut self.heads {
@@ -519,6 +523,7 @@ impl<S: PmaStorage> PmaRanges<S> {
 #[derive(Clone, Copy)]
 struct RegisteredGpu {
     desc: UvmGpuDescriptor,
+    rm_live: bool,
     refcount: u32,
     pma_floor: u64,
     pma_next_phys: u64,
@@ -1113,17 +1118,22 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     }
 
     /// Registers a probed GPU in the RM table so UVM can discover it by UUID.
+    /// Reclaims any retired RM descriptor slot that has zero remaining UVM references
+    /// before allocating a slot for a new UUID.
     pub fn add_probed_gpu(&mut self, desc: UvmGpuDescriptor) -> Result<usize, NvStatus> {
         if let Some(idx) = self.find_gpu_index(&desc.uuid) {
             if let Some(slot) = self.gpus[idx].as_mut() {
                 slot.desc = desc;
+                slot.rm_live = true;
                 return Ok(idx);
             }
         }
+        self.reclaim_retired_gpu_slots();
         for (idx, slot) in self.gpus.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(RegisteredGpu {
                     desc,
+                    rm_live: true,
                     refcount: 0,
                     pma_floor: self.pma_floor,
                     pma_next_phys: self.pma_floor,
@@ -1133,6 +1143,76 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             }
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    fn can_reclaim_gpu_slot(&self, idx: usize) -> bool {
+        let Some(g) = self.gpus[idx].as_ref() else {
+            return false;
+        };
+        if g.rm_live || g.refcount != 0 || !self.pma.is_gpu_empty(idx) {
+            return false;
+        }
+        if self.devices.iter().flatten().any(|d| d.gpu_index == idx) {
+            return false;
+        }
+        let gpu_id = g.desc.gpu_id;
+        if gpu_id != 0 {
+            if self
+                .channels
+                .iter()
+                .flatten()
+                .any(|c| c.hw_gpu_id == gpu_id)
+            {
+                return false;
+            }
+            if self.allocs.iter().flatten().any(|a| {
+                a.fb_backing.is_some_and(|(id, _)| id == gpu_id)
+                    || a.sysmem.is_some_and(|b| b.gpu_id == gpu_id)
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn reclaim_retired_gpu_slots(&mut self) {
+        for idx in 0..MAX_UVM_GPUS {
+            if self.can_reclaim_gpu_slot(idx) {
+                self.gpus[idx] = None;
+            }
+        }
+    }
+
+    /// Marks the descriptor for `uuid` as retired on the RM side, reclaiming its slot
+    /// immediately once no UVM registrations, devices, PMA pages, channels, or backings remain.
+    pub fn retire_probed_gpu(&mut self, uuid: &[u8; 16]) {
+        if let Some(idx) = self.find_gpu_index(uuid) {
+            if let Some(gpu) = self.gpus[idx].as_mut() {
+                gpu.rm_live = false;
+            }
+            if self.can_reclaim_gpu_slot(idx) {
+                self.gpus[idx] = None;
+            }
+        }
+    }
+
+    /// Marks any descriptor with `desc.gpu_id == gpu_id` (`gpu_id != 0`) as retired on the RM
+    /// side and reclaims unreferenced retired slots.
+    pub fn retire_probed_gpu_by_id(&mut self, gpu_id: u32) {
+        if gpu_id != 0 {
+            self.sync_rm_live_gpus(|id| id != gpu_id);
+        }
+    }
+
+    /// Synchronizes `rm_live` across all descriptors with `desc.gpu_id != 0` against the live
+    /// RM engine table and reclaims any retired slots that have no remaining UVM references.
+    pub fn sync_rm_live_gpus(&mut self, mut is_rm_live: impl FnMut(u32) -> bool) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if gpu.desc.gpu_id != 0 && !is_rm_live(gpu.desc.gpu_id) {
+                gpu.rm_live = false;
+            }
+        }
+        self.reclaim_retired_gpu_slots();
     }
 
     fn find_gpu_index(&self, uuid: &[u8; 16]) -> Option<usize> {
@@ -1184,6 +1264,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if let Some(idx) = self.find_gpu_index(uuid) {
             if let Some(gpu) = self.gpus[idx].as_mut() {
                 gpu.refcount = gpu.refcount.saturating_sub(1);
+            }
+            if self.can_reclaim_gpu_slot(idx) {
+                self.gpus[idx] = None;
             }
         }
     }
@@ -1369,6 +1452,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 *slot = None;
             }
         }
+        self.reclaim_retired_gpu_slots();
     }
 
     fn device_slot(&self, device: u64) -> Result<&DeviceSlot, NvStatus> {
@@ -2049,6 +2133,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 *slot = None;
             }
         }
+        self.reclaim_retired_gpu_slots();
     }
 
     pub fn channel_slot_index(&self, channel: u64) -> Option<usize> {
@@ -2066,6 +2151,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             return NvStatus::STATE_IN_USE;
         }
         *slot = None;
+        self.reclaim_retired_gpu_slots();
         NvStatus::OK
     }
 
@@ -2453,6 +2539,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         let unmap_pde3 = alloc.sysmem_unmap_root(&self.address_spaces);
         if retire(alloc.sysmem.unwrap(), alloc.length, unmap_pde3) {
             *slot = None;
+            self.reclaim_retired_gpu_slots();
         } else {
             alloc.pending_free = true;
             alloc.sysmem_unmap_pde3 = unmap_pde3;
@@ -2493,6 +2580,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             }
         }
         self.sysmem_reclaim_cursor = resume.unwrap_or(start);
+        self.reclaim_retired_gpu_slots();
         needs_retry || resume.is_some()
     }
 
@@ -2519,6 +2607,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             alloc.pending_free = true;
         } else {
             *slot = None;
+            self.reclaim_retired_gpu_slots();
         }
         NvStatus::OK
     }
@@ -2540,6 +2629,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 }
             }
         }
+        self.reclaim_retired_gpu_slots();
         pending
     }
 
@@ -3727,6 +3817,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             return NvStatus::INVALID_ARGUMENT;
         }
         self.pma.free_pages(gpu_index, pages, page_size);
+        self.reclaim_retired_gpu_slots();
         NvStatus::OK
     }
 

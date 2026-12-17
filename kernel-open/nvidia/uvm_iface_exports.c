@@ -101,6 +101,9 @@ extern u32 nv_rs_uvm_iface_access_bits_buf_push_hw_word(u64 device, u64 handle,
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
 extern bool nv_rs_uvm_iface_pbdma_poll_gate(u64 bar0_vaddr, bool enter);
+extern bool nv_rs_uvm_iface_fault_poll_gate(u64 bar0_vaddr, bool enter);
+extern s32 nv_rs_uvm_iface_select_pbdma_device_clear_mask(u32 m0, u32 m1, u32 m2, u32 m3,
+							  u32 d0, u32 d1, u32 d2, u32 d3);
 
 void nv_rs_uvm_free_pages_exact(size_t ptr, size_t size);
 void nv_rs_uvm_free_pages_exact(size_t ptr, size_t size)
@@ -195,3 +198,5 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_push_hw_word);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_events);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_events);
 EXPORT_SYMBOL(nv_rs_uvm_iface_pbdma_poll_gate);
+EXPORT_SYMBOL(nv_rs_uvm_iface_fault_poll_gate);
+EXPORT_SYMBOL(nv_rs_uvm_iface_select_pbdma_device_clear_mask);
