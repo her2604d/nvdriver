@@ -437,6 +437,7 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
         }
     }
     owner->mask_required = false;
+    error = 0;
 done:
     mutex_unlock(&owner->transition);
     return error;

@@ -104,10 +104,10 @@ impl ColdRegistration {
                 })?;
             }
             let policy = ColdPciPolicy::resolve(guard)?;
-            #[cfg(not(nv_rs_edu_guest))]
-            let reserved = ReservedDeferredSlot::reserve().ok_or(-16)?;
-            let mut raw = ptr::null_mut();
             let pci = guard.pci_token();
+            #[cfg(not(nv_rs_edu_guest))]
+            let reserved = ReservedDeferredSlot::reserve(pci).ok_or(-16)?;
+            let mut raw = ptr::null_mut();
             let status = nv_rs_irq_register_cold_pci(
                 pci,
                 policy.msi_config,
@@ -258,7 +258,8 @@ impl LinuxIrq {
         Self {
             raw: NonNull::new(raw),
             pci,
-            reserved_slot: ReservedDeferredSlot::reserve().map(ReservedDeferredSlot::into_index),
+            reserved_slot: ReservedDeferredSlot::reserve(pci)
+                .map(ReservedDeferredSlot::into_index),
         }
     }
 
@@ -281,7 +282,7 @@ impl LinuxIrq {
     ) -> Result<Self, i32> {
         unsafe {
             #[cfg(not(nv_rs_edu_guest))]
-            let reserved = ReservedDeferredSlot::reserve().ok_or(-16)?;
+            let reserved = ReservedDeferredSlot::reserve(pci.lease_pointer()).ok_or(-16)?;
             let mut raw = core::ptr::null_mut();
             let status = nv_rs_irq_prepare(
                 pci.lease_pointer(),
@@ -316,7 +317,7 @@ impl LinuxIrq {
     ) -> Result<Self, i32> {
         unsafe {
             #[cfg(not(nv_rs_edu_guest))]
-            let reserved = ReservedDeferredSlot::reserve().ok_or(-16)?;
+            let reserved = ReservedDeferredSlot::reserve(pci.lease_pointer()).ok_or(-16)?;
             let mut raw = core::ptr::null_mut();
             let status = nv_rs_irq_prepare_cold_pci(
                 pci.lease_pointer(),
@@ -462,7 +463,7 @@ struct ReservedDeferredSlot(usize);
 
 #[cfg(not(nv_rs_edu_guest))]
 impl ReservedDeferredSlot {
-    fn reserve() -> Option<Self> {
+    fn reserve(pci: *mut c_void) -> Option<Self> {
         for (idx, slot) in DEFERRED_COLD_IRQ_CLOSES.iter().enumerate() {
             if slot
                 .state
@@ -474,6 +475,10 @@ impl ReservedDeferredSlot {
                 )
                 .is_ok()
             {
+                // Pre-populate the owning PCI token while still in RESERVED so
+                // any later RESERVED -> STORING publication is immediately
+                // attributable to its PCI owner and never blocks unrelated GPUs.
+                slot.pci.store(pci, Ordering::Release);
                 return Some(Self(idx));
             }
         }
@@ -496,7 +501,10 @@ impl Drop for ReservedDeferredSlot {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn release_reserved_deferred_slot(idx: usize) {
-    if let Some(slot) = DEFERRED_COLD_IRQ_CLOSES.get(idx) {
+    if let Some(slot) = DEFERRED_COLD_IRQ_CLOSES.get(idx)
+        && slot.state.load(Ordering::Acquire) == DEFERRED_SLOT_RESERVED
+    {
+        slot.pci.store(ptr::null_mut(), Ordering::Release);
         let _ = slot.state.compare_exchange(
             DEFERRED_SLOT_RESERVED,
             DEFERRED_SLOT_EMPTY,
@@ -516,11 +524,13 @@ fn finish_storing_deferred_slot(slot: &DeferredColdIrqSlot, pci: *mut c_void, ra
 #[cfg(not(nv_rs_edu_guest))]
 fn try_store_deferred_irq_close(pci: *mut c_void, raw: NonNull<c_void>) -> bool {
     for slot in &DEFERRED_COLD_IRQ_CLOSES {
+        // Claim via RESERVED so pci and raw are published before the slot
+        // becomes visible as OWNED (never exposing an unattributed STORING slot).
         if slot
             .state
             .compare_exchange(
                 DEFERRED_SLOT_EMPTY,
-                DEFERRED_SLOT_STORING,
+                DEFERRED_SLOT_RESERVED,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -531,6 +541,27 @@ fn try_store_deferred_irq_close(pci: *mut c_void, raw: NonNull<c_void>) -> bool 
         }
     }
     false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn is_pending_deferred_slot_state(state: u8) -> bool {
+    state == DEFERRED_SLOT_STORING
+        || state == DEFERRED_SLOT_OWNED
+        || state == DEFERRED_SLOT_CLOSING
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn deferred_slot_matches_pending(
+    slot: &DeferredColdIrqSlot,
+    filter_pci: Option<*mut c_void>,
+) -> bool {
+    let before = slot.state.load(Ordering::Acquire);
+    if !is_pending_deferred_slot_state(before) {
+        return false;
+    }
+    let slot_pci = slot.pci.load(Ordering::Acquire);
+    let after = slot.state.load(Ordering::Acquire);
+    is_pending_deferred_slot_state(after) && filter_pci.is_none_or(|target| target == slot_pci)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -566,13 +597,8 @@ fn retry_deferred_irq_closes_inner(filter_pci: Option<*mut c_void>) -> bool {
     for slot in &DEFERRED_COLD_IRQ_CLOSES {
         match slot.state.load(Ordering::Acquire) {
             DEFERRED_SLOT_EMPTY | DEFERRED_SLOT_RESERVED => continue,
-            DEFERRED_SLOT_STORING => {
-                pending = true;
-                continue;
-            }
-            DEFERRED_SLOT_CLOSING => {
-                let slot_pci = slot.pci.load(Ordering::Acquire);
-                if filter_pci.is_none_or(|target| target == slot_pci) {
+            DEFERRED_SLOT_STORING | DEFERRED_SLOT_CLOSING => {
+                if deferred_slot_matches_pending(slot, filter_pci) {
                     pending = true;
                 }
                 continue;
@@ -595,11 +621,7 @@ fn retry_deferred_irq_closes_inner(filter_pci: Option<*mut c_void>) -> bool {
             )
             .is_err()
         {
-            let cur = slot.state.load(Ordering::Acquire);
-            if cur == DEFERRED_SLOT_STORING
-                || ((cur == DEFERRED_SLOT_OWNED || cur == DEFERRED_SLOT_CLOSING)
-                    && filter_pci.is_none_or(|target| target == slot.pci.load(Ordering::Acquire)))
-            {
+            if deferred_slot_matches_pending(slot, filter_pci) {
                 pending = true;
             }
             continue;
@@ -655,12 +677,9 @@ pub(crate) fn has_deferred_cold_irq_closes_for_pci(pci: *mut c_void) -> bool {
         return true;
     }
     !pci.is_null()
-        && DEFERRED_COLD_IRQ_CLOSES.iter().any(|slot| {
-            let st = slot.state.load(Ordering::Acquire);
-            st == DEFERRED_SLOT_STORING
-                || ((st == DEFERRED_SLOT_OWNED || st == DEFERRED_SLOT_CLOSING)
-                    && slot.pci.load(Ordering::Acquire) == pci)
-        })
+        && DEFERRED_COLD_IRQ_CLOSES
+            .iter()
+            .any(|slot| deferred_slot_matches_pending(slot, Some(pci)))
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -671,17 +690,20 @@ mod deferred_slot_tests {
     fn reserved_deferred_close_slot_prevents_table_overflow_and_preserves_unclosed_owner() {
         let _lock = crate::rmapi_node::lock_test_engine_pool();
         assert!(!retry_all_deferred_cold_irq_closes());
+        let fake_pci = 0x5555_0000usize as *mut c_void;
+        let other_pci = 0x6666_0000usize as *mut c_void;
         let mut guards = [const { None }; MAX_DEFERRED_COLD_IRQ_CLOSES];
         for slot in guards.iter_mut() {
             *slot = Some(
-                ReservedDeferredSlot::reserve().expect("all 32 deferred slots must be reservable"),
+                ReservedDeferredSlot::reserve(fake_pci)
+                    .expect("all 32 deferred slots must be reservable"),
             );
         }
         // Table is full: a 33rd registration must be refused BEFORE creating a C IRQ owner!
-        assert!(ReservedDeferredSlot::reserve().is_none());
+        assert!(ReservedDeferredSlot::reserve(other_pci).is_none());
         // Live reserved slots are NOT pending failed closes.
-        let fake_pci = 0x5555_0000usize as *mut c_void;
         assert!(!has_deferred_cold_irq_closes_for_pci(fake_pci));
+        assert!(!has_deferred_cold_irq_closes_for_pci(other_pci));
         assert!(!retry_all_deferred_cold_irq_closes());
 
         // Drop all reservation guards: every slot returns cleanly to DEFERRED_SLOT_EMPTY.
@@ -691,14 +713,39 @@ mod deferred_slot_tests {
         // Verify pre-reserved handoff succeeds even when the other 31 slots are occupied.
         let mut others = [const { None }; MAX_DEFERRED_COLD_IRQ_CLOSES - 1];
         for slot in others.iter_mut() {
-            *slot = Some(ReservedDeferredSlot::reserve().expect("reserve other slot"));
+            *slot = Some(ReservedDeferredSlot::reserve(other_pci).expect("reserve other slot"));
         }
-        let target_slot = ReservedDeferredSlot::reserve().expect("reserve 32nd slot");
-        assert!(ReservedDeferredSlot::reserve().is_none());
+        let target_slot = ReservedDeferredSlot::reserve(fake_pci).expect("reserve 32nd slot");
+        assert!(ReservedDeferredSlot::reserve(other_pci).is_none());
         let raw = NonNull::new(0xdead_beefusize as *mut c_void).unwrap();
         let idx = target_slot.into_index();
+
+        // While a reserved slot transitions into STORING for fake_pci, the
+        // same-PCI fence stays active while an unrelated PCI device is never blocked.
+        assert!(
+            DEFERRED_COLD_IRQ_CLOSES[idx]
+                .state
+                .compare_exchange(
+                    DEFERRED_SLOT_RESERVED,
+                    DEFERRED_SLOT_STORING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        );
+        assert!(has_deferred_cold_irq_closes_for_pci(fake_pci));
+        assert_eq!(retry_deferred_cold_irq_closes_for_pci(fake_pci), Err(-16));
+        assert!(!has_deferred_cold_irq_closes_for_pci(other_pci));
+        assert_eq!(retry_deferred_cold_irq_closes_for_pci(other_pci), Ok(()));
+        assert!(retry_all_deferred_cold_irq_closes());
+
+        // Restore RESERVED and exercise the normal defer_failed_irq_close handoff.
+        DEFERRED_COLD_IRQ_CLOSES[idx]
+            .state
+            .store(DEFERRED_SLOT_RESERVED, Ordering::Release);
         defer_failed_irq_close(fake_pci, raw, Some(idx));
         assert!(has_deferred_cold_irq_closes_for_pci(fake_pci));
+        assert!(!has_deferred_cold_irq_closes_for_pci(other_pci));
         assert!(!DEFERRED_CLOSE_OVERFLOW.load(Ordering::Acquire));
 
         // Clean up the synthetic slot directly without invoking C close on the fake pointer.
