@@ -800,18 +800,8 @@ impl LiveIrqContext {
             }
         }
         if succeeded {
-            self.active_mask
-                .store(final_servicer.active_mask, Ordering::Release);
-            self.stuck_mask
-                .store(final_servicer.stuck_mask, Ordering::Release);
-            self.total_serviced
-                .store(final_servicer.total_serviced, Ordering::Release);
             if outcome.stuck_mask != 0 {
                 unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, outcome.stuck_mask) };
-                if final_servicer.active_mask == 0 {
-                    self.armed.store(false, Ordering::SeqCst);
-                    self.pending_reenable_bits.store(0, Ordering::SeqCst);
-                }
             }
             let pmc0 = if outcome.stuck_mask != 0 {
                 pci_read32_checked(pci, u64::from(PMC_INTR_0)).unwrap_or(u32::MAX)
@@ -819,14 +809,31 @@ impl LiveIrqContext {
                 0
             };
             log_gv100_service_outcome(gpu_id, &outcome, final_servicer.active_mask, 0, pmc0);
-            // If `live_irq_mask` raced concurrently with `thread_service_into_with_sink`
-            // during `nv_rs_irq_quiesce`, re-mask only the managed stall bits
-            // (`PMC_INTR_EN_CLEAR_0`) before returning so `synchronize_irq` guarantees
-            // stall interrupts stay masked without disabling Pascal HUB (`0x200`) or
-            // healthy non-stall completion interrupts on PGRAPH quarantine.
+            // Publish updated active/stuck masks and quarantine transitions under
+            // `lock_state` so `live_irq_mask` and background re-enablement cannot observe
+            // stale pre-quarantine masks. If `live_irq_mask` raced concurrently with
+            // `thread_service_into_with_sink` during `nv_rs_irq_quiesce`, re-mask only the
+            // managed stall bits (`PMC_INTR_EN_CLEAR_0`) before returning so
+            // `synchronize_irq` guarantees stall interrupts stay masked without disabling
+            // Pascal HUB (`0x200`) or healthy non-stall completion interrupts on quarantine.
             let mut remask_failed = false;
             {
                 let _state = self.lock_state();
+                self.active_mask
+                    .store(final_servicer.active_mask, Ordering::Release);
+                self.stuck_mask
+                    .store(final_servicer.stuck_mask, Ordering::Release);
+                self.total_serviced
+                    .store(final_servicer.total_serviced, Ordering::Release);
+                if outcome.stuck_mask != 0 && final_servicer.active_mask == 0 {
+                    self.armed.store(false, Ordering::SeqCst);
+                    self.pending_reenable_bits.store(0, Ordering::SeqCst);
+                } else {
+                    self.pending_reenable_bits.fetch_and(
+                        final_servicer.active_mask & !final_servicer.stuck_mask,
+                        Ordering::SeqCst,
+                    );
+                }
                 let same_claim = thread_claim_seq == 0
                     || self.active_pfifo_claim_seq.load(Ordering::SeqCst) == thread_claim_seq;
                 if !self.armed.load(Ordering::SeqCst)
@@ -1900,6 +1907,7 @@ pub(crate) fn retry_pending_irq_pfifo_releases() -> bool {
     for ctx in &LIVE_IRQ_CONTEXTS {
         if ctx.pending_pfifo_release_seq.load(Ordering::SeqCst) == 0
             && ctx.unconfirmed_mask_bits.load(Ordering::SeqCst) == 0
+            && ctx.pending_reenable_bits.load(Ordering::SeqCst) == 0
         {
             continue;
         }
@@ -1962,6 +1970,7 @@ pub(crate) fn retry_pending_irq_pfifo_releases() -> bool {
                 .fetch_and(eligible, Ordering::SeqCst);
             let restore_bits = ctx.pending_reenable_bits.load(Ordering::SeqCst) & !unconfirmed_now;
             if restore_bits != 0
+                && ctx.in_flight_callbacks.load(Ordering::SeqCst) == 0
                 && ctx
                     .enable_managed_stall_under_top_lock(pci, restore_bits)
                     .is_ok()
@@ -2160,9 +2169,14 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
                 0
             };
             if healthy_restore != 0 {
-                if irq
-                    .enable_managed_stall_under_top_lock(pci, healthy_restore)
-                    .is_ok()
+                // Only restore immediately when no IRQ callback is in flight; while a
+                // threaded handler is running it may be quarantining PFIFO locally before
+                // publishing its updated masks under `lock_state`, so defer restoration to
+                // background reclaim where it runs only after `in_flight_callbacks == 0`.
+                if irq.in_flight_callbacks.load(Ordering::SeqCst) == 0
+                    && irq
+                        .enable_managed_stall_under_top_lock(pci, healthy_restore)
+                        .is_ok()
                 {
                     irq.pending_reenable_bits
                         .fetch_and(!healthy_restore, Ordering::SeqCst);
@@ -3794,7 +3808,13 @@ impl LiveEngine {
                 let arm_err = unsafe { rearm_irq_for_gpu(self.gpu_id, raw) };
                 if arm_err != 0 {
                     unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, arm_err as u32) };
-                    let _ = self.disarm_pgraph_irq_checked();
+                    let disarmed = self.disarm_pgraph_irq_checked();
+                    if disarmed && self.arch_mode.is_pascal() && !pci_is_removed(self.pci) {
+                        // Post-bind arm failure on a present Pascal GPU was fully contained
+                        // (quiesced, masked, drained, PFIFO released): fall back to polling
+                        // just like cold-IRQ registration or bind failure.
+                        return Ok(());
+                    }
                     return Err(if arm_err < 0 { arm_err } else { -5 });
                 }
                 self.irq_armed = irq_ctx.armed.load(Ordering::Acquire);
@@ -3803,10 +3823,11 @@ impl LiveEngine {
                 let contained = self
                     .release_or_retain_pfifo_claim_after_mask_fail(retained_claim_seq, true);
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, err as u32) };
-                if contained && self.arch_mode.is_pascal() {
+                if contained && self.arch_mode.is_pascal() && !pci_is_removed(self.pci) {
                     // Pascal cold-IRQ allocation failures already fall back to polling;
-                    // when a bind failure is fully contained (masking confirmed, unbound
-                    // owner detached, and PFIFO claim released), preserve polling fallback.
+                    // when a bind failure on a present device is fully contained (masking
+                    // confirmed, unbound owner detached, and PFIFO claim released), preserve
+                    // polling fallback.
                     Ok(())
                 } else {
                     Err(if err < 0 { err } else { -5 })
@@ -29110,8 +29131,23 @@ mod tests {
             "failed PGRAPH restore during quiesce must schedule background reclaim"
         );
         assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+        // Pass 1: PFIFO masking recovers while PGRAPH re-enable still drops — confirms PFIFO
+        // mask and completes PFIFO release, leaving ONLY `pending_reenable_bits == PMC_BIT_PGRAPH`!
         mock.with(|m| {
             m.pmc_stuck_en0 = 0;
+        });
+        assert!(retry_pending_irq_pfifo_releases());
+        assert_eq!(irq_ctx.unconfirmed_mask_bits.load(Ordering::SeqCst), 0);
+        assert_eq!(irq_ctx.pending_pfifo_release_seq.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            irq_ctx.pending_reenable_bits.load(Ordering::SeqCst),
+            PMC_BIT_PGRAPH
+        );
+        assert!(pbdma_poll_gate_for_bar0(bar0, true));
+        assert!(pbdma_poll_gate_for_bar0(bar0, false));
+        // Pass 2: with ONLY `pending_reenable_bits` set (both PFIFO seq and unconfirmed == 0),
+        // the retry pre-filter MUST NOT skip the context — PGRAPH re-enables cleanly!
+        mock.with(|m| {
             m.drop_pmc_en_set_bits = 0;
         });
         assert!(!retry_pending_irq_pfifo_releases());
@@ -29120,8 +29156,6 @@ mod tests {
         assert!(irq_ctx.armed.load(Ordering::SeqCst));
         assert_eq!(mock.with(|m| m.pmc_intr_en0 & PMC_BIT_PGRAPH), PMC_BIT_PGRAPH);
         assert_eq!(irq_ctx.pending_pfifo_release_seq.load(Ordering::SeqCst), 0);
-        assert!(pbdma_poll_gate_for_bar0(bar0, true));
-        assert!(pbdma_poll_gate_for_bar0(bar0, false));
         assert!(claim_pfifo_servicing_when_unowned(gpu_id).is_some());
         assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, 0);
 
@@ -29264,8 +29298,8 @@ mod tests {
         assert!(pbdma_poll_gate_for_bar0(bar0, false));
 
         // (b) On Pascal, a fully contained bind failure (e.g. `cold_irq` already bound -> `-EBUSY`,
-        //     mask confirmed and PFIFO released) falls back to polling (`Ok(())`) with `irq_owner`
-        //     detached and `PFIFO_OWNER_IRQ` released.
+        //     mask confirmed and PFIFO released) on a present device falls back to polling
+        //     (`Ok(())`), while a removed device MUST still return `Err` so caller deactivates.
         pool.engines[0].arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
         pool.engines[0].bound_irq_handle = core::ptr::null_mut();
         pool.engines[0].bound_irq_gen = 0;
@@ -29277,7 +29311,93 @@ mod tests {
         assert!(irq_ctx.irq_owner.load(Ordering::Acquire).is_null());
         assert!(pbdma_poll_gate_for_bar0(bar0, true));
         assert!(pbdma_poll_gate_for_bar0(bar0, false));
+
+        // (c) On Pascal, a removed device failing bind (`pci_is_removed == true`) must NOT fall
+        //     back to polling — return `Err` so activation deactivates the removed GPU.
+        mock.with(|m| {
+            m.removed = true;
+        });
+        assert!(pool.arm_runtime_irq(gpu_id).is_err());
+        mock.with(|m| {
+            m.removed = false;
+        });
+
+        // (d) On Pascal, a post-bind arm failure (`drop_pmc_en_set_bits = PMC_BIT_PFIFO`) whose
+        //     `disarm_pgraph_irq_checked()` cleanly quiesces and releases PFIFO on a present GPU
+        //     also preserves polling fallback (`Ok(())`).
+        let pascal_cold = unsafe { nv_rs_test_irq_alloc() };
+        set_cold_irq_handle(pci, pascal_cold);
+        mock.with(|m| {
+            m.drop_pmc_en_set_bits = PMC_BIT_PFIFO;
+        });
+        assert_eq!(pool.arm_runtime_irq(gpu_id), Ok(()));
+        assert!(!pool.engines[0].irq_armed);
+        assert!(pool.engines[0].irq_handle.is_null());
+        assert!(pbdma_poll_gate_for_bar0(bar0, true));
+        assert!(pbdma_poll_gate_for_bar0(bar0, false));
+        mock.with(|m| {
+            m.drop_pmc_en_set_bits = 0;
+        });
+        set_cold_irq_handle(pci, cold_irq);
+        unsafe { nv_rs_test_irq_free_raw(pascal_cold) };
+
+        // (e) Round-14 (`4965846898`): while an IRQ callback is in flight (`in_flight_callbacks > 0`),
+        //     a failed quiesce and any concurrent background retry MUST NOT re-enable PFIFO (in
+        //     case the callback is mid-quarantine); once the callback publishes PGRAPH-only
+        //     quarantine and exits, background retry restores ONLY PGRAPH!
         pool.engines[0].arch_mode = EngineArchMode::VoltaGv100;
+        pool.engines[0].bound_irq_handle = cold_irq;
+        pool.engines[0].bound_irq_gen = lookup_cold_irq_handle(pci).1;
+        pool.engines[0].irq_handle = cold_irq;
+        assert_eq!(pool.arm_runtime_irq(gpu_id), Ok(()));
+        assert!(irq_ctx.armed.load(Ordering::SeqCst));
+        assert_eq!(
+            mock.with(|m| m.pmc_intr_en0 & MANAGED_STALL_IRQ_MASK),
+            MANAGED_STALL_IRQ_MASK
+        );
+        {
+            let _in_flight_cb = irq_ctx.enter_callback();
+            mock.with(|m| {
+                m.pmc_stuck_en0 = PMC_BIT_PFIFO;
+            });
+            // Failed quiesce clears PGRAPH, fails readback on PFIFO, sees `in_flight_callbacks > 0`,
+            // and MUST defer restoration instead of immediately re-enabling PFIFO!
+            assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, -5);
+            assert_eq!(mock.with(|m| m.pmc_intr_en0 & PMC_BIT_PGRAPH), 0);
+            assert_eq!(
+                irq_ctx.pending_reenable_bits.load(Ordering::SeqCst),
+                MANAGED_STALL_IRQ_MASK
+            );
+            // Even if PFIFO mask clears while callback is still running, background retry MUST
+            // wait for `in_flight_callbacks == 0` before writing `PMC_INTR_EN_SET_0`!
+            mock.with(|m| {
+                m.pmc_stuck_en0 = 0;
+                m.pmc_intr_en0 &= !PMC_BIT_PFIFO;
+            });
+            assert!(retry_pending_irq_pfifo_releases());
+            assert_eq!(mock.with(|m| m.pmc_intr_en0 & PMC_BIT_PFIFO), 0);
+            assert_eq!(mock.with(|m| m.pmc_intr_en0 & PMC_BIT_PGRAPH), 0);
+            // Callback publishes PFIFO quarantine under `lock_state` before exiting.
+            {
+                let _st = irq_ctx.lock_state();
+                irq_ctx.active_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
+                irq_ctx.stuck_mask.store(PMC_BIT_PFIFO, Ordering::Release);
+                irq_ctx
+                    .pending_reenable_bits
+                    .fetch_and(PMC_BIT_PGRAPH, Ordering::SeqCst);
+                let seq = irq_ctx.active_pfifo_claim_seq.load(Ordering::SeqCst);
+                irq_ctx.pending_pfifo_release_seq.store(seq, Ordering::SeqCst);
+            }
+        }
+        // Callback exited: PFIFO ownership released with PFIFO still masked, and background
+        // retry now restores ONLY PGRAPH!
+        assert!(pbdma_poll_gate_for_bar0(bar0, true));
+        assert!(pbdma_poll_gate_for_bar0(bar0, false));
+        assert!(!retry_pending_irq_pfifo_releases());
+        assert_eq!(mock.with(|m| m.pmc_intr_en0 & PMC_BIT_PFIFO), 0);
+        assert_eq!(mock.with(|m| m.pmc_intr_en0 & PMC_BIT_PGRAPH), PMC_BIT_PGRAPH);
+        assert_eq!(irq_ctx.pending_reenable_bits.load(Ordering::SeqCst), 0);
+        assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, 0);
 
         set_cold_irq_handle(pci, core::ptr::null_mut());
         assert!(pool.deactivate_gpu(gpu_id));
