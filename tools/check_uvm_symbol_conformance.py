@@ -46,6 +46,7 @@ BRIDGE_KO = ROOT / "kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
 BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/uvm-symbol-conformance.json"
 REQUIRED_BRIDGE_HELPERS = frozenset({
+    "nv_rs_uvm_iface_bar0_pub_gen",
     "nv_rs_uvm_iface_fault_poll_gate",
     "nv_rs_uvm_iface_filter_live_channels",
     "nv_rs_uvm_iface_pbdma_poll_gate",
