@@ -161,7 +161,11 @@ impl EncoderFirmware {
         write_image(aperture, address, bytes)?;
         check_image(aperture, address, bytes)?;
         let regs = &mut *aperture.guard;
-        let _ = reset_falcon(regs, BASE)?;
+        if !matches!(reset_falcon(regs, BASE)?, FalconReset::Completed) {
+            // A vetoed or unreleased reset leaves NVENC unresolved; fail before
+            // programming DMA/STARTCPU and let the caller keep cleanup ownership.
+            return Err(-5);
+        }
         // The GP107 OBJMSENC boot path leaves FBIF policy in place. It sets
         // context-required DMA before loading the resident Falcon code.
         regs.write(BASE + 0x10, 0xfff2)?;
@@ -2252,6 +2256,11 @@ struct FirmwareSlot {
 }
 
 impl FirmwareSlot {
+    /// Quarantine is terminal for the lifetime of this loaded driver: the slot
+    /// keeps the BDF claimed and the module pinned, so a fresh claim for the
+    /// same device returns -16 and there is no in-driver retry of the encoder
+    /// or PMU cleanup. Recovery is a reboot (or unloading the driver once the
+    /// owner is gone), never an in-place reopen.
     fn quarantined(&self) -> bool {
         !self.retained.is_null()
             || self.original_selector.is_some()
