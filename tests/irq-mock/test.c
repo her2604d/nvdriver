@@ -202,5 +202,21 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  tests++;
 
  reset();
- return tests == 26 ? 0 : 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ c.masks = 0;
+ c.unmask_error = -EIO;
+ c.post_sync_mask_error = -EBUSY;
+ assert(nv_rs_irq_arm(irq) == -EBUSY);
+ assert(enables == 2 && disables == 2 && syncs == 2 && c.masks == 2);
+ c.unmask_error = 0;
+ c.mask_error = -EBUSY;
+ assert(nv_rs_irq_close(irq) == -EBUSY);
+ assert(requested_handlers == 2 && allocated_vectors == 2 && pci.refs == 2);
+ c.mask_error = 0;
+ assert(!nv_rs_irq_close(irq));
+ assert(requested_handlers == 0 && allocated_vectors == 0 && pci.refs == 1);
+ tests++;
+
+ reset();
+ return tests == 27 ? 0 : 1;
 }

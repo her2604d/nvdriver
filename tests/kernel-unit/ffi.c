@@ -430,6 +430,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *,
 struct nv_rs_test_irq_slot {
     bool allocated;
     bool armed;
+    bool mask_required;
     struct nv_rs_irq_ops ops;
     void *context;
 };
@@ -486,12 +487,20 @@ int nv_rs_irq_arm(void *ptr)
         return -EOPNOTSUPP;
     s->armed = true;
     int err = s->ops.unmask(s->context);
-    if (err) {
-        int merr = s->ops.mask(s->context);
-        if (merr)
-            return merr;
-        s->armed = false;
+    if (!err) {
+        s->mask_required = false;
+        return 0;
     }
+    int merr = s->ops.mask(s->context);
+    if (merr)
+        return merr;
+    s->armed = false;
+    merr = s->ops.mask(s->context);
+    if (merr) {
+        s->mask_required = true;
+        return merr;
+    }
+    s->mask_required = false;
     return err;
 }
 
@@ -499,20 +508,26 @@ int nv_rs_irq_quiesce(void *ptr)
 {
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
     bool was_armed = s->armed;
-    if (was_armed) {
+    bool need_mask = was_armed || s->mask_required;
+    if (need_mask) {
         int err = s->ops.mask(s->context);
         if (err)
             return err;
     }
     s->armed = false;
-    if (was_armed) {
+    if (need_mask) {
         int err = s->ops.mask(s->context);
         if (err) {
-            s->armed = true;
-            (void)s->ops.unmask(s->context);
+            if (was_armed) {
+                s->armed = true;
+                (void)s->ops.unmask(s->context);
+            } else {
+                s->mask_required = true;
+            }
             return err;
         }
     }
+    s->mask_required = false;
     return 0;
 }
 
