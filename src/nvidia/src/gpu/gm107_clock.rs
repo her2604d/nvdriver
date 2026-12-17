@@ -1,9 +1,31 @@
-//! Live memory clock readback for Maxwell (`GM107`–`GM206`).
+//! Live memory clock readback for Maxwell (`GM107`–`GM206`) and GP106.
 //!
 //! In stock 580.178.04 `nv-kernel.o_binary`, `_nv005865rm+0x1387` (`0xb401f7`,
 //! chip-tag bitmask `0x1f00_0000` = `0x18..=0x1c`) wires all five Maxwell chips
 //! (`GM107`, `GM108`, `GM200`, `GM204`, `GM206`) to the same MCLK PLL register
 //! reader `_nv020507rm` (`0x132000`/`0x132004`, `0x132020..=0x132030`).
+//!
+//! GP106 shares that crystal/reference/memory PLL block: [O] on a P106-090
+//! (`10de:1c09`, VBIOS `86.06.5B.00.0A`) under stock 580.196.07 the same
+//! registers decode to `nvidia-smi`'s idle P8 `405 MHz` and P0 `4006 MHz`
+//! memory reads (vectors in the tests below). The other GP10x chips
+//! (GP102/GP104/GP107/GP108) stay on the architecture seed until sampled.
+
+use super::legacy_hal::chip::ChipId;
+
+/// Chips whose pre-GSP live memory clock is read through the crystal-fed PLL
+/// registers decoded by [`live_mclk_khz`].
+pub const fn uses_pll_mclk_readback(chip: ChipId) -> bool {
+    matches!(
+        chip,
+        ChipId::Gm107
+            | ChipId::Gm108
+            | ChipId::Gm200
+            | ChipId::Gm204
+            | ChipId::Gm206
+            | ChipId::Gp106
+    )
+}
 
 const CRYSTAL_STRAP: u32 = 0x10_1000;
 const MEMORY_SOURCE: u32 = 0x13_73f4;
@@ -284,6 +306,101 @@ mod tests {
             (REFERENCE_PLL_FRACTION, 0x1000_0003),
         ];
         assert_eq!(sample(&regs), Some(405_000));
+    }
+
+    // [O] P106-090 (GP106, 10de:1c09, VBIOS 86.06.5B.00.0A), stock 580.196.07
+    // BAR0 reads at idle P8 (nvidia-smi: 139 MHz graphics / 405 MHz memory) and
+    // while a CUDA context holds P0 (nvidia-smi memory samples 4006 MHz).
+    const P106_090_STOCK_P8: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x1111),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0004_3b01),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x1000_0006),
+        (MEMORY_PLL_CONTROL, 0x9801_0002),
+        (MEMORY_PLL_COEFF, 0x0001_0e01),
+    ];
+    const P106_090_STOCK_P0: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x12),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0005_3401),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x1000_0004),
+        (MEMORY_PLL_CONTROL, 0x9803_0001),
+        (MEMORY_PLL_COEFF, 0x0001_0e01),
+    ];
+
+    #[test]
+    fn p106_090_stock_idle_p8_reference_route_reports_405_mhz() {
+        assert_eq!(sample(&P106_090_STOCK_P8), Some(405_000));
+        assert_eq!(
+            state(&P106_090_STOCK_P8),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::ReferencePll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x1111,
+                reference_source: 0,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0004_3b01,
+                reference_pll_mode: 0x300,
+                reference_pll_fraction: Some(0x1000_0006),
+                memory_pll_control: None,
+                memory_pll_coeff: None,
+                crystal_khz: 27_000,
+                reference_khz: 405_000,
+                mclk_khz: 405_000,
+            })
+        );
+    }
+
+    #[test]
+    fn p106_090_stock_p0_cascaded_route_reports_4006_mhz() {
+        assert_eq!(sample(&P106_090_STOCK_P0), Some(4_006_800));
+        assert_eq!(
+            state(&P106_090_STOCK_P0),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::CascadedMemoryPll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x12,
+                reference_source: 0,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0005_3401,
+                reference_pll_mode: 0x300,
+                reference_pll_fraction: Some(0x1000_0004),
+                memory_pll_control: Some(0x9803_0001),
+                memory_pll_coeff: Some(0x0001_0e01),
+                crystal_khz: 27_000,
+                reference_khz: 286_200,
+                mclk_khz: 4_006_800,
+            })
+        );
+    }
+
+    #[test]
+    fn gp106_uses_pll_readback_without_widening_sibling_chips() {
+        for chip in [
+            ChipId::Gm107,
+            ChipId::Gm108,
+            ChipId::Gm200,
+            ChipId::Gm204,
+            ChipId::Gm206,
+            ChipId::Gp106,
+        ] {
+            assert!(uses_pll_mclk_readback(chip), "{chip:?}");
+        }
+        for chip in [
+            ChipId::Gp100,
+            ChipId::Gp102,
+            ChipId::Gp104,
+            ChipId::Gp107,
+            ChipId::Gp108,
+        ] {
+            assert!(!uses_pll_mclk_readback(chip), "{chip:?}");
+        }
     }
 
     #[test]

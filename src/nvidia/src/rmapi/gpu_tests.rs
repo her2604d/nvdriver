@@ -12236,44 +12236,129 @@ fn gv100_pcie_fallback_and_vbios_pwr_limits_override() {
 
     let mut sxm2 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     assert_eq!(sxm2.power_limit_mw, 300_000);
-    sxm2.set_vbios_pwr_limits(
-        crate::rmapi::nvml_ctrl::PwrLimits {
-            min_mw: 100_000,
-            default_mw: 250_000,
-            max_mw: 250_000,
-        },
-        false,
-    );
+    sxm2.set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
+        min_mw: 100_000,
+        default_mw: 250_000,
+        max_mw: 250_000,
+    });
     assert_eq!(sxm2.power_limit_mw, 250_000);
     assert_eq!(sxm2.pwr_limits().max_mw, 250_000);
 
     // An explicit operator limit equal to the previous default is preserved when valid.
-    sxm2.set_vbios_pwr_limits(
-        crate::rmapi::nvml_ctrl::PwrLimits {
-            min_mw: 100_000,
-            default_mw: 225_000,
-            max_mw: 260_000,
-        },
-        true,
-    );
+    sxm2.power_limit_request_mw = 250_000;
+    sxm2.set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
+        min_mw: 100_000,
+        default_mw: 225_000,
+        max_mw: 260_000,
+    });
     assert_eq!(sxm2.power_limit_mw, 250_000);
 
     // Malformed bounds (min > max) are ignored without panicking.
-    sxm2.set_vbios_pwr_limits(
-        crate::rmapi::nvml_ctrl::PwrLimits {
-            min_mw: 300_000,
-            default_mw: 250_000,
-            max_mw: 200_000,
-        },
-        false,
-    );
+    sxm2.set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
+        min_mw: 300_000,
+        default_mw: 250_000,
+        max_mw: 200_000,
+    });
     assert_eq!(sxm2.power_limit_mw, 250_000);
     assert_eq!(sxm2.pwr_limits().max_mw, 260_000);
 
     // Clearing VBIOS limits falls back to the board envelope while preserving an explicit cap.
-    sxm2.clear_vbios_pwr_limits(true);
+    sxm2.clear_vbios_pwr_limits();
+    assert_eq!(sxm2.power_limit_request_mw, 250_000);
     assert_eq!(sxm2.power_limit_mw, 250_000);
     assert_eq!(sxm2.pwr_limits().max_mw, 300_000);
+}
+
+/// P106-090 (`10de:1c09`) power-cap request vs effective cap: a temporary fallback envelope
+/// must constrain the effective cap without erasing the operator request, while RMAPI
+/// reset-to-default clears the override intent so a later fallback follows its own default.
+#[test]
+fn p106_power_limit_request_survives_fallback_and_reset_clears_override() {
+    use crate::rmapi::nvml_ctrl::{
+        pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request, PwrLimits,
+    };
+    let p106_limits = PwrLimits {
+        min_mw: 60_000,
+        default_mw: 75_000,
+        max_mw: 75_000,
+    };
+    let fallback = crate::rmapi::nvml_ctrl::pwr_limits_for_board([0x130, 6, 0], 0x1c09_10de);
+    assert_eq!(fallback.default_mw, 300_000);
+
+    let mut facts = GpuFacts::new(0x1360_00a1, 0x1c09_10de, 0, 0xa1);
+    facts.set_vbios_pwr_limits(p106_limits);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (75_000, 0)
+    );
+
+    let mut set_req = [0u8; 12];
+    set_req[0] = 0;
+    set_req[1] = 0xfd;
+    let mut set_limit = |facts: &mut GpuFacts, mw: u32| {
+        set_req[4..8].copy_from_slice(&mw.to_le_bytes());
+        let limits = facts.pwr_limits();
+        let status = pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request(
+            limits,
+            &mut facts.power_limit_mw,
+            &mut facts.power_limit_request_mw,
+            &mut set_req,
+        );
+        assert_eq!(status, crate::rmapi::status::OK);
+    };
+
+    // 65 W accepted under the VBIOS envelope.
+    set_limit(&mut facts, 65_000);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (65_000, 65_000)
+    );
+
+    // Fallback envelope [150, 300] W constrains the effective cap but keeps 65 W requested.
+    facts.clear_vbios_pwr_limits();
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (150_000, 65_000)
+    );
+    facts.set_vbios_pwr_limits(p106_limits);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (65_000, 65_000)
+    );
+
+    // Explicit request equal to the current default is still an override.
+    set_limit(&mut facts, 75_000);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (75_000, 75_000)
+    );
+    facts.clear_vbios_pwr_limits();
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (150_000, 75_000)
+    );
+    facts.set_vbios_pwr_limits(p106_limits);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (75_000, 75_000)
+    );
+
+    // Reset-to-default clears override intent; fallback follows the 300 W default, not 150 W.
+    set_limit(&mut facts, 0xffff_ffff);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (75_000, 0)
+    );
+    facts.clear_vbios_pwr_limits();
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (300_000, 0)
+    );
+    facts.set_vbios_pwr_limits(p106_limits);
+    assert_eq!(
+        (facts.power_limit_mw, facts.power_limit_request_mw),
+        (75_000, 0)
+    );
 }
 
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
@@ -12288,6 +12373,23 @@ fn subdevice_control_on_gpu(
     device_id: u16,
     is_virtual: bool,
     cmd: u32,
+    params: Vec<u8>,
+) -> (u32, Vec<u8>) {
+    subdevice_control_with(
+        boot0,
+        device_id,
+        |f| f.props.is_virtual = is_virtual,
+        cmd,
+        params,
+    )
+}
+
+/// As `subdevice_control_on`, after `prepare` has adjusted the GPU's facts.
+fn subdevice_control_with(
+    boot0: u32,
+    device_id: u16,
+    prepare: impl FnOnce(&mut GpuFacts),
+    cmd: u32,
     mut params: Vec<u8>,
 ) -> (u32, Vec<u8>) {
     let mut node = Box::new(Node::new());
@@ -12300,7 +12402,7 @@ fn subdevice_control_on_gpu(
         boot0 as u8,
     ));
     if let Some(f) = g.facts.as_mut() {
-        f.props.is_virtual = is_virtual;
+        prepare(f);
     }
     node.gpus.add(g).unwrap();
     node.gpu_open(0).unwrap();
@@ -12325,6 +12427,44 @@ fn subdevice_control_on_gpu(
     let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
     assert_eq!(rc, 0);
     (word(&top, 28), params)
+}
+
+/// `0x20800810` (`BIOS_GET_INFO_V2`) on the native path answers REVISION and OEM_REVISION from
+/// the GPU's VBIOS facts (`_nv057395rm`, `bios_info_v2_tests`), as `0x20800802` does, not the
+/// zero words of the GV100 mock's variant-0 handler. Here the facts are `GpuFacts::new`'s,
+/// marked read; before activation has read the VBIOS the reply is `INVALID_STATE`.
+#[test]
+fn bios_info_v2_answers_the_vbios_revision_on_pre_gsp_chips() {
+    // GM107, GP102, GV100.
+    for (boot0, device_id) in [
+        (0x1170_00a2u32, 0x1380u16),
+        (0x1320_00a1, 0x1b06),
+        (0x1400_00a1, 0x1db1),
+    ] {
+        let mut params = std::vec![0u8; 124];
+        params[0..4].copy_from_slice(&3u32.to_le_bytes());
+        params[4..8].copy_from_slice(&1u32.to_le_bytes());
+        params[12..16].copy_from_slice(&0u32.to_le_bytes());
+        params[20..24].copy_from_slice(&2u32.to_le_bytes());
+        params[24..28].copy_from_slice(&0xa5a5_a5a5u32.to_le_bytes());
+        let (st, unread) = subdevice_control_on(boot0, device_id, 0x2080_0810, params.clone());
+        assert_eq!(st, 0x40, "boot0 {boot0:#x}: not read yet is INVALID_STATE");
+        assert_eq!(unread, params, "boot0 {boot0:#x}: list untouched");
+        let (st, reply) = subdevice_control_with(
+            boot0,
+            device_id,
+            |f| f.bios_version_read = true,
+            0x2080_0810,
+            params,
+        );
+        assert_eq!(st, 0x1f, "boot0 {boot0:#x}: index 2 sets INVALID_ARGUMENT");
+        let data = |i: usize| u32::from_le_bytes(reply[8 + 8 * i..12 + 8 * i].try_into().unwrap());
+        assert_eq!(
+            (data(0), data(1), data(2)),
+            (0x03, 0x8800_4300, 0),
+            "boot0 {boot0:#x}"
+        );
+    }
 }
 
 /// `0x20803001` / `0x20803002` on pre-GSP chips without a KernelNvlink child (#371).
@@ -13948,12 +14088,12 @@ fn gp100_answers_the_clock_tables_nvidia_smi_reads() {
     }
 }
 
-/// `0x208001a4` on a Tesla P100 PCIe 16 GB: stock 580.178.04 prints "GPU Part Number
-/// 15F8-892-A1", the chip SKU "892" being the VBIOS BIT `'i'` string at +0x30 [O]. Read through
-/// the PROM window; a blank or unreadable field gives no SKU. Every other chip, and a P100
-/// without a SKU, keeps "<device>-896-A1".
+/// `0x208001a4`: the chip SKU comes from the VBIOS BIT `'i'` string at +0x30. Stock
+/// 580.178.04 prints "15F8-892-A1" on a Tesla P100 PCIe 16 GB and "1C09-090-A1" on a
+/// P106-090 (`10de:1c09`, VBIOS `86.06.5B.00.0A`) [O]. A blank or unreadable field gives
+/// no SKU and keeps the "<device>-896-A1" fallback.
 #[test]
-fn gp100_part_number_takes_the_chip_sku_from_the_vbios() {
+fn part_number_takes_the_chip_sku_from_the_vbios() {
     // A PROM image with a BIT header at 0x100 and one `'i'` v2 token whose data is at 0x200.
     let mut rom = std::vec![0u8; 0x1000];
     rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
@@ -14012,7 +14152,16 @@ fn gp100_part_number_takes_the_chip_sku_from_the_vbios() {
     assert_eq!(part(&mut p100), answer(0x15f8, b"892\0"));
     let mut unread = Gp100Subdevice::new();
     assert_eq!(part(&mut unread), answer(0x15f8, b"896\0"), "SKU not read");
-    // Another P100 board, GV100 and GP102 keep the GV100 SKU, even with a SKU set.
+    let mut p106 = Gp100Subdevice::with_chip(0x1360_00a1, 0x1c09_10de);
+    p106.facts().vbios_chip_sku = *b"090\0";
+    assert_eq!(part(&mut p106), answer(0x1c09, b"090\0"));
+    let mut p106_unread = Gp100Subdevice::with_chip(0x1360_00a1, 0x1c09_10de);
+    assert_eq!(
+        part(&mut p106_unread),
+        answer(0x1c09, b"896\0"),
+        "P106-090 SKU not read"
+    );
+    // Once a board's BIT 'i' SKU was read, every chip family reports it in the part number.
     for (boot0, pci) in [
         (0x1300_00a1, 0x15f7_10de),
         (0x1400_00a1, 0x1db5_10de),
@@ -14020,7 +14169,71 @@ fn gp100_part_number_takes_the_chip_sku_from_the_vbios() {
     ] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         other.facts().vbios_chip_sku = *b"892\0";
-        assert_eq!(part(&mut other), answer(pci >> 16, b"896\0"), "{pci:#x}");
+        assert_eq!(part(&mut other), answer(pci >> 16, b"892\0"), "{pci:#x}");
+    }
+}
+
+/// `0x20808546` thermal thresholds on P106-090: stock 580.196.07 reports GPU Shutdown Temp
+/// 101 C and GPU Slowdown Temp 98 C [O]. GV100 keeps its 90 C / 87 C replies.
+#[test]
+fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
+    use crate::rmapi::nvml_ctrl;
+    let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
+    let p106 = GpuFacts::new(0x1360_00a1, 0x1c09_10de, 0, 0xa1);
+    let mut params = [0u8; 24];
+    for (facts, shutdown) in [(gv100, 90u32), (p106, 101)] {
+        params.fill(0);
+        params[0] = 0x16;
+        assert_eq!(
+            nvml_ctrl::thermal_event_temp_for_gpu(&facts, &mut params),
+            status::OK
+        );
+        assert_eq!(word(&params, 4), shutdown << 8);
+        for (event, expected) in if shutdown == 101 {
+            [(0x0a, 98u32), (0x0c, 98), (0x0d, 98)]
+        } else {
+            [(0x0a, 90u32), (0x0c, 89), (0x0d, 87)]
+        } {
+            params.fill(0);
+            params[0] = event;
+            assert_eq!(
+                nvml_ctrl::thermal_event_temp_for_gpu(&facts, &mut params),
+                status::OK
+            );
+            assert_eq!(word(&params, 4), expected << 8);
+        }
+    }
+}
+
+/// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
+/// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
+/// Brand instead of branding every GPU as Tesla.
+#[test]
+fn gpu_info_v2_tesla_capability_follows_product_brand() {
+    let p106 = GpuFacts::new(0x1360_00a1, 0x1c09_10de, 0, 0xa1);
+    let v100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+    let m10 = GpuFacts::new(0x1380_00a1, 0x13bd_10de, 0x1160_10de, 0xa1);
+    assert!(!p106.is_tesla_brand());
+    assert!(v100.is_tesla_brand());
+    assert!(
+        m10.is_tesla_brand(),
+        "NVIDIA Tesla M10 has the vendor prefix"
+    );
+    for (facts, expected) in [(p106, 0u32), (v100, 1u32), (m10, 1u32)] {
+        let mut query = [0u8; 564];
+        query[..4].copy_from_slice(&1u32.to_le_bytes());
+        query[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+        assert_eq!(
+            super::gpu::gpu_info_v2_for_gpu(
+                0,
+                false,
+                Some(&facts.props),
+                facts.is_tesla_brand(),
+                &mut query,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&query, 8), expected);
     }
 }
 

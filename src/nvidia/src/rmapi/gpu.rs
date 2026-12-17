@@ -2742,6 +2742,9 @@ pub struct GpuFacts {
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
+    /// Activation has tried the PROM read of `bios_version` (whatever its result). Until then
+    /// the two fields above hold the registration seed, not this board's values.
+    pub bios_version_read: bool,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
     /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
@@ -2774,6 +2777,10 @@ pub struct GpuFacts {
     pub live_pstate_low_power: bool,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
+    /// Accepted operator power-limit request in mW; 0 means no override (including RMAPI
+    /// reset-to-default). Kept separate from `power_limit_mw` (effective, envelope-clamped)
+    /// so a temporary fallback envelope can constrain the cap without erasing the request.
+    pub power_limit_request_mw: u32,
     /// User-configured GV100 GPC locked clock range (`0x2080e0af`, `nvidia-smi -lgc` / `-rgc`).
     pub locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange,
     /// Board power policy envelope `(min, default, max)` parsed from VBIOS `PWR_POLICY`
@@ -3066,6 +3073,7 @@ impl GpuFacts {
             gp100_inforom: None,
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
+            bios_version_read: false,
             vbios_clocks: None,
             perf_test_spec: None,
             vbios_ecc_capable: None,
@@ -3080,6 +3088,7 @@ impl GpuFacts {
             live_pstate_low_power: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
+            power_limit_request_mw: 0,
             locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
             vbios_pwr_limits: None,
             vbios_ina3221: None,
@@ -3253,6 +3262,28 @@ impl GpuFacts {
         self.gp100_inforom
             .filter(|_| self.is_gp100() && self.pci_device_id >> 16 == 0x15f8)
     }
+    /// Whether the board's product name is a Tesla-branded SKU. `0x20800102` index `0x11`
+    /// (`TESLA_GRID_VWS_CAPABILITY`) is non-zero only on those boards, which is what lets
+    /// unmodified `libnvidia-ml` report `Product Brand: Tesla` on V100/P100 and `GeForce`
+    /// on a P106-090 (`10de:1c09`) instead of branding every GPU as Tesla.
+    pub fn is_tesla_brand(&self) -> bool {
+        use crate::le::idx::eq;
+        let device = (self.pci_device_id >> 16) as u16;
+        let subvendor = (self.pci_subsystem_id & 0xffff) as u16;
+        let subdevice = (self.pci_subsystem_id >> 16) as u16;
+        let Some(product) = crate::hardware::product(device, subvendor, subdevice) else {
+            return false;
+        };
+        let name = product.name.as_bytes();
+        let name = match name.get(..7) {
+            Some(prefix) if eq(prefix, b"NVIDIA ") => &name[7..],
+            _ => name,
+        };
+        match name.get(..5) {
+            Some(prefix) => eq(prefix, b"Tesla"),
+            None => false,
+        }
+    }
     /// The board's power policy envelope: VBIOS `PWR_POLICY` limits when captured,
     /// falling back to `nvml_ctrl::pwr_limits_for_board`.
     pub fn pwr_limits(&self) -> crate::rmapi::nvml_ctrl::PwrLimits {
@@ -3260,37 +3291,34 @@ impl GpuFacts {
             crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
         })
     }
-    /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. When no explicit user
-    /// override is active (`!has_user_override`) and `power_limit_mw` is still at the
-    /// previous default, updates it to `limits.default_mw`; otherwise preserves an explicit
-    /// operator setting within `[limits.min_mw, limits.max_mw]` (clamping only if out of
-    /// range). Ignores malformed bounds.
-    pub fn set_vbios_pwr_limits(
-        &mut self,
-        limits: crate::rmapi::nvml_ctrl::PwrLimits,
-        has_user_override: bool,
-    ) {
+    /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. With no explicit
+    /// operator request (`power_limit_request_mw == 0`) the effective cap follows
+    /// `limits.default_mw`; otherwise the preserved request is clamped into
+    /// `[limits.min_mw, limits.max_mw]`. Ignores malformed bounds.
+    pub fn set_vbios_pwr_limits(&mut self, limits: crate::rmapi::nvml_ctrl::PwrLimits) {
         if !limits.is_ordered() {
             return;
         }
-        let prev_default = self.pwr_limits().default_mw;
         self.vbios_pwr_limits = Some(limits);
-        self.power_limit_mw = limits.retarget(
-            self.power_limit_mw,
-            !has_user_override && self.power_limit_mw == prev_default,
-        );
+        self.power_limit_mw = if self.power_limit_request_mw != 0 {
+            limits.retarget(self.power_limit_request_mw, false)
+        } else {
+            limits.default_mw
+        };
     }
     /// Clears any cached VBIOS `PWR_POLICY` limits so the board falls back to
-    /// `nvml_ctrl::pwr_limits_for_board`. Preserves an explicit operator override within
-    /// the fallback envelope.
-    pub fn clear_vbios_pwr_limits(&mut self, has_user_override: bool) {
-        let Some(prev) = self.vbios_pwr_limits.take() else {
-            return;
+    /// `nvml_ctrl::pwr_limits_for_board`. A preserved explicit operator request stays
+    /// stored and is clamped into the fallback envelope; without one the effective cap
+    /// follows the fallback default. A reset (`request == 0`) therefore does not turn
+    /// into an override on a later envelope change.
+    pub fn clear_vbios_pwr_limits(&mut self) {
+        self.vbios_pwr_limits = None;
+        let fallback = self.pwr_limits();
+        self.power_limit_mw = if self.power_limit_request_mw != 0 {
+            fallback.retarget(self.power_limit_request_mw, false)
+        } else {
+            fallback.default_mw
         };
-        self.power_limit_mw = self.pwr_limits().retarget(
-            self.power_limit_mw,
-            !has_user_override && self.power_limit_mw == prev.default_mw,
-        );
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
@@ -3823,13 +3851,14 @@ pub fn gpu_info_v2_with_pdi_and_gemini(
     gemini_board: bool,
     params: &mut [u8],
 ) -> NvStatus {
-    gpu_info_v2_for_gpu(pdi, gemini_board, None, params)
+    gpu_info_v2_for_gpu(pdi, gemini_board, None, true, params)
 }
 
-fn gpu_info_v2_for_gpu(
+pub(super) fn gpu_info_v2_for_gpu(
     pdi: u64,
     gemini_board: bool,
     props: Option<&GpuProps>,
+    tesla_brand: bool,
     params: &mut [u8],
 ) -> NvStatus {
     let max_count = params.len().saturating_sub(4) / 8;
@@ -3842,7 +3871,10 @@ fn gpu_info_v2_for_gpu(
         let val = match idx {
             // 0x3d DMABUF_CAPABILITY: nvdriver exports dma-bufs (NV_ESC_EXPORT_TO_DMABUF_FD),
             // as the kernel-side RM answers when the OS supports them.
-            0x11 | 0x31 | 0x37 | 0x3d => 1,
+            // 0x11 TESLA_GRID_VWS_CAPABILITY follows the board's Tesla brand flag;
+            // unconditionally answering 1 made libnvidia-ml report GeForce boards as Tesla.
+            0x11 => u32::from(tesla_brand),
+            0x31 | 0x37 | 0x3d => 1,
             0x22 => u32::from(gemini_board),
             0x23 => pdi as u32,
             0x24 => (pdi >> 32) as u32,
@@ -12654,6 +12686,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gpu.gp100_pdi.unwrap_or_default(),
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
                     Some(&gpu.props),
+                    gpu.is_tesla_brand(),
                     params,
                 )
             }
@@ -12676,6 +12709,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     pdi,
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
                     Some(&gpu.props),
+                    gpu.is_tesla_brand(),
                     params,
                 )
             }
@@ -12698,6 +12732,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.bios_oem_version,
                 params,
                 self.nested,
+            ),
+            // Before the batch-5 entry, which keeps the GV100 mock's reply for the
+            // multi-state oracle (`ctrl_ext5::mc_0810`).
+            ctrl_ext5::CMD_MC_0810 => crate::rmapi::nvml_ctrl::bios_info_v2_with_version(
+                gpu.bios_version_read
+                    .then_some((gpu.bios_version, gpu.bios_oem_version)),
+                params,
             ),
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
@@ -12795,15 +12836,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 clear(params);
                 status::OK
             }
-            // Tesla P100 PCIe 16 GB: the chip SKU from its VBIOS ("15F8-892-A1"), not GV100's
-            // "896". Other chips, and a P100 whose SKU was not read, keep the answer below.
-            CMD_GPU_GET_PART_NUMBER
-                if gpu.is_gp100()
-                    && gpu.pci_device_id >> 16 == 0x15f8
-                    && gpu.vbios_chip_sku[0] != 0 =>
-            {
+            // The chip SKU comes from the board's VBIOS BIT `'i'` data (`chip_sku_from_bit_i`):
+            // P100 PCIe 16 GB reports "15F8-892-A1", P106-090 "1C09-090-A1"; when no SKU
+            // was read the legacy "896" fallback below is kept.
+            CMD_GPU_GET_PART_NUMBER if gpu.vbios_chip_sku[0] != 0 => {
+                let dev_id = (gpu.pci_device_id >> 16) as u16;
+                let dev_id = if dev_id != 0 { dev_id } else { 0x1db5 };
                 crate::rmapi::nvml_ctrl::gpu_part_number_with_sku(
-                    0x15f8,
+                    dev_id,
                     gpu.vbios_chip_sku,
                     params,
                 )
@@ -12852,7 +12892,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_channel_status(gpu.temp_celsius, params)
             }
             CMD_THERMAL_EVENT_STATS => crate::rmapi::nvml_ctrl::thermal_event_stats(params),
-            CMD_THERMAL_EVENT_TEMP => crate::rmapi::nvml_ctrl::thermal_event_temp(params),
+            CMD_THERMAL_EVENT_TEMP => {
+                crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)
+            }
             // GP100: stock's clock domain list and the tables NVML reads by its order (the
             // doubled domains of `0x20809064`), `nvml_ctrl::clk_domains_info_gp100` [O].
             CMD_CLK_DOMAINS_GET_INFO if gpu.is_gp100() => {
@@ -12922,9 +12964,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET => {
                 let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set_for_limits(
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request(
                     limits,
                     &mut gpu.power_limit_mw,
+                    &mut gpu.power_limit_request_mw,
                     params,
                 )
             }

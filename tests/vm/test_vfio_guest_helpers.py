@@ -3538,6 +3538,12 @@ class LastRoundHelperTests(unittest.TestCase):
                 vfio.make_out_dir(str(p / "lnk/run"), "t")  # the typed path has no comma; QEMU would get the resolved one
             self.assertEqual(list((p / "a,b").iterdir()), [])
 
+    def test_bound_driver_propagates_eio_instead_of_returning_none(self) -> None:
+        with mock.patch.object(vfio.os, "lstat", side_effect=OSError(errno.EIO, "i/o error")):
+            with self.assertRaises(OSError) as cm:
+                vfio.bound_driver("0000:01:00.0")
+            self.assertEqual(cm.exception.errno, errno.EIO)
+
 
 if __name__ == "__main__":
     unittest.main()

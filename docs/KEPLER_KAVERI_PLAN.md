@@ -4,7 +4,7 @@ Target host: `192.168.4.5` (`amdsrv`), Ubuntu 24.04.2, kernel `6.8.0-58-generic`
 Reference project: `nvdriver` (`nvidia_rs.ko`) at `/mnt/build/src/github/nvdriver`.
 
 All facts below were measured on the target host on 2026-12-09, not inferred.
-Upstream status was rechecked on 2026-12-16 against `master` at `0bf821c5`.
+Upstream status was rechecked on 2026-12-17 against `master` at `9dae9383`.
 Merged #1238/#1608 recover Kepler metadata only; upstream still has no Kepler
 admission, HAL port, or runtime path.
 

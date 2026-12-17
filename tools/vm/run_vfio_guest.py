@@ -573,11 +573,15 @@ def check_no_active_gpu_clients(
 def bound_driver(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
     """Name of the driver currently bound to `bdf`, or None when the device is unbound.
 
+    Uses `os.lstat` + `os.readlink` rather than `Path.exists()` so I/O errors (e.g. EIO)
+    propagate instead of silently reading as unbound on Python 3.14+.
     `sys_root` is injectable so the lookup can be tested against a synthetic sysfs tree."""
     link = sys_root / "bus/pci/devices" / bdf / "driver"
-    if not link.exists():
+    try:
+        os.lstat(link)
+    except FileNotFoundError:
         return None
-    return link.resolve().name
+    return Path(os.readlink(link)).name
 
 
 def _read_sysfs_hex(path: Path) -> str:
@@ -803,12 +807,27 @@ def ensure_all_vfio_bound(
                     check_oops_taint(taint_file, f"binding {dev}", record)
                 try:
                     sh(f"echo {dev} > /sys/bus/pci/drivers/vfio-pci/bind")
-                except subprocess.CalledProcessError:
+                except subprocess.CalledProcessError as exc:
                     # Writing driver_override can make the driver core bind the device on its own, in
                     # which case the explicit bind returns EBUSY even though the device is where we
                     # want it. Only re-raise if it really did not end up on vfio-pci.
                     if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
-                        raise
+                        # Do not write to sysfs if the failed bind itself oopsed the kernel.
+                        if taint_file is not None:
+                            check_oops_taint(taint_file, f"clearing driver_override of {dev}", record)
+                        # Best-effort clear of the dangling driver_override so a later probe does not
+                        # unexpectedly bind vfio-pci; never swallow HostStepStuck so stuck PIDs stay reported.
+                        clear_cmd = f'echo "" > /sys/bus/pci/devices/{dev}/driver_override'
+                        try:
+                            sh(clear_cmd)
+                        except HostStepStuck:
+                            raise
+                        except Exception:
+                            pass
+                        raise RuntimeError(
+                            f"failed to bind {dev} to vfio-pci (attempted to clear driver_override; "
+                            f"if still set, run: {clear_cmd}): {exc}"
+                        ) from exc
             finally:
                 # re-read after every step, also after a failure at any of them; a failed lookup must not replace
                 # the exception in flight (HostStepStuck carries the live PIDs), the driver is then recorded as unknown

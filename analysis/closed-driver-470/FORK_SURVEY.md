@@ -1,16 +1,19 @@
 # Complementary work in other forks
 
-Date: 2026-12-11 census; rechecked against upstream on 2026-12-16
+Date: 2026-12-11 census; rechecked against upstream on 2026-12-17
 Scope: all **1,010** forks of `nvdriver/nvdriver` (GitHub API, `repos/*/forks`,
 pages 1..11) and their **2,524** branches, plus every upstream PR and issue.
 
 ## The short version
 
-**No other Kepler runtime implementation was found in the surveyed forks.**
-In the 2026-12-11 census, the only branches naming Kepler, `GK10x`, Fermi or
+**No landed upstream Kepler admission or runtime path exists.**  In the dated
+2026-12-11 census, no other complete Kepler runtime implementation was found
+in the surveyed forks: the only branches naming Kepler, `GK10x`, Fermi or
 `GF10x` were this repository's own (`superbudvar/nvdriver`:
 `feature/kepler-470-oracle`, `docs/kepler-470-oracle`,
-`feature/kepler-analysis-notes`).
+`feature/kepler-analysis-notes`).  Current open upstream PR #659 contains
+partial, unmerged GK208M-specific work; it is an implementation reference, not
+landed support.
 
 What *does* exist is a lot of **pre-Maxwell and pre-GSP bring-up work on the
 generation immediately above Kepler**, and one independent Kepler REA that
@@ -18,26 +21,32 @@ cross-checks this repository's findings.  Both are directly reusable.  New
 issue #1716 adds a hardware-specific Tesla K80/GK210 request, but no
 implementation or runtime-support claim.
 
-### 2026-12-16 upstream recheck
+### 2026-12-17 upstream recheck
 
-PR #1608 was merged as `d2ecb399d1739a434004a1e55a8fd9b8edc3b58b`.
+PR #1608 was merged as `d2ecb399d1739a434004a1e55a8fd9b8edc3b58b`, and
+PR #1719 was merged as `d4ef35097b564f43fe910bef0520f979ee56fde8`.
 Upstream `master` is now
-`0bf821c51afb6caa73da684f3cc36c3e2c269554`, 66 commits after the
-`ac1dd0bb` snapshot above.  The relevant additions are metadata, tests, and
-Maxwell/Pascal work: #1668 adds a Maxwell MMU-v1 index-bit geometry and
-PDE/PTE encoder fixture; #1636 adds the stock-parity `GR_GET_CAPS` control
-for Maxwell/Pascal; #1732 adds live PCI-device/BAR0 plumbing for legacy
-Pascal/Maxwell; #1686 records a GP104 field report; and #1634 updates the
-README to identify the current Maxwell CUDA series
-(#1337/#1493/#1623/#1633).  None adds Kepler admission,
-a Kepler HAL, or a Kepler runtime path.
+`9dae93834f3584ee1325aa02c347e6bc1233e898`, 129 commits after the
+`ac1dd0bb` snapshot above and 12 commits after `03826fc6`.  The relevant
+additions remain metadata, tests, and Maxwell/Pascal work: #1668 adds a
+Maxwell MMU-v1 index-bit geometry and PDE/PTE encoder fixture; #1636 adds the
+stock-parity `GR_GET_CAPS` control; #1732 adds live PCI-device/BAR0 plumbing;
+#1653 adds read-only legacy inventory; #1588 cold-POSTs a GP107 Quadro P400;
+#1735 passes legacy family/architecture into BAR0 timer offsets; #1737 adds
+Maxwell sparse-texture/compute parity; #1749 programs GM10x 128 KiB big-page
+mode; #1774 corrects the Maxwell/Pascal VGX branding-fuse `GR_GET_CAPS` bit;
+and #758 composes and places the GP104/Pascal WPR image.  None adds Kepler
+admission, a Kepler HAL, or a Kepler runtime path.
 
 The independent #972 Kepler branch remains open and conflicting with current
 `master`; it is still an implementation reference rather than landed work.
-The new #1716 K80/GK210 request supplies hardware and a validation lead, not
-an implementation.  Separately, upstream PR #648 (Fermi GF106) was closed
-unmerged because Fermi is outside the 580.x parity scope.  **No pre-Maxwell
-runtime generation has landed upstream.**
+Open PR #659 likewise contains partial, unmerged GK208M-specific work: product
+recognition, graphics classes, component VRAM sizing, and offline gates.  It
+is not an upstream admission or runtime path.  The #1716 K80/GK210 request
+supplies hardware and a validation lead, not an implementation.  Separately,
+upstream PR #648 (Fermi GF106) was closed unmerged because Fermi is outside
+the 580.x parity scope.  **No pre-Maxwell runtime generation has landed
+upstream.**
 
 ### 2026-12-14 recheck
 

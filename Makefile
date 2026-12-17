@@ -125,6 +125,8 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_base_load_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_base_post_load_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_bus_stage_binary.py
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_device_names.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_bios_info_v2_oracle.py --check
 	cd $(ROOT) && python3 tools/gen_engine_set_tables.py --check
 	cd $(ROOT) && python3 tools/bringup_verdict.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_engine_dispatch_binary.py

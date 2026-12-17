@@ -69,6 +69,11 @@ pub(crate) fn dispatch_extended(cmd: u32, params: &mut [u8]) -> Option<nv_rs_abi
 }
 
 #[cfg(test)]
+mod bios_info_v2_tests;
+#[cfg(test)]
+#[rustfmt::skip]
+mod bios_info_v2_vectors;
+#[cfg(test)]
 mod channel_oracle_tests;
 #[cfg(test)]
 mod channel_tests;

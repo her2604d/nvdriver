@@ -526,6 +526,24 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             out.append({"field": f"config.host_inputs.{arm}", "problem": (
                 "--home-mount/--extra-blk contents are not hashed, so such reports are refused; only the two arms of one "
                 "parity invocation (which passes neither option) are accepted")})
+    # Verify the Rust report's staged rust_module.sha256 is present and matches
+    # config.ignored_inputs["kernel-open/nvidia_rs.ko"].
+    rust_mod = rust_report.get("rust_module")
+    r_ignored = r_cfg.get("ignored_inputs")
+    staged_sha = rust_mod.get("sha256") if isinstance(rust_mod, dict) else None
+    live_sha = r_ignored.get("kernel-open/nvidia_rs.ko") if isinstance(r_ignored, dict) else None
+    if (
+        not isinstance(staged_sha, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", staged_sha)
+        or not isinstance(live_sha, str)
+        or staged_sha != live_sha
+    ):
+        out.append({
+            "field": "rust_module.sha256",
+            "rust_module": staged_sha,
+            "ignored_inputs": live_sha,
+            "problem": "staged rust_module.sha256 missing or does not match config.ignored_inputs['kernel-open/nvidia_rs.ko']",
+        })
     return out
 
 

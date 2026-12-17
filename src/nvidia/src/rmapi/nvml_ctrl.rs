@@ -1151,14 +1151,84 @@ pub fn bios_info_v1_with_version(
     };
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        let val = match idx {
-            0 => bios_version,
-            1 => u32::from(oem_version),
-            _ => return status::INVALID_ARGUMENT,
+        let Some(val) = bios_revision(bios_version, oem_version, idx) else {
+            return status::INVALID_ARGUMENT;
         };
         put(nested, 8 * i + 4, val);
     }
     status::OK
+}
+
+/// `NV2080_CTRL_BIOS_INFO_INDEX_REVISION` (0) and `_OEM_REVISION` (1), the two public BIOS
+/// info indices: OBJVBIOS+`0x3bc` and +`0x3c0`, read by `_nv060100rm` (`0x063cc3e0`) [D]. Here
+/// they come from the PROM BIT `'B'` token (`read_prom_bios_version`).
+fn bios_revision(bios_version: u32, oem_version: u8, index: u32) -> Option<u32> {
+    match index {
+        0 => Some(bios_version),
+        1 => Some(u32::from(oem_version)),
+        _ => None,
+    }
+}
+
+/// One `{ index, data }` entry of `BIOS_GET_INFO_V2` as `_nv057395rm` answers it: the data
+/// stored (`None`: the entry is left as it is) and the status the entry sets (`None`: the
+/// status so far is kept).
+///
+/// Indices 3..=11 are internal (not in `ctrl2080bios.h`): `_nv021824rm` bytes (3, 4),
+/// OBJVBIOS+`0x534` bit 1 (5), +`0xf50` behind GPU+`0x98a` (6), +`0x1254`, +`0xfd8`,
+/// +`0x1258`, +`0x125c` (7..=10) and the PCIR word of `_nv060058rm` (11). nvdriver keeps none
+/// of them, so they answer 0, which is stock's answer for a VBIOS object with those fields
+/// clear and GPU+`0x98a` set. Index 2 and indices above 11 store 0 and set
+/// `INVALID_ARGUMENT`; the walk goes on.
+pub fn bios_info_v2_entry(
+    bios_version: u32,
+    oem_version: u8,
+    index: u32,
+) -> (Option<u32>, Option<NvStatus>) {
+    match bios_revision(bios_version, oem_version, index) {
+        Some(value) => (Some(value), None),
+        None if (3..=11).contains(&index) => (Some(0), None),
+        None => (Some(0), Some(status::INVALID_ARGUMENT)),
+    }
+}
+
+/// 0x20800810 `NV2080_CTRL_CMD_BIOS_GET_INFO_V2` (124 bytes: count, 15 inline
+/// `{ index, data }`) on the native path: the monolithic-RM handler `_nv057395rm`
+/// (`0x0675a3e0`), which `_nv006046rm` binds to subdevice slot `0x178` for RM variant 2,
+/// PF_MONOLITHIC (`gpu::gv100::PF_MONOLITHIC_HAL_INDEX`; `0x06d70280`) [D]. Variant 0 binds
+/// `_nv057396rm` (zeroes every entry) and the other variants a `NOT_SUPPORTED` stub.
+/// - OBJVBIOS (GPU+`0x20c8`) absent, tested before the count (`0x0675a409` -> `0x0675a6b0`):
+///   `INVALID_STATE`, list untouched. Here `vbios` is `None` until activation has read the VBIOS;
+/// - `count` outside 1..=15: `INVALID_ARGUMENT`, list untouched;
+/// - each entry: [`bios_info_v2_entry`]; the reply is the last status an entry set.
+///
+/// Not modelled: GPU+`0x9a0` set (`NOT_SUPPORTED`;
+/// 0 on GV100, `analysis/closed-driver-580/first-open-spine.md`). Checked against the
+/// original under Unicorn (`tools/generate_bios_info_v2_oracle.py`).
+#[inline(never)]
+pub fn bios_info_v2_with_version(vbios: Option<(u32, u8)>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 124 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some((bios_version, oem_version)) = vbios else {
+        return status::INVALID_STATE;
+    };
+    let count = get(params, 0);
+    if count.wrapping_sub(1) >= 15 {
+        return status::INVALID_ARGUMENT;
+    }
+    let mut reply = status::OK;
+    for i in 0..count as usize {
+        let (data, entry_status) =
+            bios_info_v2_entry(bios_version, oem_version, get(params, 4 + 8 * i));
+        if let Some(data) = data {
+            put(params, 8 + 8 * i, data);
+        }
+        if let Some(entry_status) = entry_status {
+            reply = entry_status;
+        }
+    }
+    reply
 }
 
 /// 0x20800802 `NV2080_CTRL_CMD_BIOS_GET_INFO` with default GV100 VBIOS fallback.
@@ -1689,16 +1759,35 @@ pub fn fan_cooler_get_status(live_fan_pwm_fxp16: Option<u32>, params: &mut [u8])
 /// thermal event temperature thresholds, 24 bytes).
 #[inline(never)]
 pub fn thermal_event_temp(params: &mut [u8]) -> NvStatus {
+    thermal_event_temp_for_board(false, params)
+}
+
+/// 0x20808546 with the P106-090 (`10de:1c09`) board thresholds: stock 580.196.07
+/// `nvidia-smi -q` reports GPU Shutdown Temp 101 C and GPU Slowdown Temp 98 C on that
+/// board [O], instead of the GV100 90 C / 87 C programme.
+#[inline(never)]
+pub fn thermal_event_temp_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    thermal_event_temp_for_board(gpu.pci_device_id >> 16 == 0x1c09, params)
+}
+
+#[inline(never)]
+fn thermal_event_temp_for_board(p106_090: bool, params: &mut [u8]) -> NvStatus {
     if params.len() < 24 {
         return status::INVALID_PARAM_STRUCT;
     }
     let event_id = params[0];
     let (temp_fxp, factor_a, factor_b, flags) = match event_id {
-        0x0a => (0x5a00, 0x20, 0x100, 0x7), // 90 C
-        0x0c => (0x5900, 0x20, 0x100, 0x7), // 89 C
-        0x0d => (0x5700, 0x80, 0x100, 0x7), // 87 C (GPU Slowdown Temp)
+        // libnvidia-ml queries 0x0a, 0x0c and 0x0d for the reported GPU Slowdown Temp and
+        // publishes the lowest reply: P106-090 stock 98 C (all three), GV100 table 90 / 89 / 87 C.
+        0x0a => (if p106_090 { 0x6200 } else { 0x5a00 }, 0x20, 0x100, 0x7),
+        0x0c => (if p106_090 { 0x6200 } else { 0x5900 }, 0x20, 0x100, 0x7),
+        0x0d => (if p106_090 { 0x6200 } else { 0x5700 }, 0x80, 0x100, 0x7),
         0x12 | 0x13 => (0xfff8, 0x100, 0x100, 0x0),
-        0x16 => (0x5a00, 0x1, 0x1, 0x7), // 90 C (GPU Shutdown Temp)
+        // GPU Shutdown Temp: P106-090 stock 101 C, GV100 table 90 C.
+        0x16 => (if p106_090 { 0x6500 } else { 0x5a00 }, 0x1, 0x1, 0x7),
         _ => return status::NOT_SUPPORTED,
     };
     put(params, 0x04, temp_fxp);
@@ -2261,6 +2350,25 @@ pub fn pmgr_pwr_policy_limit_arb_input_set_for_limits(
     limit_mw_slot: &mut u32,
     params: &mut [u8],
 ) -> NvStatus {
+    let mut request_mw = 0;
+    pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request(
+        limits,
+        limit_mw_slot,
+        &mut request_mw,
+        params,
+    )
+}
+
+/// `0x2080e61e` with the accepted operator request kept apart from the effective cap.
+/// Reset (`0xffffffff`) clears the request intent; an explicit request equal to the current
+/// default remains an override so a later envelope change preserves it.
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request(
+    limits: PwrLimits,
+    limit_mw_slot: &mut u32,
+    request_mw_slot: &mut u32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -2271,12 +2379,14 @@ pub fn pmgr_pwr_policy_limit_arb_input_set_for_limits(
     }
     let req_mw = get(params, 4);
     if req_mw == 0xffff_ffff && client_idx != 0xfe {
+        *request_mw_slot = 0;
         *limit_mw_slot = limits.default_mw;
         return status::OK;
     }
     if !(limits.min_mw..=limits.max_mw).contains(&req_mw) {
         return status::INVALID_ARGUMENT;
     }
+    *request_mw_slot = req_mw;
     *limit_mw_slot = req_mw;
     status::OK
 }
@@ -4001,6 +4111,51 @@ mod tests {
         assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), Some(true));
         let p = prom_with_tokens(6, &[(b'i', 2, 0x40, 0x400), (b'i', 3, 0x44, 0x500)]);
         assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
+    }
+
+    /// P106-090 VBIOS `86.06.5B.00.0A` BIT `'P'` v2 slot `0x2c` Power Policy Table 3.x:
+    /// header `30 27 36 14 14 00 14 00 0a 0f 02 ...` (`hs=0x27`, `es=0x36`, `n=0x14`,
+    /// `tgpPolicyIdx=2`), entry 2 limits 60000 / 75000 / 75000 mW. Stock 580.196.07
+    /// `nvidia-smi -q` reports Min 60.00 W, Default/Current/Max 75.00 W [O].
+    #[test]
+    fn read_prom_vbios_pwr_limits_reads_p106_tgp_policy_and_rejects_bad_tables() {
+        fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+            buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 6, 1, true);
+        // BIT 'P' v2, data size 0x9c, pointer 0x200: slot 0x2c -> table at 0x300.
+        prom[0x10c..0x112].copy_from_slice(&[0x50, 2, 0x9c, 0x00, 0x00, 0x02]);
+        put_u32(&mut prom, 0x200 + 0x2c, 0x300);
+        prom[0x300..0x30b].copy_from_slice(&[
+            0x30, 0x27, 0x36, 0x14, 0x14, 0x00, 0x14, 0x00, 0x0a, 0x0f, 0x02,
+        ]);
+        let entry = 0x300 + 0x27 + 2 * 0x36;
+        put_u32(&mut prom, entry + 2, 60_000);
+        put_u32(&mut prom, entry + 6, 75_000);
+        put_u32(&mut prom, entry + 10, 75_000);
+        assert_eq!(
+            read_prom_vbios_pwr_limits(prom_reader(&prom)),
+            Some(PwrLimits {
+                min_mw: 60_000,
+                default_mw: 75_000,
+                max_mw: 75_000,
+            })
+        );
+
+        // Out-of-range tgpPolicyIdx, malformed bounds and absent slot fall back to None.
+        let mut bad_idx = prom;
+        bad_idx[0x30a] = 0x14;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&bad_idx)), None);
+        let mut bad_bounds = prom;
+        put_u32(&mut bad_bounds, entry + 6, 50_000);
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&bad_bounds)), None);
+        let mut no_slot = prom;
+        put_u32(&mut no_slot, 0x200 + 0x2c, 0);
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&no_slot)), None);
+        let mut short = prom;
+        short[0x10e] = 0x2c;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&short)), None);
     }
 
     #[test]

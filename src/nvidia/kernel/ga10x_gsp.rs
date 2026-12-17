@@ -23,6 +23,7 @@ use crate::dma::LinuxDma;
 use crate::kernel_vec::AutoKernelVec;
 use crate::pci::{boot_dma_invalidated_for, BootBusMaster, ESTALE};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
+use nv_rs_core::gpu::chip_arch::BootId;
 use nv_rs_core::gpu::fsp;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
@@ -3729,7 +3730,7 @@ impl Ga10xGsp {
             revision: info.revision,
             oor_arch: info.oor_arch,
             behind_bridge: info.behind_bridge != 0,
-            flr_supported: info.flr_supported != 0,
+            flr_supported: Self::effective_flr_supported(&self.boot_id, info.flr_supported),
             bar0_64b: info.bar0_64b != 0,
             upstream_l0s_unsupported: info.upstream_l0s_unsupported != 0,
             upstream_l1_unsupported: info.upstream_l1_unsupported != 0,
@@ -5376,10 +5377,19 @@ impl Ga10xGsp {
         }
     }
 
+    /// Effective `bFlrSupported` flag reported to GSP-RM.
+    ///
+    /// Suppresses PCIe FLR on Blackwell 2 integrated SoC dies (`GB20B` / `GB20C`)
+    /// where FLR resets the host SoC (`BootId::allows_pcie_flr`).
+    const fn effective_flr_supported(boot_id: &BootId, pci_flr: u8) -> bool {
+        pci_flr != 0 && boot_id.allows_pcie_flr()
+    }
+
     /// Builds the `gsp_gmc::SystemInfo` payload matching Stock `_kgspEncodeSystemInfo`
     /// (`ogkm-620.73.04/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c:6085-6207`).
     fn build_system_info_gmc(
         info: &PciInfo,
+        boot_id: &BootId,
         fw_family: GspFirmwareChipFamily,
         primary: bool,
     ) -> gsp_gmc::SystemInfo<'static> {
@@ -5405,7 +5415,7 @@ impl Ga10xGsp {
             bif: Some(gsp_gmc::Bif {
                 pci_config_mirror_base: mirror_base,
                 pci_config_mirror_size: mirror_size,
-                flr_supported: info.flr_supported != 0,
+                flr_supported: Self::effective_flr_supported(boot_id, info.flr_supported),
                 bar0_64b_supported: info.bar0_64b != 0,
                 chipset_l1ss_enable: info.chipset_l1ss_enable,
                 pf0_device_control2: info.pf0_device_control2,
@@ -5466,7 +5476,7 @@ impl Ga10xGsp {
             };
             b.get()[0x380] != 0
         };
-        let s = Self::build_system_info_gmc(&info, self.fw_family, primary);
+        let s = Self::build_system_info_gmc(&info, &self.boot_id, self.fw_family, primary);
         // the 580 path's optional SET_REGISTRY entries are GSP-RM keys no open tree defines: whether a GMCAPI
         // release still reads them is not verified, so they are not sent; say so when one was asked for
         let (ecc_off, dyn_bar1, unpriv) = unsafe {
@@ -6565,7 +6575,8 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
         pcie_atomics_op_mask: 0x7,
         ..PciInfo::default()
     };
-    let s = Ga10xGsp::build_system_info_gmc(&info, GspFirmwareChipFamily::Ad10x, true);
+    let ad107 = BootId::decode(0x1970_00a1, 0x1970_00a1);
+    let s = Ga10xGsp::build_system_info_gmc(&info, &ad107, GspFirmwareChipFamily::Ad10x, true);
     assert!(s.gpu_behind_bridge);
     assert!(s.upstream_l0s_unsupported);
     assert!(s.upstream_l1_unsupported);
@@ -6596,8 +6607,17 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
     // Clamping of out-of-range hypervisor_type to OS_HYPERVISOR_UNKNOWN.
     let mut bare = info;
     bare.hypervisor_type = 99;
-    let s_bare = Ga10xGsp::build_system_info_gmc(&bare, GspFirmwareChipFamily::Ad10x, false);
+    let s_bare = Ga10xGsp::build_system_info_gmc(&bare, &ad107, GspFirmwareChipFamily::Ad10x, false);
     assert_eq!(s_bare.hypervisor_type, OS_HYPERVISOR_UNKNOWN);
+
+    // GB20B (DGX Spark GB10) suppresses FLR even when PCIe DevCap advertises FLR.
+    let gb20b = BootId::decode(0x1bb0_00a1, 0x1bba_1000);
+    assert!(!Ga10xGsp::effective_flr_supported(&gb20b, 1));
+    let s_gb20b = Ga10xGsp::build_system_info_gmc(&info, &gb20b, GspFirmwareChipFamily::Gb20y, false);
+    assert!(!s_gb20b.bif.expect("bif populated").flr_supported);
+    let gb202 = BootId::decode(0x1b20_00a1, 0x1b20_00a1);
+    assert!(Ga10xGsp::effective_flr_supported(&gb202, 1));
+    assert!(!Ga10xGsp::effective_flr_supported(&gb202, 0));
 
     // Encodes cleanly through gsp_gmc::encode_system_info into a standard NVKV buffer.
     let mut buf = [0u8; 4096];
