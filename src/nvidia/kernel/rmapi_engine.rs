@@ -9627,14 +9627,19 @@ impl Engine for LiveEngine {
     }
 
     fn has_cuda_boost_provider(&self, _gpu: u32) -> bool {
-        // Board-level gate matching the clock path: Gp107RuntimeResources sets
-        // cuda_boost only when the signed runtime clock started on a GP107 or
-        // on the P106-090 (10de:1c09) board.
-        self.arch_mode.has_cuda_boost_provider()
-            && self
+        // GP107 keeps the base route to the provider even when signed graphics
+        // resources are absent: the provider then returns NOT_SUPPORTED instead
+        // of the generic OK masking the refusal. GP106 exposes the provider only
+        // when the signed PMU clock runtime started on the P106-090 board
+        // (10de:1c09); other GP106 boards keep the pre-PR generic OK.
+        match self.arch_mode {
+            EngineArchMode::Pascal(ChipId::Gp107) => true,
+            EngineArchMode::Pascal(ChipId::Gp106) => self
                 .gp107_graphics
                 .as_ref()
-                .is_some_and(|resources| resources.cuda_boost)
+                .is_some_and(|resources| resources.cuda_boost),
+            _ => false,
+        }
     }
 
     fn gp107_cuda_boost(

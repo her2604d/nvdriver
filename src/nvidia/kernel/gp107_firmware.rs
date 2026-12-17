@@ -2923,10 +2923,16 @@ impl ActiveAcrCycle {
             }
         }
         if let Some(session) = self.pmu.as_mut() {
-            session
-                .get()
-                .restore_gating(aperture)
-                .map_err(pmu::errno)?;
+            // The PMU is already stopped and reset above; restoring the saved
+            // Falcon gating words is best-effort. Keep verify_clock_state below
+            // as the release gate: if register access is still broken the
+            // baseline check fails and retains the reservation, while a single
+            // gating readback mismatch must not pin the address permanently.
+            if let Err(status) = session.get().restore_gating(aperture) {
+                unsafe {
+                    nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_01cc, status.0);
+                }
+            }
         }
         if let Some(baseline) = &self.pmu_baseline {
             let status = pmu::verify_clock_state(aperture.guard, baseline, self.pmu_gp106);
