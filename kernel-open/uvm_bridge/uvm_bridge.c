@@ -129,6 +129,7 @@ module_param(debug_trace, bool, 0644);
 struct nv_rs_bridge_gpu {
 	bool registered;
 	u32 refcount;
+	u64 reg_seq;
 	NvProcessorUuid uuid;
 	u64 bar0_vaddr;
 	u32 bar0_pub_gen;
@@ -252,6 +253,7 @@ static void bridge_handle_map_del(struct nv_rs_bridge_handle_gpu *tbl, int cap, 
 static void bridge_gpu_set_bar0(int gpu_idx, u64 bar0_vaddr)
 {
 	NvProcessorUuid uuid;
+	u64 reg_seq = 0;
 	bool valid = false;
 	bool start_poll = false;
 	u32 pub_gen;
@@ -261,6 +263,7 @@ static void bridge_gpu_set_bar0(int gpu_idx, u64 bar0_vaddr)
 	mutex_lock(&g_bridge_lock);
 	if (g_bridge_gpus[gpu_idx].registered) {
 		uuid = g_bridge_gpus[gpu_idx].uuid;
+		reg_seq = g_bridge_gpus[gpu_idx].reg_seq;
 		valid = true;
 	}
 	mutex_unlock(&g_bridge_lock);
@@ -273,10 +276,17 @@ static void bridge_gpu_set_bar0(int gpu_idx, u64 bar0_vaddr)
 
 	mutex_lock(&g_bridge_lock);
 	if (g_bridge_gpus[gpu_idx].registered &&
+	    g_bridge_gpus[gpu_idx].reg_seq == reg_seq &&
 	    memcmp(g_bridge_gpus[gpu_idx].uuid.uuid, uuid.uuid, sizeof(uuid.uuid)) == 0) {
-		g_bridge_gpus[gpu_idx].bar0_vaddr = bar0_vaddr;
-		g_bridge_gpus[gpu_idx].bar0_pub_gen = pub_gen;
-		start_poll = true;
+		u32 cur_gen = g_bridge_gpus[gpu_idx].bar0_pub_gen;
+
+		if (cur_gen == 0 || (s32)(pub_gen - cur_gen) > 0) {
+			g_bridge_gpus[gpu_idx].bar0_vaddr = bar0_vaddr;
+			g_bridge_gpus[gpu_idx].bar0_pub_gen = pub_gen;
+			start_poll = true;
+		} else if (pub_gen == cur_gen) {
+			start_poll = true;
+		}
 	}
 	mutex_unlock(&g_bridge_lock);
 	if (start_poll && !atomic_xchg(&g_pbdma_poll_active, 1))
@@ -603,6 +613,7 @@ EXPORT_SYMBOL(nvUvmInterfaceDeRegisterUvmOps);
 
 NV_STATUS nvUvmInterfaceRegisterGpu(const NvProcessorUuid *gpuUuid, UvmGpuPlatformInfo *gpuInfo)
 {
+	static u64 next_reg_seq;
 	NV_STATUS st;
 	int i, idx;
 
@@ -624,6 +635,7 @@ NV_STATUS nvUvmInterfaceRegisterGpu(const NvProcessorUuid *gpuUuid, UvmGpuPlatfo
 					memset(&g_bridge_gpus[i], 0, sizeof(g_bridge_gpus[i]));
 					g_bridge_gpus[i].registered = true;
 					g_bridge_gpus[i].refcount = 1;
+					g_bridge_gpus[i].reg_seq = ++next_reg_seq;
 					g_bridge_gpus[i].uuid = *gpuUuid;
 					break;
 				}
@@ -653,6 +665,7 @@ void nvUvmInterfaceUnregisterGpu(const NvProcessorUuid *gpuUuid)
 		} else {
 			g_bridge_gpus[idx].refcount = 0;
 			g_bridge_gpus[idx].registered = false;
+			g_bridge_gpus[idx].reg_seq = 0;
 			g_bridge_gpus[idx].bar0_vaddr = 0;
 			g_bridge_gpus[idx].bar0_pub_gen = 0;
 			became_inactive = true;

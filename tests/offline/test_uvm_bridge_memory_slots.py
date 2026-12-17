@@ -411,6 +411,120 @@ int main(void)
 """
         self.run_bridge_fixture(items, fixture, main)
 
+    def test_bridge_gpu_set_bar0_preserves_monotonic_pub_gen_and_reg_seq(self):
+        items = (
+            r"#define MAX_BRIDGE_GPUS[^\n]+",
+            r"struct nv_rs_bridge_gpu \{.*?\n\};",
+            r"static struct nv_rs_bridge_gpu g_bridge_gpus\[.*?;",
+            r"static void bridge_gpu_set_bar0\(.*?\n\}",
+        )
+        fixture = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef int32_t s32;
+typedef uint64_t u64;
+typedef struct { u8 uuid[16]; } NvProcessorUuid;
+
+static int g_bridge_lock;
+static int g_pbdma_poll_active;
+static int g_pbdma_work;
+static unsigned poll_schedules;
+
+static void mutex_lock(int *m) { assert(!*m); *m = 1; }
+static void mutex_unlock(int *m) { assert(*m); *m = 0; }
+static int atomic_xchg(int *v, int n) { int old = *v; *v = n; return old; }
+static void schedule_delayed_work(int *w, unsigned delay) { (void)w; assert(delay == 1); ++poll_schedules; }
+
+static u32 next_pub_gen;
+static bool re_register_during_lookup;
+static bool upgrade_during_lookup;
+static u64 upgrade_bar0;
+static u32 upgrade_gen;
+static u64 next_reg_seq = 1;
+
+static u32 nv_rs_uvm_iface_bar0_pub_gen(const u8 *uuid, u64 bar0_vaddr);
+"""
+        main = r"""
+static u32 nv_rs_uvm_iface_bar0_pub_gen(const u8 *uuid, u64 bar0_vaddr)
+{
+    assert(!g_bridge_lock && uuid && bar0_vaddr);
+    if (upgrade_during_lookup) {
+        upgrade_during_lookup = false;
+        g_bridge_gpus[0].bar0_vaddr = upgrade_bar0;
+        g_bridge_gpus[0].bar0_pub_gen = upgrade_gen;
+    }
+    if (re_register_during_lookup) {
+        re_register_during_lookup = false;
+        g_bridge_gpus[0].reg_seq = ++next_reg_seq;
+        g_bridge_gpus[0].bar0_vaddr = 0;
+        g_bridge_gpus[0].bar0_pub_gen = 0;
+    }
+    return next_pub_gen;
+}
+
+int main(void)
+{
+    NvProcessorUuid uuid = {{ 0x11, 0x22, 0x33, 0x44 }};
+    memset(g_bridge_gpus, 0, sizeof(g_bridge_gpus));
+    g_bridge_gpus[0].registered = true;
+    g_bridge_gpus[0].refcount = 1;
+    g_bridge_gpus[0].reg_seq = next_reg_seq;
+    g_bridge_gpus[0].uuid = uuid;
+
+    /* Initial install succeeds and schedules polling. */
+    next_pub_gen = 5;
+    bridge_gpu_set_bar0(0, 0xdc000000ULL);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0xdc000000ULL);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 5);
+    assert(poll_schedules == 1);
+
+    /* Delayed older update arriving after successor already installed gen 6 must NOT regress it. */
+    upgrade_during_lookup = true;
+    upgrade_bar0 = 0xdd000000ULL;
+    upgrade_gen = 6;
+    next_pub_gen = 5;
+    g_pbdma_poll_active = 0;
+    bridge_gpu_set_bar0(0, 0xdc000000ULL);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0xdd000000ULL);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 6);
+    assert(poll_schedules == 1);
+
+    /* Same-gen refresh preserves state and keeps polling schedulable. */
+    next_pub_gen = 6;
+    bridge_gpu_set_bar0(0, 0xdd000000ULL);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 6);
+    assert(poll_schedules == 2);
+
+    /* Wrap-safe monotonic advance across u32 wraparound (0xffffffff -> 1). */
+    g_bridge_gpus[0].bar0_pub_gen = 0xffffffffU;
+    next_pub_gen = 1;
+    bridge_gpu_set_bar0(0, 0xde000000ULL);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0xde000000ULL);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 1);
+    /* Stale pre-wrap gen 0xffffffff must NOT regress post-wrap gen 1. */
+    next_pub_gen = 0xffffffffU;
+    bridge_gpu_set_bar0(0, 0xbad00000ULL);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0xde000000ULL);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 1);
+
+    /* Same-UUID unregister + re-register during lookup bumps reg_seq and blocks stale commit. */
+    re_register_during_lookup = true;
+    next_pub_gen = 2;
+    g_pbdma_poll_active = 0;
+    bridge_gpu_set_bar0(0, 0xdf000000ULL);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 0);
+    assert(poll_schedules == 2);
+    return 0;
+}
+"""
+        self.run_bridge_fixture(items, fixture, main)
+
 
 if __name__ == "__main__":
     unittest.main()
