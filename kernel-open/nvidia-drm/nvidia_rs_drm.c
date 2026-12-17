@@ -3374,6 +3374,16 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
+	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
+		if (((new_state->src_x | new_state->src_y |
+		      new_state->src_w | new_state->src_h) & 0xffffU) != 0U)
+			return -EINVAL;
+		if ((new_state->src_x >> 16) > 0xffffU ||
+		    (new_state->src_y >> 16) > 0xffffU ||
+		    (new_state->src_w >> 16) > 0x7fffU ||
+		    (new_state->src_h >> 16) > 0x7fffU)
+			return -EINVAL;
+	}
 	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
 	if (!crtc_state)
 		return 0;
@@ -3849,6 +3859,10 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 
 			commit.fb_width = ps->fb->width;
 			commit.fb_height = ps->fb->height;
+			commit.src_x = ps->src_x >> 16;
+			commit.src_y = ps->src_y >> 16;
+			commit.src_w = ps->src_w >> 16;
+			commit.src_h = ps->src_h >> 16;
 			commit.fb_pitch = ps->fb->pitches[0];
 			commit.fb_format = ps->fb->format ? ps->fb->format->format : 0;
 			commit.fb_modifier = nv_fb->has_modifier ?
@@ -4511,6 +4525,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	mutex_unlock(&nv_rs_drm_list_lock);
 
 	if (placeholder) {
+		nv_rs_drm_clear_master(placeholder);
 		nv_rs_drm_unplug_locked(placeholder, placeholder_dev);
 		if (placeholder_dev) {
 			drm_dev_put(placeholder_dev); /* temporary ref */

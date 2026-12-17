@@ -1582,6 +1582,7 @@ class MainEndToEndTests(unittest.TestCase):
 
     def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS, stub: str = "", timeout: str = "30",
              signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False,
+             ram_mb: str = "", cpu: str = "host",
              taint: str = "0", taint_after_build: str = "", userspace=None,
              taint_on_bind: str = "", with_audio: bool = False, taint_after_qemu: str = ""):
         td = Path(tempfile.mkdtemp())
@@ -1678,7 +1679,8 @@ class MainEndToEndTests(unittest.TestCase):
                 mock.patch.object(vfio, "run_qemu_streaming", stream), mock.patch.object(vfio, "run_lifecycle", lifecycle), \
                 mock.patch.object(vfio, "module_version", lambda ko: "580.178.04"), \
                 mock.patch.object(vfio, "host_userspace_digests", userspace or (lambda *a: {"/usr/bin/nvidia-smi": "h"})), \
-                mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host", "SUDO_UID": str(os.getuid()), "PATH": f"{td / 'bin'}:{os.environ['PATH']}"}), mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, {"NV_RS_VM_CPU": cpu, "NV_RS_VM_RAM_MB": ram_mb,
+                                             "SUDO_UID": str(os.getuid()), "PATH": f"{td / 'bin'}:{os.environ['PATH']}"}), mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(out):
             if signal_after:  # event driven: signal once the guest process has really started, not after a guessed delay
                 def _when_started() -> None:
@@ -1955,6 +1957,30 @@ class MainEndToEndTests(unittest.TestCase):
         self._run(extra_argv=("--force-unbind",))
         self.assertEqual(self.calls["ensure"][1]["force_unbind"], True)
         self.assertEqual(self.calls["ensure"][1]["taint_file"], self.calls["td"] / "taint")  # the per-device taint check is wired
+
+    def test_invalid_vm_settings_stop_before_staging_or_binding(self) -> None:
+        for option, values in (("ram_mb", ("0", "-1", "4GiB", str(1 << 44))), ("cpu", ("", "  ", ",x2apic=on"))):
+            for value in values:
+                with self.subTest(option=option, value=value), contextlib.redirect_stderr(io.StringIO()) as err:
+                    rc, report, drivers, ran, steps = self._run(**{option: value})
+                    self.assertEqual(rc, 2)
+                    self.assertIn("NV_RS_VM_" + option.upper(), err.getvalue())
+                    self.assertIsNone(report)
+                    self.assertNotIn("initramfs", self.calls)
+                    self.assertIsNone(self.calls["ensure"])
+                    self.assertFalse(ran)
+                    self.assertEqual(steps, [])
+                    self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
+
+    def test_guest_ram_default_and_override_reach_qemu_and_report(self) -> None:
+        for raw, want in (("", 4096), ("8192", 8192)):
+            with self.subTest(raw=raw):
+                rc, report, _, _, _ = self._run(ram_mb=raw, cpu="host,phys-bits=39")
+                self.assertEqual(rc, 0)
+                self.assertEqual(self.calls["qemu_build"][1]["ram_mb"], want)
+                self.assertEqual(report["config"]["ram_mb"], want)
+                self.assertEqual(self.calls["qemu_build"][1]["cpu"], "host,phys-bits=39")
+                self.assertEqual(report["config"]["cpu_effective"], "host,phys-bits=39")
 
     def test_a_wrong_expected_stock_version_refuses_before_any_lock_or_unbind(self) -> None:
         rc, report, drivers, qemu_ran, steps = self._run(stock_module=True, extra_argv=("--driver", "stock", "--expect-stock-version", "999.0"))

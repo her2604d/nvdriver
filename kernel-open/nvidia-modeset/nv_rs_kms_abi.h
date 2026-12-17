@@ -204,6 +204,10 @@ struct nv_rs_kms_head_commit {
 	u32 fb_format;        /* DRM_FORMAT_* fourcc */
 	u64 fb_modifier;      /* DRM_FORMAT_MOD_* */
 	u32 fb_offset;
+	u32 src_x;            /* Primary plane source crop origin X in pixels */
+	u32 src_y;            /* Primary plane source crop origin Y in pixels */
+	u32 src_w;            /* Primary plane source crop width in pixels (0 = fb_width) */
+	u32 src_h;            /* Primary plane source crop height in pixels (0 = fb_height) */
 	struct nv_rs_kms_memory *cursor_mem;
 	s32 cursor_x;
 	s32 cursor_y;
