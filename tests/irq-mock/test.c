@@ -5,15 +5,15 @@ bool nv_rs_pci_get(struct nv_rs_pci*p){if(!p||p->refs<=0)return false;p->refs++;
 void nv_rs_pci_put(struct nv_rs_pci*p){p->refs--;assert(p->refs>=1);}
 struct device*nv_rs_pci_device(struct nv_rs_pci*p){return &p->pdev.dev;}
 bool nv_rs_pci_is_removed(struct nv_rs_pci*p){return !p||p->removed;}
-struct ctx {int mask_error,post_sync_mask_error,unmask_error,top_result,masks,unmasks,tops,threads;};
-static int mask(void*x){struct ctx*c=x;c->masks++;if(c->post_sync_mask_error&&c->masks>=2){int e=c->post_sync_mask_error;c->post_sync_mask_error=0;return e;}return c->mask_error;}
+static struct nv_rs_irq *expected_retired;
+struct ctx {int mask_error,post_sync_mask_error,unmask_error,top_result,masks,unmasks,tops,threads;bool remove_on_mask;};
+static int mask(void*x){struct ctx*c=x;c->masks++;if(c->remove_on_mask)expected_retired->pci->removed=true;if(c->post_sync_mask_error&&c->masks>=2){int e=c->post_sync_mask_error;c->post_sync_mask_error=0;return e;}return c->mask_error;}
 static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>0);return c->unmask_error;}
 static unsigned int top(void*x,unsigned int i){struct ctx*c=x;(void)i;c->tops++;return c->top_result;}
 static void thread(void*x,unsigned int i){struct ctx*c=x;(void)i;c->threads++;}
 static const struct nv_rs_irq_ops ops={mask,unmask,top,thread};
 static void reset(void){assert(module_refs==0&&allocated_vectors==0&&requested_handlers==0);memset(handlers,0,sizeof(handlers));syncs=enables=disables=intx_disabled=0;attempt_count=rejected_modes=0;fail_alloc=0;fail_request=-1;vector_result=2;choose_mode=PCI_IRQ_MSIX;module_available=1;runtime_kthread=false;on_enable_irq=NULL;}
 static void assert_armed_on_enable(int irq){struct handler*h=&handlers[irq-100];assert(h->used&&h->top(irq,h->cookie)==IRQ_WAKE_THREAD);}
-static struct nv_rs_irq *expected_retired;
 static unsigned int retire_calls;
 
 static void retire(void *owner)
@@ -174,16 +174,33 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
  assert(!nv_rs_irq_arm(irq));
  c.masks = 0;
+ c.unmasks = 0;
  c.tops = 0;
  c.post_sync_mask_error = -EIO;
  on_enable_irq = assert_armed_on_enable;
  assert(nv_rs_irq_quiesce(irq) == -EIO);
  on_enable_irq = NULL;
- assert(c.masks == 2 && c.tops == 2);
+ assert(c.masks == 2 && c.tops == 2 && c.unmasks == 1);
  assert(!nv_rs_irq_quiesce(irq));
  assert(!nv_rs_irq_close(irq));
  tests++;
 
  reset();
- return tests == 25 ? 0 : 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ expected_retired = irq;
+ c.mask_error = -EIO;
+ c.remove_on_mask = true;
+ syncs = 0;
+ disables = 0;
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ assert(disables == 2 && syncs == 2);
+ c.remove_on_mask = false;
+ c.mask_error = 0;
+ pci.removed = false;
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ reset();
+ return tests == 26 ? 0 : 1;
 }

@@ -358,6 +358,7 @@ int nv_rs_irq_arm(struct nv_rs_irq *owner)
             for (i = 0; i < owner->count; i++) disable_irq(owner->vectors[i].linux_irq);
             owner->lines_enabled = false;
         }
+        for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
     }
 done:
     mutex_unlock(&owner->transition);
@@ -374,7 +375,7 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
     was_lines_enabled = owner->lines_enabled;
     if (hardware_live && was_armed && !nv_rs_pci_is_removed(owner->pci)) {
         error = owner->ops.mask(owner->context);
-        if (error) goto done;
+        if (error && !nv_rs_pci_is_removed(owner->pci)) goto done;
     }
     WRITE_ONCE(owner->armed, false);
     if (owner->lines_enabled) {
@@ -385,10 +386,33 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
     if (hardware_live && was_armed && !nv_rs_pci_is_removed(owner->pci)) {
         error = owner->ops.mask(owner->context);
         if (error && !nv_rs_pci_is_removed(owner->pci)) {
+            int rb_error;
             smp_store_release(&owner->armed, true);
             if (was_lines_enabled) {
                 for (i = 0; i < owner->count; i++) enable_irq(owner->vectors[i].linux_irq);
                 owner->lines_enabled = true;
+            }
+            rb_error = owner->ops.unmask(owner->context);
+            if (rb_error && !nv_rs_pci_is_removed(owner->pci)) {
+                int mask_error = owner->ops.mask(owner->context);
+                if (!mask_error || nv_rs_pci_is_removed(owner->pci)) {
+                    WRITE_ONCE(owner->armed, false);
+                    if (owner->lines_enabled) {
+                        for (i = 0; i < owner->count; i++) disable_irq(owner->vectors[i].linux_irq);
+                        owner->lines_enabled = false;
+                    }
+                    for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
+                    if (nv_rs_pci_is_removed(owner->pci) || !owner->ops.mask(owner->context)) {
+                        error = 0;
+                        goto done;
+                    }
+                    smp_store_release(&owner->armed, true);
+                    if (was_lines_enabled) {
+                        for (i = 0; i < owner->count; i++) enable_irq(owner->vectors[i].linux_irq);
+                        owner->lines_enabled = true;
+                    }
+                    (void)owner->ops.unmask(owner->context);
+                }
             }
         }
     }
@@ -399,6 +423,18 @@ done:
 int nv_rs_irq_quiesce(struct nv_rs_irq *owner)
 {
     return irq_quiesce(owner, true);
+}
+unsigned long nv_rs_irq_top_lock(struct nv_rs_irq *owner)
+{
+    unsigned long flags = 0;
+    if (owner)
+        spin_lock_irqsave(&owner->top_lock, flags);
+    return flags;
+}
+void nv_rs_irq_top_unlock(struct nv_rs_irq *owner, unsigned long flags)
+{
+    if (owner)
+        spin_unlock_irqrestore(&owner->top_lock, flags);
 }
 static int irq_close(struct nv_rs_irq *owner, bool hardware_live, void (*retire)(void *))
 {
