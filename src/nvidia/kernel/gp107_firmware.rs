@@ -877,8 +877,10 @@ enum FalconReset {
 ///
 /// Returns a `FalconReset` so a reset the hardware vetoed is distinguishable
 /// from a completed one. Callers that proceed after `SkippedNotAllowed` rely
-/// on their own state readback (the bind helpers' `wait_bind` or the
-/// PMC_ENABLE disable readback) for the state they need.
+/// on their own state readback (the bind helpers' `wait_bind`, or the PMU
+/// IDLESTATE readback in `stop_partial_start`) for the state they need.
+/// The NVENC encoder cleanup is not such a caller: it keeps its cleanup
+/// ownership and fails the start or teardown on any non-`Completed` outcome.
 ///
 /// Callers: load and teardown paths use PRI-checked reads and keep the
 /// base's fatal scrub timeout; the unload preamble (`reset_falcon_unload`,
@@ -2929,6 +2931,7 @@ struct ActiveAcrCycle {
     scratch: u64,
     encoder_address: Option<u64>,
     encoder_touched: bool,
+    encoder_ready: bool,
     unload_image: ImageBuffer,
     page_tables: ImageBuffer,
     original: ImageBuffer,
@@ -3080,6 +3083,7 @@ impl ActiveAcrCycle {
             scratch,
             encoder_address,
             encoder_touched: false,
+            encoder_ready: false,
             unload_image,
             page_tables,
             original,
@@ -3133,10 +3137,18 @@ impl ActiveAcrCycle {
                         .guard
                         .write(PMC_ENABLE, enabled | mask)
                         .and_then(|()| encoder.start(aperture, address));
-                    if started.is_err() {
+                    if started.is_ok() {
+                        self.encoder_ready = true;
+                    } else {
                         // Keep GR only after the Falcon is idle and its enable bit is restored.
-                        let _ = reset_falcon(aperture.guard, 0x1c8000)
+                        // A vetoed or unreleased reset leaves NVENC unresolved: keep the
+                        // cleanup ownership and fail the start rather than letting the
+                        // graphics-only fallback run with an unverified encoder.
+                        let reset = reset_falcon(aperture.guard, 0x1c8000)
                             .map_err(pmu::StartError::Stop)?;
+                        if !matches!(reset, FalconReset::Completed) {
+                            return Err(pmu::StartError::Stop(-5));
+                        }
                         masked_write(aperture.guard, PMC_ENABLE, mask, previous)
                             .map_err(pmu::StartError::Stop)?;
                         if read_pri_status(aperture.guard, PMC_ENABLE).map_err(pmu::StartError::Stop)?
@@ -3204,7 +3216,7 @@ impl ActiveAcrCycle {
             template: channel.data + CONTEXT_PREFIX as u64,
             template_bytes: self.state.context_bytes as u64,
             globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
-            encoder_ready: self.encoder_touched,
+            encoder_ready: self.encoder_ready,
             global_bytes: self.state.global_bytes as u64,
             graphics_runlist: channel.runlist,
             floorsweeping: self.state.floorsweeping.ok_or(-5)?,
@@ -3234,8 +3246,16 @@ impl ActiveAcrCycle {
     fn restore(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         self.detach_scratch(aperture.guard)?;
         if self.encoder_touched {
-            let _ = reset_falcon(aperture.guard, 0x1c8000)?;
-            self.encoder_touched = false;
+            // Keep the cleanup ownership until the reset completes: a vetoed
+            // or unreleased reset leaves NVENC's stopped state unverified, so
+            // fail the teardown and let a later attempt revisit the encoder.
+            self.encoder_ready = false;
+            let reset = reset_falcon(aperture.guard, 0x1c8000)?;
+            if matches!(reset, FalconReset::Completed) {
+                self.encoder_touched = false;
+            } else {
+                return Err(-5);
+            }
         }
         if self.pmu_running {
             let session = self.pmu.as_mut().ok_or(-5)?.get();
