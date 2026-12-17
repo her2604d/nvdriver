@@ -412,11 +412,13 @@ pub fn serialize_groups(rom: &[u8], out: &mut [u8]) -> Result<(), NvStatus> {
 /// list cannot emit a copy routine. The per-image checksum is therefore
 /// stock's (over the PCIR `blocks * 512` length), together with the NPDE
 /// `next_blocks`/`last` override and the `0x70` ISBN extension check. This
-/// function only adds the image-0 vendor/code check and the `0xe0` pairing.
-pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatus> {
-    // Same 7-image storage bound as `gr_bringup.rs`'s `MAX_IMAGES`; larger
-    // `Descriptors<N>` values make the array init/return lower to memset/memcpy,
-    // which the kernel module gate forbids.
+/// function only adds the image-0 vendor/code check, the bound PCI device ID
+/// match on the PCIR header and the `0xe0` pairing.
+pub fn assemble_prom_image(prom: &[u8], out: &mut [u8], device: u16) -> Result<usize, NvStatus> {
+    // Same 7-image storage bound as `gr_bringup.rs`'s `MAX_IMAGES`; this is
+    // also the walk's capacity limit (a PROM with more images fails with
+    // `Capacity`), and larger `Descriptors<N>` values make the array
+    // init/return lower to memset/memcpy, which the kernel module gate forbids.
     const MAX_IMAGES: usize = 7;
     // Borrowed where the parser returned it: moving the list would call the
     // compiler's copy routine (AGENTS.md section 4 kernel-object constraint).
@@ -438,7 +440,9 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatu
         .ok_or_else(invalid)?;
     let vendor = rom_validate::word(prom, header.checked_add(4).ok_or_else(invalid)?)
         .map_err(|_| invalid())?;
-    if vendor != 0x10de || image0.code_type != 0 {
+    let pci_device = rom_validate::word(prom, header.checked_add(6).ok_or_else(invalid)?)
+        .map_err(|_| invalid())?;
+    if vendor != 0x10de || pci_device != device || image0.code_type != 0 {
         return Err(NvStatus::NOT_SUPPORTED);
     }
     let image0_size = image0.bytes as usize;
@@ -617,7 +621,7 @@ mod tests {
         fix_checksum(&mut prom[i3..i3 + 512]);
 
         let mut out = std::vec![0u8; 4 * 512];
-        assert_eq!(assemble_prom_image(&prom, &mut out), Ok(3 * 512));
+        assert_eq!(assemble_prom_image(&prom, &mut out, 0x1c09), Ok(3 * 512));
         assert_eq!(out[0x100], 0xaa);
         assert_eq!(out[512 + 0x100], 0xcc);
         assert_eq!(out[1024 + 0x100], 0xdd);
@@ -637,14 +641,34 @@ mod tests {
         fix_checksum(&mut prom);
 
         let mut out = std::vec![0u8; 512];
-        assert_eq!(assemble_prom_image(&prom, &mut out), Ok(512));
+        assert_eq!(assemble_prom_image(&prom, &mut out, 0x1cba), Ok(512));
         assert_eq!(out[0x80], 0x5a);
         prom[0x24..0x26].copy_from_slice(&[0x02, 0x10]);
         fix_checksum(&mut prom);
         assert_eq!(
-            assemble_prom_image(&prom, &mut out),
+            assemble_prom_image(&prom, &mut out, 0x1cba),
             Err(NvStatus::NOT_SUPPORTED)
         );
+    }
+
+    #[test]
+    fn assemble_prom_image_rejects_other_device() {
+        let mut prom = std::vec![0u8; 512];
+        prom[0..2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        put_u16(&mut prom, 0x18, 0x20);
+        prom[0x20..0x24].copy_from_slice(b"PCIR");
+        prom[0x24..0x28].copy_from_slice(&[0xde, 0x10, 0xba, 0x1c]);
+        put_u16(&mut prom, 0x2a, 0x18);
+        put_u16(&mut prom, 0x30, 1);
+        prom[0x35] = 0x80;
+        prom[0x80] = 0x5a;
+        fix_checksum(&mut prom);
+        let mut out = std::vec![0u8; 512];
+        assert_eq!(
+            assemble_prom_image(&prom, &mut out, 0x1c09),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(assemble_prom_image(&prom, &mut out, 0x1cba), Ok(512));
     }
 
     #[test]
@@ -661,7 +685,7 @@ mod tests {
         fix_checksum(&mut prom);
         prom[0x80] ^= 0x01;
         let mut out = std::vec![0u8; 512];
-        assert_eq!(assemble_prom_image(&prom, &mut out), Err(invalid()));
+        assert_eq!(assemble_prom_image(&prom, &mut out, 0x1c09), Err(invalid()));
     }
 
     #[test]
@@ -686,7 +710,7 @@ mod tests {
         fix_checksum(&mut prom);
 
         let mut out = std::vec![0u8; 1024];
-        assert_eq!(assemble_prom_image(&prom, &mut out), Ok(512));
+        assert_eq!(assemble_prom_image(&prom, &mut out, 0x1c09), Ok(512));
         assert_eq!(out[0x80], 0x5a);
     }
 }

@@ -333,10 +333,23 @@ impl BoardGroups {
         guard: &mut LockedGpuRegisters,
         fuses: &gp107_clock_vin::Fuses,
     ) -> Result<Self, i32> {
+        unsafe extern "C" {
+            fn nv_rs_board_rom_source(
+                pci: *mut c_void,
+                device: *mut u16,
+                acpi: *mut bool,
+            ) -> i32;
+        }
+        let mut device = 0;
+        let mut acpi = false;
+        let rc = unsafe { nv_rs_board_rom_source(guard.pci_token(), &mut device, &mut acpi) };
+        if rc != 0 {
+            return Err(rc);
+        }
         let raw = crate::devinit_bringup::capture_prom_window(guard)?;
         let mut assembled = ImageBuffer::allocate(vbios_devinit::GV100_DEVINIT_PROM_BYTES)?;
-        let len =
-            gp107_voltage::assemble_prom_image(raw.as_slice(), assembled.bytes_mut()).map_err(errno)?;
+        let len = gp107_voltage::assemble_prom_image(raw.as_slice(), assembled.bytes_mut(), device)
+            .map_err(errno)?;
         drop(raw);
         let mut image = ImageBuffer::allocate(len)?;
         le::idx::copy(image.bytes_mut(), &assembled.bytes()[..len]);
