@@ -28,6 +28,16 @@ pub const fn runtime_clock_chip(
     }
 }
 
+/// Chips whose CUDA boost acquire waits for the PMU clock transition before answering
+/// `NV2080_CTRL_CMD_PERF_BOOST` (`0x2080200a`). On GP106 the asynchronous path returns
+/// before STEP28 finishes; the next RM control (GR_SET_CTXSW_PREEMPTION_MODE) can then
+/// race with the transition and leave `cuCtxCreate` spinning in libcuda. Other Pascal
+/// chips keep the asynchronous queue until sampled.
+pub const fn waits_for_clock_transition(id: crate::gpu::legacy_hal::chip::ChipId) -> bool {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    matches!(id, ChipId::Gp106)
+}
+
 pub const ACQUIRE_CUDA: u32 = 0x12;
 pub const CLEAR_CUDA: u32 = 0x10;
 pub const PERMANENT: u32 = u32::MAX;
@@ -219,6 +229,15 @@ mod tests {
         assert!(runtime_clock_chip(ChipId::Gp104, true));
         for chip in [ChipId::Gp102, ChipId::Gp106, ChipId::Gp107] {
             assert!(runtime_clock_chip(chip, false));
+        }
+    }
+
+    #[test]
+    fn gp106_waits_for_clock_transition() {
+        use crate::gpu::legacy_hal::chip::ChipId;
+        assert!(waits_for_clock_transition(ChipId::Gp106));
+        for chip in [ChipId::Gp102, ChipId::Gp104, ChipId::Gp107] {
+            assert!(!waits_for_clock_transition(chip));
         }
     }
 
