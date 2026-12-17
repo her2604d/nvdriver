@@ -1706,7 +1706,7 @@ impl PmuIo<'_, '_> {
                 IO_ERROR
             }
         });
-        masked.and(reset)?;
+        masked.and(reset).map(|_| ())?;
         self.write_register(pmu_ls_start::IRQMCLR, pmu_ls_start::IRQMCLR_ALL)?;
         let irq_mask = super::read_pri_status(self.aperture.guard, pmu_irq_service::IRQMASK)
             .map_err(|_| IO_ERROR)?;
