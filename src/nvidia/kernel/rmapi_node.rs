@@ -2569,6 +2569,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_
         fn nv_rs_pci_retain_removed_dma(pci: *mut core::ffi::c_void);
     }
     let _guard = unsafe { RmapiNodeLockGuard::acquire() };
+    if crate::irq::has_deferred_cold_irq_closes_for_pci(pci) {
+        #[cfg(not(feature = "host"))]
+        crate::uvm_interface_ffi::queue_backing_reclaim();
+    }
     let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
         return false;
     };
@@ -2769,6 +2773,7 @@ pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> 
     unsafe extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
+    crate::irq::retry_deferred_cold_irq_closes_for_pci(pci)?;
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     let generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
     let recovered =
@@ -3661,6 +3666,7 @@ pub(crate) unsafe fn reserve_runtime_bar1(pci: *mut core::ffi::c_void) -> Result
     unsafe extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
+    crate::irq::retry_deferred_cold_irq_closes_for_pci(pci)?;
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     if gpu_id == u32::MAX {
         return Err(-19);
@@ -3749,6 +3755,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
+            crate::uvm_interface_ffi::mark_live_gpu_stopping(gpu_id, !retired);
             if !retired {
                 return Err(-5);
             }
@@ -8230,6 +8237,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             nv_rs_rmapi_drain_uvm_unpins();
             #[cfg(not(nv_rs_edu_guest))]
             {
+                if crate::irq::retry_all_deferred_cold_irq_closes() {
+                    return EBUSY;
+                }
                 if !(&mut *ptr::addr_of_mut!(LIVE_ENGINES)).shutdown_quiesced() {
                     return EBUSY;
                 }

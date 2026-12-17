@@ -5,6 +5,7 @@ use crate::{gpu::LockedGpuRegisters, scheduling::LinuxScheduling, software_manag
 use core::{
     ffi::{c_char, c_void, CStr},
     ptr::{self, NonNull},
+    sync::atomic::{AtomicPtr, AtomicU8, Ordering},
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{gv100::load::access::PciAddress, msix};
@@ -103,8 +104,9 @@ impl ColdRegistration {
             }
             let policy = ColdPciPolicy::resolve(guard)?;
             let mut raw = ptr::null_mut();
+            let pci = guard.pci_token();
             let status = nv_rs_irq_register_cold_pci(
-                guard.pci_token(),
+                pci,
                 policy.msi_config,
                 policy.admitted_msix_vectors,
                 policy.msi_capable,
@@ -116,6 +118,8 @@ impl ColdRegistration {
             }
             Ok(Self(LinuxIrq {
                 raw: Some(NonNull::new(raw).ok_or(-5)?),
+                #[cfg(not(nv_rs_edu_guest))]
+                pci,
             }))
         }
     }
@@ -237,8 +241,18 @@ impl ColdPciPolicy {
 #[must_use = "IRQ registrations must be quiesced and successfully closed"]
 pub struct LinuxIrq {
     raw: Option<NonNull<c_void>>,
+    #[cfg(not(nv_rs_edu_guest))]
+    pci: *mut c_void,
 }
 impl LinuxIrq {
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    pub(crate) unsafe fn from_test_raw(pci: *mut c_void, raw: *mut c_void) -> Self {
+        Self {
+            raw: NonNull::new(raw),
+            pci,
+        }
+    }
+
     /// # Safety
     /// The callback context and callback code must belong to this module and
     /// remain valid for its entire lifetime, including leaked registrations if
@@ -271,6 +285,8 @@ impl LinuxIrq {
             }
             Ok(Self {
                 raw: Some(NonNull::new(raw).ok_or(-5)?),
+                #[cfg(not(nv_rs_edu_guest))]
+                pci: pci.lease_pointer(),
             })
         }
     }
@@ -301,6 +317,8 @@ impl LinuxIrq {
             }
             Ok(Self {
                 raw: Some(NonNull::new(raw).ok_or(-5)?),
+                #[cfg(not(nv_rs_edu_guest))]
+                pci: pci.lease_pointer(),
             })
         }
     }
@@ -358,9 +376,177 @@ impl LinuxIrq {
 }
 impl Drop for LinuxIrq {
     fn drop(&mut self) {
-        if self.raw.is_some() {
-            // On failed masking C retains the handlers, module and PCI references.
-            let _ = self.close();
+        if self.raw.is_some() && self.close().is_err() {
+            // On failed masking C retains the handlers, module and PCI references;
+            // retain a durable close owner in Rust so background reclaim, subsequent
+            // first-open recovery, and shutdown can retry closing the registration.
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some(raw) = self.raw.take() {
+                defer_failed_irq_close(self.pci, raw);
+            }
         }
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const MAX_DEFERRED_COLD_IRQ_CLOSES: usize = 32;
+#[cfg(not(nv_rs_edu_guest))]
+const DEFERRED_SLOT_EMPTY: u8 = 0;
+#[cfg(not(nv_rs_edu_guest))]
+const DEFERRED_SLOT_STORING: u8 = 1;
+#[cfg(not(nv_rs_edu_guest))]
+const DEFERRED_SLOT_OWNED: u8 = 2;
+#[cfg(not(nv_rs_edu_guest))]
+const DEFERRED_SLOT_CLOSING: u8 = 3;
+
+#[cfg(not(nv_rs_edu_guest))]
+struct DeferredColdIrqSlot {
+    state: AtomicU8,
+    pci: AtomicPtr<c_void>,
+    raw: AtomicPtr<c_void>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl DeferredColdIrqSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(DEFERRED_SLOT_EMPTY),
+            pci: AtomicPtr::new(ptr::null_mut()),
+            raw: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static DEFERRED_COLD_IRQ_CLOSES: [DeferredColdIrqSlot; MAX_DEFERRED_COLD_IRQ_CLOSES] =
+    [const { DeferredColdIrqSlot::new() }; MAX_DEFERRED_COLD_IRQ_CLOSES];
+
+#[cfg(not(nv_rs_edu_guest))]
+fn try_store_deferred_irq_close(pci: *mut c_void, raw: NonNull<c_void>) -> bool {
+    for slot in &DEFERRED_COLD_IRQ_CLOSES {
+        if slot
+            .state
+            .compare_exchange(
+                DEFERRED_SLOT_EMPTY,
+                DEFERRED_SLOT_STORING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            slot.pci.store(pci, Ordering::Release);
+            slot.raw.store(raw.as_ptr(), Ordering::Release);
+            slot.state.store(DEFERRED_SLOT_OWNED, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn defer_failed_irq_close(pci: *mut c_void, raw: NonNull<c_void>) {
+    if !try_store_deferred_irq_close(pci, raw) {
+        let _ = retry_all_deferred_cold_irq_closes();
+        let _ = try_store_deferred_irq_close(pci, raw);
+    }
+    crate::uvm_interface_ffi::queue_backing_reclaim();
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn retry_deferred_irq_closes_inner(filter_pci: Option<*mut c_void>) -> bool {
+    let mut pending = false;
+    for slot in &DEFERRED_COLD_IRQ_CLOSES {
+        match slot.state.load(Ordering::Acquire) {
+            DEFERRED_SLOT_EMPTY => continue,
+            DEFERRED_SLOT_STORING => {
+                pending = true;
+                continue;
+            }
+            DEFERRED_SLOT_CLOSING => {
+                let slot_pci = slot.pci.load(Ordering::Acquire);
+                if filter_pci.is_none_or(|target| target == slot_pci) {
+                    pending = true;
+                }
+                continue;
+            }
+            DEFERRED_SLOT_OWNED => {}
+            _ => continue,
+        }
+        if let Some(target) = filter_pci
+            && slot.pci.load(Ordering::Acquire) != target
+        {
+            continue;
+        }
+        if slot
+            .state
+            .compare_exchange(
+                DEFERRED_SLOT_OWNED,
+                DEFERRED_SLOT_CLOSING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            let cur = slot.state.load(Ordering::Acquire);
+            if cur == DEFERRED_SLOT_STORING
+                || (cur != DEFERRED_SLOT_EMPTY
+                    && filter_pci.is_none_or(|target| target == slot.pci.load(Ordering::Acquire)))
+            {
+                pending = true;
+            }
+            continue;
+        }
+        let slot_pci = slot.pci.load(Ordering::Acquire);
+        if filter_pci.is_some_and(|target| target != slot_pci) {
+            slot.state.store(DEFERRED_SLOT_OWNED, Ordering::Release);
+            continue;
+        }
+        let raw_ptr = slot.raw.load(Ordering::Acquire);
+        let closed = match NonNull::new(raw_ptr) {
+            Some(raw) => unsafe { LinuxIrq::close_raw(raw).is_ok() },
+            None => true,
+        };
+        if closed {
+            slot.raw.store(ptr::null_mut(), Ordering::Release);
+            slot.pci.store(ptr::null_mut(), Ordering::Release);
+            slot.state.store(DEFERRED_SLOT_EMPTY, Ordering::Release);
+        } else {
+            slot.state.store(DEFERRED_SLOT_OWNED, Ordering::Release);
+            pending = true;
+        }
+    }
+    pending
+}
+
+/// Retries closing all retained `LinuxIrq` registrations whose earlier drop failed masking.
+/// Must be called without holding `LockedGpuRegisters` or `RmapiNodeLockGuard`.
+/// Returns `true` if any deferred IRQ close remains unclosed.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn retry_all_deferred_cold_irq_closes() -> bool {
+    retry_deferred_irq_closes_inner(None)
+}
+
+/// Retries closing any retained `LinuxIrq` registration for `pci`, returning `Err(-16)`
+/// (`-EBUSY`) while an unclosed registration still owns vectors/handlers on `pci`.
+/// Must be called without holding `LockedGpuRegisters` or `RmapiNodeLockGuard`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn retry_deferred_cold_irq_closes_for_pci(pci: *mut c_void) -> Result<(), i32> {
+    if pci.is_null() {
+        return Ok(());
+    }
+    if retry_deferred_irq_closes_inner(Some(pci)) {
+        Err(-16)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn has_deferred_cold_irq_closes_for_pci(pci: *mut c_void) -> bool {
+    !pci.is_null()
+        && DEFERRED_COLD_IRQ_CLOSES.iter().any(|slot| {
+            let st = slot.state.load(Ordering::Acquire);
+            st == DEFERRED_SLOT_STORING
+                || (st != DEFERRED_SLOT_EMPTY && slot.pci.load(Ordering::Acquire) == pci)
+        })
 }
