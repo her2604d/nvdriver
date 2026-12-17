@@ -8139,7 +8139,13 @@ impl LiveEngine {
         let bar1_clean = match self.restore_pascal_userd_bar1() {
             Ok(()) => true,
             Err(error) => {
-                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
+                unsafe {
+                    nv_rs_bringup_note(
+                        self.pci,
+                        Self::NOTE_PASCAL_USERD_BAR1_QUARANTINE,
+                        error as u32,
+                    );
+                }
                 false
             }
         };
@@ -8414,6 +8420,8 @@ impl LiveEngine {
         }
         false
     }
+
+    const NOTE_PASCAL_USERD_BAR1_QUARANTINE: u32 = 0x4c47_0076;
 
     fn restore_pascal_userd_bar1(&mut self) -> Result<(), i32> {
         use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
@@ -8794,8 +8802,40 @@ impl LiveEngine {
         result
     }
 
+    fn rollback_pascal_userd_bar1_on_activation_error(&mut self) {
+        if self.has_pascal_userd_bar1() {
+            if let Err(restore_err) = self.restore_pascal_userd_bar1() {
+                unsafe {
+                    nv_rs_bringup_note(
+                        self.pci,
+                        Self::NOTE_PASCAL_USERD_BAR1_QUARANTINE,
+                        restore_err as u32,
+                    );
+                }
+            }
+        }
+        self.pci = core::ptr::null_mut();
+        if self.pascal_userd_bar1.is_none() {
+            self.gpu_id = 0;
+        }
+    }
+
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
     /// GPU using `nv_rs_core::gpu::legacy_hal`.
+    /// Activates a Maxwell or Pascal live engine in the pool.
+    ///
+    /// # Pascal BAR1 Quarantine & Separate Recovery Requirement
+    /// If an earlier startup or teardown on `GP100`/`GP104`/`GP106` modified `BAR1_BLOCK` /
+    /// `BAR1_USERD_BASE` and could not confirm restoration (`has_pascal_userd_bar1() == true`),
+    /// the slot stays quarantined with no retained PCI pointer (`has_retained_recovery(gpu_id)`).
+    /// Unlike a clean setup refusal, simply clearing the transient fault and calling
+    /// `activate_legacy` is **not** sufficient while hardware registers remain modified: this
+    /// method performs only a read-only check (`pascal_userd_registers_restored()` + bus flush)
+    /// and returns `Err(-16)` (`-EBUSY`). Callers must first run the separate lease-validated
+    /// recovery path (`check_pci_runtime_recovery` / `check_runtime_recovery`, which rewrites
+    /// and verifies the saved BAR1 registers on the matching `pci_generation`, or
+    /// `retire_removed_pci` after DMA drain / external hardware restoration) before retrying
+    /// `activate_legacy`.
     #[inline(never)]
     pub fn activate_legacy(
         &mut self,
@@ -8839,23 +8879,27 @@ impl LiveEngine {
         self.vram_cursor = cursor;
         self.vram_cursor_init = cursor;
         self.free_blocks.clear_and_free();
-        // Deployment contract: on eligible probed Pascal boards (`vram_probed == true`),
-        // dedicated BAR1 USERD setup is a fail-closed prerequisite for live runtime
-        // publication (any refusal aborts activation and restores memory tuning rather
-        // than publishing a partial live engine). Only explicit `< 256 MiB`-clamped or
-        // unprobed admission (`vram_probed == false`) enters `pascal_driver_userd_degraded`
-        // without taking over BAR1.
+        // Deployment & quarantine recovery contract:
+        // - On eligible probed Pascal boards (`vram_probed == true`), dedicated BAR1 USERD
+        //   setup (`GP100`/`GP104`/`GP106`) is a fail-closed prerequisite for live runtime
+        //   publication. Only explicit `< 256 MiB`-clamped or unprobed admission
+        //   (`vram_probed == false`) enters `pascal_driver_userd_degraded` without touching BAR1.
+        // - A clean setup refusal (`self.pascal_userd_bar1 == None`) clears `self.gpu_id` and
+        //   can be retried directly once the original obstacle is removed.
+        // - If startup modified `BAR1_BLOCK`/`BAR1_USERD_BASE` and rollback restoration also
+        //   fails, [`Self::rollback_pascal_userd_bar1_on_activation_error`] emits
+        //   `NOTE_PASCAL_USERD_BAR1_QUARANTINE` (`0x4c47_0076`) and retains `self.pascal_userd_bar1`
+        //   + `self.gpu_id` (`has_retained_recovery == true`). Normal `LiveEnginePool::activate_legacy`
+        //   retries intentionally perform only a read-only verification and continue returning
+        //   `-EBUSY` (`-16`); clearing that quarantine requires the separate lease-validated
+        //   recovery step (`check_pci_runtime_recovery` / `check_runtime_recovery` ->
+        //   `retry_retained_recovery` rewriting and confirming the saved BAR1 registers, or
+        //   `retire_removed_pci` after DMA drain / external hardware restoration).
         self.pascal_driver_userd_degraded = false;
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
-                if self.has_pascal_userd_bar1() {
-                    let _ = self.restore_pascal_userd_bar1();
-                }
-                self.pci = core::ptr::null_mut();
-                if self.pascal_userd_bar1.is_none() {
-                    self.gpu_id = 0;
-                }
+                self.rollback_pascal_userd_bar1_on_activation_error();
                 return Err(error);
             }
         }
@@ -8905,13 +8949,7 @@ impl LiveEngine {
                         }
                     }
                     self.vram_cursor = runlist_saved_cursor;
-                    if self.has_pascal_userd_bar1() {
-                        let _ = self.restore_pascal_userd_bar1();
-                    }
-                    self.pci = core::ptr::null_mut();
-                    if self.pascal_userd_bar1.is_none() {
-                        self.gpu_id = 0;
-                    }
+                    self.rollback_pascal_userd_bar1_on_activation_error();
                     return Err(-12);
                 };
                 self.runlist_bufs[rl][b] = addr;
@@ -11468,6 +11506,20 @@ impl LiveEnginePool {
         )
     }
 
+    /// Activates a Maxwell or Pascal live engine in the pool.
+    ///
+    /// # Pascal BAR1 Quarantine & Separate Recovery Requirement
+    /// If an earlier startup or teardown on `GP100`/`GP104`/`GP106` modified `BAR1_BLOCK` /
+    /// `BAR1_USERD_BASE` and could not confirm restoration (`has_pascal_userd_bar1() == true`),
+    /// the slot stays quarantined with no retained PCI pointer (`has_retained_recovery(gpu_id)`).
+    /// Unlike a clean setup refusal, simply clearing the transient fault and calling
+    /// `activate_legacy` is **not** sufficient while hardware registers remain modified: this
+    /// method performs only a read-only check (`pascal_userd_registers_restored()` + bus flush)
+    /// and returns `Err(-16)` (`-EBUSY`). Callers must first run the separate lease-validated
+    /// recovery path (`check_pci_runtime_recovery` / `check_runtime_recovery`, which rewrites
+    /// and verifies the saved BAR1 registers on the matching `pci_generation`, or
+    /// `retire_removed_pci` after DMA drain / external hardware restoration) before retrying
+    /// `activate_legacy`.
     #[inline(never)]
     pub fn activate_legacy(
         &mut self,
@@ -24970,6 +25022,65 @@ mod tests {
         assert!(eng.is_pascal_driver_userd_degraded());
         assert_eq!(eng.pascal_userd_slot(72, 0), Err(status::NOT_SUPPORTED));
         eng.clear_and_free();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp106_startup_failed_bar1_rollback_preserves_quarantine_until_explicit_recovery() {
+        const GPU: u32 = 76;
+        let mock = MockPraminGuard::install();
+        let gp106 = legacy_hal::chip::profile_for_chip(ChipId::Gp106);
+        let mut pool = LiveEnginePool::new();
+        {
+            // Simulate a GP106 startup attempt that programmed `BAR1_BLOCK` and then hit an
+            // activation error whose rollback `restore_pascal_userd_bar1()` write also failed.
+            let eng = &mut pool.engines[0];
+            eng.gpu_id = GPU;
+            eng.pci = mock.pci();
+            eng.pci_generation = 1;
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+            eng.pascal_userd_bar1 = Some(PascalUserdBar1 {
+                data: 0x4000,
+                bytes: 0x10_0000,
+                previous_block: 0,
+                previous_userd: 0,
+                programmed_block: 0x8000_0008,
+                programmed_userd: 1,
+                ready: false,
+            });
+            mock.with(|m| {
+                m.bar1_block = 0x8000_0008;
+                m.fail_bar1_write = true;
+            });
+            eng.rollback_pascal_userd_bar1_on_activation_error();
+        }
+        assert!(pool.engines[0].pci.is_null());
+        assert!(pool.engines[0].has_pascal_userd_bar1());
+        assert!(pool.has_retained_recovery(GPU));
+
+        // Even after the transient write fault clears, a direct `activate_legacy` retry does NOT
+        // rewrite `BAR1_BLOCK` and preserves the `-EBUSY` quarantine while hardware remains modified.
+        mock.with(|m| m.fail_bar1_write = false);
+        assert_eq!(
+            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false),
+            Err(-16)
+        );
+        assert_eq!(mock.with(|m| m.bar1_block), 0x8000_0008);
+        assert!(pool.has_retained_recovery(GPU));
+
+        // Running the separate lease-validated recovery step rewrites and confirms the previous
+        // BAR1 registers, lifting the quarantine so subsequent activation succeeds.
+        assert_eq!(
+            crate::rmapi_node::check_runtime_recovery(&mut pool, GPU, mock.pci(), 1),
+            Ok(true)
+        );
+        assert_eq!(mock.with(|m| m.bar1_block), 0);
+        assert!(!pool.has_retained_recovery(GPU));
+        assert_eq!(
+            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false),
+            Ok(())
+        );
+        pool.clear_and_free();
     }
 
     #[test]
