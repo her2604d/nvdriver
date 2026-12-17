@@ -3328,6 +3328,10 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                         log_register_inventory(&lease)?;
                     }
                     let (runtime, level) = resolve_bringup_mode();
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if legacy_profile.id.is_pascal() {
+                        crate::irq::retry_deferred_cold_irq_closes_for_pci(lease.pci_token())?;
+                    }
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
                 #[cfg(not(nv_rs_edu_guest))]
