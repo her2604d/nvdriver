@@ -2079,7 +2079,6 @@ impl LiveEngine {
                 }
                 Some(table.unwrap_or([None; 9]))
             }
-            EngineArchMode::Maxwell(_) => Some(legacy_fifo::non_ptop_maxwell_copy_runlists()),
             _ => None,
         }
     }
@@ -10135,8 +10134,6 @@ impl Engine for LiveEngine {
             {
                 None
             }
-            // Maxwell: CE2 (engine 11) is GRCE and shares runlist 0 with GR0.
-            11 if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) => Some(0),
             9..=17
                 if matches!(
                     self.arch_mode,

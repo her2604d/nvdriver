@@ -92,8 +92,11 @@ static ECC_ERROR_ZERO: u8 = 0;
 
 fn effective_copy_runlists(g: &UvmGpuDescriptor) -> Option<[Option<u8>; 9]> {
     g.copy_runlists.or_else(|| {
-        matches!(g.family, ArchFamily::Maxwell1 | ArchFamily::Maxwell2)
-            .then(crate::gpu::legacy_hal::fifo::non_ptop_maxwell_copy_runlists)
+        matches!(
+            g.family,
+            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal
+        )
+        .then_some([None; 9])
     })
 }
 
@@ -6784,34 +6787,66 @@ mod tests {
             0
         );
 
-        // Non-PTOP Maxwell (GM204) routes only established GRCE CE2 on runlist 0
-        // and refuses unestablished async CE0/CE1 routes instead of GV100 fallback.
+        // Maxwell (GM204: CE0 async on runlist 4, CE1 async on runlist 5, CE2 GRCE on runlist 0;
+        // GM108/GM206: CE0 async on runlist 4, CE2 GRCE on runlist 0) derives hardware-backed
+        // async CE routes from PTOP that UVM can use while keeping CE2's RM-derived GRCE flag.
+        let gm204_ptop = crate::gpu::legacy_hal::fifo::pascal_copy_runlists([
+            0x9082_8c3e,
+            0x8000_0007,
+            0x0010_40ad,
+            0x90a2_8c3e,
+            0x8000_000b,
+            0x0410_40b5,
+            0x9403_aa3e,
+            0x8000_000f,
+            0x0010_60dd,
+        ])
+        .unwrap();
         let uuid_gm204 = [0x34; 16];
         let mut gm204 = UvmGpuDescriptor::tesla_v100(uuid_gm204, 0x13c2 << 16, 4 * (1 << 30));
         gm204.family = ArchFamily::Maxwell2;
         gm204.gpu_arch = 0x120;
         gm204.gpu_implementation = 0x4;
         gm204.gpu_id = 0x300;
-        gm204.copy_runlists = None;
+        gm204.copy_runlists = Some(gm204_ptop);
         reg.add_probed_gpu(gm204).unwrap();
         let dev_gm204 = reg.device_create(session, &uuid_gm204).unwrap();
         let (vas_gm204, _) = reg
             .address_space_create(dev_gm204, 0, 1 << 40, false)
             .unwrap();
         let caps_gm204 = reg.query_copy_engines_caps(dev_gm204).unwrap();
-        assert_eq!(caps_gm204.copy_engine_caps[0].flags, 0);
-        assert_eq!(caps_gm204.copy_engine_caps[1].flags, 0);
-        assert_ne!(caps_gm204.copy_engine_caps[2].flags & ce_cap_bits::GRCE, 0);
         assert_eq!(
-            reg.tsg_allocate(
+            caps_gm204.copy_engine_caps[0].flags,
+            ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P
+        );
+        assert_eq!(caps_gm204.copy_engine_caps[0].flags & ce_cap_bits::GRCE, 0);
+        assert_eq!(
+            caps_gm204.copy_engine_caps[1].flags,
+            ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P
+        );
+        assert_eq!(caps_gm204.copy_engine_caps[1].flags & ce_cap_bits::GRCE, 0);
+        assert_ne!(caps_gm204.copy_engine_caps[2].flags & ce_cap_bits::GRCE, 0);
+        assert!(caps_gm204.copy_engine_caps[3..]
+            .iter()
+            .all(|c| c.flags == 0 && c.ce_pce_mask == 0));
+        let tsg_gm204_ce0 = reg
+            .tsg_allocate(
                 vas_gm204,
                 UvmGpuTsgAllocParams {
                     engine_type: 2,
-                    engine_index: 0
-                }
-            ),
-            Err(NvStatus::INVALID_ARGUMENT)
-        );
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        let tsg_gm204_ce1 = reg
+            .tsg_allocate(
+                vas_gm204,
+                UvmGpuTsgAllocParams {
+                    engine_type: 2,
+                    engine_index: 1,
+                },
+            )
+            .unwrap();
         let tsg_gm204_ce2 = reg
             .tsg_allocate(
                 vas_gm204,
@@ -6821,7 +6856,68 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(reg.tsg_hw_info(tsg_gm204_ce0).unwrap().5, 4);
+        assert_eq!(reg.tsg_hw_info(tsg_gm204_ce1).unwrap().5, 5);
         assert_eq!(reg.tsg_hw_info(tsg_gm204_ce2).unwrap().5, 0);
+        assert_eq!(
+            reg.tsg_allocate(
+                vas_gm204,
+                UvmGpuTsgAllocParams {
+                    engine_type: 2,
+                    engine_index: 3,
+                },
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        let gm206_ptop = crate::gpu::legacy_hal::fifo::pascal_copy_runlists([
+            0x9082_8c3e,
+            0x8000_0007,
+            0x0010_40ad,
+            0x9403_aa3e,
+            0x8000_000f,
+            0x0010_60dd,
+        ])
+        .unwrap();
+        let uuid_gm206 = [0x36; 16];
+        let mut gm206 = UvmGpuDescriptor::tesla_v100(uuid_gm206, 0x1401 << 16, 4 * (1 << 30));
+        gm206.family = ArchFamily::Maxwell2;
+        gm206.gpu_arch = 0x120;
+        gm206.gpu_implementation = 0x6;
+        gm206.gpu_id = 0x400;
+        gm206.copy_runlists = Some(gm206_ptop);
+        reg.add_probed_gpu(gm206).unwrap();
+        let dev_gm206 = reg.device_create(session, &uuid_gm206).unwrap();
+        let (vas_gm206, _) = reg
+            .address_space_create(dev_gm206, 0, 1 << 40, false)
+            .unwrap();
+        let caps_gm206 = reg.query_copy_engines_caps(dev_gm206).unwrap();
+        assert_eq!(
+            caps_gm206.copy_engine_caps[0].flags,
+            ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P
+        );
+        assert_eq!(caps_gm206.copy_engine_caps[1].flags, 0);
+        assert_ne!(caps_gm206.copy_engine_caps[2].flags & ce_cap_bits::GRCE, 0);
+        let tsg_gm206_ce0 = reg
+            .tsg_allocate(
+                vas_gm206,
+                UvmGpuTsgAllocParams {
+                    engine_type: 2,
+                    engine_index: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(reg.tsg_hw_info(tsg_gm206_ce0).unwrap().5, 4);
+        assert_eq!(
+            reg.tsg_allocate(
+                vas_gm206,
+                UvmGpuTsgAllocParams {
+                    engine_type: 2,
+                    engine_index: 1,
+                },
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
     }
 
     #[test]

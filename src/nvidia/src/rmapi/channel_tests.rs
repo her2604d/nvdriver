@@ -5573,6 +5573,25 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
         assert!(world.os.userd_calls.is_empty());
         assert_eq!(world.free(CH0), 0);
 
+        // Validated caller-supplied contiguous video USERD (`params.userd != 0`) still
+        // proceeds through object extent validation and `os.map_video_with_cookie` when
+        // BAR1 takeover is not active.
+        let caller_params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        assert_eq!(
+            world
+                .alloc(
+                    TSG,
+                    CH0,
+                    channel::CLASS_CHANNEL_PASCAL,
+                    &caller_params.bytes()
+                )
+                .0,
+            0
+        );
+        assert_eq!(map_userd(&mut world, &map), 0);
+        assert!(world.os.userd_calls.is_empty());
+        assert_eq!(world.free(CH0), 0);
+
         world.engine.pascal_pool = Some(0x3_fce0_0000);
         assert_eq!(allocate(&mut world), 0);
         let channel = world.node.classes.channels.channel(client, CH0).unwrap();
