@@ -77,6 +77,10 @@ unsafe extern "C" {
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_irq_top_lock(irq: *mut c_void) -> usize;
     fn nv_rs_irq_top_unlock(irq: *mut c_void, flags: usize);
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_live_irq_state_lock_acquire(slot: u32);
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_live_irq_state_lock_release(slot: u32);
     #[cfg(test)]
     fn nv_rs_test_irq_alloc() -> *mut c_void;
     #[cfg(test)]
@@ -457,16 +461,26 @@ impl Drop for LiveIrqInFlightGuard<'_> {
 struct LiveIrqStateGuard<'a>(&'a LiveIrqContext);
 
 impl Drop for LiveIrqStateGuard<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
-        self.0.state_lock.store(false, Ordering::Release);
+        #[cfg(not(any(test, feature = "host")))]
+        unsafe {
+            nv_rs_live_irq_state_lock_release(u32::from(self.0.slot_idx));
+        }
+        #[cfg(any(test, feature = "host"))]
+        {
+            self.0.state_lock.store(false, Ordering::Release);
+        }
     }
 }
 
 struct LiveIrqContext {
+    slot_idx: u8,
     pci: AtomicPtr<c_void>,
     irq_owner: AtomicPtr<c_void>,
     gpu_id: AtomicU32,
     runtime_gen: AtomicU64,
+    #[cfg(any(test, feature = "host"))]
     state_lock: AtomicBool,
     armed: AtomicBool,
     active_pfifo_claim_seq: AtomicU64,
@@ -479,12 +493,14 @@ struct LiveIrqContext {
 }
 
 impl LiveIrqContext {
-    const fn new() -> Self {
+    const fn new(slot_idx: u8) -> Self {
         Self {
+            slot_idx,
             pci: AtomicPtr::new(core::ptr::null_mut()),
             irq_owner: AtomicPtr::new(core::ptr::null_mut()),
             gpu_id: AtomicU32::new(0),
             runtime_gen: AtomicU64::new(0),
+            #[cfg(any(test, feature = "host"))]
             state_lock: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             active_pfifo_claim_seq: AtomicU64::new(0),
@@ -498,15 +514,26 @@ impl LiveIrqContext {
     }
 
     /// Serializes process-context IRQ state transitions (`live_irq_unmask`, `live_irq_mask`,
-    /// `retry_pending_irq_pfifo_releases`, `rearm_irq_for_gpu`, and `thread_service` remask).
-    /// Never acquired by `top_half` or `LiveIrqInFlightGuard::drop`.
+    /// `retry_pending_irq_pfifo_releases`, `rearm_irq_for_gpu`, `refresh_pgraph_irq_servicer`
+    /// PFIFO claim, and `thread_service` remask). Backed by a real Linux `spinlock_t` in
+    /// `rmapi_node.c` so `SCHED_FIFO` IRQ threads cannot busy-wait behind a preempted
+    /// `SCHED_OTHER` holder on the same CPU. Never held across sleeping calls, and never
+    /// acquired by `top_half` or `LiveIrqInFlightGuard::drop`.
+    #[inline(always)]
     fn lock_state(&self) -> LiveIrqStateGuard<'_> {
-        while self
-            .state_lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
+        #[cfg(not(any(test, feature = "host")))]
+        unsafe {
+            nv_rs_live_irq_state_lock_acquire(u32::from(self.slot_idx));
+        }
+        #[cfg(any(test, feature = "host"))]
         {
-            pfifo_spin_pause();
+            while self
+                .state_lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
         }
         LiveIrqStateGuard(self)
     }
@@ -820,8 +847,16 @@ impl LiveIrqContext {
     }
 }
 
-static LIVE_IRQ_CONTEXTS: [LiveIrqContext; MAX_LIVE_GPUS] =
-    [const { LiveIrqContext::new() }; MAX_LIVE_GPUS];
+static LIVE_IRQ_CONTEXTS: [LiveIrqContext; MAX_LIVE_GPUS] = [
+    LiveIrqContext::new(0),
+    LiveIrqContext::new(1),
+    LiveIrqContext::new(2),
+    LiveIrqContext::new(3),
+    LiveIrqContext::new(4),
+    LiveIrqContext::new(5),
+    LiveIrqContext::new(6),
+    LiveIrqContext::new(7),
+];
 
 /// Checked `RegisterIo` adapter over a raw PCI handle used by `LiveIrqContext::thread_service`
 /// without borrowing `LiveEngine`.
@@ -1335,7 +1370,14 @@ fn release_pfifo_irq_owner_for_seq(gpu_id: u32, seq: u64) -> bool {
             if sgen != 0 && (low & PFIFO_OWNER_FINALIZING) == 0 {
                 pfifo_clear_low_bits(i, PFIFO_OWNER_IRQ);
             }
-            LIVE_PFIFO_IRQ_CLAIM[i].store(0, Ordering::SeqCst);
+            #[cfg(test)]
+            tests::run_after_pfifo_irq_release_hook(i);
+            let _ = LIVE_PFIFO_IRQ_CLAIM[i].compare_exchange(
+                releasing,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
             return true;
         }
     }
@@ -3310,7 +3352,11 @@ impl LiveEngine {
         let Some(irq_ctx) = self.live_irq_ctx() else {
             return Err(-19);
         };
-        if !claim_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ) {
+        let claimed_pfifo = {
+            let _state = irq_ctx.lock_state();
+            claim_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ)
+        };
+        if !claimed_pfifo {
             return Err(-16);
         }
         if StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_err() {
@@ -3520,7 +3566,11 @@ impl LiveEngine {
         {
             return;
         }
-        if !claim_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ) {
+        let claimed_pfifo = {
+            let _state = self.live_irq_ctx().map(LiveIrqContext::lock_state);
+            claim_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ)
+        };
+        if !claimed_pfifo {
             return;
         }
         let mask_ok = StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_ok();
@@ -15397,6 +15447,17 @@ mod tests {
     use core::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
+    thread_local! {
+        static AFTER_PFIFO_IRQ_RELEASE_HOOK: Cell<Option<fn(usize)>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn run_after_pfifo_irq_release_hook(slot: usize) {
+        let hook = AFTER_PFIFO_IRQ_RELEASE_HOOK.with(|h| h.take());
+        if let Some(f) = hook {
+            f(slot);
+        }
+    }
+
     fn test_gv100_bar2_plan() -> nv_rs_core::mmu::bar2_setup::Plan {
         nv_rs_core::mmu::bar2_setup::Plan::new(nv_rs_core::mmu::bar2_setup::Inputs {
             visible_limit: 0x1ff_ffff,
@@ -26411,5 +26472,53 @@ mod tests {
         crate::ga10x_events::gv100_owner_closed(cold_irq);
         unsafe { nv_rs_test_irq_free_raw(cold_irq) };
         assert!(register_live_gpu_bar0(gpu_id, 0));
+    }
+
+    #[test]
+    fn retiring_pfifo_release_preserves_reclaimed_successor_slot_claim_word() {
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        const GPU_A: u32 = 0x5f31;
+        const BAR0_A: u64 = 0xdead_0000_5f31;
+        const GPU_B: u32 = 0x5f32;
+        const BAR0_B: u64 = 0xdead_0000_5f32;
+
+        thread_local! {
+            static SUCCESSOR_CLAIM: Cell<(usize, u64)> = const { Cell::new((usize::MAX, 0)) };
+        }
+        fn reclaim_retiring_slot(slot: usize) {
+            assert_eq!(
+                LIVE_GPU_BAR0_GPU[slot].load(Ordering::Acquire),
+                PFIFO_SLOT_FREE
+            );
+            assert!(register_live_gpu_bar0(GPU_B, BAR0_B));
+            assert_eq!(LIVE_GPU_BAR0_GPU[slot].load(Ordering::Acquire), GPU_B);
+            let seq_b = claim_pfifo_irq_owner(GPU_B).expect("successor claim");
+            SUCCESSOR_CLAIM.with(|c| c.set((slot, seq_b)));
+        }
+
+        assert!(register_live_gpu_bar0(GPU_A, BAR0_A));
+        let seq_a = claim_pfifo_irq_owner(GPU_A).expect("retiring gpu claim");
+        assert!(!pbdma_poll_gate_for_bar0(BAR0_A, true));
+        // Begin BAR0 retirement while `PFIFO_OWNER_IRQ` is still held -> marks `PFIFO_OWNER_RETIRING`.
+        assert!(!register_live_gpu_bar0(GPU_A, 0));
+
+        SUCCESSOR_CLAIM.with(|c| c.set((usize::MAX, 0)));
+        AFTER_PFIFO_IRQ_RELEASE_HOOK.with(|h| h.set(Some(reclaim_retiring_slot)));
+        assert!(release_pfifo_irq_owner_for_seq(GPU_A, seq_a));
+
+        let (slot, seq_b) = SUCCESSOR_CLAIM.with(|c| c.get());
+        assert!(slot < MAX_LIVE_GPUS);
+        assert_ne!(seq_b, 0);
+        // GPU A's post-clear conditional zero must NOT erase GPU B's newly installed claim word!
+        assert_eq!(
+            LIVE_PFIFO_IRQ_CLAIM[slot].load(Ordering::SeqCst),
+            (seq_b << 1) | 1
+        );
+        assert!(!pbdma_poll_gate_for_bar0(BAR0_B, true));
+        assert!(release_pfifo_irq_owner_for_seq(GPU_B, seq_b));
+        assert_eq!(LIVE_PFIFO_IRQ_CLAIM[slot].load(Ordering::SeqCst), 0);
+        assert!(pbdma_poll_gate_for_bar0(BAR0_B, true));
+        assert!(pbdma_poll_gate_for_bar0(BAR0_B, false));
+        assert!(register_live_gpu_bar0(GPU_B, 0));
     }
 }
