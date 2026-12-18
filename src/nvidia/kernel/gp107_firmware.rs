@@ -839,12 +839,11 @@ impl FalconResetRegs for RawRegs<'_> {
     }
 }
 
-/// Outcome of a Falcon reset request, so a reset the hardware vetoed is
-/// distinguishable from a completed one.
+/// Outcome of a Falcon reset request, so a reset the hardware vetoed, or one
+/// whose scrub never cleared, is distinguishable from a completed one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FalconReset {
-    /// RESET was written as 1 and released as 0 (on the unload path a scrub
-    /// timeout is discarded as on the base).
+    /// RESET was written as 1, released as 0, and the scrub poll cleared.
     Completed,
     /// RESET_ALLOWED (`base+0x3c4` bit 4) was clear, so no RESET write was
     /// made: stock `_nv052194rm` replies `RESET_NOT_ALLOWED` (0x1b).
@@ -852,6 +851,12 @@ enum FalconReset {
     /// RESET=1 was written but the release phase saw RESET_ALLOWED clear, so
     /// RESET=0 was not written (stock discards that status too).
     HoldNotReleased,
+    /// The unload preamble's outcome when the release wrote RESET=0 but the
+    /// scrub poll (`base+0x10c` bits 2:1) never cleared: Falcon memory may
+    /// still be scrubbing. `unload_protection` refuses to bind or stage the
+    /// recovery firmware on this outcome, as the merge base's fatal
+    /// `reset_falcon` (-110) did before reaching them.
+    ScrubTimeout,
 }
 
 /// Falcon reset hold/release from stock `_nv052192rm` (hold),
@@ -886,10 +891,13 @@ enum FalconReset {
 /// The NVENC encoder cleanup is not such a caller: it keeps its cleanup
 /// ownership and fails the start or teardown on any non-`Completed` outcome.
 ///
-/// Callers: load and teardown paths use PRI-checked reads and keep the
-/// base's fatal scrub timeout; the unload preamble (`reset_falcon_unload`,
-/// `_nv052256rm`) uses raw reads and discards the scrub timeout like the
-/// base. The hold wait is never fatal: stock returns its status from
+/// Callers: load and teardown paths use PRI-checked reads and return
+/// `Err(-110)` on a scrub timeout (kept fatal from the base); the unload
+/// preamble (`reset_falcon_unload`, `_nv052256rm`) uses raw reads and reports
+/// a scrub timeout as `FalconReset::ScrubTimeout` (never `Completed`), so
+/// `unload_protection` stops before binding or staging recovery firmware into
+/// Falcon memory that may still be scrubbing — the merge base failed there
+/// too. The hold wait is never fatal: stock returns its status from
 /// `_nv052192rm` and the launcher discards it.
 fn reset_falcon_with<R: FalconResetRegs>(
     regs: &mut R,
@@ -962,7 +970,7 @@ fn reset_falcon_with<R: FalconResetRegs>(
         unsafe { nv_rs_os_busy_us(10) };
     }
     if unload {
-        Ok(FalconReset::Completed)
+        Ok(FalconReset::ScrubTimeout)
     } else {
         Err(-110)
     }
@@ -974,9 +982,26 @@ fn reset_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<FalconReset
 
 /// ACR-unload reset preamble: `_nv052192rm` hold (interrupt mask off,
 /// `_nv028516rm` halt, reset register) followed by release (`_nv028785rm`
-/// scrub wait); raw reads and both waits best-effort like the base.
+/// scrub wait); raw reads for the wait words, hold wait best-effort like the
+/// base, scrub timeout reported as `FalconReset::ScrubTimeout`.
 fn reset_falcon_unload(guard: &mut LockedGpuRegisters, base: u32) -> Result<FalconReset, i32> {
     reset_falcon_with(&mut RawRegs(guard), base, true)
+}
+
+/// Gate for the unload launcher after its reset preamble: a scrub timeout
+/// must fail before `bind_pmu_instance` and `stage_falcon_bootloader`, as the
+/// merge base's fatal `reset_falcon` (-110) did. The later mailbox and
+/// protection-bound checks can contain a failed unload by withholding backing
+/// reuse, but they cannot make staging into still-scrubbing Falcon memory
+/// safe. A vetoed reset (`SkippedNotAllowed`/`HoldNotReleased`) stays accepted
+/// like stock `_nv052043rm` discarding 0x1b; `wait_bind` is the readback that
+/// has to answer before staging.
+fn unload_reset_ready(reset: FalconReset) -> Result<(), i32> {
+    if reset == FalconReset::ScrubTimeout {
+        Err(-110)
+    } else {
+        Ok(())
+    }
 }
 
 fn bind_falcon_instance(guard: &mut LockedGpuRegisters, instance: u64) -> Result<(), i32> {
@@ -1275,7 +1300,7 @@ fn unload_protection(
     let status = (|| {
         write_image(aperture, code, image)?;
         check_image(aperture, code, image)?;
-        let _ = reset_falcon_unload(aperture.guard, PMU)?;
+        let _ = unload_reset_ready(reset_falcon_unload(aperture.guard, PMU)?)?;
         // `_nv052043rm` after the reset: mask interrupts, clear DMACTL bit 0,
         // then the `_nv052291rm` bit 7 in 0x10ae24.
         falcon_mask_interrupts(aperture.guard, PMU)?;
@@ -2257,10 +2282,13 @@ struct FirmwareSlot {
 
 impl FirmwareSlot {
     /// Quarantine is terminal for the lifetime of this loaded driver: the slot
-    /// keeps the BDF claimed and the module pinned, so a fresh claim for the
-    /// same device returns -16 and there is no in-driver retry of the encoder
-    /// or PMU cleanup. Recovery is a reboot (or unloading the driver once the
-    /// owner is gone), never an in-place reopen.
+    /// keeps the BDF claimed and pins the module reference, so a fresh claim
+    /// for the same device returns -16 and there is no in-driver retry of the
+    /// encoder or PMU cleanup. Ordinary module unload stays blocked even after
+    /// the owner is removed: the quarantined slot retains the module reference
+    /// when it drops, and owner removal keeps the quarantined state and
+    /// reports that a reboot is required (`kernel-open/nvidia/gpu_owner.c:2088-2095`).
+    /// Recovery is a reboot, never an in-place reopen or a driver unload.
     fn quarantined(&self) -> bool {
         !self.retained.is_null()
             || self.original_selector.is_some()
@@ -2877,15 +2905,30 @@ mod tests {
     }
 
     #[test]
-    fn reset_scrub_timeout_is_fatal_only_for_non_unload_paths() {
+    fn reset_scrub_timeout_is_distinct_for_the_unload_preamble() {
         let entries = [(TEST_FALCON + 0x3c4, 0x10), (TEST_FALCON + 0x10c, 6)];
         let mut load = MockFalconRegs::new(&entries, true);
         assert_eq!(reset_falcon_with(&mut load, TEST_FALCON, false), Err(-110));
         let mut unload = MockFalconRegs::new(&entries, true);
         assert_eq!(
             reset_falcon_with(&mut unload, TEST_FALCON, true),
-            Ok(FalconReset::Completed)
+            Ok(FalconReset::ScrubTimeout)
         );
+        // Both writes happened before the scrub poll: only the outcome marks
+        // the unload as not ready to stage.
+        assert_eq!(unload.writes_to(TEST_FALCON + 0x3c0), std::vec![1, 0]);
+    }
+
+    #[test]
+    fn unload_reset_refuses_scrub_timeout_only() {
+        assert_eq!(unload_reset_ready(FalconReset::ScrubTimeout), Err(-110));
+        for ready in [
+            FalconReset::Completed,
+            FalconReset::SkippedNotAllowed,
+            FalconReset::HoldNotReleased,
+        ] {
+            assert_eq!(unload_reset_ready(ready), Ok(()));
+        }
     }
 
     const SHADOW: u64 = 0x40_0000;
