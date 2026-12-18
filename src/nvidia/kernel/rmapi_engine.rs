@@ -14,11 +14,12 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
-    clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
-    PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
-    PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
-    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_CLEAR_0,
-    PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE, XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
+    clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, service_pbdma_intr_with_sink,
+    FatalFaultSink, PbdmaServiceStep, PgraphClearPhaseError, PgraphExceptionSummary,
+    ServiceOutcome, StormGuardedServicer, GV100_PBDMA_COUNT, PFIFO_INTR_0_PBDMA_INTR,
+    PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT, PMC_BIT_PFIFO, PMC_BIT_PGRAPH,
+    PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_CLEAR_0, PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE,
+    XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -843,8 +844,11 @@ impl LiveIrqContext {
         }
         let failed_mask = base_servicer.active_mask;
         self.stuck_mask.fetch_or(failed_mask, Ordering::AcqRel);
+        let mut queue_reclaim = false;
         {
             let _state = self.lock_state();
+            let same_claim = thread_claim_seq == 0
+                || self.active_pfifo_claim_seq.load(Ordering::SeqCst) == thread_claim_seq;
             if self
                 .mask_managed_stall_under_top_lock(pci, failed_mask)
                 .is_ok()
@@ -852,9 +856,7 @@ impl LiveIrqContext {
                 self.unconfirmed_mask_bits
                     .fetch_and(!failed_mask, Ordering::SeqCst);
                 self.active_mask.store(0, Ordering::Release);
-                if thread_claim_seq == 0
-                    || self.active_pfifo_claim_seq.load(Ordering::SeqCst) == thread_claim_seq
-                {
+                if same_claim {
                     self.armed.store(false, Ordering::SeqCst);
                     self.pending_reenable_bits.store(0, Ordering::SeqCst);
                     if thread_claim_seq != 0 {
@@ -866,7 +868,22 @@ impl LiveIrqContext {
                             .store(thread_claim_seq, Ordering::SeqCst);
                     }
                 }
+            } else if same_claim {
+                // Final managed mask could not be confirmed: record mask debt and pending
+                // PFIFO release so background reclaim retries once MMIO recovers and retains
+                // ownership until masking is confirmed and all admitted callbacks exit.
+                self.unconfirmed_mask_bits
+                    .fetch_or(failed_mask, Ordering::SeqCst);
+                if thread_claim_seq != 0 {
+                    self.pending_pfifo_release_seq
+                        .store(thread_claim_seq, Ordering::SeqCst);
+                }
+                queue_reclaim = true;
             }
+        }
+        if queue_reclaim {
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::uvm_interface_ffi::queue_backing_reclaim();
         }
         let pmc0 = pci_read32_checked(pci, u64::from(PMC_INTR_0)).unwrap_or(u32::MAX);
         outcome.stuck_mask |= failed_mask;
@@ -1982,6 +1999,9 @@ pub(crate) fn retry_pending_irq_pfifo_releases() -> bool {
                 {
                     ctx.armed.store(false, Ordering::SeqCst);
                     ctx.pending_reenable_bits.store(0, Ordering::SeqCst);
+                    if (active & !ctx.stuck_mask.load(Ordering::Acquire)) == 0 {
+                        ctx.active_mask.store(0, Ordering::Release);
+                    }
                 }
             }
         }
@@ -3610,7 +3630,12 @@ impl LiveEngine {
         }
         let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
         if raw.is_null() || r#gen == 0 {
-            // Intentional polling fallback when no cold PCI IRQ owner was registered.
+            // Intentional polling fallback when no cold PCI IRQ owner was registered,
+            // only after confirming managed stall interrupts are masked in hardware
+            // (a failed `ColdRegistration::register` could have failed during cold masking).
+            if StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_err() {
+                return Err(-5);
+            }
             return Ok(());
         }
         let Some(irq_ctx) = self.live_irq_ctx() else {
@@ -3901,6 +3926,7 @@ impl LiveEngine {
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
         }
+        let prev_servicer = self.irq_servicer;
         let target_mask = MANAGED_STALL_IRQ_MASK;
         if only_if_stuck
             && self.irq_servicer.stuck_mask == 0
@@ -3929,7 +3955,17 @@ impl LiveEngine {
                 .is_ok();
         if !drained {
             if self.release_or_retain_pfifo_claim_after_mask_fail(claim_seq, false) {
-                self.irq_servicer.active_mask = 0;
+                let prev_pgraph_healthy = (prev_servicer.active_mask & PMC_BIT_PGRAPH) != 0
+                    && (prev_servicer.stuck_mask & PMC_BIT_PGRAPH) == 0;
+                if prev_pgraph_healthy {
+                    // Preserve the previously verified PGRAPH-only configuration while
+                    // leaving PFIFO masked/quarantined and its claim released.
+                    self.irq_servicer.active_mask = PMC_BIT_PGRAPH;
+                    self.irq_servicer.stuck_mask =
+                        (prev_servicer.stuck_mask | PMC_BIT_PFIFO) & !PMC_BIT_PGRAPH;
+                } else {
+                    self.irq_servicer.active_mask = 0;
+                }
                 if let Some(irq_ctx) = self.live_irq_ctx() {
                     irq_ctx.sync_from_engine(
                         self.pci,
@@ -7666,6 +7702,15 @@ impl LiveEngine {
     /// see a clean PFIFO state.
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs(&self) {
+        self.clear_pfifo_pbdma_intrs_with_sink(None);
+    }
+
+    /// Active-poll variant of [`Self::clear_pfifo_pbdma_intrs`] that routes PBDMA servicing
+    /// through `service_pbdma_intr_with_sink` so fatal PBDMA bits capture the frozen channel
+    /// context into `sink` (or defer when `sink` has no capacity) BEFORE W1C-clearing, while
+    /// keeping benign `PPBDMA_INTR_0_DEVICE` acknowledgement independent of fatal capacity.
+    #[inline(never)]
+    fn clear_pfifo_pbdma_intrs_with_sink(&self, mut sink: Option<&mut FatalFaultBatch>) {
         if self.pci.is_null() {
             return;
         }
@@ -7680,41 +7725,40 @@ impl LiveEngine {
             None
         };
         let mut checked_io = IrqCheckedIo(self.pci);
-        for p in 0..14u64 {
-            let i0 = self.rd32(0x4_0108 + p * 0x2000);
-            if i0 == u32::MAX {
-                return;
-            }
-            if i0 != 0 {
-                let mut i0_clear = i0;
-                if (i0 & 0x0080_0000) != 0 {
-                    match nv_rs_core::gpu::gv100_irq_service::service_pbdma_device_methods(
-                        &mut checked_io,
-                        p as u32,
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => i0_clear &= !0x0080_0000,
-                        Err(_) => return,
-                    }
+        let mut outcome = ServiceOutcome::default();
+        let mut noop_sink = ();
+        if let Some(batch) = sink.as_deref_mut() {
+            batch.set_gpu_id(self.gpu_id);
+        }
+        for p in 0..GV100_PBDMA_COUNT {
+            let step = match sink.as_deref_mut() {
+                Some(batch) => {
+                    service_pbdma_intr_with_sink(&mut checked_io, p, &mut outcome, batch, true)
                 }
-                if i0_clear != 0 {
-                    self.wr32(0x4_0108 + p * 0x2000, i0_clear);
-                }
-            }
-            let i1 = self.rd32(0x4_0148 + p * 0x2000);
-            if i1 == u32::MAX {
-                return;
-            }
-            if i1 != 0 {
-                self.wr32(0x4_0148 + p * 0x2000, i1);
+                None => service_pbdma_intr_with_sink(
+                    &mut checked_io,
+                    p,
+                    &mut outcome,
+                    &mut noop_sink,
+                    false,
+                ),
+            };
+            match step {
+                Ok(PbdmaServiceStep::Serviced) | Ok(PbdmaServiceStep::DeferredForSink) => {}
+                Err(_) => return,
             }
         }
         let intr = self.rd32(0x2100);
         if intr == u32::MAX {
             return;
         }
-        if intr != 0 {
-            self.wr32(0x2100, intr);
+        let intr_w1c = if sink.is_some() {
+            intr & !(PFIFO_INTR_0_PBDMA_INTR | PFIFO_INTR_0_RUNLIST_EVENT)
+        } else {
+            intr
+        };
+        if intr_w1c != 0 {
+            self.wr32(0x2100, intr_w1c);
         }
         let fstat = self.rd32(0x10_0e60);
         if fstat != 0 && fstat != u32::MAX {
@@ -11263,7 +11307,7 @@ impl LiveEngine {
     /// interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`:
     /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
     #[inline(never)]
-    pub fn service_interrupts(&mut self) {
+    pub fn service_interrupts(&mut self, batch: &mut FatalFaultBatch) {
         if !self.active || self.pci.is_null() {
             return;
         }
@@ -11278,7 +11322,7 @@ impl LiveEngine {
             }
         }
         if (fifo & !0x4000_0000) != 0 {
-            self.clear_pfifo_pbdma_intrs();
+            self.clear_pfifo_pbdma_intrs_with_sink(Some(batch));
         }
         for _ in 0..64 {
             // A successful BAR read can still return a PRI error word.
@@ -14479,9 +14523,9 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
-    pub fn service_interrupts_for_gpu(&mut self, gpu_id: u32) {
+    pub fn service_interrupts_for_gpu(&mut self, gpu_id: u32, batch: &mut FatalFaultBatch) {
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
-            eng.service_interrupts();
+            eng.service_interrupts(batch);
         }
     }
 
@@ -16009,6 +16053,8 @@ mod tests {
         fail_pmc_en_set: bool,
         drop_pmc_en_set_bits: u32,
         pgraph_intr_val: u32,
+        pmc_nonstall_cleared: u32,
+        extra_regs: BTreeMap<u64, u32>,
     }
 
     impl MockPramin {
@@ -16083,6 +16129,8 @@ mod tests {
                 fail_pmc_en_set: false,
                 drop_pmc_en_set_bits: 0,
                 pgraph_intr_val: 0,
+                pmc_nonstall_cleared: 0,
+                extra_regs: BTreeMap::new(),
             }
         }
 
@@ -16223,6 +16271,9 @@ mod tests {
                     _ => {}
                 }
             }
+            if let Some(&v) = self.extra_regs.get(&offset) {
+                return Ok(v);
+            }
             Ok(0)
         }
 
@@ -16239,8 +16290,22 @@ mod tests {
                 self.pgraph_intr_val &= !val;
                 return Ok(());
             }
+            if offset >= 0x4_0108 && offset < 0x4_0108 + 14 * 0x2000 {
+                let rel = offset - 0x4_0108;
+                let sub = rel % 0x2000;
+                if sub == 0 || sub == 0x40 {
+                    if let Some(cur) = self.extra_regs.get_mut(&offset) {
+                        *cur &= !val;
+                    }
+                    return Ok(());
+                }
+            }
             if offset == u64::from(PMC_INTR_EN_CLEAR_0) {
                 self.pmc_intr_en0 = (self.pmc_intr_en0 & !val) | self.pmc_stuck_en0;
+                return Ok(());
+            }
+            if offset == 0x184 {
+                self.pmc_nonstall_cleared |= val;
                 return Ok(());
             }
             if offset as u32 == gg::FECS_METHOD_PUSH {
@@ -26346,6 +26411,7 @@ mod tests {
 
     #[test]
     fn pbdma_poll_gate_completes_deferred_retire_without_stranding_owner_bits() {
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
         let gpu_id = 0x5a11u32;
         let bar0 = 0xdead_0000_5a11u64;
         assert!(register_live_gpu_bar0(gpu_id, bar0));
@@ -26371,6 +26437,7 @@ mod tests {
 
     #[test]
     fn pbdma_poll_gate_stale_generation_cannot_increment_or_underflow_reused_slot() {
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
         let gpu_a = 0x5b11u32;
         let bar0_a = 0xdead_0000_5b11u64;
         assert!(register_live_gpu_bar0(gpu_a, bar0_a));
@@ -26409,6 +26476,7 @@ mod tests {
 
     #[test]
     fn fault_poll_gate_admits_during_rm_pfifo_ownership_and_blocks_bar0_retire() {
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
         let gpu_id = 0x5c11u32;
         let bar0 = 0xdead_0000_5c11u64;
         assert!(register_live_gpu_bar0(gpu_id, bar0));
@@ -27346,5 +27414,246 @@ mod tests {
         assert!(fault_poll_gate_for_bar0_gen(RECYCLED_BAR0, new_gen, true));
         assert!(fault_poll_gate_for_bar0_gen(RECYCLED_BAR0, new_gen, false));
         assert!(register_live_gpu_bar0(GPU_NEW, 0));
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn round18_final_mask_retry_cold_mask_check_pgraph_preserve_and_sync_pbdma_xid32() {
+        struct LiveIrqFlagGuard;
+        impl Drop for LiveIrqFlagGuard {
+            fn drop(&mut self) {
+                TEST_LIVE_PCI_IRQ.with(|c| c.set(false));
+            }
+        }
+        TEST_LIVE_PCI_IRQ.with(|c| c.set(true));
+        let _flag_guard = LiveIrqFlagGuard;
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        // SAFETY: `fixture.pool` is initialized by `UvmFfiFixture::new` under the engine pool lock.
+        let pool = unsafe { &mut *fixture.pool };
+        let pci = mock.pci();
+        let gpu_id = 0x5f77u32;
+        let bar0 = 0xdead_0000_5f77u64;
+        let gp106 = legacy_hal::chip::profile_for_chip(ChipId::Gp106);
+
+        assert_eq!(
+            pool.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false),
+            Ok(())
+        );
+
+        // (1) No cold IRQ owner published: unconfirmed cold mask MUST reject polling fallback;
+        //     once masking is confirmed, polling fallback returns `Ok(())`.
+        mock.with(|m| {
+            m.pmc_intr_en0 = PMC_BIT_PFIFO;
+            m.pmc_stuck_en0 = PMC_BIT_PFIFO;
+        });
+        assert_eq!(pool.arm_runtime_irq(gpu_id), Err(-5));
+        mock.with(|m| {
+            m.pmc_stuck_en0 = 0;
+        });
+        assert_eq!(pool.arm_runtime_irq(gpu_id), Ok(()));
+
+        // (2) Active synchronous poll (`service_interrupts_for_gpu_into`) captures fatal PBDMA
+        //     Xid 32 BEFORE W1C, and when the batch is full leaves fatal PBDMA 0 pending while
+        //     still acknowledging DEVICE-only PBDMA 1 independently.
+        assert!(register_live_gpu_bar0(gpu_id, bar0));
+        mock.with(|m| {
+            m.extra_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
+            m.extra_regs.insert(0x2790, 0x8001_2345);
+            m.extra_regs.insert(0x4_0108, 0x8); // fatal MEMDAT_TIMEOUT on PBDMA 0
+            m.extra_regs
+                .insert(0x4_0108 + 0x2000, PPBDMA_INTR_0_DEVICE); // benign SW method on PBDMA 1
+        });
+        let mut batch = FatalFaultBatch::new(gpu_id);
+        pool.service_interrupts_for_gpu(gpu_id, &mut batch);
+        assert_eq!(batch.count, 1);
+        // SAFETY: `batch.count == 1`, so slot 0 was initialized by `FatalFaultSink::record`.
+        let rec = unsafe { batch.faults[0].assume_init_ref() };
+        assert_eq!(rec.xid_code, XID_PBDMA_ERROR);
+        assert_eq!(rec.inst_ptr, 0x0001_2345u64 << 12);
+        assert_eq!(rec.ex_mask, 0x8);
+        assert_eq!(rec.warp_esr, 1 << 0);
+        assert_eq!(mock.with(|m| *m.extra_regs.get(&0x4_0108).unwrap()), 0);
+        assert_eq!(
+            mock.with(|m| *m.extra_regs.get(&(0x4_0108 + 0x2000)).unwrap()),
+            0
+        );
+
+        // Fill the batch to capacity (32 distinct instances) and verify backpressure keeps
+        // fatal PBDMA 0 pending while benign DEVICE-only PBDMA 1 is still cleared.
+        let mut full_batch = FatalFaultBatch::new(0);
+        for i in 0..32u32 {
+            full_batch.record(
+                PgraphExceptionSummary {
+                    current_ctx: 0x8000_0100 + i,
+                    ..PgraphExceptionSummary::default()
+                },
+                XID_PBDMA_ERROR,
+            );
+        }
+        assert!(!full_batch.can_accept());
+        mock.with(|m| {
+            m.extra_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
+            m.extra_regs.insert(0x4_0108, 0x8);
+            m.extra_regs
+                .insert(0x4_0108 + 0x2000, PPBDMA_INTR_0_DEVICE);
+        });
+        pool.service_interrupts_for_gpu(gpu_id, &mut full_batch);
+        assert_eq!(
+            mock.with(|m| *m.extra_regs.get(&0x4_0108).unwrap()),
+            0x8,
+            "fatal PBDMA bit must stay pending when recovery batch is full"
+        );
+        assert_eq!(
+            mock.with(|m| *m.extra_regs.get(&(0x4_0108 + 0x2000)).unwrap()),
+            0,
+            "benign DEVICE-only PBDMA must clear independently of fatal capacity"
+        );
+        mock.with(|m| m.extra_regs.clear());
+
+        // (3) Refresh with prior healthy PGRAPH-only mask when PFIFO probe fails (`0x2100 == u32::MAX`)
+        //     must preserve PGRAPH-only active mask and release the PFIFO claim.
+        // SAFETY: allocates a host-test IRQ handle freed before test exit.
+        let cold_irq = unsafe { nv_rs_test_irq_alloc() };
+        set_cold_irq_handle(pci, cold_irq);
+        assert_eq!(pool.arm_runtime_irq(gpu_id), Ok(()));
+        // SAFETY: quiesces the test IRQ handle bound above.
+        assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, 0);
+        let irq_ctx = pool.engines[0].live_irq_ctx().expect("live irq ctx");
+        {
+            let _st = irq_ctx.lock_state();
+            irq_ctx.active_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
+            irq_ctx.stuck_mask.store(PMC_BIT_PFIFO, Ordering::Release);
+        }
+        mock.with(|m| {
+            m.extra_regs.insert(0x2100, u32::MAX);
+        });
+        let mut refresh_batch = FatalFaultBatch::new(gpu_id);
+        pool.engines[0].refresh_pgraph_irq_servicer(false, &mut refresh_batch);
+        assert_eq!(irq_ctx.active_mask.load(Ordering::Acquire), PMC_BIT_PGRAPH);
+        assert_eq!(irq_ctx.stuck_mask.load(Ordering::Acquire), PMC_BIT_PFIFO);
+        assert!(pbdma_poll_gate_for_bar0(bar0, true));
+        assert!(pbdma_poll_gate_for_bar0(bar0, false));
+        mock.with(|m| m.extra_regs.clear());
+        // Subsequent rearm succeeds with PGRAPH armed.
+        // SAFETY: rearms the live test IRQ handle bound above.
+        assert_eq!(unsafe { rearm_irq_for_gpu(gpu_id, cold_irq) }, 0);
+        assert_eq!(mock.with(|m| m.pmc_intr_en0 & PMC_BIT_PGRAPH), PMC_BIT_PGRAPH);
+        // SAFETY: quiesces before the next subtest.
+        assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, 0);
+
+        // (4) Threaded service exhausts all 4 retries AND final managed mask fails: must record
+        //     unconfirmed mask debt + pending PFIFO release, keep PFIFO owned until MMIO recovers,
+        //     and then clear active_mask/armed and release PFIFO on background retry.
+        {
+            let _st = irq_ctx.lock_state();
+            irq_ctx
+                .active_mask
+                .store(MANAGED_STALL_IRQ_MASK, Ordering::Release);
+            irq_ctx.stuck_mask.store(0, Ordering::Release);
+        }
+        // SAFETY: rearms the live test IRQ handle bound above.
+        assert_eq!(unsafe { rearm_irq_for_gpu(gpu_id, cold_irq) }, 0);
+        assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+        mock.with(|m| {
+            m.pmc_stuck_en0 = MANAGED_STALL_IRQ_MASK;
+        });
+        let mut tbatch = FatalFaultBatch::new(gpu_id);
+        let _ = irq_ctx.thread_service(&mut tbatch);
+        assert_eq!(
+            irq_ctx.unconfirmed_mask_bits.load(Ordering::SeqCst),
+            MANAGED_STALL_IRQ_MASK
+        );
+        assert_ne!(irq_ctx.pending_pfifo_release_seq.load(Ordering::SeqCst), 0);
+        assert!(!pbdma_poll_gate_for_bar0(bar0, true));
+        // Once MMIO recovers, background retry confirms masking, clears active_mask/armed,
+        // and releases PFIFO ownership cleanly.
+        mock.with(|m| {
+            m.pmc_stuck_en0 = 0;
+        });
+        assert!(!retry_pending_irq_pfifo_releases());
+        assert_eq!(irq_ctx.unconfirmed_mask_bits.load(Ordering::SeqCst), 0);
+        assert_eq!(irq_ctx.pending_pfifo_release_seq.load(Ordering::SeqCst), 0);
+        assert_eq!(irq_ctx.active_mask.load(Ordering::Acquire), 0);
+        assert!(!irq_ctx.armed.load(Ordering::Acquire));
+        assert!(pbdma_poll_gate_for_bar0(bar0, true));
+        assert!(pbdma_poll_gate_for_bar0(bar0, false));
+
+        // (5) Chained GV100 non-stall interrupts stay enabled when managed stall quiesce fails,
+        //     and are masked only once managed stall quiesce succeeds.
+        struct ChainMaskGuard;
+        impl Drop for ChainMaskGuard {
+            fn drop(&mut self) {
+                crate::ga10x_events::TEST_GV100_CHAIN_MASK.with(|c| c.set(None));
+            }
+        }
+        crate::ga10x_events::TEST_GV100_CHAIN_MASK.with(|c| c.set(Some(1 << 12)));
+        let _chain_mask_guard = ChainMaskGuard;
+        // SAFETY: allocates an unbound host-test IRQ handle freed before test exit.
+        let chain_irq = unsafe { nv_rs_test_irq_alloc() };
+        mock.with(|m| {
+            m.pmc_nonstall_cleared = 0;
+            m.pmc_stuck_en0 = 0;
+        });
+        {
+            let _st = irq_ctx.lock_state();
+            irq_ctx
+                .active_mask
+                .store(MANAGED_STALL_IRQ_MASK, Ordering::Release);
+            irq_ctx.stuck_mask.store(0, Ordering::Release);
+        }
+        let ctx_ptr = (irq_ctx as *const LiveIrqContext)
+            .cast_mut()
+            .cast::<c_void>();
+        // SAFETY: `chain_irq` and `ctx_ptr` are live for the duration of this host test.
+        assert_eq!(
+            unsafe {
+                crate::ga10x_events::gv100_chain(chain_irq, pci, gpu_id, &LIVE_IRQ_OPS, ctx_ptr)
+            },
+            0
+        );
+        // Arm first with clean mask, then fail quiesce with stuck PFIFO -> non-stall must NOT be cleared.
+        mock.with(|m| m.pmc_stuck_en0 = 0);
+        // SAFETY: arms the chained test IRQ handle.
+        assert_eq!(unsafe { rearm_irq_for_gpu(gpu_id, chain_irq) }, 0);
+        mock.with(|m| {
+            m.pmc_stuck_en0 = PMC_BIT_PFIFO;
+            m.pmc_nonstall_cleared = 0;
+        });
+        // SAFETY: attempts quiesce on the chained test IRQ handle; expected to fail (`-5`).
+        assert_eq!(unsafe { nv_rs_irq_quiesce(chain_irq) }, -5);
+        assert_eq!(
+            mock.with(|m| m.pmc_nonstall_cleared),
+            0,
+            "chain_mask must not clear non-stall interrupts when managed stall quiesce fails"
+        );
+        mock.with(|m| {
+            m.pmc_stuck_en0 = 0;
+            m.pmc_nonstall_cleared = 0;
+        });
+        // SAFETY: quiesces the chained test IRQ handle now that stall masking succeeds.
+        assert_eq!(unsafe { nv_rs_irq_quiesce(chain_irq) }, 0);
+        assert_ne!(
+            mock.with(|m| m.pmc_nonstall_cleared),
+            0,
+            "chain_mask must clear non-stall interrupts once managed stall quiesce succeeds"
+        );
+        mock.with(|m| m.extra_regs.clear());
+
+        // Cleanup: detach `chain_irq` from `irq_ctx` before freeing it so `deactivate_gpu`
+        // uses `cold_irq` cleanly.
+        irq_ctx.irq_owner.store(cold_irq, Ordering::Release);
+        crate::ga10x_events::gv100_owner_closed(chain_irq);
+        // SAFETY: `chain_irq` is quiesced and detached from both `irq_ctx` and `ga10x_events`.
+        unsafe { nv_rs_test_irq_free_raw(chain_irq) };
+        // SAFETY: quiesces `cold_irq` before teardown.
+        assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, 0);
+        set_cold_irq_handle(pci, core::ptr::null_mut());
+        assert!(pool.deactivate_gpu(gpu_id));
+        crate::ga10x_events::gv100_owner_closed(cold_irq);
+        // SAFETY: `cold_irq` is quiesced and detached from `pool` and `ga10x_events`.
+        unsafe { nv_rs_test_irq_free_raw(cold_irq) };
+        assert!(register_live_gpu_bar0(gpu_id, 0));
     }
 }

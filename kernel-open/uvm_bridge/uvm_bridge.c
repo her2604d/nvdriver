@@ -356,7 +356,9 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 								pm[0], pm[1], pm[2], pm[3],
 								pd[0], pd[1], pd[2], pd[3]);
 							if (clear_mask >= 0) {
-								for (s = 0; s < 4; s++) {
+								/* Clear in descending order (3 -> 0), DATA before METHOD,
+								 * matching RM's `service_pbdma_device_methods`. */
+								for (s = 4; s-- > 0; ) {
 									if ((u32)clear_mask & (1u << s)) {
 										writel(0, b + 0x400c4 + i * 0x2000 + s * 8);
 										writel(0x80400008u, b + 0x400c0 + i * 0x2000 + s * 8);

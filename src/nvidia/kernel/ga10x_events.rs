@@ -2019,7 +2019,12 @@ unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
             Some(inner) => (inner.mask)(e.inner_ctx),
             None => 0,
         };
-        e.mask_hw();
+        // Keep healthy GV100 non-stall completion events enabled when the inner
+        // managed stall quiesce fails (the C adapter returns the first mask error
+        // without rollback and callers return before rearm).
+        if r == 0 {
+            e.mask_hw();
+        }
         r
     }
 }

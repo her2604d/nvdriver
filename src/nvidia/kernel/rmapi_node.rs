@@ -5326,7 +5326,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             {
                 eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
             }
-            engines.service_interrupts_for_gpu(gpu_id);
+            engines.service_interrupts_for_gpu(gpu_id, &mut follow_up_faults);
             engines
                 .by_gpu_mut(gpu_id)
                 .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci))
