@@ -358,6 +358,209 @@ impl PcieBifState {
     }
 }
 
+/// `NV_XVE_LINK_CAP_2_MIRROR` is the BAR0 mirror of the PCIe `LnkCap2` register
+/// (XVE mirror base `0x0008_8000` + PCIe capability offsets `0x0C` LnkCap / `0x2C` LnkCap2).
+/// The register set below is the community P104/P106 Pascal Gen2 flow
+/// (`DaZuiZZZZ/P106-Unlock-Gen2` `src/P106Gen2x4.cs`, `skbskhud/p104-unlock-v3`), `[D]`
+/// community decode rather than a stock RM symbol. The closed 580.178.04 driver has no
+/// equivalent declaration-latch sequence: in its `nv-kernel.o_binary`
+/// (sha256 `5269a23f…`) the only XVE writers of `0x8841c` are `_nv017281rm` (0x105ae0)
+/// and `_nv017283rm` (0x10cc10); they program the word for their own link transitions
+/// with masks on bits 13/14/16..23/29..31 (`0xC0006000`, `0xBFFFDFFF`, `0xFFF0FFFF`,
+/// `0xFF8FFFFF`, `0xC0000000`, …), never the latch bits 11/12/14/15
+/// (`0xA800` set / `0x5000` clear) used here; stock never writes `0x8872c` (LTSSM) and
+/// changes the mirrored `LnkCtl2` `0x880a8` instead of the `0x8e110`/`0x8e120` XP3G
+/// override pair. The latch therefore stays an opt-in community decode, not a stock
+/// derivation: mining Pascal VBIOS leaves the endpoint declaring 2.5 GT/s only
+/// (`LnkCap2` SLSV = `0x02`), so any XVE/XP retrain is clamped at Gen1 until the
+/// declaration is written. `[O]` verified on P106-090 (GP106): the latch turns
+/// `LnkCap2` `0x02 -> 0x06` (2.5 + 5.0 GT/s) and the 5.0 GT/s request trains `LnkSta`
+/// from 2.5 GT/s x4 to 5.0 GT/s x4.
+pub const NV_XVE_LINK_CAP_2_MIRROR: u32 = 0x0008_80A4;
+/// `NV_XVE_PRIV_MISC_1` declaration latch: set bits 11/13/15, clear 12/14 (bit 15 is the
+/// Gen2 declaration latch across resets).
+pub const NV_XVE_PRIV_MISC_1: u32 = 0x0008_841C;
+/// `NV_VSEC_HIER`: clear bit 12, set bit 0 as part of the latch.
+pub const NV_VSEC_HIER: u32 = 0x0008_8610;
+/// XP LTSSM control register: write `6` after the latch.
+pub const NV_XP_LTSSM_CONTROL: u32 = 0x0008_872C;
+/// `NV_XP_LINK_CONFIG_0`: `SPEED[19:18]` (0 = 8 GT/s, 1 = 5.0 GT/s, 2 = 2.5 GT/s), bit 0 request.
+pub const NV_XP_LINK_CONFIG_0: u32 = 0x0008_C040;
+/// XP3G override / value registers used by the declaration latch.
+pub const NV_XP3G_OVR0: u32 = 0x0008_E110;
+pub const NV_XP3G_OVR3: u32 = 0x0008_E11C;
+pub const NV_XP3G_VAL0: u32 = 0x0008_E120;
+pub const NV_XP3G_VAL3: u32 = 0x0008_E12C;
+
+const LNK_CAP2_SLSV_2_5: u32 = 1 << 1;
+const LNK_CAP2_SLSV_5_0: u32 = 1 << 2;
+const PRIV_MISC1_SET: u32 = (1 << 11) | (1 << 13) | (1 << 15);
+const PRIV_MISC1_CLEAR: u32 = (1 << 12) | (1 << 14);
+const VSEC_HIER_CLEAR: u32 = 1 << 12;
+const VSEC_HIER_SET: u32 = 1;
+const LTSSM_DECLARATION: u32 = 6;
+const LINK_CONFIG_SPEED_MASK: u32 = 0x3 << 18;
+const LINK_CONFIG_SPEED_5_0: u32 = 1 << 18;
+const LINK_CONFIG_REQUEST: u32 = 1;
+const XP3G_OVR0_VALUE: u32 = 1;
+const XP3G_OVR3_VALUE: u32 = 4;
+const XP3G_VAL0_VALUE: u32 = 0;
+const XP3G_VAL3_VALUE: u32 = 0x0020_0000;
+
+/// BAR0 values captured before the Gen2 declaration latch so teardown can restore them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcieGen2Backup {
+    pub priv_misc1: u32,
+    pub vsec_hier: u32,
+    pub ltssm: u32,
+    pub link_config0: u32,
+    pub xp3g_ovr0: u32,
+    pub xp3g_ovr3: u32,
+    pub xp3g_val0: u32,
+    pub xp3g_val3: u32,
+}
+
+/// Outcome of [`unlock_gen2_declaration`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PcieGen2Unlock {
+    /// The endpoint already declares 5.0 GT/s in `LnkCap2` (or declares no 2.5 GT/s at
+    /// all): nothing was written.
+    AlreadyDeclared,
+    /// Declaration latched and 5.0 GT/s requested; `backup` restores the BAR0 registers.
+    Unlocked(PcieGen2Backup),
+}
+
+/// Per-GPU-instance recovery record retained from the Gen2 declaration latch until
+/// runtime teardown (or a retry) confirms the pre-change state is restored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcieGen2Retained {
+    /// BAR0 declaration registers captured before the latch.
+    pub backup: PcieGen2Backup,
+    /// Original `LnkCtl2.TLS` target of the GPU endpoint (1..=5).
+    pub gpu_tls: u32,
+    /// Original `LnkCtl2.TLS` target of the upstream bridge, or 0 when no PCIe bridge exists.
+    pub upstream_tls: u32,
+    /// Effective link speed code read from `NV_XVE_LINK_CONTROL_STATUS` before the latch.
+    pub orig_speed: u32,
+    /// Identity of the upstream PCIe bridge whose `LnkCtl2` target was captured
+    /// (0 = no PCIe bridge existed at capture). Restore refuses to replay the bridge
+    /// target into a different bridge.
+    pub upstream_key: u64,
+}
+
+/// Reads the pre-change BAR0 declaration snapshot without writing any register.
+/// Returns `Ok(None)` when the endpoint already declares 5.0 GT/s (or declares no 2.5 GT/s
+/// at all), i.e. there is nothing to latch.
+pub fn read_gen2_backup<R: RegisterIo>(io: &mut R) -> Result<Option<PcieGen2Backup>, NvStatus> {
+    let cap2 = io.read32(NV_XVE_LINK_CAP_2_MIRROR)?;
+    if (cap2 & LNK_CAP2_SLSV_2_5) == 0 || (cap2 & LNK_CAP2_SLSV_5_0) != 0 {
+        return Ok(None);
+    }
+    Ok(Some(PcieGen2Backup {
+        priv_misc1: io.read32(NV_XVE_PRIV_MISC_1)?,
+        vsec_hier: io.read32(NV_VSEC_HIER)?,
+        ltssm: io.read32(NV_XP_LTSSM_CONTROL)?,
+        link_config0: io.read32(NV_XP_LINK_CONFIG_0)?,
+        xp3g_ovr0: io.read32(NV_XP3G_OVR0)?,
+        xp3g_ovr3: io.read32(NV_XP3G_OVR3)?,
+        xp3g_val0: io.read32(NV_XP3G_VAL0)?,
+        xp3g_val3: io.read32(NV_XP3G_VAL3)?,
+    }))
+}
+
+/// Writes the Gen2 declaration latch using a previously captured [`PcieGen2Backup`].
+/// The caller must have retained `backup` before this call so a failed rollback here
+/// keeps a recovery record. On a latch readback that does not keep bit 15, this rolls
+/// the captured registers back and fails with `NV_ERR_NOT_SUPPORTED` (0x56).
+pub fn latch_gen2_declaration<R: RegisterIo>(
+    io: &mut R,
+    backup: &PcieGen2Backup,
+) -> Result<(), NvStatus> {
+    let result = (|| {
+        io.write32(NV_XP3G_OVR0, XP3G_OVR0_VALUE)?;
+        io.write32(NV_XP3G_OVR3, XP3G_OVR3_VALUE)?;
+        io.write32(NV_XP3G_VAL0, XP3G_VAL0_VALUE)?;
+        io.write32(NV_XP3G_VAL3, XP3G_VAL3_VALUE)?;
+        let want_priv = (backup.priv_misc1 | PRIV_MISC1_SET) & !PRIV_MISC1_CLEAR;
+        io.write32(NV_XVE_PRIV_MISC_1, want_priv)?;
+        if io.read32(NV_XVE_PRIV_MISC_1)? & (1 << 15) == 0 {
+            return Err(NvStatus(0x56));
+        }
+        io.write32(
+            NV_VSEC_HIER,
+            (backup.vsec_hier & !VSEC_HIER_CLEAR) | VSEC_HIER_SET,
+        )?;
+        io.write32(NV_XP_LTSSM_CONTROL, LTSSM_DECLARATION)?;
+        let link = (backup.link_config0 & !LINK_CONFIG_SPEED_MASK)
+            | LINK_CONFIG_SPEED_5_0
+            | LINK_CONFIG_REQUEST;
+        io.write32(NV_XP_LINK_CONFIG_0, link)
+    })();
+    if let Err(err) = result {
+        let _ = restore_gen2_unlock(io, backup);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Latches the PCIe Gen2 capability declaration on pre-GSP Pascal cards whose VBIOS
+/// advertises 2.5 GT/s only, and requests 5.0 GT/s in `NV_XP_LINK_CONFIG_0`.
+///
+/// The caller still has to program `LnkCtl2.TLS = 2` on the GPU and the upstream bridge
+/// and trigger the retrain; this function only changes the GPU's BAR0 XVE/XP registers.
+/// Register read/write errors propagate; a latch readback that does not keep bit 15 rolls
+/// the captured registers back and fails with `NV_ERR_NOT_SUPPORTED` (0x56).
+pub fn unlock_gen2_declaration<R: RegisterIo>(io: &mut R) -> Result<PcieGen2Unlock, NvStatus> {
+    let Some(backup) = read_gen2_backup(io)? else {
+        return Ok(PcieGen2Unlock::AlreadyDeclared);
+    };
+    latch_gen2_declaration(io, &backup)?;
+    Ok(PcieGen2Unlock::Unlocked(backup))
+}
+
+/// Writes one captured BAR0 declaration register back and verifies the value by
+/// readback before the restore may be declared complete. `mask` ignores self-clearing
+/// strobe bits (the `NV_XP_LINK_CONFIG_0` request bit clears itself after sampling).
+/// An acknowledged write that leaves the register unchanged is a failed restore
+/// (`NV_ERR_NOT_SUPPORTED`, 0x56), so the caller keeps the recovery record pending.
+fn restore_gen2_word<R: RegisterIo>(
+    io: &mut R,
+    offset: u32,
+    value: u32,
+    mask: u32,
+) -> Result<(), NvStatus> {
+    io.write32(offset, value)?;
+    let readback = io.read32(offset)?;
+    if (readback & mask) != (value & mask) {
+        return Err(NvStatus(0x56));
+    }
+    Ok(())
+}
+
+/// Restores the BAR0 registers captured by [`unlock_gen2_declaration`] and verifies
+/// each restored word by readback (masked only for the self-clearing request strobe in
+/// `NV_XP_LINK_CONFIG_0`). The caller then puts `LnkCtl2.TLS` and the retrain back to
+/// their saved targets and clears the record only if both restore steps are confirmed.
+pub fn restore_gen2_unlock<R: RegisterIo>(
+    io: &mut R,
+    backup: &PcieGen2Backup,
+) -> Result<(), NvStatus> {
+    restore_gen2_word(io, NV_XP3G_OVR0, backup.xp3g_ovr0, u32::MAX)?;
+    restore_gen2_word(io, NV_XP3G_OVR3, backup.xp3g_ovr3, u32::MAX)?;
+    restore_gen2_word(io, NV_XP3G_VAL0, backup.xp3g_val0, u32::MAX)?;
+    restore_gen2_word(io, NV_XP3G_VAL3, backup.xp3g_val3, u32::MAX)?;
+    restore_gen2_word(io, NV_XVE_PRIV_MISC_1, backup.priv_misc1, u32::MAX)?;
+    restore_gen2_word(io, NV_VSEC_HIER, backup.vsec_hier, u32::MAX)?;
+    restore_gen2_word(io, NV_XP_LTSSM_CONTROL, backup.ltssm, u32::MAX)?;
+    restore_gen2_word(
+        io,
+        NV_XP_LINK_CONFIG_0,
+        backup.link_config0,
+        !LINK_CONFIG_REQUEST,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,5 +986,183 @@ mod tests {
         assert_eq!(err, Err((NvStatus(0x20), Some(PcieSpeed::Gen3))));
         assert_eq!(rf.lcs2_writes, 2);
         assert_eq!(rf.retrain_strobes, 1);
+    }
+
+    struct Gen2Mock {
+        cap2: u32,
+        priv_misc1: u32,
+        vsec_hier: u32,
+        ltssm: u32,
+        link_config0: u32,
+        xp3g_ovr0: u32,
+        xp3g_ovr3: u32,
+        xp3g_val0: u32,
+        xp3g_val3: u32,
+        writes: u32,
+        latch_sticks: bool,
+        stuck_offset: Option<u32>,
+    }
+
+    impl Gen2Mock {
+        fn new(priv_misc1: u32, link_config0: u32, cap2: u32) -> Self {
+            Self {
+                cap2,
+                priv_misc1,
+                vsec_hier: 0,
+                ltssm: 0,
+                link_config0,
+                xp3g_ovr0: 0,
+                xp3g_ovr3: 0,
+                xp3g_val0: 0,
+                xp3g_val3: 0,
+                writes: 0,
+                latch_sticks: true,
+                stuck_offset: None,
+            }
+        }
+    }
+
+    impl RegisterIo for Gen2Mock {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                NV_XVE_LINK_CAP_2_MIRROR => self.cap2,
+                NV_XVE_PRIV_MISC_1 => self.priv_misc1,
+                NV_VSEC_HIER => self.vsec_hier,
+                NV_XP_LTSSM_CONTROL => self.ltssm,
+                NV_XP_LINK_CONFIG_0 => self.link_config0,
+                NV_XP3G_OVR0 => self.xp3g_ovr0,
+                NV_XP3G_OVR3 => self.xp3g_ovr3,
+                NV_XP3G_VAL0 => self.xp3g_val0,
+                NV_XP3G_VAL3 => self.xp3g_val3,
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.writes += 1;
+            if self.stuck_offset == Some(offset) {
+                // Acknowledged write that leaves the register unchanged (fault injection).
+                return Ok(());
+            }
+            match offset {
+                NV_XVE_PRIV_MISC_1 => {
+                    self.priv_misc1 = if self.latch_sticks {
+                        value
+                    } else {
+                        value & !(1 << 15)
+                    }
+                }
+                NV_VSEC_HIER => self.vsec_hier = value,
+                NV_XP_LTSSM_CONTROL => self.ltssm = value,
+                // Bit 0 is a request strobe that hardware clears after sampling ([O] P106-090:
+                // wrote 0x2004_5801, read back 0x2004_5800).
+                NV_XP_LINK_CONFIG_0 => self.link_config0 = value & !LINK_CONFIG_REQUEST,
+                NV_XP3G_OVR0 => self.xp3g_ovr0 = value,
+                NV_XP3G_OVR3 => self.xp3g_ovr3 = value,
+                NV_XP3G_VAL0 => self.xp3g_val0 = value,
+                NV_XP3G_VAL3 => self.xp3g_val3 = value,
+                NV_XVE_LINK_CAP_2_MIRROR => self.cap2 = value,
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gen2_unlock_latches_declaration_and_requests_5_0_gts() {
+        let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
+        let backup = match unlock_gen2_declaration(&mut io).unwrap() {
+            PcieGen2Unlock::Unlocked(backup) => backup,
+            PcieGen2Unlock::AlreadyDeclared => panic!("expected Unlocked"),
+        };
+        assert_eq!(backup.priv_misc1, 0xc0b4_0500);
+        assert_eq!(backup.link_config0, 0x2008_5800);
+        assert_eq!(io.priv_misc1, 0xc0b4_ad00);
+        assert_eq!(io.vsec_hier, 0x1);
+        assert_eq!(io.ltssm, 6);
+        assert_eq!(io.link_config0, 0x2004_5800);
+        assert_eq!(io.xp3g_ovr0, 1);
+        assert_eq!(io.xp3g_ovr3, 4);
+        assert_eq!(io.xp3g_val0, 0);
+        assert_eq!(io.xp3g_val3, 0x0020_0000);
+        // 8 register writes plus the PRIV_MISC_1 readback; the LnkCap2 mirror is
+        // a hardware view of the latch and is never written by software.
+        assert_eq!(io.writes, 8);
+        assert_eq!(io.cap2, 0x02);
+    }
+
+    #[test]
+    fn gen2_unlock_sets_priv_misc1_11_13_15_and_clears_12_14() {
+        // DaZuiZZZZ P106-090 baseline value 0xc0b46500: bits 13/14 set, 11/12/15 clear.
+        let mut io = Gen2Mock::new(0xc0b4_6500, 0x2008_5800, 0x02);
+        assert!(matches!(
+            unlock_gen2_declaration(&mut io),
+            Ok(PcieGen2Unlock::Unlocked(_))
+        ));
+        assert_eq!(io.priv_misc1, 0xc0b4_ad00);
+    }
+
+    #[test]
+    fn gen2_unlock_skips_when_gen2_is_already_declared() {
+        let mut io = Gen2Mock::new(0xc0b4_0500, 0x2004_5800, 0x06);
+        assert_eq!(
+            unlock_gen2_declaration(&mut io),
+            Ok(PcieGen2Unlock::AlreadyDeclared)
+        );
+        assert_eq!(io.writes, 0);
+        // A capability without the 2.5 GT/s bit (e.g. a Gen3 card) is left alone too.
+        let mut gen3 = Gen2Mock::new(0, 0, 0x0e);
+        assert_eq!(
+            unlock_gen2_declaration(&mut gen3),
+            Ok(PcieGen2Unlock::AlreadyDeclared)
+        );
+        assert_eq!(gen3.writes, 0);
+    }
+
+    #[test]
+    fn gen2_unlock_rolls_back_when_the_latch_does_not_stick() {
+        let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
+        io.latch_sticks = false;
+        assert_eq!(unlock_gen2_declaration(&mut io), Err(NvStatus(0x56)));
+        assert_eq!(io.priv_misc1, 0xc0b4_0500);
+        assert_eq!(io.vsec_hier, 0);
+        assert_eq!(io.ltssm, 0);
+        assert_eq!(io.link_config0, 0x2008_5800);
+        assert_eq!(io.xp3g_ovr0, 0);
+        assert_eq!(io.xp3g_ovr3, 0);
+        assert_eq!(io.xp3g_val0, 0);
+        assert_eq!(io.xp3g_val3, 0);
+    }
+
+    #[test]
+    fn gen2_restore_refuses_an_acknowledged_write_that_did_not_stick() {
+        let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
+        let backup = match unlock_gen2_declaration(&mut io).unwrap() {
+            PcieGen2Unlock::Unlocked(backup) => backup,
+            PcieGen2Unlock::AlreadyDeclared => panic!("expected Unlocked"),
+        };
+        assert_eq!(io.priv_misc1, 0xc0b4_ad00);
+        io.stuck_offset = Some(NV_XVE_PRIV_MISC_1);
+        assert_eq!(restore_gen2_unlock(&mut io, &backup), Err(NvStatus(0x56)));
+        // The latch bit is still set although the write "succeeded": the record may
+        // not be cleared on this result.
+        assert_eq!(io.priv_misc1 & (1 << 15), 1 << 15);
+    }
+
+    #[test]
+    fn gen2_restore_writes_every_captured_register_back() {
+        let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
+        let backup = match unlock_gen2_declaration(&mut io).unwrap() {
+            PcieGen2Unlock::Unlocked(backup) => backup,
+            PcieGen2Unlock::AlreadyDeclared => panic!("expected Unlocked"),
+        };
+        restore_gen2_unlock(&mut io, &backup).unwrap();
+        assert_eq!(io.priv_misc1, 0xc0b4_0500);
+        assert_eq!(io.vsec_hier, 0);
+        assert_eq!(io.ltssm, 0);
+        assert_eq!(io.link_config0, 0x2008_5800);
+        assert_eq!(io.xp3g_ovr0, 0);
+        assert_eq!(io.xp3g_ovr3, 0);
+        assert_eq!(io.xp3g_val0, 0);
+        assert_eq!(io.xp3g_val3, 0);
     }
 }
