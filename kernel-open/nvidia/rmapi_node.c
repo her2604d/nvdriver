@@ -63,6 +63,9 @@
 #include <linux/vmalloc.h>
 #ifdef CONFIG_X86
 #include <asm/cpufeature.h>
+#ifdef NV_RS_HAVE_PAT_WC_POOL
+#include <asm/memtype.h>
+#endif
 #include <asm/processor.h>
 #include <asm/set_memory.h>
 #include <asm/tsc.h>
@@ -836,6 +839,8 @@ struct nv_rs_rmapi_gpu_node {
     bool userd_pm_lost;
     bool dyn_bar1_runtime_live;
     bool dyn_bar1_pm_lost;
+    bool dyn_bar1_configured;
+    u64 dyn_bar1_static_end;
     unsigned int generation;
     /* Register access of the GPU (nv_rs_rmapi_node_gpu_reader); NULL without one. */
     int (*read32)(void *cookie, u64 offset, u32 *value);
@@ -913,13 +918,14 @@ static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
 /* System memory of the RM API (class 0x3e): the operating-system side the Rust provider
  * src/nvidia/kernel/rmapi_memory.rs calls. Every function below runs under
  * nv_rs_rmapi_lock, from an ioctl or a release of one of this driver's RM API nodes; none
- * touches a device. The pages are ordinary kernel pages. On x86 an allocation of the
- * uncached or write-combined cache type gets an uncached kernel mapping and user mappings
- * of its type, as the original's (nv_set_memory_type, nv_encode_caching); elsewhere it
- * stays cached. Pinned user pages (0x71) whose range lies wholly in uncached user mappings of
- * such allocations get uncached kernel and user mappings, those wholly in write-combined ones
- * write-combined mappings; any other range that lies partly in them is refused
- * (NV_ERR_INVALID_ADDRESS).
+ * touches a device. The pages are ordinary kernel pages. On x86 an uncached (cache == 1)
+ * allocation gets a UC- direct map (`set_pages_array_uc`), UC vmap, and UC- user mappings; a
+ * write-combined (cache == 2) allocation gets a WC direct map (`set_pages_array_wc`), WC vmap,
+ * and WC user mappings when PAT is active (falling back to UC- direct map + UC vmap when PAT is
+ * disabled); elsewhere allocations stay cached. Pinned user pages (0x71) whose range lies wholly
+ * in uncached user mappings of such allocations get uncached kernel and user mappings, those
+ * wholly in write-combined ones write-combined mappings; any other range that lies partly in them
+ * is refused (NV_ERR_INVALID_ADDRESS).
  *
  * An allocation lives while it has users: the RM object (until nv_rs_rmapi_os_free_pages)
  * and every file that carries a mapping context of it (until the file is released; the
@@ -1134,13 +1140,17 @@ struct nv_rs_rmapi_alloc {
      * GPU DMA lookups read `external_dma_addrs[]` directly and final teardown defers
      * `external_rel_work` onto `nv_rs_ext_release_wq` outside `nv_rs_rmapi_lock`. */
     bool external_dma;
-    /* `cache` is uncached or write-combined and the kernel mapping of the pages was made uncached
-     * (nv_rs_sysmem_make_uncached): user mappings carry `cache`, the kernel mapping (vmap) is uncached as the
-     * original's for either type, and the pages get their write-back attribute back before they are freed or
-     * pooled. For pinned user pages (`user_pinned`, nv_rs_rmapi_os_lock_user_pages): every page of the range lies in
-     * a user mapping of such allocations, all of one type, which is `cache`; kernel and user mappings follow it and
-     * the pages' attribute stays their allocation's. */
+    /* `kernel_uc` is true whenever `cache` is uncached (1) or write-combined (2) and the kernel
+     * direct-map attribute was changed away from WB (`set_pages_array_uc` or `set_pages_array_wc`),
+     * so WB must be restored before releasing to the page allocator or WB pool. `kernel_wc` is true
+     * specifically when the direct-map attribute is `_PAGE_CACHE_MODE_WC` (`cache == 2` with x86
+     * PAT active): its kernel vmap and user mappings are both WC (zero PAT aliasing) and its
+     * contiguous high-order runs are eligible for the WC-only PAT page pool. For pinned user pages
+     * (`user_pinned`, nv_rs_rmapi_os_lock_user_pages): every page of the range lies in user mappings
+     * of such allocations, all of one type, which is `cache`; kernel and user mappings follow it and
+     * the pages' direct-map attribute stays their source allocation's. */
     bool kernel_uc;
+    bool kernel_wc;
     /* Pinned user pages: the allocations of this node whose user mappings the range was pinned through, each once
      * however many areas of the range map it and holding one use until this record is destroyed, so none restores
      * write-back, pools or frees its pages while this record still pins and maps them. Never another pinned record
@@ -1214,17 +1224,19 @@ MODULE_PARM_DESC(system_memory_pool_retain_mb,
 module_param_named(NVreg_SystemMemoryPoolRetainMB, system_memory_pool_retain_mb, int, 0644);
 
 /*
- * Shrinker-backed high-order PAT page pool for already-UC- sysmem pages (O7,
- * matching stock nv-vm.c:121,324-370,1058). Keeps order-5..9 (128 KiB..2 MiB)
- * contiguous UC- chunks (shared by cache==1 UC and cache==2 WC allocations)
- * with fast WC-vmap background zero-scrubbing so repeated pushbuffer allocs
- * avoid set_pages_array_uc/wb IPI+WBINVD. All pooled pages are restored to WB
- * and freed under kernel shrinker pressure and on module exit.
+ * Shrinker-backed high-order PAT page pool for already-WC (`_PAGE_CACHE_MODE_WC`)
+ * sysmem pages (O7). Keeps order-5..9 (128 KiB..2 MiB) contiguous WC chunks from
+ * `cache == 2` (`NV_MEMORY_WRITECOMBINED`) allocations when x86 PAT is active,
+ * scrubbing dirty chunks directly through their WC kernel direct-map address at
+ * full write-combining DRAM bandwidth (~25-50 GB/s, zero PAT aliasing, zero
+ * IPI+WBINVD on reuse). `cache == 1` (`UC-`) pages never enter this pool and are
+ * never CPU-`memset()` scrubbed through `UC-`. All pooled pages are restored to
+ * WB and freed under kernel shrinker pressure and on module exit.
  */
 static unsigned int pat_page_pool_mb = 160;
 module_param(pat_page_pool_mb, uint, 0644);
 MODULE_PARM_DESC(pat_page_pool_mb,
-                 "Max MiB of high-order UC- sysmem pages cached in shrinker-backed PAT pool (0=disabled, default 160)");
+                 "Max MiB of high-order WC sysmem pages cached in shrinker-backed PAT pool (0=disabled, default 160)");
 
 /*
  * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
@@ -2268,6 +2280,15 @@ static inline void nv_rs_pool_claim_release_locked(enum nv_rs_pool_kind kind, u6
     }
 }
 
+static inline bool nv_rs_pat_wc_supported(void)
+{
+#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
+    return pat_enabled();
+#else
+    return false;
+#endif
+}
+
 #ifdef CONFIG_X86
 #define NV_RS_PAT_MIN_ORDER 5U
 #define NV_RS_PAT_MAX_ORDER 9U
@@ -2317,7 +2338,8 @@ static inline u64 nv_rs_rmapi_total_pool_pages(void)
 
 static bool nv_rs_pat_pool_enabled(void)
 {
-    return smp_load_acquire(&nv_rs_pat_pool_inited) &&
+    return nv_rs_pat_wc_supported() &&
+           smp_load_acquire(&nv_rs_pat_pool_inited) &&
            READ_ONCE(pat_page_pool_mb) > 0 &&
            atomic_read(&nv_rs_pat_pool_stopping) == 0;
 }
@@ -2360,11 +2382,13 @@ static bool nv_rs_pat_pool_can_reuse(u64 count, u64 claimed)
            avail_fit > claimed && avail_fit - claimed >= count;
 }
 
-/* Zeroes a contiguous UC- chunk directly through its UC- kernel direct-map
- * address (matching its direct-map PAT attribute with a single memory type,
- * avoiding x86 WC/UC- aliasing and avoiding global IPI TLB shootdowns). In
- * background mode (`check_stop == true`), yields every 64 KiB and aborts promptly
- * when the pool is stopping. */
+/* Zeroes a contiguous WC (`_PAGE_CACHE_MODE_WC`) chunk directly through its WC
+ * kernel direct-map address (matching its direct-map PAT attribute with a single
+ * memory type, avoiding x86 PAT aliasing, avoiding global IPI TLB shootdowns,
+ * and running at full write-combining DRAM bandwidth ~25-50 GB/s; `UC-` pages
+ * never enter this pool). Yields every 64 KiB in both background and foreground
+ * modes, and aborts promptly in background mode (`check_stop == true`) when the
+ * pool is stopping. */
 static bool nv_rs_pat_scrub_chunk(struct nv_rs_pat_chunk *chunk, bool check_stop)
 {
     u8 *base = (u8 *)page_address(chunk->head);
@@ -2383,9 +2407,10 @@ static bool nv_rs_pat_scrub_chunk(struct nv_rs_pat_chunk *chunk, bool check_stop
         }
         memset(base + ((size_t)off << PAGE_SHIFT), 0, (size_t)step << PAGE_SHIFT);
         off += step;
-        if (check_stop)
-            cond_resched();
+        cond_resched();
     }
+    /* Drain CPU write-combining buffers (`mfence` on x86) and order all subsequent
+     * CPU and GPU accesses after the zero stores. */
     mb();
     return completed;
 }
@@ -2589,9 +2614,9 @@ static bool nv_rs_pat_pool_try_push_chunk(u8 order_idx, struct page *head, u32 s
     return pushed;
 }
 
-/* Scans `pages[0..count]` of a UC- allocation for aligned contiguous order-5..9
- * chunks, pushes them into the UC- PAT pool, compacts non-pooled pages
- * in-place into `pages[0..leftover]`, and returns `leftover`. */
+/* Scans `pages[0..count]` of a WC (`_PAGE_CACHE_MODE_WC`) allocation for aligned
+ * contiguous order-5..9 chunks, pushes them into the WC PAT pool, compacts
+ * non-pooled pages in-place into `pages[0..leftover]`, and returns `leftover`. */
 static u64 nv_rs_pat_pool_push_pages(struct page **pages, u64 count)
 {
     u64 i = 0, leftover = 0;
@@ -2629,9 +2654,9 @@ static u64 nv_rs_pat_pool_push_pages(struct page **pages, u64 count)
     return leftover;
 }
 
-/* Pops up to `count` already-UC- zeroed pages from the PAT pool (shared by
- * cache==1 UC and cache==2 WC allocations). Clean chunks are returned with zero
- * scrubbing; dirty chunks are scrubbed inline via temporary WC `vmap`. */
+/* Pops up to `count` already-WC zeroed pages from the PAT pool (`cache == 2` WC
+ * allocations only, when x86 PAT is active). Clean chunks are returned with zero
+ * scrubbing; dirty chunks are scrubbed inline through their WC direct-map address. */
 static u64 nv_rs_pat_pool_pop_pages(struct page **out_pages, u64 count,
                                     enum nv_rs_pool_kind claim_kind, u64 *local_claim)
 {
@@ -2724,7 +2749,6 @@ static u64 nv_rs_pat_pool_pop_pages(struct page **out_pages, u64 count,
         for (k = 0; k < chunk->nr_pages; k++)
             out_pages[filled++] = chunk->head + k;
         kfree(chunk);
-        cond_resched();
     }
     if (!list_empty(&bad_chunks))
         (void)nv_rs_pat_chunk_free_list(&bad_chunks);
@@ -2826,6 +2850,12 @@ static void nv_rs_pat_pool_init(void)
     INIT_WORK(&nv_rs_pat_scrub_work, nv_rs_pat_scrub_work_fn);
     atomic_set(&nv_rs_pat_pool_stopping, 1);
     smp_store_release(&nv_rs_pat_pool_inited, false);
+
+    if (!nv_rs_pat_wc_supported()) {
+        if (READ_ONCE(pat_page_pool_mb) > 0)
+            pr_info("nvidia_rs: x86 PAT WC unsupported or disabled; leaving PAT pool disabled\n");
+        return;
+    }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
     nv_rs_pat_shrinker = shrinker_alloc(0, "nv-rs-pat-pool");
@@ -3174,18 +3204,33 @@ static noinline bool nv_rs_rmapi_pool_fit_memory_max(u64 count, u64 map_pages, b
 }
 
 /* The page-attribute changes of the original's nv_set_pages_array_type (580.178.04 nv-vm.c:106-128), which it has
- * on x86 only (conftest-guarded set_pages_array_*). nv_rs_sysmem_make_uncached and nv_rs_sysmem_may_release
+ * on x86 only (conftest-guarded set_pages_array_*), plus `set_pages_array_wc` for `cache == 2` WC allocations when
+ * x86 PAT is active. nv_rs_sysmem_make_uncached, nv_rs_sysmem_make_wc, and nv_rs_sysmem_may_release
  * (src/nvidia/kernel/rmapi_memory.rs) call them and decide what a failure means. set_pages_array_* take an int count:
  * a larger allocation is never changed, so it has nothing to restore. */
 int nv_rs_sysmem_make_uncached(struct page **pages, u64 count);
+int nv_rs_sysmem_make_wc(struct page **pages, u64 count);
 bool nv_rs_sysmem_may_release(struct page **pages, u64 count, bool kernel_uc);
 bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count);
+bool nv_rs_rmapi_os_pages_wc(struct page **pages, u64 count);
 bool nv_rs_rmapi_os_pages_wb(struct page **pages, u64 count);
 bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count)
 {
 #ifdef CONFIG_X86
     return count <= INT_MAX && set_pages_array_uc(pages, (int)count) == 0;
 #else
+    (void)pages;
+    (void)count;
+    return false;
+#endif
+}
+bool nv_rs_rmapi_os_pages_wc(struct page **pages, u64 count)
+{
+#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
+    return pat_enabled() && count <= INT_MAX && set_pages_array_wc(pages, (int)count) == 0;
+#else
+    (void)pages;
+    (void)count;
     return false;
 #endif
 }
@@ -3194,6 +3239,8 @@ bool nv_rs_rmapi_os_pages_wb(struct page **pages, u64 count)
 #ifdef CONFIG_X86
     return count > INT_MAX || set_pages_array_wb(pages, (int)count) == 0;
 #else
+    (void)pages;
+    (void)count;
     return true;
 #endif
 }
@@ -3246,8 +3293,8 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
 u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents, size_t count,
                                  bool read_only, u64 bar1_cookie, s32 descriptor, u64 *address);
 void nv_rs_rmapi_os_revoke_bar1_cookie(u32 gpu_id, u64 bar1_cookie);
-void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id);
-bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
+void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end);
+void nv_rs_rmapi_bar1_static_ready(u32 gpu_id, u64 static_end);
 void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id));
 static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost);
 static void nv_rs_rmapi_revoke_gpu_dyn_bar1(int minor, unsigned int generation, u32 gpu_id);
@@ -3991,7 +4038,7 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
          * They are never pinned records themselves, so this does not recurse further. */
         nv_rs_rmapi_put_sources(alloc->sources, alloc->source_count);
         nv_rs_rmapi_shared_release(alloc->extent);
-    } else if (alloc->kernel_uc && !alloc->contiguous &&
+    } else if (alloc->kernel_wc && !alloc->contiguous &&
                alloc->count >= (1ULL << NV_RS_PAT_MIN_ORDER) && nv_rs_pat_pool_enabled()) {
         u64 leftover = nv_rs_pat_pool_push_pages(alloc->pages, alloc->count);
         if (leftover > 0) {
@@ -4894,12 +4941,14 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     u64 pool, map_pages;
     u64 tok = 0;
     bool ok;
+    bool want_wc;
     bool trimmed_reuse = false;
     bool trimmed_fresh = false;
     if (!count || cache > 2)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     if (page != PAGE_SIZE)
         return NV_RS_STATUS_NOT_SUPPORTED;
+    want_wc = (cache == 2) && nv_rs_pat_wc_supported();
     map_pages = nv_rs_rmapi_dma_map_pages(count);
     for (;;) {
         bool can_reuse = false;
@@ -4910,8 +4959,9 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
          * under this lock, for the same reason as the pop and the claim: a snapshot taken outside it can count a page
          * twice or not at all (AllocLedger::unclaimed_pool). */
         pool = nv_rs_rmapi_total_pool_pages();
-        /* Only claim pool reuse when this allocation's matching pool (WB vs UC- PAT) has enough
-         * unclaimed poppable pages to cover `count`, preventing cross-pool over-admission. */
+        /* Only claim pool reuse when this allocation's matching pool (WB vs WC PAT) has enough
+         * unclaimed poppable pages to cover `count`, preventing cross-pool over-admission. `cache == 1`
+         * (`UC-`) never uses the PAT pool. */
         if (!(contiguous && count > 1)) {
             if (cache == 0) {
                 u64 avail = nv_rs_sysmem_pool_len();
@@ -4920,7 +4970,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                                     : 0;
                 match_kind = NV_RS_POOL_WB;
                 can_reuse = unclaimed >= count;
-            } else {
+            } else if (want_wc) {
                 match_kind = NV_RS_POOL_PAT;
                 can_reuse = nv_rs_pat_pool_can_reuse(count, nv_rs_pool_claims[NV_RS_POOL_PAT]);
             }
@@ -5007,7 +5057,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             u32 limit = (u32)min_t(u64, count, UINT_MAX);
             index = nv_rs_sysmem_pool_pop_pages(&alloc->pages[0], limit,
                                                 claim_kind, &local_claim);
-        } else if (cache != 0) {
+        } else if (want_wc) {
             pat_pooled = nv_rs_pat_pool_pop_pages(&alloc->pages[0], count,
                                                   claim_kind, &local_claim);
             index = pat_pooled;
@@ -5091,12 +5141,20 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     alloc->cache = cache;
     alloc->writable = true;
     alloc->contiguous = contiguous && count > 1;
-    /* Set direct-map UC- attribute on freshly allocated pages only: `pages[0..pat_pooled]`
-     * already hold `_PAGE_CACHE_MODE_UC_MINUS` from the PAT pool (matching Stock nv-vm.c:121,1058). */
+    /* Set direct-map PAT attribute on freshly allocated pages only:
+     * - `want_wc` (`cache == 2` with x86 PAT active): `_PAGE_CACHE_MODE_WC` via
+     *   `set_pages_array_wc()`, matching `pages[0..pat_pooled]` from the WC PAT
+     *   pool, kernel `vmap`, and userspace `pgprot_writecombine` with zero aliasing.
+     * - `cache == 1` (or `cache == 2` without PAT): `_PAGE_CACHE_MODE_UC_MINUS` via
+     *   `set_pages_array_uc()`, matching Stock `nv-vm.c:121,1058` (`pat_pooled == 0`). */
     if (cache != 0) {
         u64 fresh = count - pat_pooled;
-        int pat_rc = fresh > 0 ? nv_rs_sysmem_make_uncached(&alloc->pages[pat_pooled], fresh) : 0;
+        int pat_rc = 0;
 
+        if (fresh > 0) {
+            pat_rc = want_wc ? nv_rs_sysmem_make_wc(&alloc->pages[pat_pooled], fresh)
+                             : nv_rs_sysmem_make_uncached(&alloc->pages[pat_pooled], fresh);
+        }
         if (pat_rc < 0) {
             if (pat_pooled > 0 && nv_rs_sysmem_may_release(alloc->pages, pat_pooled, true))
                 nv_rs_rmapi_free_page_array(alloc->pages, pat_pooled);
@@ -5108,6 +5166,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         }
         if (pat_rc == 0) {
             alloc->kernel_uc = true;
+            alloc->kernel_wc = want_wc;
         } else {
             /* Fresh tail fell back to WB: restore WB on any PAT-pooled prefix so all pages match. */
             if (pat_pooled > 0 && !nv_rs_sysmem_may_release(alloc->pages, pat_pooled, true)) {
@@ -5119,6 +5178,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 return NV_RS_STATUS_NO_MEMORY;
             }
             alloc->kernel_uc = false;
+            alloc->kernel_wc = false;
         }
     }
     mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -5329,16 +5389,21 @@ void nv_rs_rmapi_os_release_retained(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
 
-/* nv_vmap (580.178.04 nv-vm.c:634-656), which nv_alloc_kernel_mapping asks for a cached mapping only for
- * NV_MEMORY_CACHED (nv.c:3762-3763): PAGE_KERNEL_NOCACHE for pages whose kernel mapping was made uncached, the
- * write-combined allocation's own vmap included (nv_vmap has no write-combined protection). Pinned user pages whose
- * range lies wholly in write-combined user mappings are mapped write-combined instead, the type of those mappings;
- * the original maps every pinned range PAGE_KERNEL_NOCACHE (nv_register_user_pages, nv.c:3390). */
+static inline bool nv_rs_rmapi_kernel_is_wc(const struct nv_rs_rmapi_alloc *alloc)
+{
+    return alloc->kernel_wc || (alloc->kernel_uc && alloc->user_pinned && alloc->cache == 2);
+}
+
+/* Kernel vmap protection for `alloc`:
+ * - WB (`PAGE_KERNEL`) when `!alloc->kernel_uc`;
+ * - WC (`pgprot_writecombine(PAGE_KERNEL)`) when `alloc->kernel_wc` (matching its WC direct-map and WC user
+ *   mappings with zero PAT aliasing) or for pinned user pages whose range lies wholly in WC user mappings;
+ * - UC (`PAGE_KERNEL_NOCACHE`) otherwise (`cache == 1` uncached, or `cache == 2` without x86 PAT). */
 static pgprot_t nv_rs_rmapi_kernel_prot(const struct nv_rs_rmapi_alloc *alloc)
 {
 #ifdef CONFIG_X86
     if (alloc->kernel_uc)
-        return alloc->user_pinned && alloc->cache == 2 ? pgprot_writecombine(PAGE_KERNEL) : PAGE_KERNEL_NOCACHE;
+        return nv_rs_rmapi_kernel_is_wc(alloc) ? pgprot_writecombine(PAGE_KERNEL) : PAGE_KERNEL_NOCACHE;
 #endif
     return PAGE_KERNEL;
 }
@@ -5632,6 +5697,8 @@ u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *byt
                     smp_wmb();
                     memcpy((u8 *)alloc->kernel + offset, bytes, length);
                 }
+                if (nv_rs_rmapi_kernel_is_wc(alloc))
+                    wmb();
                 nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_dev, &sync_ctx);
                 nv_rs_rmapi_sync_bounced_range_locked(alloc, &sync_ctx, true);
             }
@@ -11344,8 +11411,9 @@ static bool nv_rs_rmapi_dyn_bar1_admitted(int gpu, unsigned int generation)
     return live;
 }
 
-void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id)
+static void nv_rs_rmapi_bar1_publish_state(u32 gpu_id, bool runtime_live, u64 static_end)
 {
+    struct pci_dev *pdev = NULL;
     unsigned long flags;
     int i;
 
@@ -11355,12 +11423,33 @@ void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id)
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
 
-        if (node->live && node->gpu_id == gpu_id && !node->dyn_bar1_pm_lost)
-            node->dyn_bar1_runtime_live = true;
+        if (node->live && node->gpu_id == gpu_id && !node->dyn_bar1_pm_lost) {
+            node->dyn_bar1_runtime_live = runtime_live;
+            node->dyn_bar1_configured = true;
+            node->dyn_bar1_static_end = static_end;
+            if (!pdev && node->pdev)
+                pdev = pci_dev_get(node->pdev);
+        }
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     mutex_unlock(&nv_rs_dyn_bar1_lock);
     mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
+    /* Run without holding nv_rs_dyn_bar1_lock or nv_rs_rmapi_lock: revoke any raw BAR1 dma-buf
+     * exported before activation that extends beyond the verified static BAR1 ceiling. */
+    if (pdev) {
+        nv_rs_dmabuf_revoke_raw_bar1_above(pdev, static_end);
+        pci_dev_put(pdev);
+    }
+}
+
+void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end)
+{
+    nv_rs_rmapi_bar1_publish_state(gpu_id, true, static_end);
+}
+
+void nv_rs_rmapi_bar1_static_ready(u32 gpu_id, u64 static_end)
+{
+    nv_rs_rmapi_bar1_publish_state(gpu_id, false, static_end);
 }
 
 static void nv_rs_dyn_bar1_free(struct kref *kref)
@@ -11605,8 +11694,57 @@ static void nv_rs_notify_modeset_bar1_revoke(u32 gpu_id)
     mutex_unlock(&nv_rs_modeset_bar1_revoke_lock);
 }
 
+bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out)
+{
+    unsigned long flags;
+    bool bounded = false;
+    u64 limit = 0;
+    int i;
+
+    if (!pdev || !limit_out)
+        return false;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (node->live && node->pdev == pdev && node->dyn_bar1_configured) {
+            bounded = true;
+            limit = node->dyn_bar1_static_end;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (bounded)
+        *limit_out = limit;
+    return bounded;
+}
+
+void nv_rs_rmapi_drop_revoked_dmabuf_pins(u32 gpu_id)
+{
+    struct pci_dev *pdev = NULL;
+    unsigned long flags;
+    int i;
+
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (node->live && node->gpu_id == gpu_id && node->pdev) {
+            pdev = pci_dev_get(node->pdev);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (pdev) {
+        nv_rs_dmabuf_drop_pdev_pins(pdev);
+        pci_dev_put(pdev);
+    }
+}
+
 static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost)
 {
+    struct pci_dev *pdev = NULL;
     unsigned long flags;
     int i;
 
@@ -11619,6 +11757,9 @@ static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost)
         if (node->live && node->gpu_id == gpu_id) {
             node->dyn_bar1_runtime_live = false;
             node->dyn_bar1_pm_lost |= pm_lost;
+            node->dyn_bar1_static_end = 0;
+            if (!pdev && node->pdev)
+                pdev = pci_dev_get(node->pdev);
         }
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
@@ -11626,6 +11767,11 @@ static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost)
     nv_rs_rmapi_revoke_dyn_bar1_matching_locked(false, gpu_id, 0, false, -1, 0);
     mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
     nv_rs_notify_modeset_bar1_revoke(gpu_id);
+    if (pdev) {
+        nv_rs_dmabuf_revoke_dyn_bar1(pdev);
+        nv_rs_dmabuf_flush_unpins();
+        pci_dev_put(pdev);
+    }
 }
 
 static void nv_rs_rmapi_revoke_gpu_dyn_bar1(int minor, unsigned int generation, u32 gpu_id)
@@ -12464,6 +12610,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->userd_pm_lost = false;
         node->dyn_bar1_runtime_live = false;
         node->dyn_bar1_pm_lost = false;
+        node->dyn_bar1_configured = false;
+        node->dyn_bar1_static_end = 0;
         node->live = true;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     }
@@ -12480,6 +12628,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->userd_runtime_live = false;
         node->dyn_bar1_runtime_live = false;
         node->dyn_bar1_pm_lost = false;
+        node->dyn_bar1_configured = false;
+        node->dyn_bar1_static_end = 0;
         node->dev = NULL;
         node->pdev = NULL;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
@@ -12723,6 +12873,9 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         unsigned long flags;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].live = false;
+        nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_runtime_live = false;
+        nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_configured = false;
+        nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_static_end = 0;
         dev = nv_rs_rmapi_gpu_nodes[minor].dev ? get_device(nv_rs_rmapi_gpu_nodes[minor].dev) : NULL;
         nv_rs_rmapi_gpu_nodes[minor].dev = NULL;
         nv_rs_rmapi_gpu_nodes[minor].pdev = NULL;

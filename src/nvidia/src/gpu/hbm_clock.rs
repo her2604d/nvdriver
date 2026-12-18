@@ -2290,6 +2290,17 @@ pub const fn gp100_live_mclk_khz(raw_coeff: u32) -> Option<u32> {
     }
 }
 
+/// Classifies GP100 live readback: bus-error words are failed reads, while
+/// readable coefficients outside the supported decoder shape remain unread.
+pub const fn gp100_live_mclk_khz_status(
+    raw_coeff: u32,
+) -> Result<Option<u32>, super::telemetry_validity::ReadFailure> {
+    if raw_coeff == u32::MAX || (raw_coeff >> 20) == 0xbad {
+        return Err(super::telemetry_validity::ReadFailure::Unreadable);
+    }
+    Ok(gp100_live_mclk_khz(raw_coeff))
+}
+
 /// Resolves the static [`HbmArchProfile`] matching `PMC_BOOT_0`, if any.
 #[inline]
 pub const fn profile_for_boot0(boot0: u32) -> Option<&'static HbmArchProfile> {
@@ -4158,6 +4169,11 @@ mod tests {
         assert_eq!(gp100_live_mclk_khz(u32::MAX), None);
         assert_eq!(gp100_live_mclk_khz(0xbadf_1100), None);
         assert_eq!(gp100_live_mclk_khz(0x0001_0a01), None);
+        assert_eq!(gp100_live_mclk_khz_status(0x0001_0a01), Ok(None));
+        assert_eq!(
+            gp100_live_mclk_khz_status(u32::MAX),
+            Err(crate::gpu::telemetry_validity::ReadFailure::Unreadable)
+        );
     }
 
     #[test]

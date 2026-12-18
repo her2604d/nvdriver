@@ -216,6 +216,7 @@ pub mod sriov_vgpu;
 pub mod stage;
 pub mod stall_scope;
 pub mod sync_timeline;
+pub mod telemetry_validity;
 #[cfg(test)]
 pub(crate) mod test_mmio;
 pub mod thermal_power;

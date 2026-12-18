@@ -2721,14 +2721,19 @@ pub(crate) fn pre(
             return Some(0);
         }
         // NV2080_CTRL_CMD_FB_GET_INFO_V2 (`0x2080_1303`): when every requested index is a host-
-        // managed VRAM heap metric (`0x09` HEAP_SIZE, `0x12` LARGEST_FREE_REGION, `0x16` HEAP_FREE),
-        // answer directly on the host without a GSP-RM RPC.
+        // managed VRAM heap or dynamic BAR1 metric (`0x09`, `0x12`, `0x16`, and `0x1d`/`0x1f`
+        // when dynamic BAR1 is active), answer directly on the host without a GSP-RM RPC.
         0x2080_1303 if m.class == 0x2080 && params.len() >= 4 => {
             let count = rd(params, 0) as usize;
+            let dyn_bar1 = g.dyn_bar1.is_active();
             if count > 0
                 && count <= 128
                 && params.len() >= 4 + count * 8
-                && (0..count).all(|i| matches!(rd(params, 4 + i * 8), 0x09 | 0x12 | 0x16))
+                && (0..count).all(|i| match rd(params, 4 + i * 8) {
+                    0x09 | 0x12 | 0x16 => true,
+                    0x1d | 0x1f => dyn_bar1,
+                    _ => false,
+                })
             {
                 let st = patch_fb_info_v2_heap(g, node, m.gpu, params)
                     .err()
@@ -3991,20 +3996,23 @@ fn patch_fb_info_v2_heap(
     if params.len() < 4 + count * 8 {
         return Ok(());
     }
+    let bar1_stats = g.dyn_bar1.stats();
     let mut needs_ram = false;
     let mut needs_total = false;
     let mut needs_free = false;
     let mut needs_largest_free = false;
+    let mut needs_bar1 = false;
     for i in 0..count {
         match rd(params, 4 + i * 8) {
             0x07 | 0x08 if g.mem.vram_limit_bytes != 0 => needs_ram = true,
             0x09 => needs_total = true,
             0x12 => needs_largest_free = true,
             0x16 => needs_free = true,
+            0x1d | 0x1f if bar1_stats.is_some() => needs_bar1 = true,
             _ => {}
         }
     }
-    if !needs_ram && !needs_total && !needs_free && !needs_largest_free {
+    if !needs_ram && !needs_total && !needs_free && !needs_largest_free && !needs_bar1 {
         return Ok(());
     }
     let region = nv_rs_core::rmapi::memory::Extent {
@@ -4034,12 +4042,13 @@ fn patch_fb_info_v2_heap(
         0 => g.mem.pma_total(),
         limit => g.mem.pma_total().min(limit),
     };
-    nv_rs_core::rmapi::gpu::patch_fb_info_v2_gsp_reply(
+    nv_rs_core::rmapi::gpu::patch_fb_info_v2_gsp_reply_with_bar1(
         params,
         g.mem.vram_limit_bytes,
         total.max(pma_total),
         free,
         largest_free,
+        bar1_stats,
     );
     Ok(())
 }

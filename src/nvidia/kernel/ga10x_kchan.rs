@@ -3,7 +3,7 @@
 //! Blackwell (`DriverProfile` + `ga10x_objects` + `ga10x_mem`).
 //!
 //! Sequence matches stock `ceutilsConstruct_IMPL` (`ce_utils.c:248-404`): copy engine selection,
-//! kernel ChID/TSG id reservation, instance block / USERD / method buffer / notifier / channel
+//! kernel ChID reservation, instance block / USERD / method buffer / notifier / channel
 //! buffer allocation, internal client/device/subdevice/VA space + server PDEs, page-table
 //! mapping + TLB invalidate, channel alloc (`_memUtilsAllocateChannel`, `mem_utils_gm107.c:
 //! 1086-1234`, with optional sysmem USERD -> VRAM USERD fallback), optional extra child object
@@ -41,7 +41,7 @@ unsafe extern "C" {
 /// `NV_ERR_INSUFFICIENT_RESOURCES`: no copy engine qualifies (`ceutilsGetFirstCe_IMPL`,
 /// `ce_utils.c:85-88`).
 pub(crate) const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
-/// `NV_ERR_NO_FREE_FIFOS`: no kernel ChID or TSG id left.
+/// `NV_ERR_NO_FREE_FIFOS`: no kernel ChID left.
 const ST_NO_FREE_FIFOS: u32 = 0x4f;
 
 /// One kernel copy-engine channel owned by `Ga10xGpu`. Valid all-zero (nothing allocated,
@@ -61,7 +61,7 @@ pub(crate) struct KernelCeChannel {
     /// Kernel ChID (0 = none; ChID 0 is GSP-RM's) and instance block PA in kernel-side VRAM.
     pub chid: u32,
     pub inst: u64,
-    /// Internal channel group TSG id (0 = none).
+    /// Internal channel group TSG id (0 = GSP-RM auto-assigned).
     pub tsg: u32,
     /// Work-submit token (`(gb20x << 30) | (runlist << 16) | chid`) written into the notifier.
     pub token: u32,
@@ -333,13 +333,21 @@ fn channel(
     classes: Classes,
     pb: &mut [u8],
 ) -> Result<(), Fail> {
-    let encode_internal_tsg_id = g.gmc();
+    // Do NOT force `INTERNAL_TSG_ID_VALID` on GMCAPI/620: user `0xa06c` TSGs
+    // (`ga10x_objects::tsg_alloc`), standalone user channels (`ga10x_objects::channel_alloc`),
+    // golden context (`golden_run`), and CE scrubber (`ga10x_scrub`) all leave `TSG_ID_VALID` /
+    // `INTERNAL_TSG_ID_VALID` clear so GSP-RM auto-assigns a free `grpID` on each per-runlist
+    // `CHID_MGR` (`kfifoChidMgrAllocChannelGroupHwID` with `bFixedGrpID = NV_FALSE`,
+    // `kernel_fifo.c:1469-1480`; matches stock 620's `!IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED` bypass
+    // in `kernel_channel.c:2814-2829` where GSP allocates TSGs unknown to CPU-RM). Forcing a
+    // CPU-RM-picked `INTERNAL_TSG_ID` collides with live desktop TSGs (`NV_ERR_STATE_IN_USE 0x63`).
+    const ENCODE_INTERNAL_TSG_ID: bool = false;
     loop {
         let s = ch(g, cfg);
         let m = ChannelMemory {
             chid: s.chid,
             tsg: s.tsg,
-            encode_internal_tsg_id,
+            encode_internal_tsg_id: ENCODE_INTERNAL_TSG_ID,
             inst: s.inst,
             userd: s.userd,
             mthd: s.mthd,
@@ -424,19 +432,16 @@ fn choose_ce(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Reserves a kernel ChID (`1..8`) and an internal TSG id (`>= 1`) before issuing channel RPCs.
+/// Reserves a kernel ChID (`1..8`) before issuing channel RPCs. The internal TSG id stays `0`
+/// so GSP-RM auto-assigns a collision-free `grpID` from its per-runlist `CHID_MGR`.
 #[inline(never)]
 fn take_ids(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     let chid = kchan::kernel_chid(|c| g.objs.chid_used(c as usize))
         .ok_or(Fail::status(Step::Ids, ST_NO_FREE_FIFOS))?;
     g.objs.chid_set(chid as usize, true);
-    ch(g, cfg).chid = chid;
-    let tsg = g
-        .objs
-        .free_tsg_id()
-        .ok_or(Fail::status(Step::Ids, ST_NO_FREE_FIFOS))?;
-    g.objs.tsg_id_set(tsg, true);
-    ch(g, cfg).tsg = tsg;
+    let s = ch(g, cfg);
+    s.chid = chid;
+    s.tsg = 0;
     Ok(())
 }
 
@@ -678,14 +683,14 @@ fn token(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
 }
 
 /// Releases what a failed build or non-idle teardown may safely free (`kchan::release`).
-/// Returns `true` iff the ChID, TSG id, and instance block were freed.
+/// Returns `true` iff the ChID and instance block were freed.
 #[inline(never)]
 pub(crate) fn release(g: &mut Ga10xGpu, cfg: &KchanConfig) -> bool {
     release_with(g, cfg, false, None)
 }
 
 /// Releases an idle channel whose work has completely drained (`kchan::release_idle`).
-/// Runs `drain` after GSP-RM confirms the client free and before the ChID/TSG id are recycled so
+/// Runs `drain` after GSP-RM confirms the client free and before the ChID is recycled so
 /// any queued RC events still attribute to this channel. Returns `true` iff the IDs were freed.
 #[inline(never)]
 pub(crate) fn release_idle(g: &mut Ga10xGpu, cfg: &KchanConfig, drain: fn()) -> bool {
@@ -807,12 +812,11 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
         drain();
     }
     let s = ch(g, cfg);
-    let (chid, tsg, inst) = (s.chid, s.tsg, s.inst);
-    // ChID 0 and TSG id 0 are GSP-RM's, never ours.
+    let (chid, inst) = (s.chid, s.inst);
+    // ChID 0 is GSP-RM's, never ours.
     if chid != 0 {
         g.objs.chid_set(chid as usize, false);
     }
-    g.objs.tsg_id_set(tsg, false);
     g.mem.free(inst, 0x1000);
     let s = ch(g, cfg);
     s.chid = 0;
@@ -820,4 +824,181 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
     s.inst = 0;
     s.build.channel = false;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nv_rs_core::gpu::ga10x_gsp as fw;
+    use nv_rs_core::gpu::gsp_gmc::rm_layout::channel_alloc;
+    use nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES as H;
+    use nv_rs_core::gpu::kchan::{Geometry, Handles};
+
+    const TEST_HANDLES: Handles = Handles {
+        client: kchan::kernel_client::UVM,
+        device: 0xbaba_005d,
+        subdevice: 0xbaba_005e,
+        vaspace: 0xbaba_005f,
+        channel: 0xbaba_0061,
+        copy: 0xbaba_0062,
+        group: 0xbaba_0060,
+        error_notifier: 0xbaba_0063,
+        userd: 0xbaba_0064,
+    };
+
+    const TEST_KCHAN: KchanConfig = KchanConfig {
+        spec: Spec {
+            handles: TEST_HANDLES,
+            request_flags: 0,
+            uvm_owned: true,
+            extra: None,
+            geometry: Geometry {
+                channel_pages: 16,
+                channel_size: 16 * 4096,
+                gpfifo_offset: 0,
+                gpfifo_entries: 1024,
+                pb_va: 0x2_0000_0000,
+                notifier_va: 0x2_0001_0000,
+                notifier_size: 0x1000,
+                zero_word: None,
+                channel_cache: kchan::MEMORY_CACHED,
+                userd_page: None,
+            },
+        },
+        request_userd_sysmem: false,
+        slot: |g| &mut g.test_kchan,
+        pick_ce: pick_first_async_ce,
+        notes: KchanNotes {
+            copy_engine: b"test_kchan: ce\0",
+            chosen: b"test_kchan: chosen\0",
+            rpc: b"test_kchan: rpc\0",
+            mapped: b"test_kchan: mapped\0",
+            built: b"test_kchan: built\0",
+            userd: b"test_kchan: userd\0",
+            client_free: b"test_kchan: client_free\0",
+            free_unconfirmed: b"test_kchan: free_unconfirmed\0",
+            tlb_failed: b"test_kchan: tlb_failed\0",
+            ids_kept: b"test_kchan: ids_kept\0",
+        },
+    };
+
+    #[test]
+    fn kchan_leaves_internal_tsg_id_unset_and_skips_user_scrubber_and_held_golden_chids() {
+        let gpu_id = 0x0007_0061u32;
+        let layout = channel_alloc();
+        let classes = Classes {
+            channel: kchan::CLASS_CHANNEL_AMPERE,
+            copy: kchan::CLASS_COPY_AMPERE_B,
+        };
+        let mut alloc_reply = [0u8; H];
+        fw::wr32(&mut alloc_reply, 16, 0).unwrap();
+
+        let (chid, tsg, sent, chid_used_during, chid_used_after, golden_still_used) =
+            crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_ALLOC, &alloc_reply)],
+                |gsp| {
+                    let res = crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                        let g = crate::ga10x::get(gpu_id).unwrap();
+
+                        // Simulate an active desktop session: 50 user `0xa06c` TSGs and 50 user
+                        // channels (`chid 8..58`), plus an active CE scrubber (`chid 58`) and a
+                        // held golden channel occupying kernel `chid 1`.
+                        for i in 0..50usize {
+                            let u_client = 0xc1d0_0001u32 + (i as u32 / 4);
+                            let u_tsg = 0xa06c_0001u32 + i as u32;
+                            let u_chan = 0xc56f_0001u32 + i as u32;
+                            let u_chid = 8 + i as u32;
+                            g.objs.test_seed_tsg(i, u_client, u_tsg, 0x0b);
+                            g.objs.test_seed_chan(i, u_client, u_tsg, u_chan, u_chid);
+                            g.objs.chid_set(u_chid as usize, true);
+                        }
+                        let scrub_chid = g.objs.alloc_internal_chid().unwrap();
+                        assert_eq!(scrub_chid, 58);
+                        g.objs.chid_set(1, true); // held golden channel
+
+                        assert!(take_ids(g, &TEST_KCHAN).is_ok());
+                        let chid = g.test_kchan.chid;
+                        let tsg = g.test_kchan.tsg;
+                        let chid_used_during = g.objs.chid_used(chid as usize);
+
+                        g.test_kchan.ce = 2;
+                        g.test_kchan.inst = 0x5d00_0000;
+                        g.test_kchan.userd = 0x5d00_1000;
+                        g.test_kchan.userd_sysmem = false;
+                        g.test_kchan.mthd = 0x2_0000_0000;
+                        g.test_kchan.mthd_size = 0x1_0000;
+                        g.test_kchan.notifier = 0x2_0001_0000;
+
+                        let mut pb = std::vec![0u8; layout.bytes];
+                        assert!(channel(g, &TEST_KCHAN, &layout, classes, &mut pb).is_ok());
+
+                        // Release IDs cleanly as `release_idle` does once client free succeeds.
+                        g.test_kchan.build.client = false;
+                        g.test_kchan.inst = 0;
+                        g.test_kchan.userd = 0;
+                        g.test_kchan.mthd = 0;
+                        g.test_kchan.mthd_size = 0;
+                        g.test_kchan.notifier = 0;
+                        assert!(release_idle(g, &TEST_KCHAN, || {}));
+
+                        let chid_used_after = g.objs.chid_used(chid as usize);
+                        let golden_still_used = g.objs.chid_used(1);
+                        assert!(g.objs.chid_used(scrub_chid as usize));
+                        assert!(g.objs.chid_used(8));
+                        (
+                            chid,
+                            tsg,
+                            chid_used_during,
+                            chid_used_after,
+                            golden_still_used,
+                        )
+                    });
+                    let sent = gsp.test_cmdq_payload(0, H + layout.bytes);
+                    (res.0, res.1, sent, res.2, res.3, res.4)
+                },
+            );
+
+        // Skipped held golden `chid = 1` and stayed disjoint from user/scrubber `8..=58`.
+        assert_eq!(chid, 2);
+        // TSG ID is left 0 (GSP-RM auto-assigned, never colliding with desktop `grpID = 1`).
+        assert_eq!(tsg, 0);
+        assert!(chid_used_during);
+        assert!(!chid_used_after);
+        assert!(golden_still_used);
+
+        // Inspect exact `GSP_RM_ALLOC` wire payload for `NV_CHANNEL_ALLOC_PARAMS` (376 B R620).
+        assert_eq!(fw::rd32(&sent, 0).unwrap(), TEST_HANDLES.client);
+        assert_eq!(fw::rd32(&sent, 4).unwrap(), TEST_HANDLES.device);
+        assert_eq!(fw::rd32(&sent, 8).unwrap(), TEST_HANDLES.channel);
+        assert_eq!(fw::rd32(&sent, 12).unwrap(), classes.channel);
+
+        let params = &sent[H..H + layout.bytes];
+        let flags = fw::rd32(params, 0x14).unwrap();
+        assert_eq!(
+            flags,
+            kchan::OS04_FLAGS_PRIVILEGED_CHANNEL
+                | kchan::OS04_FLAGS_USERD_INDEX_PAGE_FIXED
+                | ((chid % 8) << kchan::OS04_FLAGS_USERD_INDEX_VALUE_SHIFT)
+                | ((chid / 8) << kchan::OS04_FLAGS_USERD_INDEX_PAGE_VALUE_SHIFT)
+        );
+        assert_eq!(
+            fw::rd32(params, layout.h_phys_channel_group).unwrap(),
+            TEST_HANDLES.group
+        );
+
+        let internal_flags = fw::rd32(params, layout.internal_flags).unwrap();
+        assert_eq!(
+            internal_flags & kchan::INTERNAL_TSG_ID_VALID,
+            0,
+            "INTERNAL_TSG_ID_VALID must stay clear so GSP-RM auto-assigns a collision-free grpID"
+        );
+        assert_eq!((internal_flags >> kchan::INTERNAL_TSG_ID_SHIFT) & 0xffff, 0);
+        assert_eq!(
+            internal_flags,
+            kchan::PRIVILEGE_KERNEL
+                | (kchan::ERROR_NOTIFIER_CTXDMA << 2)
+                | (kchan::ERROR_NOTIFIER_NONE << 4)
+                | kchan::INTERNAL_FLAGS_UVM_OWNED
+        );
+    }
 }

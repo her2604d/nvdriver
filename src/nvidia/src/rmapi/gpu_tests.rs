@@ -7273,6 +7273,47 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
         u32::from_le_bytes(gsp_valid_ram[8..12].try_into().unwrap()),
         (phys_fb_12g >> 10) as u32
     );
+
+    // Dynamic BAR1 stats (0x1d BAR1_AVAIL_SIZE, 0x1f BAR1_MAX_CONTIGUOUS_AVAIL_SIZE) are
+    // patched in KiB when dynamic BAR1 is active, and left untouched when None.
+    let mut gsp_bar1 = [0u8; 4 + 2 * 8];
+    gsp_bar1[0..4].copy_from_slice(&2u32.to_le_bytes());
+    gsp_bar1[4..8].copy_from_slice(&0x1du32.to_le_bytes());
+    gsp_bar1[8..12].copy_from_slice(&0x1111u32.to_le_bytes());
+    gsp_bar1[12..16].copy_from_slice(&0x1fu32.to_le_bytes());
+    gsp_bar1[16..20].copy_from_slice(&0x2222u32.to_le_bytes());
+    patch_fb_info_v2_gsp_reply_with_bar1(
+        &mut gsp_bar1,
+        0,
+        phys_client_12g,
+        phys_client_12g,
+        phys_client_12g,
+        None,
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_bar1[8..12].try_into().unwrap()),
+        0x1111
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_bar1[16..20].try_into().unwrap()),
+        0x2222
+    );
+    patch_fb_info_v2_gsp_reply_with_bar1(
+        &mut gsp_bar1,
+        0,
+        phys_client_12g,
+        phys_client_12g,
+        phys_client_12g,
+        Some((0x95f_0000, 0x600_0000)),
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_bar1[8..12].try_into().unwrap()),
+        (0x95f_0000u64 >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_bar1[16..20].try_into().unwrap()),
+        (0x600_0000u64 >> 10) as u32
+    );
 }
 
 #[test]
@@ -7282,7 +7323,7 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
     //    temp_celsius starts at 0 (unknown) so fan daemons fail safe until live 0x20400 succeeds.
     let gp100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
     assert_eq!(gp100.temp_celsius, 0);
-    // GP100 (Tesla P100) stock defaults: 715.5 MHz HBM2, 1189.5 MHz base / 1328 MHz boost.
+    // Preserve the architecture-seeded MCLK that existing raw consumers and RM replies use.
     assert_eq!(gp100.live_mclk_khz, 715_500);
     assert_eq!(gp100.live_gpc_khz, 1_189_500);
     assert_eq!(
@@ -13846,6 +13887,7 @@ struct Gp100Subdevice {
     who: Caller,
     client: u32,
     subdevice: u32,
+    gpu_id: u32,
 }
 
 impl Gp100Subdevice {
@@ -13858,9 +13900,14 @@ impl Gp100Subdevice {
     /// The same node for another chip (`boot0`, PCI device/vendor word), for the
     /// "other chips unchanged" checks.
     fn with_chip(boot0: u32, pci: u32) -> Self {
+        Self::with_gpu_id(boot0, pci, Self::GPU_ID)
+    }
+
+    fn with_gpu_id(boot0: u32, pci: u32, gpu_id: u32) -> Self {
         const BAD: u32 = 0xbadf_5040;
         let mut node = Box::new(Node::new());
         let mut gpu = v100(0);
+        gpu.card.gpu_id = gpu_id;
         gpu.card.pci_info.device_id = (pci >> 16) as u16;
         gpu.facts = Some(GpuFacts::new(boot0, pci, 0x118f_10de, 0xa1));
         node.gpus.add(gpu).unwrap();
@@ -13880,11 +13927,12 @@ impl Gp100Subdevice {
             who,
             client,
             subdevice,
+            gpu_id,
         }
     }
 
     fn facts(&mut self) -> &mut GpuFacts {
-        self.node.gpus.facts_mut(Self::GPU_ID).unwrap()
+        self.node.gpus.facts_mut(self.gpu_id).unwrap()
     }
 
     /// Runs one subdevice control; returns its RM status.
@@ -14122,6 +14170,7 @@ fn gp100_answers_the_doubled_clock_domains() {
         facts.live_gpc_khz = 1_189_500;
         facts.live_sys_khz = 1_075_000;
         facts.live_mclk_khz = 715_000;
+        facts.mclk_state = crate::gpu::telemetry_validity::State::Valid;
     };
 
     let mut p100 = Gp100Subdevice::new();
@@ -22071,11 +22120,11 @@ mod pr10_tests {
                 offset: u64,
                 length: u64,
                 read_only: bool,
-            ) -> Result<(u64, u64), NvStatus> {
+            ) -> Result<(u64, u64, bool), NvStatus> {
                 let (_, cookie) = self.reserve_one(offset, length, read_only)?;
                 let kva = self.next_kva;
                 self.next_kva += 0x10_0000;
-                Ok((kva, cookie))
+                Ok((kva, cookie, true))
             }
             fn kernel_video_phys_with_cookie(
                 &mut self,
@@ -22083,9 +22132,9 @@ mod pr10_tests {
                 offset: u64,
                 length: u64,
                 read_only: bool,
-            ) -> Result<(u64, u64), NvStatus> {
+            ) -> Result<(u64, u64, bool), NvStatus> {
                 let (bar1_off, cookie) = self.reserve_one(offset, length, read_only)?;
-                Ok((BAR1_PHYS + bar1_off, cookie))
+                Ok((BAR1_PHYS + bar1_off, cookie, true))
             }
             fn kernel_unmap_io(&mut self, address: u64) {
                 self.unmap_events.push(("kernel_unmap_io", address));
@@ -22557,10 +22606,14 @@ mod pr10_tests {
         );
         let cookie_phys = *os.active_cookies.last().unwrap();
 
-        // Also seed a static-identity (`bar1_cookie == 0`) mapping on `gpu_id` and a dynamic
-        // BAR1 kernel mapping on an unrelated GPU (`gpu_other`) to verify strict filtering.
+        // Also seed a non-hybrid static (`runtime_bar1 == false`) mapping on `gpu_id`, two hybrid
+        // static-prefix (`bar1_cookie == 0, runtime_bar1 == true`) mappings (one ioremap, one
+        // phys_only) on `gpu_id`, and a dynamic BAR1 kernel mapping on an unrelated GPU
+        // (`gpu_other`) to verify strict filtering and teardown.
         let gpu_other = gpu_id + 0x100;
         let static_kva = 0xffff_b000_0000_1000u64;
+        let hybrid_static_io_kva = 0xffff_b000_0000_1800u64;
+        let hybrid_static_phys = 0x0000_00e0_0000_1000u64;
         let other_gpu_kva = 0xffff_b000_0000_2000u64;
         node.classes
             .memory
@@ -22575,6 +22628,39 @@ mod pr10_tests {
                 kernel_io: true,
                 userd_cookie: 0,
                 bar1_cookie: 0,
+                runtime_bar1: false,
+            })
+            .unwrap();
+        node.classes
+            .memory
+            .add_mapping(memory::Mapping {
+                client: kcl2,
+                memory: 0x205,
+                gpu: gpu_id,
+                address: hybrid_static_io_kva,
+                video: true,
+                kernel: true,
+                phys_only: false,
+                kernel_io: true,
+                userd_cookie: 0,
+                bar1_cookie: 0,
+                runtime_bar1: true,
+            })
+            .unwrap();
+        node.classes
+            .memory
+            .add_mapping(memory::Mapping {
+                client: kcl2,
+                memory: 0x206,
+                gpu: gpu_id,
+                address: hybrid_static_phys,
+                video: true,
+                kernel: true,
+                phys_only: true,
+                kernel_io: false,
+                userd_cookie: 0,
+                bar1_cookie: 0,
+                runtime_bar1: true,
             })
             .unwrap();
         node.classes
@@ -22590,6 +22676,7 @@ mod pr10_tests {
                 kernel_io: true,
                 userd_cookie: 0,
                 bar1_cookie: 99,
+                runtime_bar1: true,
             })
             .unwrap();
 
@@ -22597,7 +22684,7 @@ mod pr10_tests {
         node.classes
             .memory
             .release_bar1_mappings_for_gpu(&mut os, gpu_id);
-        assert_eq!(os.unmap_events.len(), 3);
+        assert_eq!(os.unmap_events.len(), 4);
         let io_pos = os
             .unmap_events
             .iter()
@@ -22611,6 +22698,25 @@ mod pr10_tests {
         assert!(os
             .unmap_events
             .contains(&("unmap_video_cookie", cookie_phys)));
+        assert!(
+            os.unmap_events
+                .contains(&("kernel_unmap_io", hybrid_static_io_kva)),
+            "hybrid static-prefix ioremap must call kernel_unmap_io on BAR1 teardown"
+        );
+        assert!(
+            node.classes
+                .memory
+                .take_mapping(kcl2, 0x205, hybrid_static_io_kva)
+                .is_none(),
+            "hybrid static-prefix ioremap record must be removed"
+        );
+        assert!(
+            node.classes
+                .memory
+                .take_mapping(kcl2, 0x206, hybrid_static_phys)
+                .is_none(),
+            "hybrid static-prefix phys_only record must be removed without iounmap"
+        );
         assert!(os.active_cookies.is_empty());
         assert_eq!(os.alloc.active_span_count(), 0);
 
@@ -25463,6 +25569,7 @@ fn clk_get_info_v2_populates_result_freq_for_all_domains() {
         facts.live_mclk_khz = 405_000;
         facts.live_nvd_khz = 540_000;
     }
+    sub.facts().mclk_state = crate::gpu::telemetry_validity::State::Valid;
     let domains: [(u32, u32); 6] = [
         (0x0000_0001, 1_126_500),
         (0x0000_0002, 1_080_000),
@@ -25498,6 +25605,45 @@ fn clk_get_info_v2_populates_result_freq_for_all_domains() {
     assert_eq!(p100.control(CMD_CLK_GET_INFO_V2, &mut p2), 0);
     assert_eq!(word(&p2, 8 + 0x14), 2_379_000);
     assert_eq!(word(&p2, 56 + 0x14), 2_150_000);
+}
+
+#[test]
+fn clk_get_info_v2_preserves_unread_default_and_rejects_failed_mclk() {
+    use crate::gpu::telemetry_validity::State;
+
+    const GPU_ID: u32 = 0xb3ff;
+    let mut sub = Gp100Subdevice::with_gpu_id(0x1300_00a1, 0x15f8_10de, GPU_ID);
+    let mut params = std::vec![0xaau8; 1544];
+    params[4..8].copy_from_slice(&1u32.to_le_bytes());
+    params[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+
+    // Unread keeps master behavior: answer from the architecture-seeded value.
+    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut params), status::OK.0);
+    assert_eq!(word(&params, 8 + 0x08), 715_500);
+    assert_eq!(word(&params, 8 + 0x0c), 715_500);
+    assert_eq!(word(&params, 8 + 0x14), 715_500);
+
+    sub.facts().live_mclk_khz = 715_000;
+    sub.facts().mclk_state = State::Valid;
+    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut params), status::OK.0);
+    assert_eq!(word(&params, 8 + 0x08), 715_000);
+    assert_eq!(word(&params, 8 + 0x0c), 715_000);
+    assert_eq!(word(&params, 8 + 0x14), 715_000);
+
+    let mut other = Gp100Subdevice::with_gpu_id(0x1300_00a1, 0x15f8_10de, GPU_ID + 1);
+    sub.facts().mclk_state = State::Failed;
+    assert_eq!(other.facts().mclk_state, State::Unread);
+    // The same value is passed to hwmon by update_live_telemetry.
+    assert_eq!(sub.facts().reported_mclk_khz(), None);
+    params.fill(0xaa);
+    params[4..8].copy_from_slice(&1u32.to_le_bytes());
+    params[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+    assert_eq!(
+        sub.control(CMD_CLK_GET_INFO_V2, &mut params),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(word(&params, 8 + 0x08), 0xaaaa_aaaa);
+    assert_eq!(sub.facts().live_mclk_khz, 715_000);
 }
 
 /// Pins `Node`'s native answer to `0x0080_180d` (OK, caps byte 0x19) on an AD106-shaped device under the 580 tables and

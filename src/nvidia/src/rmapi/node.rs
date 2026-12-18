@@ -1632,6 +1632,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         kernel_io: false,
                         userd_cookie: 0,
                         bar1_cookie: 0,
+                        runtime_bar1: false,
                     });
                     return status::OK;
                 }
@@ -1697,6 +1698,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel_io: false,
                     userd_cookie: 0,
                     bar1_cookie: 0,
+                    runtime_bar1: false,
                 });
                 status::OK
             }
@@ -1717,7 +1719,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         None => return status::INSUFFICIENT_RESOURCES,
                     }
                 };
-                let (address, userd_cookie, bar1_cookie) = if seg_avail < length {
+                let (address, userd_cookie, bar1_cookie, runtime_bar1) = if seg_avail < length {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
                     }
@@ -1741,7 +1743,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     object.backing,
                                 );
                             }
-                            (address, 0, cookie)
+                            (address, 0, cookie, cookie != 0)
                         }
                         Err(status) => return status,
                     }
@@ -1754,17 +1756,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         caller.owner,
                         block,
                     ) {
-                        Ok((address, cookie)) => (address, cookie, 0),
+                        Ok((address, cookie)) => (address, cookie, 0, false),
                         Err(status) => return status,
                     }
                 } else if phys_only {
                     match os.kernel_video_phys_with_cookie(object.gpu, phys, length, read_only) {
-                        Ok((address, cookie)) => (address, 0, cookie),
+                        Ok((address, cookie, rt)) => (address, 0, cookie, rt),
                         Err(status) => return status,
                     }
                 } else if is_kernel {
                     match os.kernel_map_video_with_cookie(object.gpu, phys, length, read_only) {
-                        Ok((address, cookie)) => (address, 0, cookie),
+                        Ok((address, cookie, rt)) => (address, 0, cookie, rt),
                         Err(status) => return status,
                     }
                 } else {
@@ -1779,7 +1781,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     .memory
                                     .commit_cpu_map_pin(slot, owner, object.gpu, window);
                             }
-                            (address, 0, cookie)
+                            (address, 0, cookie, cookie != 0)
                         }
                         Err(status) => return status,
                     }
@@ -1803,6 +1805,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel_io: is_kernel && !phys_only && userd_cookie == 0,
                     userd_cookie,
                     bar1_cookie,
+                    runtime_bar1,
                 };
                 if let Err(error) = self.classes.memory.add_mapping(mapping) {
                     memory::release_video_mapping(os, object.gpu, &mapping);
@@ -1856,6 +1859,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel_io: false,
                     userd_cookie: 0,
                     bar1_cookie: 0,
+                    runtime_bar1: false,
                 });
                 status::OK
             }
@@ -4094,6 +4098,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 kernel_io: false,
                 userd_cookie: 0,
                 bar1_cookie: 0,
+                runtime_bar1: false,
             });
             return status::OK;
         }
@@ -4163,6 +4168,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             kernel_io: false,
             userd_cookie: 0,
             bar1_cookie: 0,
+            runtime_bar1: false,
         });
         status::OK
     }

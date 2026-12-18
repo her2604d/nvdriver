@@ -3,6 +3,7 @@
 mod acr_bringup;
 mod adapter_start;
 mod bar1_bringup;
+mod bar1_dynamic_hw;
 mod bar2_io;
 #[allow(dead_code)]
 mod bar2_tables;

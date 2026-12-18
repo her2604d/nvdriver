@@ -608,12 +608,15 @@ pub fn channel_request(out: &mut [u8], layout: &ChannelAlloc, ce: u32, spec: &Sp
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChannelMemory {
     pub chid: u32,
-    /// Internal channel group TSG id (encoded in `internalFlags` bits 24:8 when
-    /// `encode_internal_tsg_id` is true on GMCAPI 615/620/621).
+    /// Internal channel group TSG id (encoded in `internalFlags` bits 24:8 only when
+    /// `encode_internal_tsg_id` is true).
     pub tsg: u32,
-    /// Encode `INTERNAL_TSG_ID` / `INTERNAL_TSG_ID_VALID` in `internalFlags`: `true` for GMCAPI
-    /// 615/620/621 (`kernel_channel.c:2818-2829`), `false` for R580 (which has no
-    /// `INTERNAL_TSG_ID` field in `g_kernel_channel_nvoc.h:181-204`).
+    /// Encode `INTERNAL_TSG_ID` / `INTERNAL_TSG_ID_VALID` in `internalFlags`: `true` only when
+    /// CPU-RM owns authoritative per-runlist TSG ID allocation for every TSG on the GPU
+    /// (`kernel_channel.c:2818-2829`); `false` on R580 (no `INTERNAL_TSG_ID` field in
+    /// `g_kernel_channel_nvoc.h:181-204`) and whenever GSP-RM auto-assigns TSG IDs
+    /// (`kernel_channel.c:2814-2819` vGPU offload bypass and `ga10x_objects` / `ga10x_kchan`
+    /// auto-assigned TSGs).
     pub encode_internal_tsg_id: bool,
     /// Instance block (RAMFC at its start) in kernel-side VRAM.
     pub inst: u64,

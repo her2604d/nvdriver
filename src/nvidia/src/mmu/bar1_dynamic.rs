@@ -283,8 +283,22 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
 
     /// Initializes the dynamic BAR1 VA arena `[0x8_0000, align_down(aperture - 0x1000, 64 KiB))`.
     pub fn init(&mut self, aperture_bytes: u64, force_64k: bool) -> Result<(), NvStatus> {
+        self.init_range(BAR1_MAILBOX_RESERVED, aperture_bytes, force_64k)
+    }
+
+    /// Initializes the dynamic BAR1 VA arena `[va_start, align_down(aperture - 0x1000, 64 KiB))`,
+    /// preserving `[0, va_start)` for static 1:1 BAR1 mappings (e.g. GSP-RM internal `pt_wc` pool
+    /// and permanent static client prefix on non-ReBAR Turing/Ampere/Ada boards).
+    pub fn init_range(
+        &mut self,
+        va_start: u64,
+        aperture_bytes: u64,
+        force_64k: bool,
+    ) -> Result<(), NvStatus> {
         self.clear_and_free();
-        let va_start = BAR1_MAILBOX_RESERVED;
+        if va_start < BAR1_MAILBOX_RESERVED || (va_start & (BAR1_VA_GRANULE - 1)) != 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
         let va_end = align_down(
             aperture_bytes.saturating_sub(BAR1_TOP_GUARD),
             BAR1_VA_GRANULE,
@@ -343,6 +357,16 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
     #[inline]
     pub const fn aperture_bytes(&self) -> u64 {
         self.aperture_bytes
+    }
+
+    #[inline]
+    pub const fn va_start(&self) -> u64 {
+        self.va_start
+    }
+
+    #[inline]
+    pub const fn va_end(&self) -> u64 {
+        self.va_end
     }
 
     #[inline]
@@ -1684,5 +1708,88 @@ mod tests {
         assert_eq!(alloc_q.avail_bytes(), initial_avail);
         assert_eq!(alloc_q.max_contiguous_avail_bytes(), initial_avail);
         DENY_GROW.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn init_range_supports_hybrid_static_low_and_dynamic_high_tu106_arena() {
+        let mut alloc: DynamicBar1Allocator = DynamicBar1Allocator::new();
+        // Reject below mailbox floor, unaligned start, or empty range.
+        assert_eq!(
+            alloc.init_range(0x1_0000, 0x1000_0000, true),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            alloc.init_range(0x6a0_1000, 0x1000_0000, true),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            alloc.init_range(0x1000_0000, 0x1000_0000, true),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert!(!alloc.is_active());
+
+        // TU106 hybrid layout: static 1:1 [0, 0x6a0_0000), dynamic [0x6a0_0000, 0x0fff_0000).
+        let va_start = 0x6a0_0000u64;
+        alloc.init_range(va_start, 0x1000_0000, true).unwrap();
+        assert!(alloc.is_active());
+        assert!(alloc.force_64k());
+        assert_eq!(alloc.va_start(), va_start);
+        assert_eq!(alloc.va_end(), 0x0fff_0000);
+        let expected_total = 0x0fff_0000 - va_start;
+        assert_eq!(alloc.avail_bytes(), expected_total);
+        assert_eq!(alloc.max_contiguous_avail_bytes(), expected_total);
+
+        // Map VRAM crossing and far above the 256 MiB static boundary into [0x6a0_0000, 0x0fff_0000).
+        let mut chunks = DynVec::new();
+        let mut ops = DynVec::new();
+        let mut unmap = DynVec::new();
+        let c1 = alloc
+            .reserve(
+                &[(0x0ffe_0000, 0x4_0000)],
+                false,
+                false,
+                &mut chunks,
+                &mut ops,
+            )
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks.as_slice()[0].bar1_offset, va_start);
+        assert_eq!(ops.as_slice()[0].page_size, Bar1PageSize::K64);
+
+        let c2 = alloc
+            .reserve(
+                &[(0x1_e000_0000, 0x20_0000)],
+                false,
+                false,
+                &mut chunks,
+                &mut ops,
+            )
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks.as_slice()[0].bar1_offset, va_start + 0x4_0000);
+        assert_eq!(ops.as_slice()[0].page_size, Bar1PageSize::K64);
+
+        // Reuse containment inside high-VRAM mapping without touching hardware PTEs.
+        let c3 = alloc
+            .reserve(
+                &[(0x1_e001_0000, 0x1_0000)],
+                false,
+                false,
+                &mut chunks,
+                &mut ops,
+            )
+            .unwrap();
+        assert!(ops.is_empty());
+        assert_eq!(chunks.as_slice()[0].bar1_offset, va_start + 0x5_0000);
+
+        // Unmap all and confirm full VA recovery with zero drift below `va_start`.
+        assert_eq!(alloc.begin_unmap(c3, &mut unmap), Ok(true));
+        assert!(unmap.is_empty());
+        assert_eq!(alloc.begin_unmap(c2, &mut unmap), Ok(true));
+        alloc.finish_unmap_va(unmap.as_slice());
+        assert_eq!(alloc.begin_unmap(c1, &mut unmap), Ok(true));
+        alloc.finish_unmap_va(unmap.as_slice());
+        assert_eq!(alloc.avail_bytes(), expected_total);
+        assert_eq!(alloc.max_contiguous_avail_bytes(), expected_total);
     }
 }

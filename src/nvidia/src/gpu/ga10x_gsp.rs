@@ -610,6 +610,287 @@ pub const fn bar1_probe_va(client_base: u64, client_last: u64, mapped_len: u64) 
     }
 }
 
+/// Hybrid static-low + dynamic-high BAR1 layout for non-ReBAR MMU v2 GSP-RM GPUs
+/// (matching stock 580.178.04 `kbusIsStaticBar1Supported_TU102` + `kbusInitBar1_GM107`
+/// `bBar1Force64KBMapping` when PCI BAR1 cannot cover the full client VRAM heap).
+///
+/// - `[0, static_end)` remains permanently 1:1 identity-mapped in 2 MiB `PD0` entries for
+///   GSP-RM reserved low VRAM, `Ga10xMem`'s internal `pt_wc` pool `[int_floor, int_top)`,
+///   boot `bar1_check`, and static-BAR1 modeset allocations (such as display head LUTs).
+/// - `[dynamic_va_start, dynamic_va_end)` (`dynamic_va_start == static_end`) is managed by
+///   `DynamicBar1Hw`, remapping arbitrary physical VRAM addresses across the full VRAM heap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspDynamicBar1Plan {
+    pub static_end: u64,
+    pub dynamic_va_start: u64,
+    pub dynamic_va_end: u64,
+    pub force_64k: bool,
+}
+
+/// Plans a hybrid static-low + dynamic-high BAR1 layout for a GSP-RM GPU when its PCI BAR1
+/// aperture is smaller than usable client VRAM (`bar1_usable < client_last + 1`).
+///
+/// Returns `None` on:
+/// - MMU v3 GPUs (`v3 == true`, Hopper/Blackwell),
+/// - ReBAR GPUs whose PCI BAR1 already covers `[0, client_last]` 1:1 (AD102 32 GiB, GA100 64 GiB),
+/// - degenerate layouts that cannot leave at least 16 MiB of dynamic BAR1 VA above `static_end`.
+pub const fn plan_gsp_dynamic_bar1(
+    bar1_usable: u64,
+    int_top: u64,
+    client_base: u64,
+    client_last: u64,
+    v3: bool,
+) -> Option<GspDynamicBar1Plan> {
+    use crate::mmu::bar1_dynamic::{
+        force_64k_for_aperture, BAR1_MAILBOX_RESERVED, BAR1_PAGE_2M, BAR1_TOP_GUARD,
+        BAR1_VA_GRANULE,
+    };
+
+    const STATIC_CLIENT_PREFIX: u64 = 8 << 20;
+    const MIN_DYNAMIC_WITH_PREFIX: u64 = 64 << 20;
+    const MIN_DYNAMIC_BYTES: u64 = 16 << 20;
+
+    if v3 || client_last < client_base {
+        return None;
+    }
+    let Some(client_end) = client_last.checked_add(1) else {
+        return None;
+    };
+    // Stock `kbusIsStaticBar1Supported_TU102`: ReBAR GPUs whose BAR1 covers all usable VRAM
+    // stay on static 1:1 BAR1.
+    if bar1_usable >= client_end {
+        return None;
+    }
+    let dynamic_va_end = align_down(bar1_usable.saturating_sub(BAR1_TOP_GUARD), BAR1_VA_GRANULE);
+    // Preserve `[0, int_top)` when the internal pool is bottom-placed inside BAR1 so `pt_wc`
+    // stays permanently 1:1 mapped, and keep at least one 2 MiB slot covering `client_base`
+    // for `bar1_check()` and `dynamic_va_start >= BAR1_MAILBOX_RESERVED`.
+    let pt_end = if int_top <= bar1_usable { int_top } else { 0 };
+    let client_min_end = if client_base < bar1_usable {
+        match client_base.checked_add(0x2000) {
+            Some(v) => v,
+            None => return None,
+        }
+    } else {
+        0
+    };
+    let min_raw = if pt_end > client_min_end {
+        pt_end
+    } else {
+        client_min_end
+    };
+    let Some(min_aligned) = checked_align_up(min_raw, BAR1_PAGE_2M) else {
+        return None;
+    };
+    let min_static = if min_aligned < BAR1_PAGE_2M {
+        BAR1_PAGE_2M
+    } else {
+        min_aligned
+    };
+    // Keep an 8 MiB permanent static 1:1 client prefix (for display head LUTs, `bar1_check`,
+    // and small static-BAR1 objects) whenever >= 64 MiB of dynamic VA remains above it.
+    let static_end = if client_base < bar1_usable {
+        if let Some(pref_end) = client_base.checked_add(STATIC_CLIENT_PREFIX)
+            && let Some(pref_raw) = checked_align_up(pref_end, BAR1_PAGE_2M)
+        {
+            let pref = if pref_raw > min_static {
+                pref_raw
+            } else {
+                min_static
+            };
+            if pref <= dynamic_va_end && dynamic_va_end - pref >= MIN_DYNAMIC_WITH_PREFIX {
+                pref
+            } else {
+                min_static
+            }
+        } else {
+            min_static
+        }
+    } else {
+        min_static
+    };
+    if static_end < BAR1_MAILBOX_RESERVED
+        || static_end >= dynamic_va_end
+        || dynamic_va_end - static_end < MIN_DYNAMIC_BYTES
+    {
+        return None;
+    }
+    if bar1_probe_va(client_base, client_last, static_end).is_none() {
+        return None;
+    }
+    Some(GspDynamicBar1Plan {
+        static_end,
+        dynamic_va_start: static_end,
+        dynamic_va_end,
+        force_64k: force_64k_for_aperture(bar1_usable),
+    })
+}
+
+/// Chooses a 64 KiB-aligned VRAM physical page inside `[client_base, client_last]` above
+/// `static_end` to verify GSP-RM dynamic BAR1 translation at boot, preferring an address at or
+/// above `bar1_usable` (crossing the static aperture boundary, e.g. `0x1000_0000` on 256 MiB
+/// TU106) when it fits in client VRAM.
+pub const fn bar1_dyn_probe_phys(
+    client_base: u64,
+    client_last: u64,
+    static_end: u64,
+    bar1_usable: u64,
+) -> Option<u64> {
+    const GRAN: u64 = crate::mmu::bar1_dynamic::BAR1_VA_GRANULE;
+    let Some(client_end) = client_last.checked_add(1) else {
+        return None;
+    };
+    let floor = if client_base > static_end {
+        client_base
+    } else {
+        static_end
+    };
+    let high_start = if bar1_usable > floor {
+        bar1_usable
+    } else {
+        floor
+    };
+    if let Some(high) = checked_align_up(high_start, GRAN)
+        && let Some(end) = high.checked_add(GRAN)
+        && end <= client_end
+    {
+        return Some(high);
+    }
+    if let Some(low) = checked_align_up(floor, GRAN)
+        && let Some(end) = low.checked_add(GRAN)
+        && end <= client_end
+    {
+        return Some(low);
+    }
+    None
+}
+
+/// Chooses a 4 KiB-aligned VRAM address inside the restored upper static BAR1 range
+/// `[max(client_base, static_end), min(client_last + 1, vram))` to roundtrip-verify
+/// static 1:1 restoration after a dynamic BAR1 boot fallback.
+pub const fn bar1_static_fallback_probe_va(
+    client_base: u64,
+    client_last: u64,
+    static_end: u64,
+    vram: u64,
+) -> Option<u64> {
+    let Some(client_end) = client_last.checked_add(1) else {
+        return None;
+    };
+    let floor = if client_base > static_end {
+        client_base
+    } else {
+        static_end
+    };
+    let limit = if client_end < vram { client_end } else { vram };
+    if let Some(va) = checked_align_up(floor, 0x1000)
+        && let Some(end) = va.checked_add(0x1000)
+        && end <= limit
+    {
+        Some(va)
+    } else {
+        None
+    }
+}
+
+/// One piece of a writable user VRAM mapping split across a hybrid BAR1 GPU's
+/// permanently 1:1 static prefix `[0, static_end)` and its dynamic BAR1 arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HybridBar1Piece {
+    Static { base: u64, len: u64 },
+    Dynamic { phys: u64, len: u64 },
+}
+
+/// Splits a contiguous VRAM span `(phys, len)` at `static_end` so writable user mappings
+/// reuse the static 1:1 prefix `[0, static_end)` and only consume dynamic BAR1 VA for
+/// bytes at or above `static_end`.
+pub const fn split_hybrid_bar1_segment(
+    phys: u64,
+    len: u64,
+    static_end: u64,
+) -> ([Option<HybridBar1Piece>; 2], usize) {
+    if len == 0 {
+        return ([None, None], 0);
+    }
+    if static_end == 0 || phys >= static_end {
+        return ([Some(HybridBar1Piece::Dynamic { phys, len }), None], 1);
+    }
+    if let Some(end) = phys.checked_add(len)
+        && end <= static_end
+    {
+        return ([Some(HybridBar1Piece::Static { base: phys, len }), None], 1);
+    }
+    let static_len = static_end - phys;
+    let dyn_len = len - static_len;
+    (
+        [
+            Some(HybridBar1Piece::Static {
+                base: phys,
+                len: static_len,
+            }),
+            Some(HybridBar1Piece::Dynamic {
+                phys: static_end,
+                len: dyn_len,
+            }),
+        ],
+        2,
+    )
+}
+
+/// Reassembles ordered BAR1 `(base, last)` inclusive extents by interleaving static-prefix
+/// pieces with dynamic BAR1 chunks (`(base, last)` inclusive) returned by `DynamicBar1Hw::map`.
+/// Returns `false` if `dyn_chunks` do not match the exact dynamic byte length or if `emit` fails.
+pub fn merge_hybrid_bar1_extents(
+    pieces: &[HybridBar1Piece],
+    dyn_chunks: &[(u64, u64)],
+    mut emit: impl FnMut(u64, u64) -> bool,
+) -> bool {
+    let mut chunk_idx = 0usize;
+    let mut chunk_off = 0u64;
+    for &piece in pieces {
+        match piece {
+            HybridBar1Piece::Static { base, len } => {
+                let Some(last) = len.checked_sub(1).and_then(|d| base.checked_add(d)) else {
+                    return false;
+                };
+                if !emit(base, last) {
+                    return false;
+                }
+            }
+            HybridBar1Piece::Dynamic { mut len, .. } => {
+                while len > 0 {
+                    let Some(&(c_base, c_last)) = dyn_chunks.get(chunk_idx) else {
+                        return false;
+                    };
+                    if c_last < c_base {
+                        return false;
+                    }
+                    let Some(c_total) = (c_last - c_base).checked_add(1) else {
+                        return false;
+                    };
+                    if chunk_off >= c_total {
+                        return false;
+                    }
+                    let avail = c_total - chunk_off;
+                    let take = if len < avail { len } else { avail };
+                    let seg_base = c_base + chunk_off;
+                    let seg_last = seg_base + (take - 1);
+                    if !emit(seg_base, seg_last) {
+                        return false;
+                    }
+                    len -= take;
+                    chunk_off += take;
+                    if chunk_off == c_total {
+                        chunk_idx += 1;
+                        chunk_off = 0;
+                    }
+                }
+            }
+        }
+    }
+    chunk_idx == dyn_chunks.len() && chunk_off == 0
+}
+
 pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 #[derive(Clone, Copy)]
@@ -5524,6 +5805,59 @@ mod tests {
     }
 
     #[test]
+    fn plan_gsp_dynamic_bar1_covers_tu106_rebar_and_v3_matrix() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // 1. Non-ReBAR TU106 RTX 2070 (8 GiB VRAM, 256 MiB BAR1, int_top = client_base = 98 MiB):
+        //    keeps [0, 106 MiB) permanently 1:1 (98 MiB GSP+pt_wc + 8 MiB static client prefix)
+        //    and hands [106 MiB, 255.9375 MiB) to dynamic BAR1 with force_64k=true.
+        let tu106 = plan_gsp_dynamic_bar1(256 * MIB, 98 * MIB, 98 * MIB, 0x1_f3d6_ffff, false)
+            .expect("non-ReBAR TU106 must enable hybrid dynamic BAR1");
+        assert_eq!(tu106.static_end, 106 * MIB);
+        assert_eq!(tu106.dynamic_va_start, 106 * MIB);
+        assert_eq!(tu106.dynamic_va_end, 0x0fff_0000);
+        assert!(tu106.force_64k);
+        assert_eq!(
+            bar1_probe_va(98 * MIB, 0x1_f3d6_ffff, tu106.static_end),
+            Some(98 * MIB + 0x1000)
+        );
+        assert_eq!(
+            bar1_dyn_probe_phys(98 * MIB, 0x1_f3d6_ffff, tu106.static_end, 256 * MIB),
+            Some(256 * MIB)
+        );
+
+        // 2. Non-ReBAR AD102 / GA102 (24 GiB VRAM, 256 MiB BAR1, top-placed int_top > 256 MiB):
+        //    preserves [0, 40 MiB) (client_base 31.5 MiB + 8 MiB prefix aligned to 2 MiB) and
+        //    gives ~216 MiB to dynamic BAR1.
+        let non_rebar_24g =
+            plan_gsp_dynamic_bar1(256 * MIB, 23 * GIB, 0x01f8_0000, 22 * GIB - 1, false)
+                .expect("non-ReBAR 24 GiB GPU must enable dynamic BAR1");
+        assert_eq!(non_rebar_24g.static_end, 40 * MIB);
+        assert_eq!(non_rebar_24g.dynamic_va_start, 40 * MIB);
+        assert_eq!(non_rebar_24g.dynamic_va_end, 0x0fff_0000);
+        assert!(non_rebar_24g.force_64k);
+
+        // 3. ReBAR AD102 RTX 4090 (24 GiB VRAM, 32 GiB BAR1 clamped to 24 GiB) -> static 1:1.
+        assert_eq!(
+            plan_gsp_dynamic_bar1(24 * GIB, 23 * GIB, 32 * MIB, 23 * GIB - 1, false),
+            None
+        );
+
+        // 4. ReBAR GA100 (40 GiB VRAM, 64 GiB BAR1 clamped to 40 GiB) -> static 1:1.
+        assert_eq!(
+            plan_gsp_dynamic_bar1(40 * GIB, 39 * GIB, 64 * MIB, 39 * GIB - 1, false),
+            None
+        );
+
+        // 5. MMU v3 (Hopper/Blackwell GB205 even with 256 MiB BAR1) -> stays on static 1:1.
+        assert_eq!(
+            plan_gsp_dynamic_bar1(256 * MIB, 98 * MIB, 98 * MIB, 12 * GIB - 1, true),
+            None
+        );
+    }
+
+    #[test]
     fn tu106_plan_accommodates_33_live_gr_tsgs_plus_globals_and_bar1_pts() {
         const KIB: u64 = 1 << 10;
         const MIB: u64 = 1 << 20;
@@ -7931,6 +8265,144 @@ mod tests {
                 "rmapi_node::ga10x_forget_heap_zeroed(gpu_id)",
             ],
             1,
+        );
+    }
+
+    #[test]
+    fn gsp_dynamic_bar1_teardown_avoids_lost_gpu_mmio_and_releases_on_all_pm_paths() {
+        let hw_live = glue_fn(
+            include_str!("../../kernel/ga10x_mem.rs"),
+            "pub fn bar1_hw_live(",
+        );
+        assert_glue_order(
+            hw_live,
+            [
+                "nv_rs_pci_is_removed(self.regs.0)",
+                "nv_rs_pci_is_suspend_dma_revoked(self.regs.0)",
+            ],
+            1,
+        );
+        let open_body = glue_fn(include_str!("../../kernel/ga10x.rs"), "pub(crate) fn open(");
+        let (lost_arm, live_arm) = open_body
+            .split_once("} else {")
+            .expect("ga10x::open must split pm_lost and live teardown arms");
+        assert_glue_order(
+            lost_arm,
+            [
+                "if pm_lost {",
+                "mark_suspend_teardown_skipped(gpu_id);",
+                "release_bar1_mappings_locked(gpu_id)",
+            ],
+            2,
+        );
+        assert_glue_order(
+            live_arm,
+            ["release_bar1_mappings_locked(gpu_id)", "end(gpu_id, false)"],
+            0,
+        );
+        let cleanup = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_suspend_cleanup(",
+        );
+        assert_glue_order(
+            cleanup,
+            [
+                "NodeLockGuard::acquire()",
+                "release_bar1_mappings_locked(gpu_id)",
+                "ga10x::end(gpu_id, removing)",
+            ],
+            1,
+        );
+        let skipped = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(",
+        );
+        assert_glue_order(
+            skipped,
+            [
+                "NodeLockGuard::acquire()",
+                "ga10x::mark_suspend_teardown_skipped(gpu_id);",
+                "release_bar1_mappings_locked(gpu_id)",
+            ],
+            2,
+        );
+    }
+
+    #[test]
+    fn bar1_static_fallback_probe_targets_restored_upper_window() {
+        const MIB: u64 = 1 << 20;
+        // TU106 8 GiB / 256 MiB BAR1: client_base 98 MiB, static_end 106 MiB, vram 256 MiB.
+        assert_eq!(
+            bar1_static_fallback_probe_va(98 * MIB, 8 * 1024 * MIB - 1, 106 * MIB, 256 * MIB),
+            Some(106 * MIB)
+        );
+        // When static_end == vram, no upper restored window exists.
+        assert_eq!(
+            bar1_static_fallback_probe_va(98 * MIB, 8 * 1024 * MIB - 1, 256 * MIB, 256 * MIB),
+            None
+        );
+    }
+
+    #[test]
+    fn hybrid_bar1_split_and_merge_preserves_straddling_152mib_mapping() {
+        const MIB: u64 = 1 << 20;
+        let static_end = 106 * MIB;
+
+        // 1. Contiguous [98 MiB, 250 MiB) straddling 106 MiB splits into 8 MiB static + 144 MiB dynamic
+        //    (fitting cleanly inside TU106's ~149.9 MiB dynamic arena where an all-dynamic 152 MiB map OOMs).
+        let (parts, n) = split_hybrid_bar1_segment(98 * MIB, 152 * MIB, static_end);
+        assert_eq!(n, 2);
+        let pieces = [parts[0].unwrap(), parts[1].unwrap()];
+        assert_eq!(
+            pieces,
+            [
+                HybridBar1Piece::Static {
+                    base: 98 * MIB,
+                    len: 8 * MIB,
+                },
+                HybridBar1Piece::Dynamic {
+                    phys: 106 * MIB,
+                    len: 144 * MIB,
+                },
+            ]
+        );
+        // Suppose dynamic BAR1 split the 144 MiB remainder into two discontiguous BAR1 VA chunks
+        // inside the TU106 dynamic arena (< 256 MiB).
+        let dyn_chunks = [(106 * MIB, 170 * MIB - 1), (175 * MIB, 255 * MIB - 1)];
+        let mut out = Vec::new();
+        assert!(merge_hybrid_bar1_extents(&pieces, &dyn_chunks, |b, l| {
+            out.push((b, l));
+            true
+        }));
+        assert_eq!(
+            out,
+            vec![
+                (98 * MIB, 106 * MIB - 1),
+                (106 * MIB, 170 * MIB - 1),
+                (175 * MIB, 255 * MIB - 1),
+            ]
+        );
+
+        // 2. Wholly inside static prefix -> single Static piece (0 dynamic VA).
+        let (s_parts, s_n) = split_hybrid_bar1_segment(98 * MIB, 4 * MIB, static_end);
+        assert_eq!(s_n, 1);
+        assert_eq!(
+            s_parts[0],
+            Some(HybridBar1Piece::Static {
+                base: 98 * MIB,
+                len: 4 * MIB,
+            })
+        );
+
+        // 3. Wholly above static prefix -> single Dynamic piece.
+        let (d_parts, d_n) = split_hybrid_bar1_segment(200 * MIB, 16 * MIB, static_end);
+        assert_eq!(d_n, 1);
+        assert_eq!(
+            d_parts[0],
+            Some(HybridBar1Piece::Dynamic {
+                phys: 200 * MIB,
+                len: 16 * MIB,
+            })
         );
     }
 

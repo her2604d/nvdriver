@@ -2771,8 +2771,9 @@ pub struct GpuFacts {
     pub live_sys_khz: u32,
     pub live_nvd_khz: u32,
     pub live_mclk_khz: u32,
-    /// True once `live_mclk_khz` has been populated from live hardware telemetry rather than
-    /// the `GpuFacts::new` architecture seed.
+    /// Validity of the live memory-clock read, kept with the facts for this GPU.
+    pub mclk_state: crate::gpu::telemetry_validity::State,
+    /// True once `live_mclk_khz` has been populated from a successful live hardware sample.
     pub live_mclk_observed: bool,
     /// True while the idle P-state governor is holding a P8 low-power state (`<= 555 MHz`).
     pub live_pstate_low_power: bool,
@@ -3019,6 +3020,14 @@ impl GpuFacts {
         }
     }
 
+    /// MCLK value shared by RM and hwmon. Failed live reads suppress stale/default values;
+    /// unread preserves the architecture-seeded value, and zero is never reported.
+    pub fn reported_mclk_khz(&self) -> Option<u32> {
+        (self.mclk_state != crate::gpu::telemetry_validity::State::Failed
+            && self.live_mclk_khz != 0)
+            .then_some(self.live_mclk_khz)
+    }
+
     /// GV11B (Xavier) has no VBIOS P-state table: BPMP owns GPCCLK and EMC.
     /// Base and boost are the BPMP OPP ceilings of the default and maximum
     /// nvpmodel power envelopes. EMC is SoC DRAM, not a GPU MCLK, so it is
@@ -3085,6 +3094,7 @@ impl GpuFacts {
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_mclk_khz: default_mclk_khz,
+            mclk_state: crate::gpu::telemetry_validity::State::Unread,
             live_mclk_observed: false,
             live_pstate_low_power: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
@@ -4590,6 +4600,27 @@ pub fn patch_fb_info_v2_gsp_reply(
     heap_free_bytes: u64,
     largest_free_bytes: u64,
 ) {
+    patch_fb_info_v2_gsp_reply_with_bar1(
+        params,
+        ram_cap_bytes,
+        heap_total_bytes,
+        heap_free_bytes,
+        largest_free_bytes,
+        None,
+    );
+}
+
+/// Same as [`patch_fb_info_v2_gsp_reply`], plus dynamic BAR1 availability indices
+/// (`BAR1_AVAIL_SIZE` `0x1d` and `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` `0x1f`, in KiB) when
+/// `bar1_stats` is `Some((avail_bytes, max_contiguous_bytes))`.
+pub fn patch_fb_info_v2_gsp_reply_with_bar1(
+    params: &mut [u8],
+    ram_cap_bytes: u64,
+    heap_total_bytes: u64,
+    heap_free_bytes: u64,
+    largest_free_bytes: u64,
+    bar1_stats: Option<(u64, u64)>,
+) {
     if params.len() < 4 {
         return;
     }
@@ -4601,6 +4632,12 @@ pub fn patch_fb_info_v2_gsp_reply(
     let total_kib = (heap_total_bytes >> 10).min(u64::from(u32::MAX)) as u32;
     let free_kib = (heap_free_bytes >> 10).min(u64::from(u32::MAX)) as u32;
     let largest_free_kib = (largest_free_bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    let bar1_kib = bar1_stats.map(|(avail, max_contig)| {
+        (
+            (avail >> 10).min(u64::from(u32::MAX)) as u32,
+            (max_contig >> 10).min(u64::from(u32::MAX)) as u32,
+        )
+    });
     for i in 0..count {
         let idx = get(params, 4 + i * 8);
         match idx {
@@ -4613,6 +4650,16 @@ pub fn patch_fb_info_v2_gsp_reply(
             0x09 => put(params, 8 + i * 8, total_kib),
             0x12 => put(params, 8 + i * 8, largest_free_kib),
             0x16 => put(params, 8 + i * 8, free_kib),
+            0x1d => {
+                if let Some((avail_kib, _)) = bar1_kib {
+                    put(params, 8 + i * 8, avail_kib);
+                }
+            }
+            0x1f => {
+                if let Some((_, max_contig_kib)) = bar1_kib {
+                    put(params, 8 + i * 8, max_contig_kib);
+                }
+            }
             _ => {}
         }
     }
@@ -13227,7 +13274,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if count == 0 || count > 31 || 8 + count * 48 > params.len() {
                     return NvStatus(0x3a);
                 }
-                if count == 1 && get(params, 12) == 0x0000_0010 && gpu.live_mclk_khz == 0 {
+                let mclk_khz = gpu.reported_mclk_khz();
+                if count == 1 && get(params, 12) == 0x0000_0010 && mclk_khz.is_none() {
                     return status::NOT_SUPPORTED;
                 }
                 for i in 0..count {
@@ -13243,7 +13291,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00), // GPCCLK
                         0x0000_0002 => (0x0, gpu.live_xbar_khz, 0x00), // XBARCLK
                         0x0000_0004 => (0x0, gpu.live_sys_khz, 0x00), // SYSCLK
-                        0x0000_0010 => (0x5, gpu.live_mclk_khz, 0x0b), // MCLK
+                        0x0000_0010 => (0x5, mclk_khz.unwrap_or(0), 0x0b), // MCLK
                         0x0000_0020 => (0x0, 0x0008_b678, 0x15),      // HOSTCLK 571 MHz
                         0x0004_0000 => (0x8, 0x0001_a5e0, 0x11),      // UTILSCLK 108 MHz
                         0x0008_0000 => (0x8, 0x0008_3d60, 0x07),      // PWRCLK 540 MHz

@@ -188,6 +188,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_release_cap(token: u64);
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
+    fn nv_rs_rmapi_os_pages_wc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
     fn nv_rs_rmapi_os_sleep_us(microseconds: u32);
@@ -468,6 +469,78 @@ fn map_video_dynamic_user(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn map_video_user_hybrid(
+    gpu: u32,
+    pairs: &[(u64, u64)],
+    read_only: bool,
+    descriptor: i32,
+) -> Result<(u64, u64, u64), NvStatus> {
+    let static_end = if read_only {
+        0
+    } else {
+        super::bar1_static_prefix_end(gpu)
+    };
+    if static_end == 0 {
+        return map_video_dynamic_user(gpu, pairs, read_only, descriptor)
+            .map(|(address, cookie)| (address, cookie, 0));
+    }
+    let mut pieces = AutoKernelVec::new();
+    let mut dyn_pairs = AutoKernelVec::new();
+    let has_static =
+        super::split_hybrid_bar1_pairs(pairs, static_end, &mut pieces.0, &mut dyn_pairs.0)?;
+    if !has_static {
+        return map_video_dynamic_user(gpu, pairs, false, descriptor)
+            .map(|(address, cookie)| (address, cookie, 0));
+    }
+    if dyn_pairs.0.is_empty() {
+        if pairs.len() == 1 {
+            return map_video_owned(gpu, pairs[0].0, pairs[0].1, descriptor)
+                .map(|(address, owner)| (address, 0, owner));
+        }
+        let mut static_extents = AutoKernelVec::new();
+        for &(phys, len) in pairs {
+            let last = len
+                .checked_sub(1)
+                .and_then(|d| phys.checked_add(d))
+                .ok_or(status::INVALID_ARGUMENT)?;
+            if static_extents.0.push(Extent { base: phys, last }).is_none() {
+                return Err(status::NO_MEMORY);
+            }
+        }
+        return map_video_scatter_owned(gpu, static_extents.0.as_slice(), descriptor)
+            .map(|(address, owner)| (address, 0, owner));
+    }
+    let mut bar1_extents = AutoKernelVec::new();
+    let cookie = super::map_hybrid_bar1_pieces(
+        gpu,
+        pieces.0.as_slice(),
+        dyn_pairs.0.as_slice(),
+        false,
+        &mut bar1_extents.0,
+    )?;
+    let mut address = 0u64;
+    // SAFETY: `bar1_extents` is live for the call duration; caller holds the RM API node mutex.
+    let rc = unsafe {
+        nv_rs_rmapi_os_map_video_dyn(
+            gpu,
+            bar1_extents.0.as_slice().as_ptr(),
+            bar1_extents.0.len(),
+            false,
+            cookie,
+            descriptor,
+            &mut address,
+        )
+    };
+    if rc == 0 {
+        Ok((address, cookie, 0))
+    } else {
+        super::bar1_dynamic_unmap(gpu, cookie);
+        Err(NvStatus(rc))
+    }
+}
+
 impl OsMemory for KernelOs {
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
@@ -476,9 +549,11 @@ impl OsMemory for KernelOs {
 
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
     /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
-    /// On x86 an allocation of cache type 1 (uncached) or 2 (write-combined) gets an uncached
-    /// kernel mapping (`nv_rs_sysmem_make_uncached`) and user mappings of its type; elsewhere,
-    /// or when that change fails and is undone, it stays cached.
+    /// On x86, cache type 1 (uncached) gets an uncached (`UC-`) kernel mapping
+    /// (`nv_rs_sysmem_make_uncached`) and cache type 2 (write-combined) gets a write-combining
+    /// (`WC`) kernel mapping (`nv_rs_sysmem_make_wc`) when PAT is active (falling back to `UC-`
+    /// when PAT is unavailable), with user mappings of its type; elsewhere, or when that change
+    /// fails and is undone, it stays cached.
     fn alloc_pages(
         &mut self,
         _gpu: u32,
@@ -667,8 +742,7 @@ impl OsMemory for KernelOs {
     ) -> Result<(u64, u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
-            return map_video_dynamic_user(gpu, &[(offset, length)], read_only, descriptor)
-                .map(|(address, cookie)| (address, cookie, 0));
+            return map_video_user_hybrid(gpu, &[(offset, length)], read_only, descriptor);
         }
         let _ = read_only;
         // A static-window map: the file keeps the record, so the caller pins the memory.
@@ -692,15 +766,25 @@ impl OsMemory for KernelOs {
         offset: u64,
         length: u64,
         read_only: bool,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, bool), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
+            if !read_only
+                && offset
+                    .checked_add(length)
+                    .is_some_and(|end| end <= super::bar1_static_prefix_end(gpu))
+            {
+                return self
+                    .kernel_map_video(gpu, offset, length)
+                    .map(|addr| (addr, 0, true));
+            }
             let (bar1_offset, cookie) =
                 super::bar1_dynamic_map_contiguous(gpu, offset, length, read_only)?;
             let mut address = 0u64;
+            // SAFETY: out pointer is a live local; node mutex is held.
             match unsafe { nv_rs_rmapi_os_kernel_map_video(gpu, bar1_offset, length, &mut address) }
             {
-                0 => return Ok((address, cookie)),
+                0 => return Ok((address, cookie, true)),
                 error => {
                     super::bar1_dynamic_unmap(gpu, cookie);
                     return Err(NvStatus(error));
@@ -709,7 +793,7 @@ impl OsMemory for KernelOs {
         }
         let _ = read_only;
         self.kernel_map_video(gpu, offset, length)
-            .map(|addr| (addr, 0))
+            .map(|addr| (addr, 0, false))
     }
     /// BAR1 scatter-gather video-memory mapping (`scatter_id != 0`).
     fn map_video_scatter(
@@ -729,24 +813,19 @@ impl OsMemory for KernelOs {
     ) -> Result<(u64, u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
-            let mut pairs = KernelVec::new();
+            let mut pairs = AutoKernelVec::new();
             for ext in extents {
                 if ext.last < ext.base {
-                    pairs.clear_and_free();
                     return Err(status::INVALID_ARGUMENT);
                 }
                 let Some(seg_len) = (ext.last - ext.base).checked_add(1) else {
-                    pairs.clear_and_free();
                     return Err(status::INVALID_ARGUMENT);
                 };
-                if pairs.push((ext.base, seg_len)).is_none() {
-                    pairs.clear_and_free();
+                if pairs.0.push((ext.base, seg_len)).is_none() {
                     return Err(status::NO_MEMORY);
                 }
             }
-            let res = map_video_dynamic_user(gpu, pairs.as_slice(), read_only, descriptor);
-            pairs.clear_and_free();
-            return res.map(|(address, cookie)| (address, cookie, 0));
+            return map_video_user_hybrid(gpu, pairs.0.as_slice(), read_only, descriptor);
         }
         let _ = read_only;
         // A static-window map: the file keeps the record, so the caller pins the memory.
@@ -956,16 +1035,26 @@ impl OsMemory for KernelOs {
         offset: u64,
         length: u64,
         read_only: bool,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, bool), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
+            if !read_only
+                && offset
+                    .checked_add(length)
+                    .is_some_and(|end| end <= super::bar1_static_prefix_end(gpu))
+            {
+                return self
+                    .kernel_video_phys(gpu, offset, length)
+                    .map(|phys| (phys, 0, true));
+            }
             let (bar1_offset, cookie) =
                 super::bar1_dynamic_map_contiguous(gpu, offset, length, read_only)?;
             let mut phys = 0u64;
+            // SAFETY: out pointer is a live local; node mutex is held.
             match unsafe {
                 nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_offset, length, &mut phys)
             } {
-                0 => return Ok((phys, cookie)),
+                0 => return Ok((phys, cookie, true)),
                 error => {
                     super::bar1_dynamic_unmap(gpu, cookie);
                     return Err(NvStatus(error));
@@ -974,7 +1063,7 @@ impl OsMemory for KernelOs {
         }
         let _ = read_only;
         self.kernel_video_phys(gpu, offset, length)
-            .map(|phys| (phys, 0))
+            .map(|phys| (phys, 0, false))
     }
     fn kernel_read_u64(&self, pages: OsToken, offset: u64) -> Option<u64> {
         let mut val = 0u64;
@@ -2037,16 +2126,21 @@ pub unsafe extern "C" fn nv_rs_sysmem_pool_release_storage() {
 }
 
 /// The `struct page *` array of one allocation in `rmapi_node.c`, whose kernel mapping
-/// `nv_rs_rmapi_os_pages_uc` / `nv_rs_rmapi_os_pages_wb` change.
+/// `nv_rs_rmapi_os_pages_uc` / `nv_rs_rmapi_os_pages_wc` / `nv_rs_rmapi_os_pages_wb` change.
 struct OsPages {
     pages: *mut c_void,
     count: u64,
+    wc: bool,
 }
 
 impl SysmemPageAttrs for OsPages {
     fn set_uncached(&mut self) -> bool {
         // SAFETY: `pages` is the caller's array of `count` pages, which it owns for the call.
-        unsafe { nv_rs_rmapi_os_pages_uc(self.pages, self.count) }
+        if self.wc {
+            unsafe { nv_rs_rmapi_os_pages_wc(self.pages, self.count) }
+        } else {
+            unsafe { nv_rs_rmapi_os_pages_uc(self.pages, self.count) }
+        }
     }
     fn set_write_back(&mut self) -> bool {
         // SAFETY: as in `set_uncached`.
@@ -2054,16 +2148,28 @@ impl SysmemPageAttrs for OsPages {
     }
 }
 
-/// Makes the kernel mapping of a new allocation that is not cached uncached
-/// (`sysmem_make_uncached`): 0 uncached, 1 cached everywhere (a failed change was undone),
-/// -1 the pages could not be restored and the caller leaks them.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_sysmem_make_uncached(pages: *mut c_void, count: u64) -> i32 {
-    match sysmem_make_uncached(&mut OsPages { pages, count }) {
+fn sysmem_make_noncached(pages: *mut c_void, count: u64, wc: bool) -> i32 {
+    match sysmem_make_uncached(&mut OsPages { pages, count, wc }) {
         SysmemUncached::Uncached => 0,
         SysmemUncached::Cached => 1,
         SysmemUncached::Leak => -1,
     }
+}
+
+/// Makes the kernel mapping of a new allocation that is not cached uncached (`UC-`)
+/// (`sysmem_make_uncached`): 0 uncached, 1 cached everywhere (a failed change was undone),
+/// -1 the pages could not be restored and the caller leaks them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_make_uncached(pages: *mut c_void, count: u64) -> i32 {
+    sysmem_make_noncached(pages, count, false)
+}
+
+/// Makes the kernel mapping of a new write-combined allocation write-combined (`WC`)
+/// (`sysmem_make_uncached`): 0 write-combined, 1 cached everywhere (a failed change was undone),
+/// -1 the pages could not be restored and the caller leaks them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_make_wc(pages: *mut c_void, count: u64) -> i32 {
+    sysmem_make_noncached(pages, count, true)
 }
 
 /// Before an allocation's pages go back to the pool or the page allocator
@@ -2074,7 +2180,14 @@ pub unsafe extern "C" fn nv_rs_sysmem_may_release(
     count: u64,
     kernel_uc: bool,
 ) -> bool {
-    sysmem_may_release(kernel_uc, &mut OsPages { pages, count })
+    sysmem_may_release(
+        kernel_uc,
+        &mut OsPages {
+            pages,
+            count,
+            wc: false,
+        },
+    )
 }
 
 /// The bytes of the range `[start, end)` being pinned for class 0x71 inside the user area `[vm_start, vm_end)`
@@ -2433,6 +2546,54 @@ mod tests {
             nv_rs_alloc_reg_release_storage();
             assert_eq!(nv_rs_alloc_reg_total_pages(), 0);
             assert_eq!(nv_rs_alloc_reg_reserved_pages(), 0);
+        }
+    }
+
+    #[test]
+    fn ffi_sysmem_make_wc_and_uc_dispatch_and_rollback() {
+        unsafe extern "C" {
+            fn nv_rs_test_os_pages_reset(uc_ok: bool, wc_ok: bool, wb_ok: bool);
+            fn nv_rs_test_os_pages_counts(uc: *mut u32, wc: *mut u32, wb: *mut u32);
+        }
+        let dummy = 0x1000usize as *mut c_void;
+        let counts = || {
+            let (mut uc, mut wc, mut wb) = (0u32, 0u32, 0u32);
+            unsafe { nv_rs_test_os_pages_counts(&mut uc, &mut wc, &mut wb) };
+            (uc, wc, wb)
+        };
+
+        unsafe {
+            // WC success dispatches exclusively to os_pages_wc, never os_pages_uc.
+            nv_rs_test_os_pages_reset(true, true, true);
+            assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), 0);
+            assert_eq!(counts(), (0, 1, 0));
+            assert!(nv_rs_sysmem_may_release(dummy, 32, true));
+            assert_eq!(counts(), (0, 1, 1));
+
+            // UC success dispatches exclusively to os_pages_uc, never os_pages_wc.
+            nv_rs_test_os_pages_reset(true, true, true);
+            assert_eq!(nv_rs_sysmem_make_uncached(dummy, 32), 0);
+            assert_eq!(counts(), (1, 0, 0));
+            assert!(nv_rs_sysmem_may_release(dummy, 32, true));
+            assert_eq!(counts(), (1, 0, 1));
+
+            // Failed WC conversion rolls back via os_pages_wb and falls back to WB (1).
+            nv_rs_test_os_pages_reset(true, false, true);
+            assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), 1);
+            assert_eq!(counts(), (0, 1, 1));
+            assert!(nv_rs_sysmem_may_release(dummy, 32, false));
+            assert_eq!(counts(), (0, 1, 1));
+
+            // Failed WC conversion + failed WB rollback signals leak (-1).
+            nv_rs_test_os_pages_reset(true, false, false);
+            assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), -1);
+            assert_eq!(counts(), (0, 1, 1));
+
+            // Failed WB restoration on release signals leak (false).
+            nv_rs_test_os_pages_reset(true, true, false);
+            assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), 0);
+            assert!(!nv_rs_sysmem_may_release(dummy, 32, true));
+            assert_eq!(counts(), (0, 1, 1));
         }
     }
 }

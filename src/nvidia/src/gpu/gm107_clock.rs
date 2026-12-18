@@ -77,16 +77,34 @@ pub struct MemoryClockState {
 /// An unreadable register, unlocked PLL, unsupported source or changed route
 /// yields no sample.
 pub fn live_mclk_state(mut read: impl FnMut(u32) -> Option<u32>) -> Option<MemoryClockState> {
-    let mut read = |reg| read(reg).filter(|&value| !super::hbm_clock::is_bus_error(value));
+    live_mclk_state_status(|reg| {
+        read(reg).ok_or(super::telemetry_validity::ReadFailure::Unreadable)
+    })
+    .ok()
+    .flatten()
+}
+
+/// Distinguishes unreadable BAR0 data from readable but unsupported clock routes.
+pub fn live_mclk_state_status(
+    mut read: impl FnMut(u32) -> Result<u32, super::telemetry_validity::ReadFailure>,
+) -> Result<Option<MemoryClockState>, super::telemetry_validity::ReadFailure> {
+    let mut read = |reg| {
+        let value = read(reg)?;
+        if super::hbm_clock::is_bus_error(value) {
+            Err(super::telemetry_validity::ReadFailure::Unreadable)
+        } else {
+            Ok(value)
+        }
+    };
     let memory_source = read(MEMORY_SOURCE)?;
     let route = match memory_source & 0xf {
         1 => MemoryClockRoute::ReferencePll,
         2 => MemoryClockRoute::CascadedMemoryPll,
-        _ => return None,
+        _ => return Ok(None),
     };
     let reference_source = read(REFERENCE_SOURCE)?;
     if reference_source & 0x0003_0003 != 0 {
-        return None;
+        return Ok(None);
     }
     let crystal_strap = read(CRYSTAL_STRAP)?;
     let crystal_khz = match crystal_strap & 0x0040_0040 {
@@ -98,7 +116,7 @@ pub fn live_mclk_state(mut read: impl FnMut(u32) -> Option<u32>) -> Option<Memor
 
     let reference_pll_control = read(REFERENCE_PLL_CONTROL)?;
     if reference_pll_control & PLL_ENABLED_LOCKED != PLL_ENABLED_LOCKED {
-        return None;
+        return Ok(None);
     }
     let reference_pll_coeff = read(REFERENCE_PLL_COEFF)?;
     let post_divider = ((reference_pll_coeff >> 16) & 0x3f).max(1);
@@ -113,12 +131,15 @@ pub fn live_mclk_state(mut read: impl FnMut(u32) -> Option<u32>) -> Option<Memor
     let fraction = reference_pll_fraction
         .map(|raw| i32::from((raw >> 16) as i16) + FRACTION_SCALE / 2)
         .unwrap_or(0);
-    let reference_khz = pll_khz(crystal_khz, reference_pll_coeff, post_divider, fraction)?;
+    let Some(reference_khz) = pll_khz(crystal_khz, reference_pll_coeff, post_divider, fraction)
+    else {
+        return Ok(None);
+    };
     let (memory_pll_control, memory_pll_coeff, mclk_khz) =
         if route == MemoryClockRoute::CascadedMemoryPll {
             let control = read(MEMORY_PLL_CONTROL)?;
             if control & PLL_ENABLED_LOCKED != PLL_ENABLED_LOCKED {
-                return None;
+                return Ok(None);
             }
             let coeff = read(MEMORY_PLL_COEFF)?;
             let post_divider = if coeff & (1 << 28) != 0 {
@@ -129,7 +150,10 @@ pub fn live_mclk_state(mut read: impl FnMut(u32) -> Option<u32>) -> Option<Memor
             (
                 Some(control),
                 Some(coeff),
-                pll_khz(reference_khz, coeff, post_divider, 0)?,
+                match pll_khz(reference_khz, coeff, post_divider, 0) {
+                    Some(khz) => khz,
+                    None => return Ok(None),
+                },
             )
         } else {
             (None, None, reference_khz)
@@ -137,9 +161,9 @@ pub fn live_mclk_state(mut read: impl FnMut(u32) -> Option<u32>) -> Option<Memor
 
     // Discard a sample if the active route changed between selector reads.
     if read(MEMORY_SOURCE)? & 0xf != memory_source & 0xf {
-        return None;
+        return Ok(None);
     }
-    Some(MemoryClockState {
+    Ok(Some(MemoryClockState {
         route,
         crystal_strap,
         memory_source,
@@ -153,13 +177,21 @@ pub fn live_mclk_state(mut read: impl FnMut(u32) -> Option<u32>) -> Option<Memor
         crystal_khz,
         reference_khz,
         mclk_khz,
-    })
+    }))
 }
 
 /// Returns the selected memory clock in kHz for the crystal-fed PLL routes.
 /// An unreadable register, unlocked PLL or unsupported source yields no sample.
 pub fn live_mclk_khz(read: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
     live_mclk_state(read).map(|state| state.mclk_khz)
+}
+
+/// Live MCLK readback status: `Err` means a BAR0/bus read failed; `Ok(None)`
+/// means the registers were readable but the current route was not decodable.
+pub fn live_mclk_khz_status(
+    read: impl FnMut(u32) -> Result<u32, super::telemetry_validity::ReadFailure>,
+) -> Result<Option<u32>, super::telemetry_validity::ReadFailure> {
+    live_mclk_state_status(read).map(|state| state.map(|state| state.mclk_khz))
 }
 
 fn pll_khz(input_khz: u32, coeff: u32, post_divider: u32, fraction: i32) -> Option<u32> {
@@ -482,6 +514,36 @@ mod tests {
             regs[index].1 = value;
             assert_eq!(sample(&regs), None);
         }
+    }
+
+    #[test]
+    fn status_separates_read_failure_from_undecodable_route() {
+        assert_eq!(
+            live_mclk_khz_status(|_| Err(crate::gpu::telemetry_validity::ReadFailure::Unreadable)),
+            Err(crate::gpu::telemetry_validity::ReadFailure::Unreadable)
+        );
+        let mut regs = GTX_750_TI_REFERENCE;
+        regs[1].1 = 3;
+        assert_eq!(
+            live_mclk_khz_status(|off| {
+                regs.iter()
+                    .find(|&&(reg, _)| reg == off)
+                    .map(|&(_, value)| value)
+                    .ok_or(crate::gpu::telemetry_validity::ReadFailure::Unreadable)
+            }),
+            Ok(None)
+        );
+        regs = GTX_750_TI_REFERENCE;
+        regs[3].1 = 0;
+        assert_eq!(
+            live_mclk_khz_status(|off| {
+                regs.iter()
+                    .find(|&&(reg, _)| reg == off)
+                    .map(|&(_, value)| value)
+                    .ok_or(crate::gpu::telemetry_validity::ReadFailure::Unreadable)
+            }),
+            Ok(None)
+        );
     }
 
     #[test]

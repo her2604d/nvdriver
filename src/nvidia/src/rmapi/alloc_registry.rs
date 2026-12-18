@@ -3887,7 +3887,8 @@ impl SysmemPagePool {
 }
 
 /// The two attribute changes `rmapi_node.c` makes to the kernel mapping of one allocation's pages
-/// (`set_pages_array_uc` / `set_pages_array_wb` on x86). Each returns `false` when it failed.
+/// (`set_pages_array_uc` or `set_pages_array_wc` / `set_pages_array_wb` on x86). Each returns
+/// `false` when it failed.
 pub trait SysmemPageAttrs {
     fn set_uncached(&mut self) -> bool;
     fn set_write_back(&mut self) -> bool;
@@ -3937,10 +3938,11 @@ pub fn sysmem_may_release(kernel_uc: bool, attrs: &mut impl SysmemPageAttrs) -> 
 /// memory type of the user mappings it was pinned through, and a range whose pages are not all mapped with one type
 /// is refused.
 ///
-/// The pages' attribute in the kernel's linear mapping stays their allocation's: uncached (UC-) for an allocation of
-/// the uncached or the write-combined type, as the original's `nv_set_memory_type(at, NV_MEMORY_UNCACHED)` makes it
-/// for every type but `NV_MEMORY_CACHED` (580.178.04 nv-vm.c:583-584; 620.73.04 nv-vm.c:1056-1058). The pinned record
-/// changes only its own mappings.
+/// The pages' attribute in the kernel's linear mapping stays their allocation's: write-combined (WC) for a
+/// write-combined allocation when x86 PAT is active (`set_pages_array_wc`), or uncached (UC-) for an uncached
+/// allocation (and for write-combined when PAT is unavailable, as the original's
+/// `nv_set_memory_type(at, NV_MEMORY_UNCACHED)` makes it for every type but `NV_MEMORY_CACHED`, 580.178.04
+/// nv-vm.c:583-584; 620.73.04 nv-vm.c:1056-1058). The pinned record changes only its own mappings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinnedRangeCache {
     /// No byte lies in a user mapping of an allocation whose kernel mapping was made uncached: cached mappings.

@@ -2375,16 +2375,19 @@ pub trait OsMemory {
     fn kernel_map_video(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
-    /// Dynamic-BAR1-aware variant of [`Self::kernel_map_video`] returning `(va, bar1_cookie)`.
+    /// Dynamic-BAR1-aware variant of [`Self::kernel_map_video`] returning
+    /// `(va, bar1_cookie, runtime_bar1)`. `runtime_bar1` is true whenever the mapping belongs
+    /// to a dynamic/hybrid BAR1 runtime (including a static-prefix fast path with `bar1_cookie == 0`)
+    /// so runtime stop releases its `ioremap` and record before BAR1 teardown.
     fn kernel_map_video_with_cookie(
         &mut self,
         gpu: u32,
         offset: u64,
         length: u64,
         _read_only: bool,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, bool), NvStatus> {
         self.kernel_map_video(gpu, offset, length)
-            .map(|addr| (addr, 0))
+            .map(|addr| (addr, 0, false))
     }
     /// Live `(avail_bytes, max_contiguous_avail_bytes)` of a dynamic BAR1 aperture for
     /// `0x2080_1301` / `0x2080_1303` (`BAR1_AVAIL_SIZE` / `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE`),
@@ -2542,16 +2545,18 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
-    /// Dynamic-BAR1-aware variant of [`Self::kernel_video_phys`] returning `(phys, bar1_cookie)`.
+    /// Dynamic-BAR1-aware variant of [`Self::kernel_video_phys`] returning
+    /// `(phys, bar1_cookie, runtime_bar1)`. `runtime_bar1` is true whenever the mapping belongs
+    /// to a dynamic/hybrid BAR1 runtime (including a static-prefix fast path with `bar1_cookie == 0`).
     fn kernel_video_phys_with_cookie(
         &mut self,
         gpu: u32,
         offset: u64,
         length: u64,
         _read_only: bool,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, bool), NvStatus> {
         self.kernel_video_phys(gpu, offset, length)
-            .map(|addr| (addr, 0))
+            .map(|addr| (addr, 0, false))
     }
     /// Reads an 8-byte little-endian value from a system-memory allocation at `offset`.
     fn kernel_read_u64(&self, _pages: OsToken, _offset: u64) -> Option<u64> {
@@ -2948,6 +2953,9 @@ pub struct Mapping {
     /// Stored separately from `address` so `NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO` (`0x5e`) never
     /// corrupts BAR1 teardown.
     pub bar1_cookie: u64,
+    /// True when this video mapping belongs to a dynamic/hybrid BAR1 runtime (even if it used the
+    /// permanent static BAR1 prefix with `bar1_cookie == 0`) and must be cleaned up on runtime stop.
+    pub runtime_bar1: bool,
 }
 
 impl Mapping {
@@ -7273,18 +7281,19 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Releases all dynamic BAR1 mappings recorded for `gpu` before runtime BAR1 hardware is
-    /// torn down (`deactivate_runtime`): unmaps any live kernel `ioremap_wc` virtual mapping,
-    /// releases each mapping's dynamic BAR1 cookie via [`release_video_mapping`], and removes the
-    /// stale dynamic BAR1 mapping records so later unmap/free neither double-`iounmap`s nor
-    /// leaves orphaned dynamic BAR1 spans blocking teardown.
+    /// Releases all runtime BAR1 mappings recorded for `gpu` before runtime BAR1 hardware is
+    /// torn down (`deactivate_runtime`): unmaps any live kernel `ioremap_wc` virtual mapping
+    /// (including static-prefix hybrid runtime mappings with `bar1_cookie == 0`), releases each
+    /// mapping's dynamic BAR1 cookie via [`release_video_mapping`], and removes the stale BAR1
+    /// mapping records so later unmap/free neither double-`iounmap`s nor leaves orphaned BAR1
+    /// spans blocking teardown.
     pub fn release_bar1_mappings_for_gpu(&mut self, os: &mut dyn OsMemory, gpu: u32) {
         if self.mappings_live == 0 {
             return;
         }
         for i in 0..self.mappings.len() {
             if let Some(mapping) = self.mappings[i] {
-                if mapping.gpu == gpu && mapping.bar1_cookie != 0 {
+                if mapping.gpu == gpu && (mapping.bar1_cookie != 0 || mapping.runtime_bar1) {
                     release_video_mapping(os, gpu, &mapping);
                     if self.mappings.clear_slot(i).is_some() {
                         self.mapping_index.remove(mapping.client, mapping.memory, i);
@@ -10025,19 +10034,53 @@ mod tests {
             kernel_io: false,
             userd_cookie: 0,
             bar1_cookie,
+            runtime_bar1: bar1_cookie != 0,
         };
         table.add_mapping(mk_map(10, 50, 0x1000, 0)).unwrap();
         table.add_mapping(mk_map(10, 51, 0x2000, 0)).unwrap();
         table.add_mapping(mk_map(10, 51, 0x3000, 0)).unwrap();
         table.add_mapping(mk_map(10, 51, 0x4000, 0)).unwrap();
         table.add_mapping(mk_map(10, 52, 0x5000, 0xba11)).unwrap();
-        assert_eq!(table.mappings_live, 5);
+        // Hybrid static-prefix kernel ioremap and phys_only mappings (cookie 0, runtime_bar1=true).
+        table
+            .add_mapping(Mapping {
+                client: 10,
+                memory: 53,
+                gpu: 1,
+                address: 0x6000,
+                video: true,
+                kernel: true,
+                phys_only: false,
+                kernel_io: true,
+                userd_cookie: 0,
+                bar1_cookie: 0,
+                runtime_bar1: true,
+            })
+            .unwrap();
+        table
+            .add_mapping(Mapping {
+                client: 10,
+                memory: 54,
+                gpu: 1,
+                address: 0x7000,
+                video: true,
+                kernel: true,
+                phys_only: true,
+                kernel_io: false,
+                userd_cookie: 0,
+                bar1_cookie: 0,
+                runtime_bar1: true,
+            })
+            .unwrap();
+        assert_eq!(table.mappings_live, 7);
 
-        // release_bar1_mappings_for_gpu updates mapping_index and mappings_live cleanly.
-        let mut os = NoOs;
-        table.release_bar1_mappings_for_gpu(&mut os, 1);
+        // release_bar1_mappings_for_gpu releases dynamic AND hybrid static-prefix kernel mappings
+        // while leaving non-hybrid (`runtime_bar1: false`) mappings untouched.
+        table.release_bar1_mappings_for_gpu(&mut NoOs, 1);
         assert_eq!(table.mappings_live, 4);
         assert!(table.take_mapping(10, 52, 0x5000).is_none());
+        assert!(table.take_mapping(10, 53, 0x6000).is_none());
+        assert!(table.take_mapping(10, 54, 0x7000).is_none());
 
         // Single-mapping fast path.
         table.drop_mappings(10, 50, |m| seen.push(m.address));

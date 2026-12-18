@@ -387,12 +387,14 @@ check_userspace615() {
 # files is validated every time. There is no way to skip it: `run` refuses unless the config records a pass for the
 # tree and kernel the module was built from.
 offline_gate() {
-    local rev
-    rev=$(gate_key)
+    local rev status
+    rev=$(gate_key) || die "cannot identify the offline gate source tree"
+    status=$(git -C "$REPO" status --porcelain --untracked-files=normal) \
+        || die "cannot inspect the offline gate source tree"
     [ "${SKIP_OFFLINE_GATE:-0}" = 0 ] || die "SKIP_OFFLINE_GATE is not supported: the offline gate has to pass before any hardware run (AGENTS.md 1.4)"
     # reused only for a tree with nothing uncommitted or untracked (the build below uses the same tree) and the
     # same target kernel
-    if [ "${rev%-dirty *}" = "$rev" ] && [ "$(cat "$PREP/validate.ok" 2>/dev/null)" = "passed $rev" ]; then
+    if [ -z "$status" ] && [ "$(cat "$PREP/validate.ok" 2>/dev/null)" = "passed $rev" ]; then
         log "== offline gate: passed before for $rev ($PREP/validate.txt)"
         return 0
     fi
@@ -404,13 +406,21 @@ offline_gate() {
     printf 'passed %s\n' "$rev" > "$PREP/validate.ok"
 }
 
-# What a pass of the offline gate is bound to: the commit (`-dirty` with any uncommitted or untracked file) and the
-# kernel the module is built for.
+# The offline gate and module build rewrite eight tracked output reports. Ignore only
+# unstaged modifications to those exact paths for the key; staging, deletion, other
+# reports and source changes still mark it dirty. Gate reuse still requires raw clean status.
 gate_key() {
-    local rev
-    rev=$(git -C "$REPO" describe --always --dirty --abbrev=12)
-    [ -z "$(git -C "$REPO" status --porcelain --untracked-files=normal 2>/dev/null)" ] || rev="${rev%-dirty}-dirty"
-    echo "$rev $(uname -r)"
+    local rev status krel state=clean
+    # Use the full commit ID, not a tag or abbreviated description. The versioned
+    # key also prevents ambiguous legacy validate.ok records from being reused.
+    rev=$(git -C "$REPO" rev-parse --verify HEAD) || return 1
+    status=$(git -C "$REPO" status --porcelain --untracked-files=normal) || return 1
+    status=$(printf '%s\n' "$status" | sed -E \
+        -e '/^ M reports\/(gpu-arch-production-codegen|kernel-module-codegen-validation|native-path-codegen-validation|vm-rust-object-validation)\.json$/d' \
+        -e '/^ M reports\/vm-adapter(-iommu)?-(serial\.log|validation\.json)$/d') || return 1
+    [ -z "$status" ] || state=dirty
+    krel=$(uname -r) || return 1
+    printf 'v2:%s:%s %s\n' "$rev" "$state" "$krel"
 }
 
 worst_case_minutes() {
@@ -609,6 +619,8 @@ prepare() {
         done
     fi
 
+    local prepared_key
+    prepared_key=$(gate_key) || die "cannot identify the prepared source tree"
     {
         echo "KREL=$krel"
         echo "BDF=$bdf"
@@ -620,7 +632,7 @@ prepare() {
         echo "REF_DRIVER=$(ref_release)"
         echo "OFFLINE_GATE=$(cat "$PREP/validate.ok" 2>/dev/null || echo none)"
         # the tree and kernel as they are after the build: `run` refuses unless the gate passed for exactly these
-        echo "GATE_KEY=$(gate_key)"
+        echo "GATE_KEY=$prepared_key"
     } > "$CONF"
     sync  # the module, the firmware and the references on disk before the test boot
     log "prepared. Reference results: $PREP/reference-parity.json, $PREP/reference-perf.jsonl"
