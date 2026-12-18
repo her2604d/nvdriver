@@ -6634,11 +6634,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
 /// Quiesces any bound live PCI IRQ handle before borrowing `LIVE_ENGINES` and rearms it
 /// only after dropping the mutable borrow so polling and IRQ threads never alias.
 ///
-/// Services pending PFIFO/PGRAPH interrupts for `gpu_id`, returning `true` ONLY when
-/// quiescing an active Linux IRQ handle failed (signaling deferred workers to retry with
-/// bounded backoff). When `expected_runtime_gen != 0`, validates under `nv_rs_rmapi_lock`
-/// that the live engine still belongs to that originating runtime activation before
-/// touching any IRQ handle or hardware register.
+/// Services pending PFIFO/PGRAPH interrupts for `gpu_id`, returning the live engine's
+/// `runtime_gen` (non-zero) ONLY when quiescing an active Linux IRQ handle failed (so
+/// deferred workers bind any bounded retry to the exact activation on which quiesce was
+/// attempted, even for wildcard `expected_runtime_gen == 0` polls), and `0` otherwise.
+/// When `expected_runtime_gen != 0`, validates under `nv_rs_rmapi_lock` that the live
+/// engine still belongs to that originating activation before touching any IRQ handle or
+/// hardware register.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`.
@@ -6647,16 +6649,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
 pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(
     gpu_id: u32,
     expected_runtime_gen: u64,
-) -> bool {
+) -> u64 {
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = (gpu_id, expected_runtime_gen);
-        false
+        0
     }
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         if gpu_id == 0 {
-            return false;
+            return 0;
         }
         let (pci_precheck, live_runtime_gen) = {
             let engines = &*ptr::addr_of!(LIVE_ENGINES);
@@ -6665,7 +6667,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(
                 .map_or((core::ptr::null_mut(), 0), |e| (e.pci, e.runtime_gen))
         };
         if expected_runtime_gen != 0 && live_runtime_gen != expected_runtime_gen {
-            return false;
+            return 0;
         }
         if !pci_precheck.is_null() && crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
             // Do not silently drop `0x2080_1702` / deferred poll requests while the runtime
@@ -6674,12 +6676,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(
             if !crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
                 crate::rmapi_engine::notify_gr_reset_complete(pci_precheck);
             }
-            return false;
+            return 0;
         }
         let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);
         let irq_quiesced = if !irq_handle.is_null() {
             if crate::rmapi_engine::quiesce_irq_handle(irq_handle) != 0 {
-                return true;
+                return live_runtime_gen;
             }
             true
         } else {
@@ -6713,7 +6715,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(
                 crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
             }
         }
-        false
+        0
     }
 }
 

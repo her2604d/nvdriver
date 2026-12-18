@@ -30348,30 +30348,41 @@ mod tests {
             m.extra_regs.insert(0x4_0108, 0x8);
             m.pmc_stuck_en0 = PMC_BIT_PFIFO;
         });
-        // Stale runtime_gen (`rgen + 99`) returns `false` immediately without touching IRQ/MMIO.
+        // Stale runtime_gen (`rgen + 99`) returns `0` immediately without touching IRQ/MMIO.
         // SAFETY: `UvmFfiFixture` serializes exclusive access to `LIVE_ENGINES`.
-        assert!(!unsafe {
-            crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen + 99)
-        });
+        assert_eq!(
+            unsafe {
+                crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen + 99)
+            },
+            0
+        );
         assert_eq!(
             mock.with(|m| *m.extra_regs.get(&0x4_0108).unwrap()),
             0x8,
             "stale-generation poll must not touch successor hardware"
         );
-        // Live runtime_gen when IRQ quiesce fails returns `true` so worker retries with backoff.
+        // Both gen-scoped (`rgen`) and wildcard (`0`) polls return `rgen` when IRQ quiesce fails
+        // so retries bind to the activation on which quiesce was attempted.
         // SAFETY: `UvmFfiFixture` serializes exclusive access to `LIVE_ENGINES`.
-        assert!(unsafe {
-            crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen)
-        });
-        // Once hardware mask succeeds, quiesce succeeds and poll returns `false` (consumed).
+        assert_eq!(
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen) },
+            rgen
+        );
+        // SAFETY: `UvmFfiFixture` serializes exclusive access to `LIVE_ENGINES`.
+        assert_eq!(
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, 0) },
+            rgen
+        );
+        // Once hardware mask succeeds, quiesce succeeds and poll returns `0` (consumed).
         mock.with(|m| {
             m.pmc_stuck_en0 = 0;
             m.extra_regs.clear();
         });
         // SAFETY: `UvmFfiFixture` serializes exclusive access to `LIVE_ENGINES`.
-        assert!(!unsafe {
-            crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen)
-        });
+        assert_eq!(
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen) },
+            0
+        );
 
         // (3) Refresh when BOTH `PFIFO_INTR_0 == u32::MAX` AND `PGRAPH_INTR == u32::MAX`
         //     independently checks PGRAPH and refuses to preserve `PMC_BIT_PGRAPH`.
