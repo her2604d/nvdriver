@@ -558,13 +558,14 @@ const P196: &str = "nvidia/580.196.07/gsp_ga10x.bin";
 mod attach {
     use core::cell::Cell;
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
-                EINVAL, EIO, GSP_PAGE};
+                EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
 
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
     const ENOMEM: i32 = -12;
 
-    fn gmc_active() -> bool { false }
+    thread_local! { static GMC: Cell<bool> = const { Cell::new(false) }; }
+    fn gmc_active() -> bool { GMC.with(Cell::get) }
 
     #[derive(Default)]
     struct Device {
@@ -652,7 +653,21 @@ mod attach {
     struct FiniStatus { dma_closed: bool, pending_hbm_baseline: u32 }
     @ALLOC_STATE@
     @BOOT_FAILURE@
+    @GMC_FAMILY_CHECK@
     @BOOT_ENTRY@
+
+    #[test]
+    fn gmc_profile_refuses_a_non_ad10x_gpu_before_dma_and_bus_master() {
+        GMC.with(|g| g.set(true));
+        let mut dev = Device::default();
+        let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).err().unwrap();
+        GMC.with(|g| g.set(false));
+        assert_eq!(failure.error, EOPNOTSUPP);
+        assert_eq!(dev.dma_opens, 0);
+        assert!(dev.bus_master.is_empty());
+        assert!(dev.flush_writes.is_empty());
+        assert!(!failure.dma_leaked && !failure.launch_reached && failure.retained.is_none());
+    }
 
     #[test]
     fn ga100_inherited_wpr2_refuses_attach_before_shared_dma() {
@@ -996,6 +1011,7 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
         "@BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) struct BootFailure\b"),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),
+        "@GMC_FAMILY_CHECK@": extract_item(source, r"^fn gmc_family_check\("),
         "@PCI_STATUS@": extract_item(pci, r"^fn status\("),
         "@BOOT_BUS_MASTER_IMPL@": extract_item(pci, r"^impl BootBusMaster\b"),
         "@NEW_INTO@": extract_item(source, r"^[ \t]*fn new_into\("),

@@ -46,6 +46,13 @@ else ifeq ($(shell grep -qs 'extern struct screen_info screen_info' $(srctree)/i
 ccflags-y += -DNV_RS_HAVE_SCREEN_INFO
 endif
 
+# The root request_firmware() opens /lib/firmware from: kernels that keep userspace init's filesystem state apart
+# from init_task's (userspace_init_fs, exported GPL; seen on 7.3) resolve it there, older ones through init_task.fs,
+# which PID 1 shares. ga10x_adapter.c's firmware presence check (ga10x_gsp_rm) follows the same root.
+ifeq ($(shell grep -qs 'extern struct fs_struct \*userspace_init_fs;' $(srctree)/include/linux/fs_struct.h && grep -qsw 'userspace_init_fs' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_USERSPACE_INIT_FS
+endif
+
 # class_create() lost its owner argument in 6.4 and class.devnode took a const device in 6.2;
 # RHEL 9 backports both to 5.14, so probe the header instead of LINUX_VERSION_CODE.
 NV_RS_CLASS_H := $(srctree)/include/linux/device/class.h

@@ -818,7 +818,7 @@ impl SysmemPageTree {
         self.deferred_external_pins.clear_and_free();
         let dev = self.dev;
         #[cfg(not(nv_rs_edu_guest))]
-        if self.active {
+        if self.active && crate::gsp_route::route_trace() {
             let vid = self.pages.iter().filter(|page| page.vid()).count();
             crate::ga10x_gsp::note(
                 ptr::null_mut(),

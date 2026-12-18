@@ -10,6 +10,7 @@
 #include <linux/mm.h>
 #ifdef CONFIG_X86
 #include <asm/cacheflush.h>
+#include <asm/processor.h>
 #endif
 #ifndef NV_RS_DMA_HOST_FIXTURE
 #include <linux/module.h>
@@ -20,10 +21,6 @@
 #include "pci_adapter.h"
 #endif
 #include "dma_adapter.h"
-#ifdef CONFIG_X86
-#include <asm/cacheflush.h>
-#include <asm/processor.h>
-#endif
 #define NV_RS_DMA_SLOTS 64
 #define NV_RS_DMA_MAX_MASK_BITS 64
 /*
@@ -384,19 +381,23 @@ int nv_rs_dma_map(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing 
     *result = (struct nv_rs_dma_mapping){.token = s->token, .address = s->dma, .bytes = s->bytes};
     mutex_unlock(&ctx->lock); return 0;
 }
-#ifdef CONFIG_X86
+#if defined(CONFIG_X86) || defined(NV_RS_DMA_HOST_FIXTURE)
+#ifdef NV_RS_DMA_HOST_FIXTURE
+#define nv_rs_dma_flush_mb() atomic_thread_fence(memory_order_seq_cst)
+#else
+#define nv_rs_dma_flush_mb() mb()
+#endif
 /*
  * dma_alloc_coherent() returns write-back cacheable memory on x86, where
  * the DMA layer treats the CPU and device views as coherent and its sync
- * operations are no-ops. A device that fetches with PCIe No-Snoop
- * transactions breaks that assumption: it reads DRAM directly and can
- * observe stale bytes the CPU still holds in its caches. The GV100 ACR
- * unload image is such a fetch (its FBIF slot is programmed
- * NONCOHERENT_SYSMEM), and on a cold boot the falcon could execute a stale
- * image whose HS authentication then failed silently (#558). Flush the
- * synced range so a for-device sync really publishes the CPU's writes.
+ * operations are no-ops. Devices that issue PCIe No-Snoop DMA transactions
+ * (e.g. GV100 ACR unload and Pascal PMU Devinit FBIF slots programmed as
+ * NONCOHERENT_SYSMEM, #558) bypass CPU caches in both directions: No-Snoop
+ * reads miss dirty CPU lines, and No-Snoop writes update DRAM without
+ * invalidating clean or prefetched CPU cache lines. Flush and invalidate the
+ * synced range with CLFLUSHOPT across both sync_device and sync_cpu.
  */
-static void nv_rs_dma_flush_for_device(const void *cpu, u64 offset, u64 bytes)
+static void nv_rs_dma_flush_cache_range(const void *cpu, u64 offset, u64 bytes)
 {
     unsigned long line = boot_cpu_data.x86_clflush_size ?
                          boot_cpu_data.x86_clflush_size : 64;
@@ -406,17 +407,16 @@ static void nv_rs_dma_flush_for_device(const void *cpu, u64 offset, u64 bytes)
 
     if (!cpu || !bytes)
         return;
-    /* CLFLUSHOPT is weakly ordered with prior stores; order them before
-     * the flush, matching clflush_cache_range(). */
-    mb();
+    /* CLFLUSHOPT is weakly ordered with prior accesses; order them before
+     * the flush/invalidate loop, matching clflush_cache_range(). */
+    nv_rs_dma_flush_mb();
     for (p = start & ~(line - 1); p < end; p += line)
         clflushopt((void *)p);
-    /* clflushopt is weakly ordered; keep the flush ahead of the caller's
-     * doorbell or descriptor publication. */
-    mb();
+    /* Keep the flush/invalidate ahead of subsequent doorbells or CPU reads. */
+    nv_rs_dma_flush_mb();
 }
 #else
-static void nv_rs_dma_flush_for_device(const void *cpu, u64 offset, u64 bytes)
+static void nv_rs_dma_flush_cache_range(const void *cpu, u64 offset, u64 bytes)
 {
     (void)cpu;
     (void)offset;
@@ -437,13 +437,14 @@ static int sync_range(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_back
     }
     /* Coherent memory needs no streaming DMA sync, but ordering remains explicit.
      * Neither barrier waits for GPU work; caller must retain in-flight pins.
-     * On x86 the coherent allocation is write-back cacheable, so a for-device
-     * sync must also flush the range for No-Snoop device fetches (#558). */
+     * On x86 the coherent allocation is write-back cacheable, so both for-device
+     * and for-CPU syncs flush/invalidate the range for No-Snoop DMA (#558). */
     if (for_device) {
-        nv_rs_dma_flush_for_device(s->cpu, offset, bytes);
+        nv_rs_dma_flush_cache_range(s->cpu, offset, bytes);
         dma_wmb();
     } else {
         dma_rmb();
+        nv_rs_dma_flush_cache_range(s->cpu, offset, bytes);
     }
     mutex_unlock(&ctx->lock); return 0;
 }

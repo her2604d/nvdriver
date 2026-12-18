@@ -65,6 +65,11 @@ static unsigned mock_leak_reports,mock_leak_reported_allocations;
 #define dev_warn(device,format,count) do{(void)(device);mock_leak_reports++;mock_leak_reported_allocations=(count);}while(0)
 #define mb() do {atomic_thread_fence(memory_order_seq_cst);mock_full_barriers++;} while(0)
 #define dma_rmb() do{atomic_thread_fence(memory_order_acquire);mock_cpu_barriers++;}while(0)
+struct mock_cpuinfo_x86 { unsigned int x86_clflush_size; };
+static struct mock_cpuinfo_x86 boot_cpu_data = { 64 };
+static unsigned mock_cache_line_flushes;
+static void *mock_last_flush_line;
+static inline void clflushopt(volatile void *p){mock_cache_line_flushes++;mock_last_flush_line=(void *)p;}
 #endif
 
 /* Model single aligned accesses; protocol ordering is asserted separately. */

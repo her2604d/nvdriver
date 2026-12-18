@@ -1558,20 +1558,27 @@ impl ContinuationAssembler {
         self.received_primary
     }
 
+    /// Whether `hdr` is the packet this reassembly waits for: `expected_func` at the start sequence, then
+    /// `CONTINUATION_RECORD` at each next one. Stock `_kgspRpcDrainOneEvent` (`_nv013982rm`) completes a
+    /// wait only on such a match of `function` and `sequence` (`0x6885af5`, `0x6885afe`).
+    pub const fn expects(&self, hdr: &RpcHeader) -> bool {
+        let function = if self.received_primary {
+            func::CONTINUATION_RECORD
+        } else {
+            self.expected_func
+        };
+        hdr.function == function && hdr.sequence == self.expected_seq
+    }
+
     /// Feeds one decoded `(RpcHeader, payload)` packet into `out`, validating function/sequence
-    /// progression (`expected_func @ start_seq`, then `CONTINUATION_RECORD @ start_seq + k`).
+    /// progression ([`Self::expects`]).
     pub fn push(&mut self, hdr: &RpcHeader, payload: &[u8], out: &mut [u8]) -> Result<bool, Error> {
-        if hdr.sequence != self.expected_seq {
-            return Err(Error::BadLength);
+        if !self.expects(hdr) {
+            return Err(Error::BadSignature);
         }
         if !self.received_primary {
-            if hdr.function != self.expected_func {
-                return Err(Error::BadSignature);
-            }
             self.received_primary = true;
             self.primary_status = hdr.rpc_result;
-        } else if hdr.function != func::CONTINUATION_RECORD {
-            return Err(Error::BadSignature);
         }
         let rem = self
             .expected_payload_len

@@ -3145,16 +3145,7 @@ pub(crate) unsafe fn update_live_telemetry(
             }
         } else {
             let read_nafll_khz = |reg: u64| -> Option<u32> {
-                let v = rd(reg);
-                if (v >> 20) == 0xbad || v == u32::MAX {
-                    return None;
-                }
-                let ndiv = (v >> 4) & 0x1ff;
-                if (40..=300).contains(&ndiv) {
-                    Some(ndiv * 7_500)
-                } else {
-                    None
-                }
+                nv_rs_core::gpu::nafll_clock::decode_nafll_khz(f.boot0, rd(reg))
             };
             cur_gpc_khz = read_nafll_khz(0x13_2a58);
             if let Some(khz) = cur_gpc_khz {
@@ -3258,10 +3249,13 @@ pub(crate) unsafe fn update_live_telemetry(
             if bar0_ok {
                 let low_power = live_pstate_low_power_for(gpu_id).unwrap_or(f.live_pstate_low_power);
                 let pstate = if low_power {
-                    Some(nv_rs_core::rmapi::gpu::GpuFacts::pstate_index_for(true, 0))
+                    Some(nv_rs_core::rmapi::gpu::GpuFacts::pstate_index_for(
+                        true, 0, f.boot0,
+                    ))
                 } else {
-                    cur_gpc_khz
-                        .map(|khz| nv_rs_core::rmapi::gpu::GpuFacts::pstate_index_for(false, khz))
+                    cur_gpc_khz.map(|khz| {
+                        nv_rs_core::rmapi::gpu::GpuFacts::pstate_index_for(false, khz, f.boot0)
+                    })
                 };
                 if let Some(pstate) = pstate {
                     sample = sample.with_pstate(pstate);
@@ -3576,11 +3570,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
                 facts.ecc_enabled = (ecc_ctl & 1) != 0;
             }
-            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
+            if let Some((low, high)) = nv_rs_core::rmapi::gpu::pdi_fuse_offsets(facts) {
                 use nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses;
-                facts.gp100_pdi = try_rd(0x2_1344)
-                    .zip(try_rd(0x2_1358))
+                facts.gp100_pdi = try_rd(u64::from(low))
+                    .zip(try_rd(u64::from(high)))
                     .and_then(|(low, high)| gp100_pdi_from_fuses(low, high));
+            } else {
+                facts.gp100_pdi = None;
             }
             refresh_live_fb_geometry(facts, &rd);
             refresh_live_pcie_link_caps(facts, pci);

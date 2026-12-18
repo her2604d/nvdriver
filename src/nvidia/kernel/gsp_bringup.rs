@@ -1265,7 +1265,9 @@ impl GspRpcEngine {
         expected_rx_len: usize,
         abi: GspAbiVersion,
     ) -> Result<(NvStatus, usize), (NvStatus, bool)> {
-        let initial_seq = self.indices.next_seq;
+        // The RPC header's sequence advances even when an R580 send fails; only the element counter
+        // tells whether a packet reached the command queue.
+        let initial_tx_seq = self.indices.tx_seq;
         let send_res = match abi {
             GspAbiVersion::R620 => gsp_transport::send_rpc_fragmented_620(
                 host,
@@ -1292,7 +1294,7 @@ impl GspRpcEngine {
         };
         let (start_seq, _packets) = match send_res {
             Ok(v) => v,
-            Err(st) => return Err((st, self.indices.next_seq != initial_seq)),
+            Err(st) => return Err((st, self.indices.tx_seq != initial_tx_seq)),
         };
         let cap = expected_rx_len.min(rx_out.len());
         let mut asm = ContinuationAssembler::new(function, start_seq, cap);
@@ -5383,6 +5385,9 @@ mod tests {
         let _ = (GfxPreemptMode::Wfi, ComputePreemptMode::Wfi);
 
         // 4. Pre-publication ring-full (0x1a) -> UnchangedFailed / Rejected (not PartialUnknown).
+        // R620 refuses a full ring at once with 0x1a. R580 waits up to 1 s per element and then
+        // returns 0x03 (stock's NV_ERR_BUSY_RETRY), so these expectations hold only for R620.
+        assert_eq!(gsp_abi(), GspAbiVersion::R620);
         host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
         // Make ring appear full by setting cmdq_tail ahead of tx_head by 1 page.
         let full_tail = (eng.indices.tx_head + 1) % eng.indices.ring_pages;

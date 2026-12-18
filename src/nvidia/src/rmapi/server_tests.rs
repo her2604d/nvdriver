@@ -844,7 +844,6 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
         0x0080_1401,
         0x0080_1402,
         0x0080_180d,
-        0x2080_8165,
         0x2080_183c,
         0x2080_0195,
         0x2080_01a3,
@@ -861,6 +860,8 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
     );
     // DMA_GET_CAPS is a CPU-RM control too (`_nv022162rm`): stock answers 0x19 on AD106M, GSP-RM 0x18
     assert_eq!(control_info(0x0080_180d).unwrap().flags & 0x40, 0);
+    assert_eq!(control_info(0x2080_8165).unwrap().flags & 0x40, 0x40);
+    assert!(!gsp_host_side_control(0x2080_8165));
     assert!(!gsp_host_side_control(0x2080_1303));
     assert!(!gsp_host_side_control(0x90e6_0102));
 
@@ -880,12 +881,19 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
     }
     let normal_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_0102, 0, 0, 0, 0, 0]);
     assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &normal_top));
+    let route_to_physical_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_8165, 0, 0, 0, 0, 0]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &route_to_physical_top));
+    assert!(escape_forwards_flat(
+        GspAbiVersion::R580,
+        0x2a,
+        &route_to_physical_top
+    ));
     let short_top = escape_top(&[mine, 0xcaf0_0001]);
     assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &short_top));
 
-    // Under Gmc, GSS-legacy 0x2080_8165 (bit 15 set) remains GSP-RM-owned and must still forward, while
-    // every other host-side control stays host-only. Both forwarder checks (ioctl ownership and the flat
-    // check the modeset escape also takes) must agree.
+    // Under Gmc every host-side control stays host-only, and GSS-legacy 0x2080_8165 (bit 15 set,
+    // ROUTE_TO_PHYSICAL in 580.178.04) forwards to GSP-RM. Both forwarder checks (ioctl ownership and
+    // the flat check the modeset escape also takes) must agree.
     use crate::gpu::{gsp_pointer_controls::escape_forwards_flat, gsp_rpc::GspAbiVersion};
     use crate::rmapi::abi::{self, Abi};
     abi::set_thread_override(Some(Abi::Gmc));
@@ -897,11 +905,21 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
             escape_forwards_flat(GspAbiVersion::R580, 0x2a, &top),
         )
     });
+    let gss_legacy_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_8165, 0, 0, 0, 0, 0]);
+    let gss_legacy = (
+        node.gsp_forward_allowed(&CALLER, 0x2a, &gss_legacy_top),
+        escape_forwards_flat(GspAbiVersion::R580, 0x2a, &gss_legacy_top),
+    );
     abi::set_thread_override(None);
     for (cmd, allowed, flat) in got {
-        assert_eq!(allowed, cmd == 0x2080_8165, "{cmd:#x} gsp_forward_allowed");
+        assert!(!allowed, "{cmd:#x} gsp_forward_allowed");
         assert_eq!(flat, allowed, "{cmd:#x} escape_forwards_flat");
     }
+    assert_eq!(
+        gss_legacy,
+        (true, true),
+        "0x2080_8165 under Gmc must forward to GSP-RM"
+    );
 }
 
 /// A user may not take a client handle the driver uses outside this server.

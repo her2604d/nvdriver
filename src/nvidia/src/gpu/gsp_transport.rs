@@ -22,6 +22,7 @@ use crate::gpu::gsp_rpc::{
 use crate::gpu::gsp_sequencer::{execute_rpc_sequencer, SequencerHost};
 use crate::gpu::registers::RegisterIo;
 use crate::le::idx;
+use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
 /// Default queue index (`0`, primary CPU↔GSP RPC channel).
@@ -32,12 +33,21 @@ pub const NV_PGSP_FALCON_MAILBOX0: u32 = 0x0011_0040;
 pub const NV_PGSP_FALCON_MAILBOX1: u32 = 0x0011_0044;
 
 /// Page-ring queue indices matching `NV_PGSP_QUEUE_HEAD`/`TAIL` (`_nv034199rm`/`_nv041429rm`).
+///
+/// The three counters are the stock 580.178.04 ones, which `pMQCollection`'s zero fill starts at 0
+/// (message_queue_cpu.c:216): `next_seq` is the RPC layer's `pRpc->sequence` (`[pRpc + 0x2ef4]`,
+/// taken and advanced by `_kgspRpcSendMessage` / `_nv013989rm` before it tries the queue), and
+/// `tx_seq` / `rx_seq` are the queue's `txSeqNum` / `rxSeqNum` (`[pMQI + 0x48]` / `[pMQI + 0x4c]`)
+/// that the R580 element carries in `seqNum` (+0x24). The R620 element carries no `seqNum`; there
+/// `next_seq` and `tx_seq` both advance only when the message is submitted, and `rx_seq` is unused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingIndices {
     pub ring_pages: u32,
     pub tx_head: u32,
     pub rx_tail: u32,
     pub next_seq: u32,
+    pub tx_seq: u32,
+    pub rx_seq: u32,
     pub phase: BootPhase,
 }
 
@@ -48,7 +58,16 @@ impl RingIndices {
             tx_head: 0,
             rx_tail: 0,
             next_seq: 0,
+            tx_seq: 0,
+            rx_seq: 0,
             phase: BootPhase::Reset,
+        }
+    }
+
+    /// Moves `phase` on when a message with `function` has gone out or come in.
+    fn advance_phase(&mut self, function: u32) {
+        if let Some(next_phase) = self.phase.advance(function) {
+            self.phase = next_phase;
         }
     }
 
@@ -146,11 +165,30 @@ pub fn read_ring_pages(
     Ok(total_bytes)
 }
 
-/// Packs an outbound RPC request into `cmdq_ring`, rings `NV_PGSP_QUEUE_HEAD(queue_id)`,
-/// and advances `indices.tx_head`, `indices.next_seq`, and `indices.phase`.
+/// How long stock `GspMsgQueueSendCommand` waits for each element's space in the command queue before it
+/// fails with `NV_ERR_BUSY_RETRY`: `gpuSetTimeout(pGpu, 1000000, ...)` per element (`_nv000343rm`,
+/// `mov edx, 0xf4240` at `0x6199de8`; message_queue_cpu.c:526-533).
+pub const GSP_CMDQ_SPACE_TIMEOUT_US: u32 = 1_000_000;
+/// Step of master's wait for command-queue space. Stock spins (`osSpinLoop`) between checks of its timeout;
+/// master re-reads the consumer index every `GSP_CMDQ_SPACE_POLL_US` through the host's `delay_us`, so the
+/// send fails once the delays reach [`GSP_CMDQ_SPACE_TIMEOUT_US`].
+pub const GSP_CMDQ_SPACE_POLL_US: u32 = 10;
+/// Reads stock `GspMsgQueueReceiveStatus` makes of a status element before it fails (`nMaxRetries = 3`;
+/// `_nv000342rm`, `mov dword ptr [rbp + 0x8], 0x3` at `0x619a032`; message_queue_cpu.c:615).
+pub const GSP_MSGQ_READ_ATTEMPTS: u32 = 3;
+
+/// Packs an outbound RPC request into `cmdq_ring`, rings `NV_PGSP_QUEUE_HEAD(queue_id)` and returns the
+/// RPC header's sequence, as stock `_kgspRpcSendMessage` + `GspMsgQueueSendCommand`
+/// (`_nv013989rm` / `_nv000343rm`) do:
+/// - `indices.next_seq` (the RPC header's sequence) advances before the queue is tried, so it has moved
+///   even when the send fails (kernel_gsp.c:405);
+/// - the element's `seqNum` is `indices.tx_seq`, which advances only once the element is submitted
+///   (message_queue_cpu.c:481, :588);
+/// - each element waits up to [`GSP_CMDQ_SPACE_TIMEOUT_US`] for space; past that the send fails with
+///   `NV_ERR_BUSY_RETRY` (`0x03`) and publishes nothing (message_queue_cpu.c:522-556).
 #[allow(clippy::too_many_arguments)]
 pub fn send_rpc(
-    io: &mut impl RegisterIo,
+    io: &mut impl SequencerHost,
     indices: &mut RingIndices,
     queue_id: u32,
     cmdq_ring: &mut [u8],
@@ -168,14 +206,21 @@ pub fn send_rpc(
         function,
         payload,
         gfid,
-        pack_message,
+        GspAbiVersion::R580,
     )
 }
 
-/// Polls `NV_PGSP_MSGQ_HEAD(queue_id)`, reads and verifies the next incoming message from
-/// `msgq_ring` into `scratch`, advances `NV_PGSP_MSGQ_TAIL(queue_id)`, and returns
-/// `Some((seq_num, RpcHeader, payload_len))` where the payload resides in
-/// `scratch[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES .. MSG_ELEM_HEADER_BYTES + rpc.length]`.
+/// Reads and verifies the next status element from `msgq_ring` into `scratch`, as stock
+/// `GspMsgQueueReceiveStatus` (`_nv000342rm`) does, and returns `Some((seq_num, RpcHeader, payload_len))`
+/// with the payload in `scratch[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES .. MSG_ELEM_HEADER_BYTES + rpc.length]`,
+/// or `None` when the queue is empty.
+///
+/// An element whose checksum fails, or whose `seqNum` is not `indices.rx_seq`, is read again, up to
+/// [`GSP_MSGQ_READ_ATTEMPTS`] times; an element older than `indices.rx_seq` that brings the reads closer to it
+/// is skipped (consumed) and earns one more read (message_queue_cpu.c:693-717). When the reads run out the
+/// element is still consumed, `indices.rx_seq` still advances, and the receive fails with
+/// `NV_ERR_INVALID_DATA` (`0x25`, :685-688, :772-782). An element that does not decode for another reason is
+/// refused with `0x2f` and left in the queue (master's own rule, see docs/OFFLINE_TESTING.md).
 pub fn recv_rpc(
     io: &mut impl RegisterIo,
     indices: &mut RingIndices,
@@ -183,29 +228,60 @@ pub fn recv_rpc(
     msgq_ring: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<Option<(u32, RpcHeader, usize)>, NvStatus> {
-    recv_framed(
-        io,
-        indices,
-        queue_id,
-        msgq_ring,
-        scratch,
-        // `elem_count` at +0x28 of the first page
-        |first| {
-            Ok(u32::from_le_bytes([
-                first[0x28],
-                first[0x29],
-                first[0x2a],
-                first[0x2b],
-            ]))
-        },
-        |frame| unpack_message(frame).map(|(seq, rpc, payload)| (seq, rpc, payload.len())),
-    )
+    let (head_reg, tail_reg) = msgq_regs(queue_id)?;
+    let mut pending = msgq_pending(io, indices, head_reg)?;
+    let mut max_reads = GSP_MSGQ_READ_ATTEMPTS;
+    let mut seq_mismatch_diff = u32::MAX;
+    let mut reads = 0u32;
+    loop {
+        // `msgqRxGetReadBuffer` (`_nv046458rm`) refreshes the producer index only when the cached count is
+        // used up; with nothing there on the first element the receive returns `NV_WARN_NOTHING_TO_DO`.
+        if pending == 0 {
+            pending = msgq_pending(io, indices, head_reg)?;
+            if pending == 0 {
+                return Ok(None);
+            }
+        }
+        let elem_count = read_message(io, indices, msgq_ring, scratch, pending, |first| {
+            Ok(idx::u32(first, 0x28))
+        })?;
+        let frame_bytes = (elem_count as usize) * MSG_PAGE_BYTES;
+        let status = match unpack_message(&scratch[..frame_bytes]) {
+            Ok((seq, rpc, payload)) if seq == indices.rx_seq => {
+                let payload_len = payload.len();
+                consume_message(io, indices, tail_reg, elem_count)?;
+                indices.rx_seq = indices.rx_seq.wrapping_add(1);
+                indices.advance_phase(rpc.function);
+                return Ok(Some((seq, rpc, payload_len)));
+            }
+            Ok((seq, _, _)) => {
+                // An older element is skipped while each skip brings the reads closer to `rx_seq`.
+                if seq < indices.rx_seq && indices.rx_seq - seq < seq_mismatch_diff {
+                    seq_mismatch_diff = indices.rx_seq - seq;
+                    consume_message(io, indices, tail_reg, elem_count)?;
+                    pending -= elem_count;
+                    max_reads += 1;
+                }
+                status::INVALID_DATA
+            }
+            Err(Error::BadChecksum) => status::INVALID_DATA,
+            Err(_) => return Err(NvStatus(0x2f)),
+        };
+        reads += 1;
+        if reads >= max_reads {
+            consume_message(io, indices, tail_reg, elem_count)?;
+            indices.rx_seq = indices.rx_seq.wrapping_add(1);
+            return Err(status);
+        }
+    }
 }
 
 /// 620.70.06 MCTP+NVDM outbound RPC send (`GspMsgQueueSendCommand` with `NVDM_TYPE_RM_RPC = 0x25`).
+/// A full command queue refuses the RPC at once with `NV_ERR_INSUFFICIENT_RESOURCES` (`0x1a`) and no counter
+/// moves (master's rule for this element, not checked against the 620 binary).
 #[allow(clippy::too_many_arguments)]
 pub fn send_rpc_620(
-    io: &mut impl RegisterIo,
+    io: &mut impl SequencerHost,
     indices: &mut RingIndices,
     queue_id: u32,
     cmdq_ring: &mut [u8],
@@ -223,9 +299,7 @@ pub fn send_rpc_620(
         function,
         payload,
         gfid,
-        |scratch, _seq, rpc, payload| {
-            pack_message_620(scratch, NVDM_TYPE_RM_RPC, rpc, payload, false, None)
-        },
+        GspAbiVersion::R620,
     )
 }
 
@@ -239,32 +313,42 @@ pub fn recv_rpc_620(
     msgq_ring: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<Option<(u8, RpcHeader, usize)>, NvStatus> {
-    recv_framed(
-        io,
-        indices,
-        queue_id,
-        msgq_ring,
-        scratch,
-        |first| {
-            // 620.70.06: `mctpPayloadSize` at +0x04 determines element count.
-            let mctp_size = u32::from_le_bytes([first[4], first[5], first[6], first[7]]) as usize;
-            if mctp_size < MSG_ELEM_HDR_620_NO_ENC {
-                return Err(NvStatus(0x2f));
-            }
-            Ok(mctp_size.div_ceil(MSG_PAGE_BYTES) as u32)
-        },
-        |frame| {
-            unpack_message_620(frame, false)
-                .map(|(nvdm_type, rpc, payload)| (nvdm_type, rpc, payload.len()))
-        },
-    )
+    let (head_reg, tail_reg) = msgq_regs(queue_id)?;
+    let pending = msgq_pending(io, indices, head_reg)?;
+    if pending == 0 {
+        return Ok(None);
+    }
+    let elem_count = read_message(io, indices, msgq_ring, scratch, pending, |first| {
+        // 620.70.06: `mctpPayloadSize` at +0x04 determines element count.
+        let mctp_size = idx::u32(first, 4) as usize;
+        if mctp_size < MSG_ELEM_HDR_620_NO_ENC {
+            return Err(NvStatus(0x2f));
+        }
+        Ok(mctp_size.div_ceil(MSG_PAGE_BYTES) as u32)
+    })?;
+    let frame_bytes = (elem_count as usize) * MSG_PAGE_BYTES;
+    let (nvdm_type, rpc, payload_len) = unpack_message_620(&scratch[..frame_bytes], false)
+        .map(|(nvdm_type, rpc, payload)| (nvdm_type, rpc, payload.len()))
+        .map_err(|_| NvStatus(0x2f))?;
+    consume_message(io, indices, tail_reg, elem_count)?;
+    indices.advance_phase(rpc.function);
+    Ok(Some((nvdm_type, rpc, payload_len)))
 }
 
-/// The command-queue side of [`send_rpc`] and [`send_rpc_620`], which differ only in the message format: `pack(scratch,
-/// seq, rpc, payload)` writes the whole message and returns its length and page count.
+/// Reads a queue index register; all ones means the GPU fell off the bus (`NV_ERR_GPU_IS_LOST`).
+fn read_queue_index(io: &mut impl RegisterIo, reg: u32) -> Result<u32, NvStatus> {
+    let value = io.read32(reg)?;
+    if value == u32::MAX {
+        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
+    Ok(value)
+}
+
+/// The command-queue side of [`send_rpc`] and [`send_rpc_620`]: the two elements differ in their format, in
+/// when the RPC header's sequence advances, and in what a full queue does (see each function).
 #[allow(clippy::too_many_arguments)]
-fn send_packed<E>(
-    io: &mut impl RegisterIo,
+fn send_packed(
+    io: &mut impl SequencerHost,
     indices: &mut RingIndices,
     queue_id: u32,
     cmdq_ring: &mut [u8],
@@ -272,20 +356,44 @@ fn send_packed<E>(
     function: u32,
     payload: &[u8],
     gfid: u32,
-    pack: impl FnOnce(&mut [u8], u32, &RpcHeader, &[u8]) -> Result<(usize, u32), E>,
+    abi: GspAbiVersion,
 ) -> Result<u32, NvStatus> {
+    let seq = indices.next_seq;
+    if abi == GspAbiVersion::R580 {
+        // `_nv013989rm`: `pRpc->sequence++` (`0x6880ed6`-`0x6880ee1`) comes before the queue is tried.
+        indices.next_seq = seq.wrapping_add(1);
+    }
     let head_reg = cmdq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
     let tail_reg = NV_PGSP_CMDQ_TAIL_0 + queue_id * 8;
-    let cmdq_tail = io.read32(tail_reg)?;
-    if cmdq_tail == u32::MAX {
-        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
-    }
-    let seq = indices.next_seq;
+    let mut free = indices.tx_free_pages(read_queue_index(io, tail_reg)?);
     let rpc = RpcHeader::request(function, payload.len() as u32, seq, gfid);
-    let (total_len, elem_count) =
-        pack(scratch, seq, &rpc, payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    if indices.tx_free_pages(cmdq_tail) < elem_count {
-        return Err(NvStatus(0x1a)); // NV_ERR_INSUFFICIENT_RESOURCES
+    let (total_len, elem_count) = match abi {
+        GspAbiVersion::R580 => pack_message(scratch, indices.tx_seq, &rpc, payload),
+        GspAbiVersion::R620 => {
+            pack_message_620(scratch, NVDM_TYPE_RM_RPC, &rpc, payload, false, None)
+        }
+    }
+    .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    match abi {
+        GspAbiVersion::R580 => {
+            // `_nv000343rm`: element `i` waits for its own space, each with a fresh 1 s timeout.
+            for i in 0..elem_count {
+                let mut waited_us = 0u32;
+                while free <= i {
+                    if waited_us >= GSP_CMDQ_SPACE_TIMEOUT_US {
+                        return Err(status::BUSY_RETRY);
+                    }
+                    io.delay_us(GSP_CMDQ_SPACE_POLL_US);
+                    waited_us += GSP_CMDQ_SPACE_POLL_US;
+                    free = indices.tx_free_pages(read_queue_index(io, tail_reg)?);
+                }
+            }
+        }
+        GspAbiVersion::R620 => {
+            if free < elem_count {
+                return Err(NvStatus::INSUFFICIENT_RESOURCES);
+            }
+        }
     }
     let new_head = write_ring_pages(
         cmdq_ring,
@@ -299,35 +407,40 @@ fn send_packed<E>(
     io.publish_cmdq(cmdq_ring)?;
     io.write32(head_reg, new_head)?;
     indices.tx_head = new_head;
-    indices.next_seq = seq.wrapping_add(1);
-    if let Some(next_phase) = indices.phase.advance(function) {
-        indices.phase = next_phase;
+    indices.tx_seq = indices.tx_seq.wrapping_add(1);
+    if abi == GspAbiVersion::R620 {
+        indices.next_seq = seq.wrapping_add(1);
     }
+    indices.advance_phase(function);
     Ok(seq)
 }
 
-/// The message-queue side of [`recv_rpc`] and [`recv_rpc_620`], which differ only in the message format:
-/// `elem_count(first_page)` gives the message's page count (or its own error), `unpack(frame)` decodes the whole
-/// message into its tag (sequence number or NVDM type), RPC header and payload length.
-fn recv_framed<T, E>(
+/// `NV_PGSP_MSGQ_HEAD(queue_id)` and `NV_PGSP_MSGQ_TAIL(queue_id)`.
+fn msgq_regs(queue_id: u32) -> Result<(u32, u32), NvStatus> {
+    let head_reg = msgq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
+    Ok((head_reg, NV_PGSP_MSGQ_TAIL_0 + queue_id * 8))
+}
+
+/// Pages GSP has written to the status queue that the driver has not consumed yet.
+fn msgq_pending(
     io: &mut impl RegisterIo,
-    indices: &mut RingIndices,
-    queue_id: u32,
+    indices: &RingIndices,
+    head_reg: u32,
+) -> Result<u32, NvStatus> {
+    Ok(indices.rx_pending_pages(read_queue_index(io, head_reg)?))
+}
+
+/// Copies the status message at `indices.rx_tail` into `scratch` and returns its page count:
+/// `elem_count(first_page)` gives the count (or its own error); a count of zero or past the `pending` pages is
+/// refused with `0x2f`.
+fn read_message(
+    io: &mut impl RegisterIo,
+    indices: &RingIndices,
     msgq_ring: &mut [u8],
     scratch: &mut [u8],
+    pending: u32,
     elem_count: impl FnOnce(&[u8]) -> Result<u32, NvStatus>,
-    unpack: impl FnOnce(&[u8]) -> Result<(T, RpcHeader, usize), E>,
-) -> Result<Option<(T, RpcHeader, usize)>, NvStatus> {
-    let head_reg = msgq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
-    let tail_reg = NV_PGSP_MSGQ_TAIL_0 + queue_id * 8;
-    let msgq_head = io.read32(head_reg)?;
-    if msgq_head == u32::MAX {
-        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
-    }
-    let pending = indices.rx_pending_pages(msgq_head);
-    if pending == 0 {
-        return Ok(None);
-    }
+) -> Result<u32, NvStatus> {
     // The producer index is visible before the payload in this protocol. Pull
     // the device-written pages into the CPU ring before decoding them.
     io.refresh_msgq(msgq_ring)?;
@@ -348,21 +461,26 @@ fn recv_framed<T, E>(
         )
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
     }
-    let frame_bytes = (elem_count as usize) * MSG_PAGE_BYTES;
-    let (tag, rpc, payload_len) = unpack(&scratch[..frame_bytes]).map_err(|_| NvStatus(0x2f))?;
+    Ok(elem_count)
+}
+
+/// Hands `elem_count` status pages back to GSP (`msgqRxMarkConsumed`): advances `NV_PGSP_MSGQ_TAIL`.
+fn consume_message(
+    io: &mut impl RegisterIo,
+    indices: &mut RingIndices,
+    tail_reg: u32,
+    elem_count: u32,
+) -> Result<(), NvStatus> {
     let new_tail = (indices.rx_tail + elem_count) % indices.ring_pages;
     io.write32(tail_reg, new_tail)?;
     indices.rx_tail = new_tail;
-    if let Some(next_phase) = indices.phase.advance(rpc.function) {
-        indices.phase = next_phase;
-    }
-    Ok(Some((tag, rpc, payload_len)))
+    Ok(())
 }
 
 /// 620.70.06 fragmented RPC send using `CONTINUATION_RECORD` (`0x47`) over MCTP+NVDM.
 #[allow(clippy::too_many_arguments)]
 pub fn send_rpc_fragmented_620(
-    io: &mut impl RegisterIo,
+    io: &mut impl SequencerHost,
     indices: &mut RingIndices,
     queue_id: u32,
     cmdq_ring: &mut [u8],
@@ -389,10 +507,11 @@ pub fn send_rpc_fragmented_620(
 /// Sends an arbitrarily large RPC payload by automatically fragmenting across a primary packet
 /// and zero or more `CONTINUATION_RECORD` (`0x47`) packets, matching `_nv013893rm` `[A]`.
 ///
-/// Returns `(first_sequence, packets_sent)`.
+/// Returns `(first_sequence, packets_sent)`. A packet the queue refuses with `NV_ERR_BUSY_RETRY` fails the
+/// send with `NV_ERR_GENERIC` (`0xffff`), as stock `_issueRpcLarge` does (rpc.c:2081, :2118).
 #[allow(clippy::too_many_arguments)]
 pub fn send_rpc_fragmented(
-    io: &mut impl RegisterIo,
+    io: &mut impl SequencerHost,
     indices: &mut RingIndices,
     queue_id: u32,
     cmdq_ring: &mut [u8],
@@ -419,7 +538,7 @@ pub fn send_rpc_fragmented(
 /// The fragment loop of [`send_rpc_fragmented`] and [`send_rpc_fragmented_620`]: the primary packet and the
 /// `CONTINUATION_RECORD` (`0x47`) packets of `payload`, each sent with `send` (the release's single-RPC send).
 #[allow(clippy::too_many_arguments)]
-fn send_fragments<I: RegisterIo>(
+fn send_fragments<I: SequencerHost>(
     send: impl Fn(
         &mut I,
         &mut RingIndices,
@@ -454,7 +573,15 @@ fn send_fragments<I: RegisterIo>(
             hdr.function,
             chunk,
             gfid,
-        )?;
+        )
+        // `_nv013893rm`: `cmp ..., 0x3` then `mov ..., 0xffff` (`0x6c0a15b`, `0x6c0a33c`-`0x6c0a345`).
+        .map_err(|st| {
+            if st == status::BUSY_RETRY {
+                status::GENERIC
+            } else {
+                st
+            }
+        })?;
         packets += 1;
     }
     Ok((start_seq, packets))
@@ -462,6 +589,11 @@ fn send_fragments<I: RegisterIo>(
 
 /// Receives and reassembles a primary RPC response followed by zero or more
 /// `CONTINUATION_RECORD` (`0x47`) packets into `out_payload`, matching `_nv013893rm` `[A]`.
+///
+/// A message that is not the awaited one (`expected_func` at `start_seq`, then `CONTINUATION_RECORD` at each
+/// next sequence) is dropped and the wait goes on, as stock `_kgspRpcDrainOneEvent` (`_nv013982rm`) hands it to
+/// the event handler, which logs it as unexpected (kernel_gsp.c:1648-1658, :1814-1820). An empty queue before
+/// the reply is complete is `NV_ERR_TIMEOUT` (`0x65`).
 #[allow(clippy::too_many_arguments)]
 pub fn recv_rpc_reassembled(
     io: &mut impl RegisterIo,
@@ -476,11 +608,14 @@ pub fn recv_rpc_reassembled(
     let mut asm = ContinuationAssembler::new(expected_func, start_seq, out_payload.len());
     while !asm.is_complete() {
         let Some((_, rpc, plen)) = recv_rpc(io, indices, queue_id, msgq_ring, scratch)? else {
-            return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
+            return Err(status::TIMEOUT);
         };
+        if !asm.expects(&rpc) {
+            continue;
+        }
         let pstart = MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES;
         asm.push(&rpc, &scratch[pstart..pstart + plen], out_payload)
-            .map_err(|_| NvStatus(0x25))?;
+            .map_err(|_| status::INVALID_DATA)?;
     }
     Ok((asm.primary_status(), asm.received_bytes()))
 }
@@ -1079,12 +1214,30 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
         return Err(NvStatus(0x40)); // NV_ERR_INVALID_STATE
     }
 
-    Ok(GspBootOutcome {
+    Ok(boot_outcome(
         plan,
-        indices,
+        &indices,
         sequencer_cmds_executed,
         init_done_received,
-    })
+    ))
+}
+
+/// Builds [`GspBootOutcome`] from the plan and ring indices held in separate places. Kept out of line so the
+/// kernel object copies the two separately instead of staging them together and copying the 132 bytes with a
+/// `memcpy` call (`tools/check_kernel_module.py`).
+#[inline(never)]
+fn boot_outcome(
+    plan: GspBootPlan,
+    indices: &RingIndices,
+    sequencer_cmds_executed: u32,
+    init_done_received: bool,
+) -> GspBootOutcome {
+    GspBootOutcome {
+        plan,
+        indices: *indices,
+        sequencer_cmds_executed,
+        init_done_received,
+    }
 }
 
 /// GSP RPC `CONTINUATION_RECORD` function ID (`NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD = 0x47`,
@@ -1159,6 +1312,8 @@ mod tests {
     struct MockGspBar0 {
         regs: BTreeMap<u32, u32>,
         delays: u32,
+        /// GSP's own status-queue element counter (the `seqNum` its next element carries).
+        msg_seq: u32,
     }
 
     impl MockGspBar0 {
@@ -1166,6 +1321,7 @@ mod tests {
             Self {
                 regs: BTreeMap::new(),
                 delays: 0,
+                msg_seq: 0,
             }
         }
     }
@@ -1320,6 +1476,8 @@ mod tests {
         let mut frame = vec![0u8; MSG_PAGE_BYTES];
         let rpc = RpcHeader::request(event::GSP_INIT_DONE, 0, 7, 0);
         let (len, _) = pack_message(&mut frame, 7, &rpc, &[]).unwrap();
+        // The element's `seqNum` must be the one the driver expects next.
+        indices.rx_seq = 7;
         let head = write_ring_pages(&mut host.msgq_dma, RING_PAGES, 0, &frame[..len]).unwrap();
         host.regs.insert(msgq_head_reg(0).unwrap(), head);
 
@@ -1423,7 +1581,8 @@ mod tests {
         let mut rpc = RpcHeader::request(function, payload.len() as u32, seq, 0);
         rpc.rpc_result = status;
         rpc.rpc_result_private = 0;
-        let (len, _) = pack_message(&mut frame, seq, &rpc, payload).unwrap();
+        let (len, _) = pack_message(&mut frame, io.msg_seq, &rpc, payload).unwrap();
+        io.msg_seq += 1;
         *gsp_head = write_ring_pages(msgq_ring, ring_pages, *gsp_head, &frame[..len]).unwrap();
         io.regs.insert(msgq_head_reg(0).unwrap(), *gsp_head);
     }
@@ -1579,7 +1738,8 @@ mod tests {
         let (rseq, rrpc, _) = recv_rpc(&mut io, &mut idx, 0, &mut msgq, &mut scratch)
             .unwrap()
             .unwrap();
-        assert_eq!(rseq, seq);
+        // Third status element; the RPC header carries the request's sequence.
+        assert_eq!((rseq, rrpc.sequence), (2, seq));
         assert_eq!(rrpc.status(), NvStatus::OK);
     }
 
@@ -1922,7 +2082,7 @@ mod tests {
             recv_rpc(&mut io, &mut outcome.indices, 0, &mut msgq, &mut scratch)
                 .unwrap()
                 .unwrap();
-        assert_eq!(rseq, seq);
+        assert_eq!((rseq, rrpc.sequence), (io.msg_seq - 1, seq));
         assert_eq!(rrpc.function, func::GSP_RM_CONTROL);
         assert_eq!(rrpc.status(), NvStatus::OK);
         let pstart = MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES;

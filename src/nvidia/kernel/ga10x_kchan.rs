@@ -306,16 +306,18 @@ fn build_inner(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     }
 
     token(g, cfg)?;
-    let pci = g.pci;
-    let s = ch(g, cfg);
-    ga10x_gsp::note(
-        pci,
-        cfg.notes.built,
-        u64::from(s.chid),
-        u64::from(s.tsg),
-        u64::from(s.token),
-        s.vas_root,
-    );
+    if crate::gsp_route::route_trace() {
+        let pci = g.pci;
+        let s = ch(g, cfg);
+        ga10x_gsp::note(
+            pci,
+            cfg.notes.built,
+            u64::from(s.chid),
+            u64::from(s.tsg),
+            u64::from(s.token),
+            s.vas_root,
+        );
+    }
     Ok(())
 }
 
@@ -380,18 +382,20 @@ fn choose_ce(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     g.ensure_device_info()
         .map_err(|e| Fail::errno(Step::CopyEngine, e))?;
     let engines = &g.engines[..g.num_engines];
-    for e in engines
-        .iter()
-        .filter(|e| kchan::is_copy_engine(e.rm_engine_type))
-    {
-        ga10x_gsp::note(
-            g.pci,
-            cfg.notes.copy_engine,
-            u64::from(e.rm_engine_type),
-            u64::from(e.runlist),
-            u64::from(e.pbdma[0]),
-            u64::from(kchan::ce_is_grce(engines, e.rm_engine_type)),
-        );
+    if crate::gsp_route::route_trace() {
+        for e in engines
+            .iter()
+            .filter(|e| kchan::is_copy_engine(e.rm_engine_type))
+        {
+            ga10x_gsp::note(
+                g.pci,
+                cfg.notes.copy_engine,
+                u64::from(e.rm_engine_type),
+                u64::from(e.runlist),
+                u64::from(e.pbdma[0]),
+                u64::from(kchan::ce_is_grce(engines, e.rm_engine_type)),
+            );
+        }
     }
     let ce = (cfg.pick_ce)(g)?;
     let rm_t = kchan::copy_engine_rm_type(ce)
@@ -404,14 +408,16 @@ fn choose_ce(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     if !g.mem.exposed_engines().contains(rm_t) {
         return Err(Fail::status(Step::CopyEngine, ST_INSUFFICIENT_RESOURCES));
     }
-    ga10x_gsp::note(
-        g.pci,
-        cfg.notes.chosen,
-        u64::from(ce),
-        u64::from(e.runlist),
-        u64::from(e.pbdma[0]),
-        u64::from(rm_t),
-    );
+    if crate::gsp_route::route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            cfg.notes.chosen,
+            u64::from(ce),
+            u64::from(e.runlist),
+            u64::from(e.pbdma[0]),
+            u64::from(rm_t),
+        );
+    }
     let s = ch(g, cfg);
     s.ce = ce;
     s.runlist = e.runlist;
@@ -510,7 +516,9 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
         }
         if kchan::userd_sysmem_reachable(dma) {
             ch(g, cfg).userd = dma;
-            ga10x_gsp::note(g.pci, cfg.notes.userd, 1, dma, 0, 0);
+            if crate::gsp_route::route_trace() {
+                ga10x_gsp::note(g.pci, cfg.notes.userd, 1, dma, 0, 0);
+            }
         } else {
             ga10x_gsp::note(g.pci, cfg.notes.userd, 1, dma, 1, 0);
             userd_to_video(g, cfg, 1)?;
@@ -537,14 +545,16 @@ fn send(
         g.rm_alloc(client, a, b, class, p)
     };
     let go = ch(g, cfg).build.answered(rpc, answer);
-    ga10x_gsp::note(
-        g.pci,
-        cfg.notes.rpc,
-        rpc.step() as u64,
-        u64::from(b),
-        u64::from(answer.unwrap_or(0)),
-        errno_note(answer.err()),
-    );
+    if !go || crate::gsp_route::route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            cfg.notes.rpc,
+            rpc.step() as u64,
+            u64::from(b),
+            u64::from(answer.unwrap_or(0)),
+            errno_note(answer.err()),
+        );
+    }
     if go {
         Ok(())
     } else {
@@ -573,14 +583,16 @@ fn server_pdes(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     if retained_root != 0 {
         ch(g, cfg).vas_root = retained_root;
     }
-    ga10x_gsp::note(
-        g.pci,
-        cfg.notes.rpc,
-        Step::ServerPdes as u64,
-        u64::from(kchan::SERVER_PDES_CMD),
-        u64::from(answer.unwrap_or(0)),
-        errno_note(answer.err()),
-    );
+    if !go || crate::gsp_route::route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            cfg.notes.rpc,
+            Step::ServerPdes as u64,
+            u64::from(kchan::SERVER_PDES_CMD),
+            u64::from(answer.unwrap_or(0)),
+            errno_note(answer.err()),
+        );
+    }
     if !go {
         return Err(Fail {
             step: Step::ServerPdes,
@@ -629,14 +641,16 @@ fn map(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     }
     g.fb_flush().map_err(err)?;
     g.mem.tlb_invalidate(root).map_err(err)?;
-    ga10x_gsp::note(
-        g.pci,
-        cfg.notes.mapped,
-        first,
-        count,
-        u64::from(geo.channel_pages),
-        u64::from(geo.channel_cache),
-    );
+    if crate::gsp_route::route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            cfg.notes.mapped,
+            first,
+            count,
+            u64::from(geo.channel_pages),
+            u64::from(geo.channel_cache),
+        );
+    }
     Ok(())
 }
 
@@ -686,14 +700,16 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
     if b.client {
         let r = g.rm_free(client, 0, client);
         freed = matches!(r, Ok(0 | objs::ST_OBJECT_NOT_FOUND));
-        ga10x_gsp::note(
-            g.pci,
-            cfg.notes.client_free,
-            u64::from(r.unwrap_or(0)),
-            errno_note(r.err()),
-            0,
-            0,
-        );
+        if !freed || crate::gsp_route::route_trace() {
+            ga10x_gsp::note(
+                g.pci,
+                cfg.notes.client_free,
+                u64::from(r.unwrap_or(0)),
+                errno_note(r.err()),
+                0,
+                0,
+            );
+        }
     }
     let rel = if idle {
         b.release_idle(freed)

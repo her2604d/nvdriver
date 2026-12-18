@@ -2004,19 +2004,53 @@ int main(void) {
         self.assertIn("pub(crate) fn pump_fast_semsurf_waiters(gpu: u32)", route_src)
         self.assertIn("FAST_SEMSURF_INFLIGHT", route_src)
 
+        kcb_guard_src = events_src[events_src.index("struct KcbLockGuard<") :]
+        kcb_guard_src = kcb_guard_src[: kcb_guard_src.index("impl Events {")]
+        self.assertIn("nv_rs_kcb_lock_acquire()", kcb_guard_src)
+        self.assertIn("nv_rs_kcb_lock_release(", kcb_guard_src)
+        cancel_src = events_src[events_src.index("pub(crate) fn cancel_scoped(") :]
+        cancel_src = cancel_src[: cancel_src.index("pub(crate) fn has_pending(")]
+        self.assertIn("spin_then_sleep_pause(", cancel_src)
+        stop_drain_src = events_src[events_src.index("pub(crate) fn stop_drain(") :]
+        stop_drain_src = stop_drain_src[: stop_drain_src.index("impl Events {")]
+        self.assertIn("spin_then_sleep_pause(", stop_drain_src)
+        inval_src = route_src[route_src.index("pub(crate) fn invalidate_fast_nonstall_table(") :]
+        inval_src = inval_src[: inval_src.index("fn active_nonstall_slot_mask(")]
+        self.assertIn("spin_then_sleep_pause(", inval_src)
+        unpub_src = route_src[route_src.index("fn unpublish_fast_semsurf_matching<") :]
+        unpub_src = unpub_src[: unpub_src.index("pub(crate) fn unpublish_fast_semsurf(")]
+        self.assertEqual(unpub_src.count("spin_then_sleep_pause("), 2)
+
         funcs = "\n".join(
             [
                 extract_function(node_c_src, "void nv_rs_fast_semsurf_lock_acquire("),
                 extract_function(node_c_src, "void nv_rs_fast_semsurf_lock_release("),
+                extract_function(node_c_src, "unsigned long nv_rs_kcb_lock_acquire("),
+                extract_function(node_c_src, "void nv_rs_kcb_lock_release("),
             ]
         )
         harness = r"""
 #include <assert.h>
-typedef struct { int depth; int acquires; int releases; } spinlock_t;
-#define DEFINE_SPINLOCK(name) static spinlock_t name = { 0, 0, 0 }
-static spinlock_t nv_rs_fast_semsurf_lock = { 0, 0, 0 };
+typedef struct { int depth; int acquires; int releases; unsigned long saved_flags; } spinlock_t;
+#define DEFINE_SPINLOCK(name) static spinlock_t name = { 0, 0, 0, 0 }
+static spinlock_t nv_rs_fast_semsurf_lock = { 0, 0, 0, 0 };
+static spinlock_t nv_rs_kcb_lock = { 0, 0, 0, 0 };
+static unsigned long mock_irq_flags = 0xdeadbeefcafe1234UL;
 static inline void spin_lock(spinlock_t *l) { assert(l->depth == 0); l->depth = 1; l->acquires++; }
 static inline void spin_unlock(spinlock_t *l) { assert(l->depth == 1); l->depth = 0; l->releases++; }
+#define spin_lock_irqsave(l, flags) do { \
+    assert((l)->depth == 0); \
+    (l)->depth = 1; \
+    (l)->acquires++; \
+    (l)->saved_flags = mock_irq_flags; \
+    (flags) = mock_irq_flags; \
+} while (0)
+#define spin_unlock_irqrestore(l, flags) do { \
+    assert((l)->depth == 1); \
+    assert((flags) == (l)->saved_flags); \
+    (l)->depth = 0; \
+    (l)->releases++; \
+} while (0)
 """
         cases = r"""
 int main(void) {
@@ -2024,6 +2058,12 @@ int main(void) {
     assert(nv_rs_fast_semsurf_lock.depth == 1 && nv_rs_fast_semsurf_lock.acquires == 1);
     nv_rs_fast_semsurf_lock_release();
     assert(nv_rs_fast_semsurf_lock.depth == 0 && nv_rs_fast_semsurf_lock.releases == 1);
+
+    unsigned long flags = nv_rs_kcb_lock_acquire();
+    assert(flags == mock_irq_flags);
+    assert(nv_rs_kcb_lock.depth == 1 && nv_rs_kcb_lock.acquires == 1);
+    nv_rs_kcb_lock_release(flags);
+    assert(nv_rs_kcb_lock.depth == 0 && nv_rs_kcb_lock.releases == 1);
     return 0;
 }
 """

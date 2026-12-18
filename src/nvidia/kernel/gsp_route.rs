@@ -365,9 +365,16 @@ fn is_gsp_media_class(class: u32) -> bool {
     fw::is_gsp_media_class(class)
 }
 
+pub(crate) fn route_trace() -> bool {
+    // SAFETY: `nv_rs_ga10x_route_trace` reads the kernel module boolean parameter `gsp_route_trace`.
+    unsafe { nv_rs_ga10x_route_trace() }
+}
+
 pub(crate) fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
-    unsafe {
-        if nv_rs_ga10x_route_trace() {
+    if route_trace() {
+        // SAFETY: `what` is a static NUL-terminated ASCII byte slice; `nv_rs_ga10x_note` accepts
+        // a null `pci_dev` pointer and formats `what` with the four `u64` arguments.
+        unsafe {
             nv_rs_ga10x_note(
                 core::ptr::null_mut(),
                 what.as_ptr(),
@@ -2154,8 +2161,9 @@ pub(crate) fn pre(
         wr(top, 28, 0);
         return Some(0);
     }
-    // the host-only controls below (`gsp_host_side_control`) stay on nvdriver's host Node on the GMCAPI path too:
-    // 0x2080_8165 has bit 15 set, so the GSS-legacy rule of `pass_through_gmc` would otherwise send it to GSP-RM
+    // the host-only controls (`gsp_host_side_control`) stay on nvdriver's host Node on the GMCAPI path too; every
+    // other control, including GSS-legacy 0x2080_8165 (bit 15, ROUTE_TO_PHYSICAL as in stock), goes through
+    // `pass_through_gmc` to GSP-RM
     if g.gmc() && !nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
         if let Some(mut st) = pass_through_gmc(g, m.class, client, object, cmd, params) {
             if st == 0x69 && try_unlock_nvenc_acquire(g, m.class, client, object, cmd, params) {
@@ -2205,8 +2213,7 @@ pub(crate) fn pre(
         return bus_get_info_v1_gsp(g, client, object, top, params, nested);
     }
     // Belt-and-suspenders: never send remaining v1 pointer controls raw to GSP-RM even when
-    // `nested` is empty (e.g. null-pointer / zero-count probe). Also keep host-only `_nv057857rm`
-    // (`0x2080_8165`) on host `Node` so GSP-RM does not log spurious `0x57` refusals.
+    // `nested` is empty (e.g. null-pointer / zero-count probe).
     // NV0080_CTRL_CMD_HOST_GET_CAPS_V2 (`0x0080_1402`, flags 0x518: not ROUTE_TO_PHYSICAL) is the CPU-RM's own
     // (`deviceCtrlCmdHostGetCapsV2_IMPL` -> `kbusGetDeviceCaps`, identical in 580 and 615): the host bridge and the
     // chipset's IO coherence, which GSP-RM does not see (it set EXPLICIT_CACHE_FLUSH_REQD, trial 615-9); nvdriver's
@@ -2215,8 +2222,10 @@ pub(crate) fn pre(
     // kernel-side OBJDMA flags, 0x19 on every 580.178.04 Turing+ chip (`_nv005860rm`); GSP-RM's copy lacks 0x01 (0x18).
     // `0x2080_183c` (BUS_GET_PCI_INFO_V2) is newer than the 580.178.04 export table; it has a
     // synthetic descriptor for the pre-GSP path only, so keep it on host `Node` here as before.
-    // CPU-RM's compute policy query (`0x2080_0195`) stays here too: GSP-RM refuses it with
-    // `0x57`, and cuInit then returns 100.
+    // `_nv057857rm` (`0x2080_8165`) has flags 0x10248, including ROUTE_TO_PHYSICAL; like stock,
+    // it reaches GSP-RM on GSP clients (which may refuse it with 0x57). Its local handler remains
+    // the fallback on pre-GSP devices. CPU-RM's compute policy query (`0x2080_0195`) stays here too:
+    // GSP-RM refuses it with `0x57`, and cuInit then returns 100.
     if nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
         return None;
     }
@@ -4981,7 +4990,7 @@ fn post_map_memory_dma(
     let (root, space_id, _) = map.binding;
     match map_dma_ga10x(node, g, &map, h_mem, flags, kind_override) {
         Ok(true) => {
-            if map.binding.2.is_some() {
+            if map.binding.2.is_some() && route_trace() {
                 let last = map.va + map.map_len - 0x1000;
                 let (lv, e, _) = g.mem.probe4k(root, map.va);
                 let (lv_last, e_last, _) = g.mem.probe4k(root, last);
@@ -7182,8 +7191,9 @@ pub(crate) fn invalidate_fast_nonstall_table() {
     // can never clobber an RM waiter's threshold with `u64::MAX` during registration.
     // `sync_fast_nonstall_table()` restores the exact live RM waiter state on guard drop.
     HAS_RM_SEMSURF_OR_MM_WAITERS.store(true, core::sync::atomic::Ordering::SeqCst);
+    let mut spins = 0u32;
     while FAST_THRESHOLD_RAISE_INFLIGHT.load(core::sync::atomic::Ordering::SeqCst) != 0 {
-        core::hint::spin_loop();
+        crate::ga10x_events::spin_then_sleep_pause(&mut spins);
     }
     LAST_FAST_EV_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
@@ -9514,8 +9524,9 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
         while bits != 0 {
             let bit = bits.trailing_zeros() as usize;
             let idx = (w << 6) + bit;
+            let mut spins = 0u32;
             while FAST_SEMSURF_INFLIGHT[idx].load(core::sync::atomic::Ordering::Acquire) > 1 {
-                core::hint::spin_loop();
+                crate::ga10x_events::spin_then_sleep_pause(&mut spins);
             }
             bits &= bits - 1;
         }
@@ -9597,8 +9608,9 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
         }
         w += 1;
     }
+    let mut spins = 0u32;
     while FAST_SEMSURF_CB_INFLIGHT.load(core::sync::atomic::Ordering::Acquire) != 0 {
-        core::hint::spin_loop();
+        crate::ga10x_events::spin_then_sleep_pause(&mut spins);
     }
 }
 
@@ -11853,10 +11865,10 @@ pub(crate) fn ga10x_page_directory(
     let g = ga10x::get(gpu)?;
     let r = match root {
         Some(r) => {
-            static NOTES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            static NOTED: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
             let st = objs::set_page_directory(g, client, device, vas, r, sysmem);
-            let n = NOTES.fetch_add(1, core::sync::atomic::Ordering::Relaxed).wrapping_add(1);
-            if !matches!(st, Ok(0)) || nv_rs_core::uvm::mmu_v2::rate_limited_note(n) {
+            if !matches!(st, Ok(0)) || !NOTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
                 crate::ga10x_gsp::note(
                     g.pci,
                     b"UVM page directory (VA space, root, sysmem, status)\0",

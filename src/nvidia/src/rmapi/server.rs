@@ -683,7 +683,7 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
 }
 
 /// Controls on a GSP-RM-mirrored object that nvdriver's own server answers (the kernel's
-/// gsp_route.rs does not forward them): v1 pointer control 0x00801401, `_nv057857rm` 0x20808165,
+/// gsp_route.rs does not forward them): v1 pointer control 0x00801401,
 /// 0x2080183c (BUS_GET_PCI_INFO_V2, newer than the 580.178.04 export table), 0x20800195
 /// GET_COMPUTE_POLICY_CONFIG, a CPU-RM control in 580.178.04 (no ROUTE_TO_PHYSICAL) that GSP-RM
 /// refuses with 0x57, 0x208001a3 GET_GPU_FABRIC_PROBE_INFO (flags 0x118, no ROUTE_TO_PHYSICAL in
@@ -706,18 +706,17 @@ pub fn gsp_host_side_control(cmd: u32) -> bool {
 }
 
 /// The members of [`gsp_host_side_control`], in one place so every route and test iterates the same list.
-pub const GSP_HOST_SIDE_CONTROLS: [u32; 7] = [
+pub const GSP_HOST_SIDE_CONTROLS: [u32; 6] = [
     0x0080_1401,
     0x0080_1402,
     0x0080_180d,
-    0x2080_8165,
     0x2080_183c,
     0x2080_0195,
     0x2080_01a3,
 ];
 
 /// Whether a legacy GSP-RM session's escape forwarder keeps `cmd` on nvdriver's own server: a
-/// [`gsp_host_side_control`], except a GSS-legacy command under 615 (`abi::gss_legacy`, e.g. 0x20808165), which
+/// [`gsp_host_side_control`], except a GSS-legacy command (bit 15 set, `abi::gss_legacy`) under 615, which
 /// GSP-RM owns there. Shared by both forwarder checks (`ControlNode::gsp_forward_allowed` and
 /// `gsp_pointer_controls::escape_forwards_flat`) so the ioctl and kernel-modeset sites agree.
 pub fn gsp_forwarder_keeps_host_side(cmd: u32) -> bool {
