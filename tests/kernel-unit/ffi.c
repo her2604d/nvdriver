@@ -536,3 +536,27 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
+
+/* Gen2 restore fault-injection fixtures (link target/TLS helper stubs). */
+static int fixture_gen2_link_tls_readback_ok = 1;
+static int fixture_gen2_link_tls_calls;
+void fixture_gen2_link_reset(void)
+{
+    fixture_gen2_link_tls_readback_ok = 1;
+    fixture_gen2_link_tls_calls = 0;
+}
+void fixture_gen2_link_fail_tls_readback(int fail)
+{
+    fixture_gen2_link_tls_readback_ok = !fail;
+}
+int fixture_gen2_link_calls(void) { return fixture_gen2_link_tls_calls; }
+int nv_rs_pci_link_set_target_and_retrain(void *pci, u32 gpu_tls, u32 upstream_tls)
+{
+    (void)pci;
+    fixture_gen2_link_tls_calls++;
+    if (!fixture_gen2_link_tls_readback_ok)
+        return -EIO;
+    if (gpu_tls < 1 || gpu_tls > 5 || upstream_tls > 5)
+        return -EINVAL;
+    return 0;
+}
