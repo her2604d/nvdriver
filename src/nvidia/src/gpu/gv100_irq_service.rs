@@ -600,6 +600,9 @@ const PFIFO_SCHED_ERROR_MAX_READS: u8 = 4;
 pub enum PbdmaServiceStep {
     Serviced,
     DeferredForSink,
+    /// One or more `NV_PPBDMA_METHOD0..3` slots read as unreadable (`u32::MAX` /
+    /// PRI fault word) so `PPBDMA_INTR_0_DEVICE` was intentionally left pending.
+    DeviceIncomplete,
 }
 
 /// Selects which of the 4 `NV_PPBDMA_METHOD0..3` slots must be cleared to
@@ -934,8 +937,10 @@ pub fn service_pbdma_intr_with_sink(
         0
     };
     let mut i0_clear = valid_i0;
+    let mut device_incomplete = false;
     if (valid_i0 & PPBDMA_INTR_0_DEVICE) != 0 && !service_pbdma_device_methods(io, p)? {
         i0_clear &= !PPBDMA_INTR_0_DEVICE;
+        device_incomplete = true;
     }
     if i0_clear != 0 || valid_i1 != 0 {
         outcome.pbdma_id_mask |= 1u32 << p;
@@ -971,6 +976,9 @@ pub fn service_pbdma_intr_with_sink(
     }
     if let Some(e) = w_err {
         return Err(e);
+    }
+    if device_incomplete {
+        return Ok(PbdmaServiceStep::DeviceIncomplete);
     }
     Ok(PbdmaServiceStep::Serviced)
 }

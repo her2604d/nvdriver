@@ -544,7 +544,19 @@ int main(void)
     assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
     assert(g_bridge_gpus[0].bar0_pub_gen == 11);
     assert(poll_schedules == 4);
-    /* Explicit refresh when RM stopped or moved BAR0 (`pub_gen == 0`) retires stale BAR0 VA. */
+    /* Concurrent refresh racing with a zero-result lookup must NOT erase the newer
+     * generation installed at the same BAR0 while the first refresh was unlocked. */
+    upgrade_during_lookup = true;
+    upgrade_bar0 = 0xe0000000ULL;
+    upgrade_gen = 12;
+    next_pub_gen = 0;
+    g_pbdma_poll_active = 0;
+    bridge_gpu_refresh_bar0(0);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 12);
+    assert(poll_schedules == 4);
+    /* Explicit refresh when RM stopped or moved BAR0 (`pub_gen == 0`) with unchanged gen
+     * retires stale BAR0 VA. */
     next_pub_gen = 0;
     g_pbdma_poll_active = 0;
     bridge_gpu_refresh_bar0(0);

@@ -761,6 +761,15 @@ impl LiveIrqContext {
                 self.thread_service_state.store(0, Ordering::Release);
                 return last_ret;
             }
+            // Submit any full fault batch before re-entering on a coalesced MSI-X wake
+            // so follow-up passes always start with fresh sink capacity instead of delaying
+            // submission while additional vectors wake.
+            #[cfg(not(nv_rs_edu_guest))]
+            if batch.is_full() && last_ret.0 != 0 {
+                // SAFETY: `live_irq_thread` holds neither `LIVE_ENGINES` nor `nv_rs_rmapi_lock`.
+                unsafe { schedule_pgraph_rc_batch(last_ret.0, last_ret.1, batch) };
+                batch.count = 0;
+            }
         }
     }
 
@@ -3761,6 +3770,20 @@ impl LiveEngine {
         }
     }
 
+    fn free_fault_ring_backing(&mut self) {
+        if !self.fault_ring_cpu.is_null() || !self.fault_ring_dev.is_null() {
+            let dev = self.fault_ring_dev;
+            let cpu = self.fault_ring_cpu;
+            let phys = self.fault_ring_phys;
+            self.fault_ring_dev = core::ptr::null_mut();
+            self.fault_ring_cpu = core::ptr::null_mut();
+            self.fault_ring_phys = 0;
+            self.fault_ring_entries = 0;
+            // SAFETY: caller confirmed hardware ring disable or removed-PCI DMA drain.
+            unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
+        }
+    }
+
     /// Disables replayable MMU fault buffer queue 1 and frees the ring backing memory
     /// only after the hardware disable write is confirmed. Returns `false` and retains
     /// the DMA backing buffer when hardware disable fails so retirement retries it.
@@ -3786,11 +3809,8 @@ impl LiveEngine {
                 )
                 .is_ok_and(|op| self.exec_legacy_mmio_checked(op).is_ok());
                 if !ok {
-                    if needs_hw_disable {
-                        self.fault_ring_disable_pending = true;
-                        return false;
-                    }
-                    return true;
+                    self.fault_ring_disable_pending = true;
+                    return false;
                 }
             }
             self.fault_ring.enabled = false;
@@ -3811,16 +3831,7 @@ impl LiveEngine {
         } else {
             self.fault_ring.enabled = false;
         }
-        if !self.fault_ring_cpu.is_null() || !self.fault_ring_dev.is_null() {
-            let dev = self.fault_ring_dev;
-            let cpu = self.fault_ring_cpu;
-            let phys = self.fault_ring_phys;
-            self.fault_ring_dev = core::ptr::null_mut();
-            self.fault_ring_cpu = core::ptr::null_mut();
-            self.fault_ring_phys = 0;
-            self.fault_ring_entries = 0;
-            unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
-        }
+        self.free_fault_ring_backing();
         true
     }
 
@@ -8055,32 +8066,48 @@ impl LiveEngine {
                 Ok(PbdmaServiceStep::DeferredForSink) => {
                     any_deferred = true;
                 }
-                Err(_) => {
+                Ok(PbdmaServiceStep::DeviceIncomplete) | Err(_) => {
                     any_error = true;
                 }
             }
         }
-        let intr = self.rd32(0x2100);
-        if intr == u32::MAX {
+        match self.pci_read32_checked(0x2100) {
+            Ok(intr) if intr != u32::MAX && (intr >> 20) != 0xbad => {
+                let intr_w1c = if has_sink || any_error || any_deferred {
+                    intr & !(PFIFO_INTR_0_PBDMA_INTR | PFIFO_INTR_0_RUNLIST_EVENT)
+                } else {
+                    intr
+                };
+                if intr_w1c != 0 && self.pci_write32_checked(0x2100, intr_w1c).is_err() {
+                    any_error = true;
+                }
+            }
+            _ => {
+                any_error = true;
+            }
+        }
+        match self.pci_read32_checked(0x10_0e60) {
+            Ok(fstat) if fstat != u32::MAX && (fstat >> 20) != 0xbad => {
+                if fstat != 0 && self.pci_write32_checked(0x10_0e60, 0x8000_0000).is_err() {
+                    any_error = true;
+                }
+            }
+            _ => {
+                any_error = true;
+            }
+        }
+        match self.pci_read32_checked(0x259c) {
+            Ok(fid) if fid != u32::MAX && (fid >> 20) != 0xbad => {
+                if fid != 0 && self.pci_write32_checked(0x259c, fid).is_err() {
+                    any_error = true;
+                }
+            }
+            _ => {
+                any_error = true;
+            }
+        }
+        if self.flush_bus_checked().is_err() {
             any_error = true;
-        } else {
-            let intr_w1c = if has_sink || any_error || any_deferred {
-                intr & !(PFIFO_INTR_0_PBDMA_INTR | PFIFO_INTR_0_RUNLIST_EVENT)
-            } else {
-                intr
-            };
-            if intr_w1c != 0 {
-                self.wr32(0x2100, intr_w1c);
-            }
-            let fstat = self.rd32(0x10_0e60);
-            if fstat != 0 && fstat != u32::MAX {
-                self.wr32(0x10_0e60, 0x8000_0000);
-            }
-            let fid = self.rd32(0x259c);
-            if fid != 0 && fid != u32::MAX {
-                self.wr32(0x259c, fid);
-            }
-            self.flush_bus();
         }
         if any_deferred && has_sink && self.gpu_id != 0 {
             record_live_pfifo_deferred_poll(self.gpu_id, self.runtime_gen);
@@ -13063,6 +13090,11 @@ impl LiveEnginePool {
             if let Some(mut bar1) = engine.deferred_bar1.take() {
                 bar1.retire_removed();
             }
+            // Removed-PCI DMA drain succeeded: safe to release any fault-ring DMA backing
+            // retained after an earlier hardware disable failure before clearing `gpu_id`.
+            engine.free_fault_ring_backing();
+            engine.fault_ring.enabled = false;
+            engine.fault_ring_disable_pending = false;
             engine.clear_and_free();
             engine.bar1_ext_pdb = 0;
             engine.bar1_ext_pde1 = 0;
@@ -27768,9 +27800,10 @@ mod tests {
             m.extra_regs.insert(0x4_0108, PPBDMA_INTR_0_DEVICE);
             m.extra_regs.insert(0x4_00c0, 0x8000_0000);
             m.fail_reg_write = Some(0x4_0108);
-            // PBDMA 1: fatal MEMDAT_TIMEOUT (bit 16) with valid channel inst ptr in STATUS.
+            // PBDMA 1: fatal MEMDAT_TIMEOUT (bit 16) with valid channel inst ptr in
+            // `NV_PFIFO_PBDMA_STATUS_INST(1)` (`0x2794`).
             m.extra_regs.insert(0x4_2108, 1 << 16);
-            m.extra_regs.insert(0x4_2000, 0x8000_1234);
+            m.extra_regs.insert(0x2794, 0x8000_1234);
         });
         let mut pbdma_batch = FatalFaultBatch::new(gpu_id);
         assert!(
@@ -27783,6 +27816,11 @@ mod tests {
             "PBDMA 1 fatal fault must still be captured despite PBDMA 0 W1C failure"
         );
         assert_eq!(
+            pbdma_batch.get(0).expect("captured fault").inst_ptr,
+            0x1234u64 << 12,
+            "PBDMA 1 fault must capture attributable channel instance from STATUS_INST(1)"
+        );
+        assert_eq!(
             mock.with(|m| *m.extra_regs.get(&0x4_0108).unwrap()),
             PPBDMA_INTR_0_DEVICE,
             "failed PBDMA 0 DEVICE bit must remain pending"
@@ -27792,6 +27830,44 @@ mod tests {
             0,
             "PBDMA 1 fatal fault must be W1C-cleared after capture"
         );
+
+        // (3b) Unreadable PBDMA 0 DEVICE method slot (`u32::MAX`) leaves DEVICE pending,
+        //      still captures PBDMA 1, and reports incomplete (`false`). Summary I/O write
+        //      failures (`0x2100`) also report incomplete (`false`).
+        mock.with(|m| {
+            m.fail_reg_write = None;
+            m.extra_regs.clear();
+            m.extra_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
+            m.extra_regs.insert(0x4_0108, PPBDMA_INTR_0_DEVICE);
+            m.extra_regs.insert(0x4_00c0, u32::MAX);
+            m.extra_regs.insert(0x4_2108, 1 << 16);
+            m.extra_regs.insert(0x2794, 0x8000_2345);
+        });
+        let mut unreadable_batch = FatalFaultBatch::new(gpu_id);
+        assert!(
+            !pool.service_interrupts_for_gpu(gpu_id, &mut unreadable_batch),
+            "unreadable PBDMA 0 method leaving DEVICE pending must report incomplete"
+        );
+        assert_eq!(unreadable_batch.len(), 1);
+        assert_eq!(
+            unreadable_batch.get(0).expect("captured fault").inst_ptr,
+            0x2345u64 << 12
+        );
+        assert_eq!(
+            mock.with(|m| *m.extra_regs.get(&0x4_0108).unwrap()),
+            PPBDMA_INTR_0_DEVICE
+        );
+        mock.with(|m| {
+            m.extra_regs.clear();
+            m.extra_regs.insert(0x2100, 0x1);
+            m.fail_reg_write = Some(0x2100);
+        });
+        let mut summary_err_batch = FatalFaultBatch::new(gpu_id);
+        assert!(
+            !pool.service_interrupts_for_gpu(gpu_id, &mut summary_err_batch),
+            "checked 0x2100 summary W1C failure must report incomplete"
+        );
+        mock.with(|m| m.fail_reg_write = None);
 
         // (4) Synchronous PBDMA poll records `LIVE_PFIFO_DEFERRED_POLL` + runtime_gen when
         //     fatal PBDMA work defers for a full sink, while still acknowledging DEVICE.
@@ -27868,20 +27944,32 @@ mod tests {
         assert!(!pool.engines[0].fault_ring_cpu.is_null());
         // SAFETY: host test counter read.
         assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 0);
+        // Stuck `SIZE_ENABLE` readback on `0x10_0e48` also rejects disable and retains backing.
+        mock.with(|m| {
+            m.fail_reg_write = None;
+            m.extra_regs.insert(0x10_0e48, 1u32 << 31);
+        });
+        assert!(
+            !pool.engines[0].disable_replayable_fault_buffer(),
+            "stuck SIZE_ENABLE readback must retain DMA backing"
+        );
+        assert!(pool.engines[0].fault_ring_disable_pending);
+        assert!(!pool.engines[0].fault_ring_cpu.is_null());
+        // SAFETY: host test counter read.
+        assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 0);
         // Retry once MMIO recovers -> hardware disable succeeds and frees the DMA buffer.
-        mock.with(|m| m.fail_reg_write = None);
+        mock.with(|m| {
+            m.extra_regs.remove(&0x10_0e48);
+        });
         assert!(pool.engines[0].disable_replayable_fault_buffer());
         assert!(!pool.engines[0].fault_ring_disable_pending);
         assert!(pool.engines[0].fault_ring_cpu.is_null());
         // SAFETY: host test counter read.
         assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 1);
 
-        // Pascal arm uses checked MMIO (`exec_legacy_mmio_checked`) and retains backing on error.
+        // Pascal arm uses checked MMIO (`exec_legacy_mmio_checked`) and retains pending state
+        // on error both with AND without ring backing.
         pool.engines[0].arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
-        pool.engines[0].fault_ring.enabled = true;
-        pool.engines[0].fault_ring_cpu = 0xfeed_1000 as *mut c_void;
-        pool.engines[0].fault_ring_dev = 0xdead_1000 as *mut c_void;
-        pool.engines[0].fault_ring_phys = 0x9000_0000;
         let pascal_intr_reg = match mmu_v2_pascal::fault_intr_mmio(
             mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
             false,
@@ -27892,23 +27980,44 @@ mod tests {
             _ => panic!("expected Write32"),
         };
         mock.with(|m| m.fail_reg_write = Some(pascal_intr_reg));
+        assert!(
+            !pool.engines[0].disable_replayable_fault_buffer(),
+            "failed Pascal HUB clear on live device must report false even without ring backing"
+        );
+        assert!(pool.engines[0].fault_ring_disable_pending);
+        mock.with(|m| m.fail_reg_write = None);
+        assert!(pool.engines[0].disable_replayable_fault_buffer());
+        assert!(!pool.engines[0].fault_ring_disable_pending);
+
+        pool.engines[0].fault_ring.enabled = true;
+        pool.engines[0].fault_ring_cpu = 0xfeed_1000 as *mut c_void;
+        pool.engines[0].fault_ring_dev = 0xdead_1000 as *mut c_void;
+        pool.engines[0].fault_ring_phys = 0x9000_0000;
+        mock.with(|m| m.fail_reg_write = Some(pascal_intr_reg));
         assert!(!pool.engines[0].disable_replayable_fault_buffer());
         assert!(pool.engines[0].fault_ring_disable_pending);
         assert!(!pool.engines[0].fault_ring_cpu.is_null());
         // SAFETY: host test counter read.
         assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 1);
-        mock.with(|m| m.fail_reg_write = None);
-        assert!(pool.engines[0].disable_replayable_fault_buffer());
+        // Removed-PCI teardown: failed DMA drain keeps backing/pending; confirmed drain frees it.
+        pool.engines[0].removing_pci = pci;
+        assert!(!pool.retire_removed_pci(gpu_id, |_| false));
+        assert!(pool.engines[0].fault_ring_disable_pending);
+        assert!(!pool.engines[0].fault_ring_cpu.is_null());
+        // SAFETY: host test counter read.
+        assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 1);
+        assert!(pool.retire_removed_pci(gpu_id, |_| true));
         assert!(!pool.engines[0].fault_ring_disable_pending);
         assert!(pool.engines[0].fault_ring_cpu.is_null());
+        assert_eq!(pool.engines[0].gpu_id, 0);
         // SAFETY: host test counter read.
         assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 2);
+        mock.with(|m| m.fail_reg_write = None);
 
         // Cleanup.
         // SAFETY: quiesces `cold_irq` before teardown.
         assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, 0);
         set_cold_irq_handle(pci, core::ptr::null_mut());
-        assert!(pool.deactivate_gpu(gpu_id));
         crate::ga10x_events::gv100_owner_closed(cold_irq);
         // SAFETY: `cold_irq` is quiesced and detached from `pool` and `ga10x_events`.
         unsafe { nv_rs_test_irq_free_raw(cold_irq) };
