@@ -99,7 +99,7 @@ fn clear_pgraph_exceptions_into(
 struct FatalFaultBatch;
 
 impl LiveEngine {
-    fn clear_pfifo_pbdma_intrs_with_sink(&self, _: Option<&mut FatalFaultBatch>) {
+    fn clear_pfifo_pbdma_intrs_with_sink(&self, _: Option<&mut FatalFaultBatch>) -> bool {
         panic!("fixture has no PFIFO interrupt");
     }
 

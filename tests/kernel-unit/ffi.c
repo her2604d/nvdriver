@@ -957,7 +957,25 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
-UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
+static u32 test_fault_ring_free_calls;
+
+void nv_rs_test_fault_ring_free_reset(void)
+{
+    test_fault_ring_free_calls = 0;
+}
+
+u32 nv_rs_test_fault_ring_free_count(void)
+{
+    return test_fault_ring_free_calls;
+}
+
+void nv_rs_uvm_free_fault_ring(void *dev, void *cpu, u64 phys)
+{
+    (void)dev;
+    (void)cpu;
+    (void)phys;
+    test_fault_ring_free_calls++;
+}
 /* managed mmap: identity DMA; chunk allocation with an injectable failure after half of one chunk */
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu) { (void)gpu_id; return (uintptr_t)cpu; }
 static u32 test_uvm_inserted_pages;

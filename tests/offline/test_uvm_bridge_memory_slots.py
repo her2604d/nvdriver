@@ -416,6 +416,8 @@ int main(void)
             r"#define MAX_BRIDGE_GPUS[^\n]+",
             r"struct nv_rs_bridge_gpu \{.*?\n\};",
             r"static struct nv_rs_bridge_gpu g_bridge_gpus\[.*?;",
+            r"static void bridge_gpu_retire_stale_gen\(.*?\n\}",
+            r"static void bridge_gpu_refresh_bar0\(.*?\n\}",
             r"static void bridge_gpu_set_bar0\(.*?\n\}",
         )
         fixture = r"""
@@ -520,6 +522,35 @@ int main(void)
     assert(g_bridge_gpus[0].bar0_vaddr == 0);
     assert(g_bridge_gpus[0].bar0_pub_gen == 0);
     assert(poll_schedules == 2);
+
+    /* Poll-refusal retires stale generation without auto-adopting a new one by address alone;
+     * explicit UVM re-entry (`bridge_gpu_refresh_bar0`) advances gen when RM republishes the
+     * same `(uuid, bar0_vaddr)` and clears `bar0_vaddr` when BAR0 moved or RM is stopped. */
+    next_pub_gen = 10;
+    bridge_gpu_set_bar0(0, 0xe0000000ULL);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 10);
+    assert(poll_schedules == 3);
+    /* Retiring with a mismatched gen leaves live gen 10 intact; matching gen clears pub_gen. */
+    bridge_gpu_retire_stale_gen(0, 0xe0000000ULL, 9);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 10);
+    bridge_gpu_retire_stale_gen(0, 0xe0000000ULL, 10);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 0);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
+    /* Explicit refresh after same-UUID same-BAR0 restart advances to live gen 11. */
+    next_pub_gen = 11;
+    g_pbdma_poll_active = 0;
+    bridge_gpu_refresh_bar0(0);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 11);
+    assert(poll_schedules == 4);
+    /* Explicit refresh when RM stopped or moved BAR0 (`pub_gen == 0`) retires stale BAR0 VA. */
+    next_pub_gen = 0;
+    g_pbdma_poll_active = 0;
+    bridge_gpu_refresh_bar0(0);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 0);
+    assert(poll_schedules == 4);
     return 0;
 }
 """
