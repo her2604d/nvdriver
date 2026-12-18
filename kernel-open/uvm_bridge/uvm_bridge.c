@@ -250,6 +250,25 @@ static void bridge_handle_map_del(struct nv_rs_bridge_handle_gpu *tbl, int cap, 
 	mutex_unlock(&g_bridge_lock);
 }
 
+static bool bridge_any_pollable_gpu_locked(void)
+{
+	int i;
+
+	for (i = 0; i < MAX_BRIDGE_GPUS; i++) {
+		if (g_bridge_gpus[i].registered &&
+		    g_bridge_gpus[i].bar0_vaddr != 0 &&
+		    g_bridge_gpus[i].bar0_pub_gen != 0)
+			return true;
+	}
+	return false;
+}
+
+static void bridge_pbdma_poll_start_locked(void)
+{
+	atomic_set(&g_pbdma_poll_active, 1);
+	schedule_delayed_work(&g_pbdma_work, 1);
+}
+
 static void bridge_gpu_retire_stale_gen(int gpu_idx, u64 bar0_vaddr, u32 stale_gen)
 {
 	if (gpu_idx < 0 || gpu_idx >= MAX_BRIDGE_GPUS || stale_gen == 0)
@@ -282,7 +301,6 @@ static void bridge_gpu_refresh_bar0(int gpu_idx)
 	u64 saved_bar0 = 0;
 	u32 saved_gen = 0;
 	bool valid = false;
-	bool start_poll = false;
 	u32 pub_gen;
 
 	if (gpu_idx < 0 || gpu_idx >= MAX_BRIDGE_GPUS)
@@ -319,15 +337,13 @@ static void bridge_gpu_refresh_bar0(int gpu_idx)
 
 			if (cur_gen == 0 || (s32)(pub_gen - cur_gen) > 0) {
 				g_bridge_gpus[gpu_idx].bar0_pub_gen = pub_gen;
-				start_poll = true;
+				bridge_pbdma_poll_start_locked();
 			} else if (pub_gen == cur_gen) {
-				start_poll = true;
+				bridge_pbdma_poll_start_locked();
 			}
 		}
 	}
 	mutex_unlock(&g_bridge_lock);
-	if (start_poll && !atomic_xchg(&g_pbdma_poll_active, 1))
-		schedule_delayed_work(&g_pbdma_work, 1);
 }
 
 static void bridge_gpu_set_bar0(int gpu_idx, u64 bar0_vaddr)
@@ -335,7 +351,6 @@ static void bridge_gpu_set_bar0(int gpu_idx, u64 bar0_vaddr)
 	NvProcessorUuid uuid;
 	u64 reg_seq = 0;
 	bool valid = false;
-	bool start_poll = false;
 	u32 pub_gen;
 
 	if (bar0_vaddr == 0 || gpu_idx < 0 || gpu_idx >= MAX_BRIDGE_GPUS)
@@ -363,14 +378,12 @@ static void bridge_gpu_set_bar0(int gpu_idx, u64 bar0_vaddr)
 		if (cur_gen == 0 || (s32)(pub_gen - cur_gen) > 0) {
 			g_bridge_gpus[gpu_idx].bar0_vaddr = bar0_vaddr;
 			g_bridge_gpus[gpu_idx].bar0_pub_gen = pub_gen;
-			start_poll = true;
+			bridge_pbdma_poll_start_locked();
 		} else if (pub_gen == cur_gen) {
-			start_poll = true;
+			bridge_pbdma_poll_start_locked();
 		}
 	}
 	mutex_unlock(&g_bridge_lock);
-	if (start_poll && !atomic_xchg(&g_pbdma_poll_active, 1))
-		schedule_delayed_work(&g_pbdma_work, 1);
 }
 
 /* Dedicated scratch list for the single non-reentrant delayed_work poller so
@@ -738,7 +751,7 @@ EXPORT_SYMBOL(nvUvmInterfaceRegisterGpu);
 
 void nvUvmInterfaceUnregisterGpu(const NvProcessorUuid *gpuUuid)
 {
-	int i, idx;
+	int idx;
 	bool became_inactive = false;
 	bool any_active = false;
 
@@ -759,18 +772,21 @@ void nvUvmInterfaceUnregisterGpu(const NvProcessorUuid *gpuUuid)
 			became_inactive = true;
 		}
 	}
-	for (i = 0; i < MAX_BRIDGE_GPUS; i++) {
-		if (g_bridge_gpus[i].registered &&
-		    g_bridge_gpus[i].bar0_vaddr != 0 &&
-		    g_bridge_gpus[i].bar0_pub_gen != 0)
-			any_active = true;
-	}
+	any_active = bridge_any_pollable_gpu_locked();
+	if (became_inactive && !any_active)
+		atomic_set(&g_pbdma_poll_active, 0);
 	mutex_unlock(&g_bridge_lock);
 
 	if (became_inactive) {
 		if (!any_active) {
-			atomic_set(&g_pbdma_poll_active, 0);
 			cancel_delayed_work_sync(&g_pbdma_work);
+			/* Reconcile after cancelling: if a surviving GPU concurrently
+			 * installed a live BAR0 generation while shutdown was in flight,
+			 * restart the shared poller under `g_bridge_lock`. */
+			mutex_lock(&g_bridge_lock);
+			if (bridge_any_pollable_gpu_locked())
+				bridge_pbdma_poll_start_locked();
+			mutex_unlock(&g_bridge_lock);
 		} else {
 			flush_delayed_work(&g_pbdma_work);
 		}

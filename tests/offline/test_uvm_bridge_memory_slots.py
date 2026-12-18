@@ -416,9 +416,13 @@ int main(void)
             r"#define MAX_BRIDGE_GPUS[^\n]+",
             r"struct nv_rs_bridge_gpu \{.*?\n\};",
             r"static struct nv_rs_bridge_gpu g_bridge_gpus\[.*?;",
+            r"static int bridge_gpu_find_locked\(.*?\n\}",
+            r"static bool bridge_any_pollable_gpu_locked\(.*?\n\}",
+            r"static void bridge_pbdma_poll_start_locked\(.*?\n\}",
             r"static void bridge_gpu_retire_stale_gen\(.*?\n\}",
             r"static void bridge_gpu_refresh_bar0\(.*?\n\}",
             r"static void bridge_gpu_set_bar0\(.*?\n\}",
+            r"void nvUvmInterfaceUnregisterGpu\(.*?\n\}",
         )
         fixture = r"""
 #include <assert.h>
@@ -432,15 +436,29 @@ typedef int32_t s32;
 typedef uint64_t u64;
 typedef struct { u8 uuid[16]; } NvProcessorUuid;
 
+#define UVM_TRACE(...) ((void)0)
+
 static int g_bridge_lock;
 static int g_pbdma_poll_active;
 static int g_pbdma_work;
+static bool work_pending;
 static unsigned poll_schedules;
+static unsigned cancel_calls;
+static unsigned flush_calls;
+static unsigned unregister_iface_calls;
 
 static void mutex_lock(int *m) { assert(!*m); *m = 1; }
 static void mutex_unlock(int *m) { assert(*m); *m = 0; }
-static int atomic_xchg(int *v, int n) { int old = *v; *v = n; return old; }
-static void schedule_delayed_work(int *w, unsigned delay) { (void)w; assert(delay == 1); ++poll_schedules; }
+static void atomic_set(int *v, int n) { *v = n; }
+static void schedule_delayed_work(int *w, unsigned delay)
+{
+    (void)w;
+    assert(delay == 1);
+    if (!work_pending) {
+        work_pending = true;
+        ++poll_schedules;
+    }
+}
 
 static u32 next_pub_gen;
 static bool re_register_during_lookup;
@@ -448,8 +466,36 @@ static bool upgrade_during_lookup;
 static u64 upgrade_bar0;
 static u32 upgrade_gen;
 static u64 next_reg_seq = 1;
+static bool refresh_survivor_during_cancel;
+static int survivor_idx_during_cancel;
+static u32 survivor_gen_during_cancel;
 
+static void bridge_gpu_refresh_bar0(int gpu_idx);
 static u32 nv_rs_uvm_iface_bar0_pub_gen(const u8 *uuid, u64 bar0_vaddr);
+static void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid)
+{
+    assert(!g_bridge_lock && uuid);
+    ++unregister_iface_calls;
+}
+static void cancel_delayed_work_sync(int *w)
+{
+    (void)w;
+    assert(!g_bridge_lock);
+    ++cancel_calls;
+    if (refresh_survivor_during_cancel) {
+        refresh_survivor_during_cancel = false;
+        next_pub_gen = survivor_gen_during_cancel;
+        bridge_gpu_refresh_bar0(survivor_idx_during_cancel);
+    }
+    /* Models Linux workqueue canceling work queued before cancel_delayed_work_sync returns. */
+    work_pending = false;
+}
+static void flush_delayed_work(int *w)
+{
+    (void)w;
+    assert(!g_bridge_lock);
+    ++flush_calls;
+}
 """
         main = r"""
 static u32 nv_rs_uvm_iface_bar0_pub_gen(const u8 *uuid, u64 bar0_vaddr)
@@ -472,6 +518,7 @@ static u32 nv_rs_uvm_iface_bar0_pub_gen(const u8 *uuid, u64 bar0_vaddr)
 int main(void)
 {
     NvProcessorUuid uuid = {{ 0x11, 0x22, 0x33, 0x44 }};
+    NvProcessorUuid uuid2 = {{ 0x55, 0x66, 0x77, 0x88 }};
     memset(g_bridge_gpus, 0, sizeof(g_bridge_gpus));
     g_bridge_gpus[0].registered = true;
     g_bridge_gpus[0].refcount = 1;
@@ -490,6 +537,7 @@ int main(void)
     upgrade_bar0 = 0xdd000000ULL;
     upgrade_gen = 6;
     next_pub_gen = 5;
+    work_pending = false;
     g_pbdma_poll_active = 0;
     bridge_gpu_set_bar0(0, 0xdc000000ULL);
     assert(g_bridge_gpus[0].bar0_vaddr == 0xdd000000ULL);
@@ -517,6 +565,7 @@ int main(void)
     /* Same-UUID unregister + re-register during lookup bumps reg_seq and blocks stale commit. */
     re_register_during_lookup = true;
     next_pub_gen = 2;
+    work_pending = false;
     g_pbdma_poll_active = 0;
     bridge_gpu_set_bar0(0, 0xdf000000ULL);
     assert(g_bridge_gpus[0].bar0_vaddr == 0);
@@ -525,7 +574,7 @@ int main(void)
 
     /* Poll-refusal retires stale generation without auto-adopting a new one by address alone;
      * explicit UVM re-entry (`bridge_gpu_refresh_bar0`) advances gen when RM republishes the
-     * same `(uuid, bar0_vaddr)` and clears `bar0_vaddr` when BAR0 moved or RM is stopped. */
+     * same `(uuid, bar0_vaddr)` and keeps `bar0_vaddr` as an untrusted hint on `pub_gen == 0`. */
     next_pub_gen = 10;
     bridge_gpu_set_bar0(0, 0xe0000000ULL);
     assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
@@ -539,6 +588,7 @@ int main(void)
     assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
     /* Explicit refresh after same-UUID same-BAR0 restart advances to live gen 11. */
     next_pub_gen = 11;
+    work_pending = false;
     g_pbdma_poll_active = 0;
     bridge_gpu_refresh_bar0(0);
     assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
@@ -550,6 +600,7 @@ int main(void)
     upgrade_bar0 = 0xe0000000ULL;
     upgrade_gen = 12;
     next_pub_gen = 0;
+    work_pending = false;
     g_pbdma_poll_active = 0;
     bridge_gpu_refresh_bar0(0);
     assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
@@ -559,17 +610,47 @@ int main(void)
      * disables polling (`bar0_pub_gen == 0`) while retaining `bar0_vaddr` as an untrusted
      * hint so a subsequent explicit re-entry after the same BAR0 is republished resumes. */
     next_pub_gen = 0;
+    work_pending = false;
     g_pbdma_poll_active = 0;
     bridge_gpu_refresh_bar0(0);
     assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
     assert(g_bridge_gpus[0].bar0_pub_gen == 0);
     assert(poll_schedules == 4);
     next_pub_gen = 13;
+    work_pending = false;
     g_pbdma_poll_active = 0;
     bridge_gpu_refresh_bar0(0);
     assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
     assert(g_bridge_gpus[0].bar0_pub_gen == 13);
     assert(poll_schedules == 5);
+
+    /* UnregisterGpu racing with a surviving GPU whose `bar0_pub_gen` transitions 0 -> 14
+     * during `cancel_delayed_work_sync`: post-cancel reconciliation MUST restart polling. */
+    g_bridge_gpus[0].bar0_pub_gen = 0;
+    g_bridge_gpus[1].registered = true;
+    g_bridge_gpus[1].refcount = 1;
+    g_bridge_gpus[1].reg_seq = ++next_reg_seq;
+    g_bridge_gpus[1].uuid = uuid2;
+    g_bridge_gpus[1].bar0_vaddr = 0xe1000000ULL;
+    g_bridge_gpus[1].bar0_pub_gen = 20;
+    g_pbdma_poll_active = 1;
+    work_pending = true;
+    refresh_survivor_during_cancel = true;
+    survivor_idx_during_cancel = 0;
+    survivor_gen_during_cancel = 14;
+    nvUvmInterfaceUnregisterGpu(&uuid2);
+    assert(!g_bridge_gpus[1].registered);
+    assert(cancel_calls == 1 && unregister_iface_calls == 1);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 14);
+    assert(g_pbdma_poll_active == 1);
+    assert(work_pending);
+
+    /* UnregisterGpu with no surviving active GPU stops and leaves the poller idle. */
+    nvUvmInterfaceUnregisterGpu(&uuid);
+    assert(!g_bridge_gpus[0].registered);
+    assert(cancel_calls == 2 && unregister_iface_calls == 2);
+    assert(g_pbdma_poll_active == 0);
+    assert(!work_pending);
     return 0;
 }
 """
