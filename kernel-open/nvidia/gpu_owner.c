@@ -649,6 +649,153 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
     return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
 }
+
+/* Opt-in PCIe Gen2 declaration unlock (#397): P106-090/P104-100 mining Pascal
+ * VBIOS leaves LnkCap2 declaring 2.5 GT/s only, so any retrain is clamped at
+ * Gen1. The BAR0 XVE/XP latch writes live in nv_rs_core::gpu::pcie_bif; these
+ * helpers only handle the standard PCIe capability registers (target link
+ * speed + retrain strobe on the GPU endpoint and the upstream bridge).
+ * [D] community P104/P106 flow (P106Gen2x4.cs, p104-unlock-v3); [O] verified on
+ * P106-090: LnkCap2 0x02 -> 0x06, LnkSta 2.5 GT/s x4 -> 5.0 GT/s x4. */
+static unsigned int pcie_gen2_unlock = 0;
+module_param(pcie_gen2_unlock, uint, 0644);
+MODULE_PARM_DESC(pcie_gen2_unlock, "Pre-GSP Pascal opt-in: latch the PCIe Gen2 capability declaration in BAR0 (XVE/XP) and retrain to 5.0 GT/s on cards whose LnkCap2 declares 2.5 GT/s only (P106-090/P104-100/P106-100; 0=off default, 1=on, #397)");
+u32 nv_rs_pcie_gen2_unlock(void) { return READ_ONCE(pcie_gen2_unlock); }
+
+static int nv_rs_pci_write_lnkctl2_tls(struct pci_dev *dev, u32 tls)
+{
+    u16 lnkctl2 = 0, readback = 0;
+    int err;
+
+    err = pcie_capability_read_word(dev, PCI_EXP_LNKCTL2, &lnkctl2);
+    if (err)
+        return err;
+    lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (tls & PCI_EXP_LNKCTL2_TLS));
+    err = pcie_capability_write_word(dev, PCI_EXP_LNKCTL2, lnkctl2);
+    if (err)
+        return err;
+    /* An acknowledged config write is not proof the target changed: read the TLS field
+     * back so recovery cannot retire a snapshot whose saved target is still in place
+     * (both 1 and 2 can settle at the saved Gen1 link speed). */
+    err = pcie_capability_read_word(dev, PCI_EXP_LNKCTL2, &readback);
+    if (err)
+        return err;
+    if ((readback & PCI_EXP_LNKCTL2_TLS) != (tls & PCI_EXP_LNKCTL2_TLS))
+        return -EIO;
+    return 0;
+}
+
+static int nv_rs_pci_retrain_link(struct pci_dev *dev)
+{
+    u16 lnkctl = 0;
+    int err;
+
+    err = pcie_capability_read_word(dev, PCI_EXP_LNKCTL, &lnkctl);
+    if (err)
+        return err;
+    return pcie_capability_write_word(dev, PCI_EXP_LNKCTL, lnkctl | PCI_EXP_LNKCTL_RL);
+}
+
+/* Snapshot the endpoint and upstream-bridge LnkCtl2 targets. A failed endpoint read or a
+ * failed read of an existing PCIe bridge is an error; `*upstream_tls == 0` with success
+ * means there is no upstream PCIe bridge to program. A bridge that reports TLS 0
+ * (unsupported LnkCtl2 on a PCIe capability v1 bridge) is rejected before any hardware
+ * write so the snapshot can never leave an unrestorable target pair behind. */
+int nv_rs_pci_link_get_target_gen(struct nv_rs_pci *pci, u32 *gpu_tls, u32 *upstream_tls)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev, *bridge;
+    u16 lnkctl2 = 0;
+    int err;
+
+    if (!device)
+        return -ENODEV;
+    if (!gpu_tls || !upstream_tls)
+        return -EINVAL;
+    pdev = to_pci_dev(device);
+    err = pcie_capability_read_word(pdev, PCI_EXP_LNKCTL2, &lnkctl2);
+    if (err)
+        return err;
+    *gpu_tls = lnkctl2 & PCI_EXP_LNKCTL2_TLS;
+    *upstream_tls = 0;
+    bridge = pci_upstream_bridge(pdev);
+    if (bridge && pci_is_pcie(bridge)) {
+        err = pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2);
+        if (err)
+            return err;
+        *upstream_tls = lnkctl2 & PCI_EXP_LNKCTL2_TLS;
+        if (*upstream_tls == 0)
+            return -EINVAL;
+    }
+    return 0;
+}
+
+/* Program LnkCtl2.TLS on the endpoint (and an existing PCIe bridge, when upstream_tls is
+ * non-zero) and strobe retrain. Configuration-access errors propagate; the caller keeps
+ * its retained snapshot so a retry can restore both targets. */
+int nv_rs_pci_link_set_target_and_retrain(struct nv_rs_pci *pci, u32 gpu_tls, u32 upstream_tls)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev, *bridge;
+    bool has_bridge;
+    int err;
+
+    if (!device || gpu_tls < 1 || gpu_tls > 5 || upstream_tls > 5)
+        return -EINVAL;
+    pdev = to_pci_dev(device);
+    bridge = pci_upstream_bridge(pdev);
+    has_bridge = bridge && pci_is_pcie(bridge);
+    if (has_bridge && upstream_tls == 0)
+        return -EINVAL;
+    /* Keep the independent bridge capability clamp: a bridge that advertises only a
+     * slower maximum (e.g. Gen1 LnkCap) must not be asked for a higher target even if
+     * the endpoint declaration was relaxed. Propagate read errors instead of guessing. */
+    if (has_bridge) {
+        u32 lnkcap = 0;
+
+        err = pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap);
+        if (err)
+            return err;
+        if (gpu_tls > (lnkcap & PCI_EXP_LNKCAP_SLS) ||
+            upstream_tls > (lnkcap & PCI_EXP_LNKCAP_SLS))
+            return -EINVAL;
+    }
+    err = nv_rs_pci_write_lnkctl2_tls(pdev, gpu_tls);
+    if (err)
+        return err;
+    if (has_bridge) {
+        err = nv_rs_pci_write_lnkctl2_tls(bridge, upstream_tls);
+        if (err)
+            return err;
+    }
+    err = nv_rs_pci_retrain_link(pdev);
+    if (err)
+        return err;
+    if (has_bridge)
+        err = nv_rs_pci_retrain_link(bridge);
+    return err;
+}
+
+/* Stable identity of the upstream PCIe bridge currently parenting the endpoint, or 0 when
+ * the endpoint has no PCIe bridge. Bit 63 marks a present bridge so a root-port bus 0
+ * never collides with the absent sentinel. A retained Gen2 recovery record stores this
+ * key with the bridge LnkCtl2 target captured at latch time; adoption and restore refuse
+ * to replay that target into a different bridge. */
+u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *pci)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev, *bridge;
+
+    if (!device)
+        return 0;
+    pdev = to_pci_dev(device);
+    bridge = pci_upstream_bridge(pdev);
+    if (!bridge || !pci_is_pcie(bridge))
+        return 0;
+    return (1ULL << 63) | ((u64)pci_domain_nr(bridge->bus) << 40) |
+           ((u64)bridge->bus->number << 24) |
+           ((u64)PCI_SLOT(bridge->devfn) << 16) | (u64)PCI_FUNC(bridge->devfn);
+}
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);
 MODULE_PARM_DESC(idle_pstate, "Built-in headless idle P-state power governor (default 1; steps GPC & LOGIC rail to P8 low-power idle after idle_pstate_delay_s and wakes immediately on activity, #169/#397)");
@@ -2411,10 +2558,14 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     wait_operation(owner);
     {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
+        int gen2_rc = nv_rs_gpu_retry_pcie_gen2_restore(owner->gpu);
         int p0_rc = nv_rs_gpu_retry_gv100_p0_restore(owner->gpu);
         if (hbm_rc)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
                    hbm_rc);
+        if (gen2_rc)
+            pr_err("nvidia_rs: PCIe Gen2 declaration-latch restore failed (%d) during removal; retaining snapshot for the same GPU only\n",
+                   gen2_rc);
         if (p0_rc)
             pr_err("nvidia_rs: GV100 P0/VOLT restore incomplete (%d) during removal; pinning module and retaining recovery baseline until the same die rebinds and restores, completes a verified cold reset, or host reboot\n",
                    p0_rc);
