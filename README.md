@@ -342,6 +342,16 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+### NVIDIA CMP 50HX (TU102-100, 10 GiB, 64 MiB BAR1), CachyOS kernel 7.3.9 (`580.178.04` GSP-RM; bare `master` and #1858) — [full report](docs/FIELD-REPORT-cmp-50hx-tu102.md)
+
+On bare `master` `f0d31766` the R580 firmware boots GSP-RM in 1.19 s and `bar1_identity()` then fails with EINVAL (-22),
+because the 64 MiB BAR1 does not reach the 74.375 MiB GSP-RM `heap_base`. With the PR #1858 head (`17b6178b` merged on
+`f0d31766`) the dynamic BAR1 window is installed and its loopback check passes (`6a102b1a` / `51de0ba1`); session open,
+`nvidia-smi -L` (`GPU 0: NVIDIA CMP 50HX`) and `nvidia-smi --query-gpu` (10240 MiB), `rm_issue_rate`, a CUDA smoke
+(`cuInit` 0, `cuCtxCreate_v2` 0) and the in-tree CUDA Parity Suite (`passed: true`, 37/37 checks; all 25 digests equal to stock `620.85.02`, three identical repeats), the in-tree multi-thread stress/leak test (JSON identical to stock) and `nvidia-smi`/`nvidia-smi -q` (telemetry gaps noted: temperature/power-draw/max-clocks `Invalid Argument`, hwmon `nvdriver`) all pass,
+teardown is clean (`rmmod` rc=0, no Xid) and stock `620.85.02` restores.
+The card's compute speed-select lock was released before boot by a community EFI unlock (outside nvdriver).
+
 ### V100-SXM2-32GB, Ubuntu 26.04, kernel 7.0.0-44 — [full report](docs/FIELD-REPORT-v100-sxm2.md)
 
 Single card, bare metal, a 251B-class MoE (`IQ3_S`, 84 GiB, ~45 GiB of experts streamed) at
