@@ -800,23 +800,26 @@ pub struct ServiceOutcome {
     pub rearmed_mask: u32,
 }
 
+use super::bar0_poll::is_pri_fault_word;
+
 /// Resolves the faulting channel's instance-block descriptor (`bit 31 = VALID`,
 /// `bits 27:0 = inst_ptr >> 12`, matching `FECS_CURRENT_CTX` / `NV_PFIFO_PBDMA_STATUS_INST`)
-/// for GV100 PBDMA `p` (`0..14`) while its stalling interrupt is still pending.
+/// for GV100/Pascal PBDMA `p` (`0..14`) while its stalling interrupt is still pending.
 ///
 /// Primary source: `NV_PFIFO_PBDMA_STATUS_INST(p)` (`0x2790 + p * 4`, GV100 `dev_fifo.ref`).
-/// Fallback: when `STATUS_INST` is invalid (`VALID == 0`) but `NV_PFIFO_PBDMA_STATUS(p)`
-/// (`0x3080 + p * 4`) reports a loaded/switching channel (`CHAN_STATUS != 0`), resolve `CHID`
-/// from `STATUS.ID` / `STATUS.NEXT_ID` (when `ID_TYPE == CHID`) or `NV_PPBDMA_CHANNEL(p)`
+/// Fallback: when `STATUS_INST` is invalid (`VALID == 0` or PRI fault `0xbad0_xxxx`/`0xbadf_xxxx`
+/// on pre-Volta Pascal) and `NV_PFIFO_PBDMA_STATUS(p)` (`0x3080 + p * 4`) reports a
+/// loaded/switching channel (`CHAN_STATUS != 0`), resolve `CHID` from `STATUS.ID` /
+/// `STATUS.NEXT_ID` (when `ID_TYPE == CHID`) or `NV_PPBDMA_CHANNEL(p)`
 /// (`0x40120 + p * 0x2000`, when `ID_TYPE == TSGID` and not mid-`CHSW_LOAD`), then read
 /// `NV_PCCSR_CHANNEL_INST(chid)` (`0x800000 + chid * 8`).
 fn read_pbdma_faulting_ctx(io: &mut impl RegisterIo, p: u32) -> Result<u32, NvStatus> {
     let inst = io.read32(PFIFO_PBDMA_STATUS_INST_BASE + p * 4)?;
-    if inst != u32::MAX && (inst & 0x8000_0000) != 0 && (inst & 0x0fff_ffff) != 0 {
+    if !is_pri_fault_word(inst) && (inst & 0x8000_0000) != 0 && (inst & 0x0fff_ffff) != 0 {
         return Ok(inst);
     }
     let st = io.read32(PFIFO_PBDMA_STATUS_BASE + p * 4)?;
-    if st == u32::MAX {
+    if is_pri_fault_word(st) {
         return Ok(0);
     }
     let chan_status = (st >> 13) & 0x7;
@@ -838,13 +841,13 @@ fn read_pbdma_faulting_ctx(io: &mut impl RegisterIo, p: u32) -> Result<u32, NvSt
     } else {
         // ID_TYPE == TSGID: active channel CHID is held in NV_PPBDMA_CHANNEL(p).
         let ch_reg = io.read32(PPBDMA_CHANNEL_BASE + p * PPBDMA_STRIDE)?;
-        (ch_reg != u32::MAX).then_some(ch_reg & 0x0fff)
+        (!is_pri_fault_word(ch_reg)).then_some(ch_reg & 0x0fff)
     };
     let Some(chid) = chid else {
         return Ok(0);
     };
     let ch_inst = io.read32(PCCSR_CHANNEL_INST_BASE + chid * 8)?;
-    if ch_inst != u32::MAX && (ch_inst & 0x8000_0000) != 0 && (ch_inst & 0x0fff_ffff) != 0 {
+    if !is_pri_fault_word(ch_inst) && (ch_inst & 0x8000_0000) != 0 && (ch_inst & 0x0fff_ffff) != 0 {
         Ok(ch_inst)
     } else {
         Ok(0)
@@ -3476,5 +3479,23 @@ mod tests {
         assert_eq!(svc.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         assert_eq!(io.inner.get(PFIFO_INTR_0), 0);
         assert_eq!(io.inner.get(PGRAPH_INTR), 0);
+    }
+
+    #[test]
+    fn pbdma_fatal_falls_back_when_status_inst_returns_pri_fault() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PFIFO_INTR_0, PFIFO_INTR_0_PBDMA_INTR);
+        gpu.set(PFIFO_INTR_PBDMA_ID, 1 << 0);
+        gpu.set(PPBDMA_INTR_0_BASE, 0x8);
+        // Simulate pre-Volta Pascal PRI fault on GV100-only NV_PFIFO_PBDMA_STATUS_INST(0).
+        gpu.set(PFIFO_PBDMA_STATUS_INST_BASE, 0xbadf_1000);
+        gpu.set(PFIFO_PBDMA_STATUS_BASE, (1 << 13) | 7); // CHAN_STATUS=VALID, ID_TYPE=CHID, CHID=7
+        gpu.set(PCCSR_CHANNEL_INST_BASE + 7 * 8, 0x8001_2345);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO);
+        let out = svc.drain_masked(&mut gpu).expect("fallback drain succeeds");
+        assert_eq!(out.fatal_xid, XID_PBDMA_ERROR);
+        assert_eq!(out.fatal_inst_ptr, 0x0001_2345u64 << 12);
+        assert_eq!(gpu.get(PPBDMA_INTR_0_BASE), 0);
     }
 }
