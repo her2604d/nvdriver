@@ -11,6 +11,7 @@ use nv_rs_abi::NvStatus;
 
 pub const PMC_INTR_0: u32 = 0x0000_0100;
 pub const PMC_INTR_EN_0: u32 = 0x0000_0140;
+pub const PMC_INTR_EN_1: u32 = 0x0000_0144;
 pub const PMC_INTR_EN_SET_0: u32 = 0x0000_0160;
 pub const PMC_INTR_EN_CLEAR_0: u32 = 0x0000_0180;
 pub const PMC_INTR_EN_CLEAR_1: u32 = 0x0000_0184;
@@ -711,12 +712,26 @@ const PPBDMA_METHOD_CLEAR_NOP: u32 = 0x8040_0008;
 const PPBDMA_INTR_0_DEVICE: u32 = 0x0080_0000;
 const PPBDMA_METHOD0_VALID: u32 = 0x8000_0000;
 const MAX_PFIFO_DRAIN_PASSES: u8 = 64;
+const PFIFO_SCHED_ERROR_MAX_READS: u8 = 4;
+
+/// Outcome of servicing one PBDMA's `NV_PPBDMA_INTR_0/1` registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PbdmaServiceStep {
+    Serviced,
+    DeferredForSink,
+}
 
 /// Selects which of the 4 `NV_PPBDMA_METHOD0..3` slots must be cleared to
 /// `(PPBDMA_METHOD_CLEAR_NOP, 0)` before acknowledging `PPBDMA_INTR_0_DEVICE`,
 /// shared by both RM (`service_pbdma_device_methods`) and `uvm_bridge`
 /// (`nv_rs_uvm_iface_select_pbdma_device_clear_mask`) so handback preserves the
 /// exact same completion rule. Returns `None` if any `METHOD` slot reads `u32::MAX`.
+///
+/// Both RM and `uvm_bridge` clear selected slots in descending order (`3 -> 2 -> 1 -> 0`)
+/// and zero `DATA` before overwriting `METHOD` with `PPBDMA_METHOD_CLEAR_NOP`. Once
+/// `methods[0]` holds `PPBDMA_METHOD_CLEAR_NOP`, every higher slot selected in the prior
+/// pass is already complete, so retries never cross past a slot-0 stop boundary into
+/// later slots.
 pub fn select_pbdma_device_clear_mask(
     methods: &[u32; PPBDMA_METHOD_SLOTS as usize],
     datas: &[u32; PPBDMA_METHOD_SLOTS as usize],
@@ -725,6 +740,9 @@ pub fn select_pbdma_device_clear_mask(
         if m == u32::MAX {
             return None;
         }
+    }
+    if methods[0] == PPBDMA_METHOD_CLEAR_NOP {
+        return Some(if datas[0] != 0 { 1 } else { 0 });
     }
     let mut clear_mask = 0u8;
     let mut slot0_unserviced_valid = false;
@@ -738,7 +756,7 @@ pub fn select_pbdma_device_clear_mask(
         // A slot already holding `(PPBDMA_METHOD_CLEAR_NOP, 0)` from an earlier
         // unacknowledged pass has completed its clear; skip it without letting its
         // NOP method (`0x0008 <= 0x80`) stop the scan before remaining slots, and
-        // record `any_already_cleared` across all 4 slots so a failed `DEVICE` W1C
+        // record `any_already_cleared` across slots 1..3 so a failed `DEVICE` W1C
         // retry never triggers the slot-0 fallback to overwrite an unselected slot 0.
         if m == PPBDMA_METHOD_CLEAR_NOP {
             if d != 0 {
@@ -789,9 +807,10 @@ pub fn service_pbdma_device_methods(
     let Some(clear_mask) = select_pbdma_device_clear_mask(&methods, &datas) else {
         return Ok(false);
     };
-    // Clear `DATA` before overwriting `METHOD` with `PPBDMA_METHOD_CLEAR_NOP` so any
-    // failing write leaves the slot retryable until both fields are cleared.
-    for slot in 0..PPBDMA_METHOD_SLOTS {
+    // Clear selected slots in descending order (`3 -> 2 -> 1 -> 0`) and zero `DATA`
+    // before overwriting `METHOD` with `PPBDMA_METHOD_CLEAR_NOP`, so slot 0 only becomes
+    // `PPBDMA_METHOD_CLEAR_NOP` once all higher selected slots are complete.
+    for slot in (0..PPBDMA_METHOD_SLOTS).rev() {
         if (clear_mask & (1u8 << slot)) != 0 {
             let m_reg = m_base + slot * PPBDMA_METHOD_SLOT_STRIDE;
             io.write32(m_reg + 4, 0)?;
@@ -1007,6 +1026,80 @@ fn read_pbdma_faulting_ctx(io: &mut impl RegisterIo, p: u32) -> Result<u32, NvSt
     }
 }
 
+/// Services one PBDMA's `NV_PPBDMA_INTR_0/1` registers, shared by both the IRQ
+/// `StormGuardedServicer` drain and the synchronous active-poll path (`clear_pfifo_pbdma_intrs`):
+/// - When `capture_fatal` is `true` and fatal bits (`i0 & !DEVICE` or `i1`) are pending,
+///   enforces `sink.can_accept()` backpressure before clearing, captures the frozen channel
+///   context BEFORE W1C, and forwards Xid 32 to `sink` before propagating any clear write error.
+/// - Benign `PPBDMA_INTR_0_DEVICE` SW-method interrupts always run `service_pbdma_device_methods`
+///   independently of fatal-record capacity.
+pub fn service_pbdma_intr_with_sink(
+    io: &mut impl RegisterIo,
+    p: u32,
+    outcome: &mut ServiceOutcome,
+    sink: &mut impl FatalFaultSink,
+    capture_fatal: bool,
+) -> Result<PbdmaServiceStep, NvStatus> {
+    let reg0 = PPBDMA_INTR_0_BASE + p * PPBDMA_STRIDE;
+    let reg1 = PPBDMA_INTR_1_BASE + p * PPBDMA_STRIDE;
+    let i0 = io.read32(reg0)?;
+    let i1 = io.read32(reg1)?;
+    let valid_i0 = if i0 != u32::MAX { i0 } else { 0 };
+    let valid_i1 = if i1 != u32::MAX { i1 } else { 0 };
+    let fatal_i0 = valid_i0 & !PPBDMA_INTR_0_DEVICE;
+    let is_fatal = capture_fatal && (fatal_i0 != 0 || valid_i1 != 0);
+    if is_fatal && !sink.can_accept() {
+        // Preserve pending PBDMA bits in hardware until the recovery
+        // ring has capacity so no cleared fatal Xid 32 is ever dropped.
+        return Ok(PbdmaServiceStep::DeferredForSink);
+    }
+    let pbdma_ctx = if is_fatal {
+        read_pbdma_faulting_ctx(io, p)?
+    } else {
+        0
+    };
+    let mut i0_clear = valid_i0;
+    if (valid_i0 & PPBDMA_INTR_0_DEVICE) != 0 && !service_pbdma_device_methods(io, p)? {
+        i0_clear &= !PPBDMA_INTR_0_DEVICE;
+    }
+    if i0_clear != 0 || valid_i1 != 0 {
+        outcome.pbdma_id_mask |= 1u32 << p;
+    }
+    let mut w_err: Option<NvStatus> = None;
+    if i0_clear != 0 {
+        outcome.pbdma_intr0 |= i0_clear;
+        if let Err(e) = io.write32(reg0, i0_clear) {
+            w_err = Some(e);
+        }
+    }
+    if valid_i1 != 0 {
+        outcome.pbdma_intr1 |= valid_i1;
+        if let Err(e) = io.write32(reg1, valid_i1) {
+            w_err.get_or_insert(e);
+        }
+    }
+    if is_fatal {
+        // Forward fatal PBDMA fault BEFORE propagating any late clear
+        // error so an earlier `INTR_0` W1C cannot lose the Xid 32 record.
+        let summary = PgraphExceptionSummary {
+            exception: i0_clear,
+            gpc_detail: valid_i1,
+            warp_esr: 1u32 << p,
+            current_ctx: pbdma_ctx,
+            ..PgraphExceptionSummary::default()
+        };
+        if outcome.fatal_xid == 0 {
+            outcome.fatal_xid = XID_PBDMA_ERROR;
+            outcome.fatal_inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
+        }
+        sink.record(summary, XID_PBDMA_ERROR);
+    }
+    if let Some(e) = w_err {
+        return Err(e);
+    }
+    Ok(PbdmaServiceStep::Serviced)
+}
+
 /// Stateful storm-guarded GV100 stall interrupt servicer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StormGuardedServicer {
@@ -1031,7 +1124,7 @@ impl StormGuardedServicer {
     pub fn mask_all(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         io.write32(PMC_INTR_EN_CLEAR_0, u32::MAX)?;
         io.write32(PMC_INTR_EN_CLEAR_1, u32::MAX)?;
-        if io.read32(PMC_INTR_EN_0)? != 0 {
+        if io.read32(PMC_INTR_EN_0)? != 0 || io.read32(PMC_INTR_EN_1)? != 0 {
             return Err(NvStatus(0x40));
         }
         Ok(())
@@ -1206,6 +1299,9 @@ impl StormGuardedServicer {
         if tail == u32::MAX {
             return Err(NvStatus(0x40));
         }
+        if (tail & PGRAPH_INTR_EXCEPTION) != 0 && !sink.can_accept() {
+            return Ok((false, true));
+        }
         Ok((tail == 0, false))
     }
 
@@ -1260,25 +1356,12 @@ impl StormGuardedServicer {
                     while rem != 0 {
                         let p = rem.trailing_zeros();
                         rem &= !(1u32 << p);
-                        let reg0 = PPBDMA_INTR_0_BASE + p * PPBDMA_STRIDE;
-                        let i0 = io.read32(reg0)?;
-                        if i0 != 0 && i0 != u32::MAX {
-                            let mut i0_clear = i0;
-                            if (i0 & PPBDMA_INTR_0_DEVICE) != 0
-                                && !service_pbdma_device_methods(io, p)?
-                            {
-                                i0_clear &= !PPBDMA_INTR_0_DEVICE;
-                            }
-                            outcome.pbdma_intr0 |= i0_clear;
-                            if i0_clear != 0 {
-                                io.write32(reg0, i0_clear)?;
-                            }
-                        }
-                        let reg1 = PPBDMA_INTR_1_BASE + p * PPBDMA_STRIDE;
-                        let i1 = io.read32(reg1)?;
-                        if i1 != 0 && i1 != u32::MAX {
-                            outcome.pbdma_intr1 |= i1;
-                            io.write32(reg1, i1)?;
+                        if service_pbdma_intr_with_sink(io, p, outcome, sink, true)?
+                            == PbdmaServiceStep::DeferredForSink
+                        {
+                            defer_pbdma = true;
+                            deferred_for_batch = true;
+                            break;
                         }
                     }
                 }
@@ -1296,27 +1379,39 @@ impl StormGuardedServicer {
                 }
             }
             let mut defer_sched_bit = false;
+            let mut sched_unreadable = false;
             if (fifo & 0x0000_0100) != 0 {
-                let sched_err = io.read32(PFIFO_INTR_SCHED_ERROR)?;
-                if sched_err == u32::MAX {
-                    return Err(NvStatus(0x40));
+                let mut sched_err = u32::MAX;
+                for _ in 0..PFIFO_SCHED_ERROR_MAX_READS {
+                    let v = io.read32(PFIFO_INTR_SCHED_ERROR)?;
+                    if v != u32::MAX {
+                        sched_err = v;
+                        break;
+                    }
                 }
-                outcome.pfifo_sched_error = sched_err;
-                if (sched_err & 0xff) == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT {
-                    if !sink.can_accept() {
-                        defer_sched_bit = true;
-                        deferred_for_batch = true;
-                    } else {
-                        let cur_ctx = io.read32(FECS_CURRENT_CTX)?;
-                        let summary = PgraphExceptionSummary {
-                            current_ctx: if cur_ctx == u32::MAX { 0 } else { cur_ctx },
-                            ..PgraphExceptionSummary::default()
-                        };
-                        if outcome.fatal_xid == 0 {
-                            outcome.fatal_xid = XID_FIFO_CTXSW_TIMEOUT;
-                            outcome.fatal_inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
+                if sched_err == u32::MAX {
+                    // Leave bit 8 pending without W1C and isolate PFIFO cleanly instead
+                    // of aborting healthy PGRAPH service when scheduler status stays unreadable.
+                    defer_sched_bit = true;
+                    sched_unreadable = true;
+                } else {
+                    outcome.pfifo_sched_error = sched_err;
+                    if (sched_err & 0xff) == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT {
+                        if !sink.can_accept() {
+                            defer_sched_bit = true;
+                            deferred_for_batch = true;
+                        } else {
+                            let cur_ctx = io.read32(FECS_CURRENT_CTX)?;
+                            let summary = PgraphExceptionSummary {
+                                current_ctx: if cur_ctx == u32::MAX { 0 } else { cur_ctx },
+                                ..PgraphExceptionSummary::default()
+                            };
+                            if outcome.fatal_xid == 0 {
+                                outcome.fatal_xid = XID_FIFO_CTXSW_TIMEOUT;
+                                outcome.fatal_inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
+                            }
+                            sink.record(summary, XID_FIFO_CTXSW_TIMEOUT);
                         }
-                        sink.record(summary, XID_FIFO_CTXSW_TIMEOUT);
                     }
                 }
             }
@@ -1340,8 +1435,12 @@ impl StormGuardedServicer {
             if other_fifo != 0 {
                 io.write32(PFIFO_INTR_0, other_fifo)?;
             }
-            outcome.pfifo_serviced |= fifo;
-            if defer_sched_bit {
+            outcome.pfifo_serviced |= if sched_unreadable {
+                fifo & !0x0000_0100
+            } else {
+                fifo
+            };
+            if defer_sched_bit || defer_pbdma {
                 break;
             }
         }
@@ -1622,6 +1721,10 @@ mod tests {
                 PMC_INTR_EN_CLEAR_0 => {
                     let cur = self.get(PMC_INTR_EN_0);
                     self.regs.insert(PMC_INTR_EN_0, cur & !value);
+                }
+                PMC_INTR_EN_CLEAR_1 => {
+                    let cur = self.get(PMC_INTR_EN_1);
+                    self.regs.insert(PMC_INTR_EN_1, cur & !value);
                 }
                 // Subordinate PBDMA interrupt registers are W1C; clearing the last
                 // pending PBDMA bit also drops the PFIFO_INTR_0 rollup bit.
@@ -3661,19 +3764,33 @@ mod tests {
             service_pbdma_device_methods(&mut io, 0),
             Err(NvStatus(0x40))
         );
-        // Slot 0 cleared, slots 1..3 still hold their unserviced methods.
-        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE), PPBDMA_METHOD_CLEAR_NOP);
-        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE + 4), 0);
+        // With descending slot clear (`3 -> 2 -> 1 -> 0`), slots 3 and 2 cleared before
+        // slot 1's DATA write failed, leaving slots 1 and 0 unserviced.
+        assert_eq!(
+            io.inner
+                .get(PPBDMA_METHOD0_BASE + 3 * PPBDMA_METHOD_SLOT_STRIDE),
+            PPBDMA_METHOD_CLEAR_NOP
+        );
+        assert_eq!(
+            io.inner
+                .get(PPBDMA_METHOD0_BASE + 3 * PPBDMA_METHOD_SLOT_STRIDE + 4),
+            0
+        );
+        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE), 0x8005_0100);
         assert_eq!(
             io.inner
                 .get(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE),
             0x8005_0100
         );
         // Also inject a half-written `(PPBDMA_METHOD_CLEAR_NOP, non-zero DATA)` in slot 2
-        // to verify retry finishes both slot 1, slot 2's DATA, and slot 3.
+        // to verify retry finishes slot 2's DATA as well as slots 1 and 0.
         io.inner.set(
             PPBDMA_METHOD0_BASE + 2 * PPBDMA_METHOD_SLOT_STRIDE,
             PPBDMA_METHOD_CLEAR_NOP,
+        );
+        io.inner.set(
+            PPBDMA_METHOD0_BASE + 2 * PPBDMA_METHOD_SLOT_STRIDE + 4,
+            0xdead_0002,
         );
         assert_eq!(service_pbdma_device_methods(&mut io, 0), Ok(true));
         for slot in 0..PPBDMA_METHOD_SLOTS {
@@ -3921,12 +4038,202 @@ mod tests {
         io.inner.set(FECS_CURRENT_CTX, 0x8000_1234);
 
         let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        assert_eq!(svc.drain_masked(&mut io), Err(NvStatus(0x40)));
-        // Bit 0x100 was NOT W1C-cleared on the unreadable reason, so retry captures Xid 8.
-        assert_eq!(io.inner.get(PFIFO_INTR_0), 0x0000_0100);
-        let out = svc.drain_masked(&mut io).expect("retry succeeds");
+        // Transient unreadable read on attempt 1 is rejected without W1C; bounded retry
+        // reads `CTXSW_TIMEOUT` and captures Xid 8 without quarantining PFIFO or PGRAPH.
+        let out = svc.drain_masked(&mut io).expect("bounded retry succeeds");
         assert_eq!(out.fatal_xid, XID_FIFO_CTXSW_TIMEOUT);
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(svc.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         assert_eq!(io.inner.get(PFIFO_INTR_0), 0);
+    }
+
+    #[test]
+    fn persistent_unreadable_pfifo_sched_error_isolates_pfifo_and_keeps_pgraph_active() {
+        struct StuckSchedAllOnes {
+            inner: FakeGpu,
+        }
+        impl RegisterIo for StuckSchedAllOnes {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PFIFO_INTR_SCHED_ERROR {
+                    return Ok(u32::MAX);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = StuckSchedAllOnes {
+            inner: FakeGpu::new(),
+        };
+        io.inner.set(PMC_INTR_EN_0, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        io.inner.set(PFIFO_INTR_0, 0x0000_0100);
+        io.inner.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        io.inner.set(PGRAPH_TRAPPED_ADDR, 0x023c);
+        io.inner.set(PGRAPH_TRAPPED_DATA_LO, 1);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let out = svc
+            .thread_service(&mut io)
+            .expect("service isolates PFIFO without aborting PGRAPH");
+        // Bit 0x100 stayed pending in hardware without unsafe W1C, PGRAPH SW method was
+        // serviced, and only PMC_BIT_PFIFO was quarantined while PMC_BIT_PGRAPH stayed active.
+        assert_eq!(io.inner.get(PFIFO_INTR_0), 0x0000_0100);
+        assert_eq!(out.sw_methods_serviced, 1);
+        assert_eq!(io.inner.get(PGRAPH_INTR), 0);
+        assert_eq!(out.stuck_mask, PMC_BIT_PFIFO);
+        assert_eq!(svc.active_mask, PMC_BIT_PGRAPH);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn mask_all_rejects_a_stuck_nonstall_enable_readback() {
+        struct StuckNonstallPmc;
+        impl RegisterIo for StuckNonstallPmc {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(if offset == PMC_INTR_EN_1 { 0x1 } else { 0 })
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+        let mut io = StuckNonstallPmc;
+        assert_eq!(StormGuardedServicer::mask_all(&mut io), Err(NvStatus(0x40)));
+    }
+
+    #[test]
+    fn pgraph_backpressure_preserved_when_exception_arrives_at_shared_pass_limit() {
+        struct FullSink;
+        impl FatalFaultSink for FullSink {
+            fn can_accept(&mut self) -> bool {
+                false
+            }
+            fn record(&mut self, _summary: PgraphExceptionSummary, _xid_code: u32) {}
+        }
+        struct BudgetEdgeGpu {
+            inner: FakeGpu,
+            sw_remaining: u32,
+            inject_on_recheck: bool,
+        }
+        impl RegisterIo for BudgetEdgeGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PMC_INTR_0 && self.inject_on_recheck && self.sw_remaining == 63 {
+                    self.inject_on_recheck = false;
+                    // Combine SW_METHOD with a non-SW bit so the PMC recheck enters
+                    // `drain_pgraph_intr` redrain and exhausts the remaining 63 passes.
+                    self.inner.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD | 0x1);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)?;
+                if offset == PGRAPH_INTR && (value & PGRAPH_INTR_SW_METHOD) != 0 {
+                    if self.sw_remaining > 0 {
+                        self.sw_remaining -= 1;
+                        if self.sw_remaining == 63 {
+                            // Initial drain finishes at 0 after 1 SW method; redrain runs 63.
+                        } else if self.sw_remaining > 0 {
+                            self.inner.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+                        } else {
+                            // Exception arrives right after the 64th (final budgeted) SW method.
+                            self.inner.set(PGRAPH_INTR, PGRAPH_INTR_EXCEPTION);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut io = BudgetEdgeGpu {
+            inner: FakeGpu::new(),
+            sw_remaining: 64,
+            inject_on_recheck: true,
+        };
+        io.inner.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        io.inner.set(PGRAPH_TRAPPED_ADDR, 0x023c);
+        io.inner.set(PGRAPH_TRAPPED_DATA_LO, 1);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut out = ServiceOutcome::default();
+        let mut sink = FullSink;
+        svc.thread_service_into_with_sink(&mut io, &mut out, &mut sink)
+            .expect("service succeeds");
+        assert_eq!(out.sw_methods_serviced, 64);
+        assert_eq!(io.inner.get(PGRAPH_INTR), PGRAPH_INTR_EXCEPTION);
+        assert_eq!(
+            svc.stuck_mask, 0,
+            "capacity-blocked tail must not quarantine"
+        );
+        assert_eq!(svc.active_mask, PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn device_w1c_retry_after_slot0_low_method_fallback_preserves_later_slots() {
+        struct FailDeviceW1cOnce {
+            inner: FakeGpu,
+            fail_once: bool,
+        }
+        impl RegisterIo for FailDeviceW1cOnce {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == PPBDMA_INTR_0_BASE
+                    && (value & PPBDMA_INTR_0_DEVICE) != 0
+                    && self.fail_once
+                {
+                    self.fail_once = false;
+                    return Err(NvStatus(0x40));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = FailDeviceW1cOnce {
+            inner: FakeGpu::new(),
+            fail_once: true,
+        };
+        // Slot 0 holds a valid low nonzero method (stop boundary `<= 0x80`);
+        // slot 1 holds a subch>4 method beyond the boundary that must NEVER be overwritten.
+        io.inner.set(PPBDMA_METHOD0_BASE, 0x8000_0004);
+        io.inner.set(PPBDMA_METHOD0_BASE + 4, 0x1111_2222);
+        io.inner
+            .set(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE, 0x8005_0100);
+        io.inner.set(
+            PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE + 4,
+            0x3333_4444,
+        );
+        io.inner.set(PFIFO_INTR_0, PFIFO_INTR_0_PBDMA_INTR);
+        io.inner.set(PFIFO_INTR_PBDMA_ID, 1);
+        io.inner.set(PPBDMA_INTR_0_BASE, PPBDMA_INTR_0_DEVICE);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO);
+        assert_eq!(svc.drain_masked(&mut io), Err(NvStatus(0x40)));
+        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE), PPBDMA_METHOD_CLEAR_NOP);
+        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE + 4), 0);
+        assert_eq!(
+            io.inner
+                .get(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE),
+            0x8005_0100
+        );
+
+        let out = svc
+            .drain_masked(&mut io)
+            .expect("retry acknowledges DEVICE");
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(io.inner.get(PPBDMA_INTR_0_BASE) & PPBDMA_INTR_0_DEVICE, 0);
+        assert_eq!(
+            io.inner
+                .get(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE),
+            0x8005_0100,
+            "later slot beyond the original slot-0 stop boundary must stay intact"
+        );
+        assert_eq!(
+            io.inner
+                .get(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE + 4),
+            0x3333_4444
+        );
     }
 
     #[test]
