@@ -96,8 +96,10 @@ fn clear_pgraph_exceptions_into(
     panic!("fixture has no PGRAPH exception interrupt");
 }
 
+struct FatalFaultBatch;
+
 impl LiveEngine {
-    fn clear_pfifo_pbdma_intrs(&mut self) {
+    fn clear_pfifo_pbdma_intrs_with_sink(&self, _: Option<&mut FatalFaultBatch>) {
         panic!("fixture has no PFIFO interrupt");
     }
 
@@ -106,7 +108,9 @@ impl LiveEngine {
 
 fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
     let mut pci = Pci { status: [status, Some(0)].into(), accesses: Vec::new() };
-    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }.service_interrupts();
+    let mut batch = FatalFaultBatch;
+    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }
+        .service_interrupts(&mut batch);
     pci.accesses
 }
 
