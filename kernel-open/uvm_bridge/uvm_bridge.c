@@ -271,8 +271,10 @@ static void bridge_gpu_retire_stale_gen(int gpu_idx, u64 bar0_vaddr, u32 stale_g
  * `(uuid, bar0_vaddr)` publication on explicit UVM re-entry (`RegisterGpu` /
  * `DeviceCreate`). Never validates a stale pointer by address alone: if RM stopped or
  * remapped BAR0 to a new virtual address, `nv_rs_uvm_iface_bar0_pub_gen` returns `0`
- * and both `bar0_pub_gen` and `bar0_vaddr` are retired until fresh setup supplies the
- * new mapping. */
+ * and `bar0_pub_gen` is cleared (disabling polling) while `bar0_vaddr` stays as an
+ * untrusted address hint so a later explicit re-entry can revalidate if RM republishes
+ * the same mapping, or fresh setup (`ChannelAllocate` / `InitFaultInfo`) can install a
+ * new mapping via `bridge_gpu_set_bar0`. */
 static void bridge_gpu_refresh_bar0(int gpu_idx)
 {
 	NvProcessorUuid uuid;
@@ -306,11 +308,12 @@ static void bridge_gpu_refresh_bar0(int gpu_idx)
 	    memcmp(g_bridge_gpus[gpu_idx].uuid.uuid, uuid.uuid, sizeof(uuid.uuid)) == 0) {
 		if (pub_gen == 0) {
 			/* Guard against a concurrent refresh/setup that already installed a
-			 * successor generation at the same BAR0 while we were unlocked. */
-			if (g_bridge_gpus[gpu_idx].bar0_pub_gen == saved_gen) {
+			 * successor generation at the same BAR0 while we were unlocked.
+			 * Keep `bar0_vaddr` as an untrusted hint (polling requires
+			 * `bar0_pub_gen != 0`) so later explicit re-entry after the same BAR0
+			 * is republished still revalidates against RM. */
+			if (g_bridge_gpus[gpu_idx].bar0_pub_gen == saved_gen)
 				g_bridge_gpus[gpu_idx].bar0_pub_gen = 0;
-				g_bridge_gpus[gpu_idx].bar0_vaddr = 0;
-			}
 		} else {
 			u32 cur_gen = g_bridge_gpus[gpu_idx].bar0_pub_gen;
 

@@ -556,13 +556,20 @@ int main(void)
     assert(g_bridge_gpus[0].bar0_pub_gen == 12);
     assert(poll_schedules == 4);
     /* Explicit refresh when RM stopped or moved BAR0 (`pub_gen == 0`) with unchanged gen
-     * retires stale BAR0 VA. */
+     * disables polling (`bar0_pub_gen == 0`) while retaining `bar0_vaddr` as an untrusted
+     * hint so a subsequent explicit re-entry after the same BAR0 is republished resumes. */
     next_pub_gen = 0;
     g_pbdma_poll_active = 0;
     bridge_gpu_refresh_bar0(0);
-    assert(g_bridge_gpus[0].bar0_vaddr == 0);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
     assert(g_bridge_gpus[0].bar0_pub_gen == 0);
     assert(poll_schedules == 4);
+    next_pub_gen = 13;
+    g_pbdma_poll_active = 0;
+    bridge_gpu_refresh_bar0(0);
+    assert(g_bridge_gpus[0].bar0_vaddr == 0xe0000000ULL);
+    assert(g_bridge_gpus[0].bar0_pub_gen == 13);
+    assert(poll_schedules == 5);
     return 0;
 }
 """
