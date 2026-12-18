@@ -278,6 +278,7 @@ static void bridge_gpu_refresh_bar0(int gpu_idx)
 	NvProcessorUuid uuid;
 	u64 reg_seq = 0;
 	u64 saved_bar0 = 0;
+	u32 saved_gen = 0;
 	bool valid = false;
 	bool start_poll = false;
 	u32 pub_gen;
@@ -289,6 +290,7 @@ static void bridge_gpu_refresh_bar0(int gpu_idx)
 		uuid = g_bridge_gpus[gpu_idx].uuid;
 		reg_seq = g_bridge_gpus[gpu_idx].reg_seq;
 		saved_bar0 = g_bridge_gpus[gpu_idx].bar0_vaddr;
+		saved_gen = g_bridge_gpus[gpu_idx].bar0_pub_gen;
 		valid = true;
 	}
 	mutex_unlock(&g_bridge_lock);
@@ -303,8 +305,12 @@ static void bridge_gpu_refresh_bar0(int gpu_idx)
 	    g_bridge_gpus[gpu_idx].bar0_vaddr == saved_bar0 &&
 	    memcmp(g_bridge_gpus[gpu_idx].uuid.uuid, uuid.uuid, sizeof(uuid.uuid)) == 0) {
 		if (pub_gen == 0) {
-			g_bridge_gpus[gpu_idx].bar0_pub_gen = 0;
-			g_bridge_gpus[gpu_idx].bar0_vaddr = 0;
+			/* Guard against a concurrent refresh/setup that already installed a
+			 * successor generation at the same BAR0 while we were unlocked. */
+			if (g_bridge_gpus[gpu_idx].bar0_pub_gen == saved_gen) {
+				g_bridge_gpus[gpu_idx].bar0_pub_gen = 0;
+				g_bridge_gpus[gpu_idx].bar0_vaddr = 0;
+			}
 		} else {
 			u32 cur_gen = g_bridge_gpus[gpu_idx].bar0_pub_gen;
 
