@@ -250,6 +250,77 @@ static void bridge_handle_map_del(struct nv_rs_bridge_handle_gpu *tbl, int cap, 
 	mutex_unlock(&g_bridge_lock);
 }
 
+static void bridge_gpu_retire_stale_gen(int gpu_idx, u64 bar0_vaddr, u32 stale_gen)
+{
+	if (gpu_idx < 0 || gpu_idx >= MAX_BRIDGE_GPUS || stale_gen == 0)
+		return;
+	mutex_lock(&g_bridge_lock);
+	if (g_bridge_gpus[gpu_idx].registered &&
+	    g_bridge_gpus[gpu_idx].bar0_vaddr == bar0_vaddr &&
+	    g_bridge_gpus[gpu_idx].bar0_pub_gen == stale_gen) {
+		/* Stop polling the retired generation without auto-adopting a new one
+		 * by address alone; UVM must explicitly acknowledge fresh RM setup
+		 * (RegisterGpu/DeviceCreate for unchanged UUID+BAR0, or ChannelAllocate/
+		 * InitFaultInfo when BAR0 moved). */
+		g_bridge_gpus[gpu_idx].bar0_pub_gen = 0;
+	}
+	mutex_unlock(&g_bridge_lock);
+}
+
+/* Re-validates a surviving UVM registration's cached BAR0 address against RM's live
+ * `(uuid, bar0_vaddr)` publication on explicit UVM re-entry (`RegisterGpu` /
+ * `DeviceCreate`). Never validates a stale pointer by address alone: if RM stopped or
+ * remapped BAR0 to a new virtual address, `nv_rs_uvm_iface_bar0_pub_gen` returns `0`
+ * and both `bar0_pub_gen` and `bar0_vaddr` are retired until fresh setup supplies the
+ * new mapping. */
+static void bridge_gpu_refresh_bar0(int gpu_idx)
+{
+	NvProcessorUuid uuid;
+	u64 reg_seq = 0;
+	u64 saved_bar0 = 0;
+	bool valid = false;
+	bool start_poll = false;
+	u32 pub_gen;
+
+	if (gpu_idx < 0 || gpu_idx >= MAX_BRIDGE_GPUS)
+		return;
+	mutex_lock(&g_bridge_lock);
+	if (g_bridge_gpus[gpu_idx].registered && g_bridge_gpus[gpu_idx].bar0_vaddr != 0) {
+		uuid = g_bridge_gpus[gpu_idx].uuid;
+		reg_seq = g_bridge_gpus[gpu_idx].reg_seq;
+		saved_bar0 = g_bridge_gpus[gpu_idx].bar0_vaddr;
+		valid = true;
+	}
+	mutex_unlock(&g_bridge_lock);
+	if (!valid)
+		return;
+
+	pub_gen = nv_rs_uvm_iface_bar0_pub_gen(uuid.uuid, saved_bar0);
+
+	mutex_lock(&g_bridge_lock);
+	if (g_bridge_gpus[gpu_idx].registered &&
+	    g_bridge_gpus[gpu_idx].reg_seq == reg_seq &&
+	    g_bridge_gpus[gpu_idx].bar0_vaddr == saved_bar0 &&
+	    memcmp(g_bridge_gpus[gpu_idx].uuid.uuid, uuid.uuid, sizeof(uuid.uuid)) == 0) {
+		if (pub_gen == 0) {
+			g_bridge_gpus[gpu_idx].bar0_pub_gen = 0;
+			g_bridge_gpus[gpu_idx].bar0_vaddr = 0;
+		} else {
+			u32 cur_gen = g_bridge_gpus[gpu_idx].bar0_pub_gen;
+
+			if (cur_gen == 0 || (s32)(pub_gen - cur_gen) > 0) {
+				g_bridge_gpus[gpu_idx].bar0_pub_gen = pub_gen;
+				start_poll = true;
+			} else if (pub_gen == cur_gen) {
+				start_poll = true;
+			}
+		}
+	}
+	mutex_unlock(&g_bridge_lock);
+	if (start_poll && !atomic_xchg(&g_pbdma_poll_active, 1))
+		schedule_delayed_work(&g_pbdma_work, 1);
+}
+
 static void bridge_gpu_set_bar0(int gpu_idx, u64 bar0_vaddr)
 {
 	NvProcessorUuid uuid;
@@ -403,6 +474,10 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 						}
 					}
 					nv_rs_uvm_iface_fault_poll_gate(g_pbdma_poll_active_gpus[k].bar0, pub_gen, false);
+				} else {
+					bridge_gpu_retire_stale_gen(g_pbdma_poll_active_gpus[k].idx,
+								    g_pbdma_poll_active_gpus[k].bar0,
+								    pub_gen);
 				}
 				if (notify_fault)
 					g_uvm_ops.isrTopHalf(&g_pbdma_poll_active_gpus[k].uuid);
@@ -644,6 +719,8 @@ NV_STATUS nvUvmInterfaceRegisterGpu(const NvProcessorUuid *gpuUuid, UvmGpuPlatfo
 			}
 		}
 		mutex_unlock(&g_bridge_lock);
+		if (idx >= 0)
+			bridge_gpu_refresh_bar0(idx);
 	}
 	UVM_TRACE("RegisterGpu -> st=0x%x", st);
 	return st;
@@ -738,6 +815,8 @@ NV_STATUS nvUvmInterfaceDeviceCreate(uvmGpuSessionHandle session,
 		gpu_idx = bridge_gpu_find_locked(gpuUuid);
 		mutex_unlock(&g_bridge_lock);
 		bridge_handle_map_set(g_bridge_devs, NV_RS_BRIDGE_MAX_DEVS, h, gpu_idx);
+		if (gpu_idx >= 0)
+			bridge_gpu_refresh_bar0(gpu_idx);
 	}
 	return st;
 }
