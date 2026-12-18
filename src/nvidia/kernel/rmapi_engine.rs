@@ -30892,6 +30892,18 @@ mod tests {
         assert!(!pool.engines[0].fault_ring_cpu.is_null());
         // SAFETY: host test counter read.
         assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 1);
+        // Detach live IRQ state before simulating removed-PCI retirement and freeing `cold_irq`.
+        mock.with(|m| m.fail_reg_write = None);
+        assert!(
+            pool.engines[0].disarm_pgraph_irq_checked(),
+            "disarm must quiesce and detach cold_irq from engine and LIVE_IRQ_CONTEXTS"
+        );
+        assert!(pool.engines[0].irq_handle.is_null());
+        assert!(LIVE_IRQ_CONTEXTS[slot]
+            .irq_owner
+            .load(Ordering::Acquire)
+            .is_null());
+        assert!(LIVE_IRQ_CONTEXTS[slot].pci.load(Ordering::Acquire).is_null());
         // Removed-PCI teardown: failed DMA drain keeps backing/pending; confirmed drain frees it.
         pool.engines[0].removing_pci = pci;
         assert!(!pool.retire_removed_pci(gpu_id, |_| false));
@@ -30905,14 +30917,11 @@ mod tests {
         assert_eq!(pool.engines[0].gpu_id, 0);
         // SAFETY: host test counter read.
         assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 2);
-        mock.with(|m| m.fail_reg_write = None);
 
         // Cleanup.
-        // SAFETY: quiesces `cold_irq` before teardown.
-        assert_eq!(unsafe { nv_rs_irq_quiesce(cold_irq) }, 0);
         set_cold_irq_handle(pci, core::ptr::null_mut());
         crate::ga10x_events::gv100_owner_closed(cold_irq);
-        // SAFETY: `cold_irq` is quiesced and detached from `pool` and `ga10x_events`.
+        // SAFETY: `cold_irq` is quiesced and detached from `pool`, `LIVE_IRQ_CONTEXTS`, and `ga10x_events`.
         unsafe { nv_rs_test_irq_free_raw(cold_irq) };
         assert!(register_live_gpu_bar0(gpu_id, 0));
     }

@@ -1191,7 +1191,7 @@ impl StormGuardedServicer {
             return Ok(false);
         }
         let intr = io.read32(PMC_INTR_0)?;
-        if intr == u32::MAX {
+        if is_pri_fault_word(intr) {
             return Err(NvStatus(0x40));
         }
         if (intr & self.active_mask) == 0 {
@@ -1383,7 +1383,7 @@ impl StormGuardedServicer {
                 drained = true;
                 break;
             }
-            if fifo == u32::MAX {
+            if is_pri_fault_word(fifo) {
                 return Err(NvStatus(0x40));
             }
             *budget -= 1;
@@ -1524,7 +1524,7 @@ impl StormGuardedServicer {
 
     fn read_remaining_pmc(&self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
         let raw = io.read32(PMC_INTR_0)?;
-        if raw == u32::MAX {
+        if is_pri_fault_word(raw) {
             return Err(NvStatus(0x40));
         }
         Ok(raw & self.active_mask)
@@ -1550,7 +1550,7 @@ impl StormGuardedServicer {
             }
             let fresh_fifo = Self::tag_err(
                 io.read32(PFIFO_INTR_0).and_then(|v| {
-                    if v == u32::MAX {
+                    if is_pri_fault_word(v) {
                         Err(NvStatus(0x40))
                     } else {
                         Ok(v)
@@ -3986,18 +3986,18 @@ mod tests {
 
     #[test]
     fn pfifo_and_pmc_reject_all_ones_without_acknowledging_or_quarantining() {
-        struct AllOnesIo {
-            pfifo_all_ones: bool,
-            pmc_all_ones: bool,
+        struct BadWordIo {
+            pfifo_word: u32,
+            pmc_word: u32,
             writes: std::vec::Vec<(u32, u32)>,
         }
-        impl RegisterIo for AllOnesIo {
+        impl RegisterIo for BadWordIo {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                if offset == PFIFO_INTR_0 && self.pfifo_all_ones {
-                    return Ok(u32::MAX);
+                if offset == PFIFO_INTR_0 {
+                    return Ok(self.pfifo_word);
                 }
-                if offset == PMC_INTR_0 && self.pmc_all_ones {
-                    return Ok(u32::MAX);
+                if offset == PMC_INTR_0 {
+                    return Ok(self.pmc_word);
                 }
                 Ok(0)
             }
@@ -4007,29 +4007,35 @@ mod tests {
             }
         }
 
-        let mut io = AllOnesIo {
-            pfifo_all_ones: true,
-            pmc_all_ones: false,
-            writes: std::vec::Vec::new(),
-        };
-        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        assert_eq!(svc.drain_masked(&mut io), Err(NvStatus(0x40)));
-        assert!(
-            io.writes.is_empty(),
-            "all-ones PFIFO_INTR_0 must not issue any W1C writes: {:?}",
-            io.writes
-        );
-        assert_eq!(svc.stuck_mask, 0);
+        for bad in [u32::MAX, 0xbadf_1000] {
+            let mut io = BadWordIo {
+                pfifo_word: bad,
+                pmc_word: 0,
+                writes: std::vec::Vec::new(),
+            };
+            let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            assert_eq!(svc.drain_masked(&mut io), Err(NvStatus(0x40)));
+            assert!(
+                io.writes.is_empty(),
+                "unreadable PFIFO_INTR_0 ({bad:#x}) must not issue W1C writes: {:?}",
+                io.writes
+            );
+            assert_eq!(svc.stuck_mask, 0);
 
-        let mut io2 = AllOnesIo {
-            pfifo_all_ones: false,
-            pmc_all_ones: true,
-            writes: std::vec::Vec::new(),
-        };
-        assert_eq!(svc.top_half(&mut io2), Err(NvStatus(0x40)));
-        assert_eq!(svc.drain_masked(&mut io2), Err(NvStatus(0x40)));
-        assert!(io2.writes.is_empty());
-        assert_eq!(svc.stuck_mask, 0);
+            let mut io2 = BadWordIo {
+                pfifo_word: 0,
+                pmc_word: bad,
+                writes: std::vec::Vec::new(),
+            };
+            assert_eq!(svc.top_half(&mut io2), Err(NvStatus(0x40)));
+            assert_eq!(svc.drain_masked(&mut io2), Err(NvStatus(0x40)));
+            assert!(
+                io2.writes.is_empty(),
+                "unreadable PMC_INTR_0 ({bad:#x}) must not issue W1C writes: {:?}",
+                io2.writes
+            );
+            assert_eq!(svc.stuck_mask, 0);
+        }
     }
 
     #[test]
