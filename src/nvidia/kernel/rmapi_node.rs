@@ -6634,26 +6634,39 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
 /// Quiesces any bound live PCI IRQ handle before borrowing `LIVE_ENGINES` and rearms it
 /// only after dropping the mutable borrow so polling and IRQ threads never alias.
 ///
+/// Services pending PFIFO/PGRAPH interrupts for `gpu_id`, returning `true` ONLY when
+/// quiescing an active Linux IRQ handle failed (signaling deferred workers to retry with
+/// bounded backoff). When `expected_runtime_gen != 0`, validates under `nv_rs_rmapi_lock`
+/// that the live engine still belongs to that originating runtime activation before
+/// touching any IRQ handle or hardware register.
+///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
+pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(
+    gpu_id: u32,
+    expected_runtime_gen: u64,
+) -> bool {
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = gpu_id;
+        let _ = (gpu_id, expected_runtime_gen);
+        false
     }
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         if gpu_id == 0 {
-            return;
+            return false;
         }
-        let pci_precheck = {
+        let (pci_precheck, live_runtime_gen) = {
             let engines = &*ptr::addr_of!(LIVE_ENGINES);
             engines
                 .by_gpu(gpu_id)
-                .map_or(core::ptr::null_mut(), |e| e.pci)
+                .map_or((core::ptr::null_mut(), 0), |e| (e.pci, e.runtime_gen))
         };
+        if expected_runtime_gen != 0 && live_runtime_gen != expected_runtime_gen {
+            return false;
+        }
         if !pci_precheck.is_null() && crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
             // Do not silently drop `0x2080_1702` / deferred poll requests while the runtime
             // kthread owns GR0: record a deferred poll and replay as soon as GR0 reset ends.
@@ -6661,12 +6674,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             if !crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
                 crate::rmapi_engine::notify_gr_reset_complete(pci_precheck);
             }
-            return;
+            return false;
         }
         let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);
         let irq_quiesced = if !irq_handle.is_null() {
             if crate::rmapi_engine::quiesce_irq_handle(irq_handle) != 0 {
-                return;
+                return true;
             }
             true
         } else {
@@ -6700,6 +6713,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
                 crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
             }
         }
+        false
     }
 }
 
@@ -10030,7 +10044,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                             // Service pending PFIFO/PGRAPH interrupts only AFTER full RMAPI
                             // client/object/class/param validation succeeded in `execute_full`,
                             // quiescing any live IRQ handle so polling never aliases the IRQ thread.
-                            nv_rs_rmapi_service_interrupts_for_gpu(gid);
+                            let _ = nv_rs_rmapi_service_interrupts_for_gpu(gid, 0);
                         } else if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
                                 set_gpu_power_limit_request_mw(gid, f.power_limit_request_mw);
