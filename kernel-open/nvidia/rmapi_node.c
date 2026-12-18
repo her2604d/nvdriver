@@ -198,7 +198,7 @@ extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
 extern u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
                                                u32 xid_code, u32 *ch_out, u32 *tsg_out,
                                                u32 *diag_out, bool *stale_out, bool *retry_out);
-extern bool nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id, u64 expected_runtime_gen);
+extern u64 nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id, u64 expected_runtime_gen);
 extern void nv_rs_rmapi_hbm_slot_reclaim(void *node, u32 gpu_id);
 extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot, u8 function,
                                        void *os_device_ptr);
@@ -13202,7 +13202,7 @@ void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id, u64 runtime_gen)
                 if (q->poll_runtime_gen != 0)
                     q->poll_retries = 0;
                 q->poll_runtime_gen = 0;
-            } else if (q->poll_runtime_gen != runtime_gen) {
+            } else if (runtime_gen > q->poll_runtime_gen) {
                 q->poll_runtime_gen = runtime_gen;
                 q->poll_retries = 0;
             }
@@ -13298,10 +13298,10 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         bool have_req = false;
         bool have_diag = false;
         bool retry_needed = false;
-        bool poll_quiesce_blocked = false;
         u64 req_epoch = 0;
         u64 poll_epoch = 0;
         u64 poll_runtime_gen = 0;
+        u64 poll_blocked_runtime_gen = 0;
         u32 poll_gpu_id = 0;
         u32 dropped = 0;
         u8 poll_retries = 0;
@@ -13429,17 +13429,17 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         }
         if (poll_gpu_id != 0 && nv_rs_rmapi_state) {
             nv_rs_rmapi_lock_acquire();
-            poll_quiesce_blocked =
+            poll_blocked_runtime_gen =
                 nv_rs_rmapi_service_interrupts_for_gpu(poll_gpu_id, poll_runtime_gen);
             mutex_unlock(&nv_rs_rmapi_lock);
-            if (poll_quiesce_blocked) {
+            if (poll_blocked_runtime_gen != 0) {
                 if (poll_retries < NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
                     msleep(5);
                 } else {
                     pr_err_ratelimited(
                         "NVRM: GPU 0x%x: deferred interrupt poll IRQ quiesce failed after %u retries (runtime_gen=%llu)\n",
                         poll_gpu_id, (u32)poll_retries,
-                        (unsigned long long)poll_runtime_gen);
+                        (unsigned long long)poll_blocked_runtime_gen);
                 }
             }
         }
@@ -13449,19 +13449,24 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                 struct nv_rs_pgraph_rc_gpu_queue *q = &nv_rs_pgraph_rc_gpus[i];
                 if (q->gpu_id == poll_gpu_id && q->epoch == poll_epoch) {
                     q->poll_inflight = false;
-                    if (!nv_rs_pgraph_rc_stopping && poll_quiesce_blocked &&
+                    if (!nv_rs_pgraph_rc_stopping && poll_blocked_runtime_gen != 0 &&
                         poll_retries < NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
                         u8 next_retries = (u8)(poll_retries + 1u);
+                        /* Always bind quiesce retries to the activation on which quiesce was
+                         * attempted (even if the initial poll was wildcard gen 0), while never
+                         * letting an older generation overwrite a newer queued activation. */
                         if (!q->poll_retry_needed) {
                             q->poll_retry_needed = true;
-                            q->poll_runtime_gen = poll_runtime_gen;
+                            q->poll_runtime_gen = poll_blocked_runtime_gen;
                             q->poll_retries = next_retries;
-                        } else if (poll_runtime_gen == 0 || q->poll_runtime_gen == 0) {
-                            q->poll_runtime_gen = 0;
+                        } else if (q->poll_runtime_gen == 0) {
                             if (next_retries > q->poll_retries)
                                 q->poll_retries = next_retries;
-                        } else if (q->poll_runtime_gen == poll_runtime_gen &&
-                                   next_retries > q->poll_retries) {
+                        } else if (q->poll_runtime_gen == poll_blocked_runtime_gen) {
+                            if (next_retries > q->poll_retries)
+                                q->poll_retries = next_retries;
+                        } else if (poll_blocked_runtime_gen > q->poll_runtime_gen) {
+                            q->poll_runtime_gen = poll_blocked_runtime_gen;
                             q->poll_retries = next_retries;
                         }
                         queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
