@@ -94,6 +94,8 @@ jobs:
           rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
       - name: Install python dependencies of the offline checks
         run: python3 -m pip install --disable-pip-version-check -r requirements-ci.txt
+      - name: Check workflow security policy
+        run: python3 tools/check_workflow_policy.py
       - name: unittest discover tests/offline
         run: python3 -m unittest discover -s tests/offline -v
 

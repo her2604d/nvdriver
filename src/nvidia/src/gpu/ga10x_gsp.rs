@@ -654,6 +654,30 @@ impl VfTlbInvalidate {
     }
 }
 
+/// GB20x PF: sysmembar, dirty writeback, then invalidate clean sysmem lines.
+/// The request read starts each operation. Stock memdescFlushGpuCaches ignores
+/// operation status, including a timeout, but attachment loss ends MMIO.
+pub fn gb20x_evict_sysmem(
+    mut read: impl FnMut(u32) -> Option<u32>,
+    mut expired: impl FnMut() -> bool,
+) {
+    let mut read = |reg| read(reg).filter(|&value| value != u32::MAX);
+    for request in [XAL_UFLUSH_FB_FLUSH, 0x10_f810, 0xb8_0f10] {
+        let Some(start) = read(request) else { return };
+        let mut last = false;
+        loop {
+            let Some(done) = read(request + 4) else {
+                return;
+            };
+            if xal_uflush_completed(start, done) || last {
+                break;
+            }
+            last = expired();
+            core::hint::spin_loop();
+        }
+    }
+}
+
 /// `NV_UFLUSH_FB_FLUSH`: writing 1 starts an FB flush, which is busy while bits 1:0 are set.
 pub const UFLUSH_FB_FLUSH: u32 = 0x7_0000;
 const FB_FLUSH_BUSY: u32 = 0b11;
@@ -3144,6 +3168,7 @@ pub struct SystemInfo {
     pub io: u64,
     /// `gpuEncodeDomainBusDevice(domain, bus, PCI_SLOT(devfn))`: `(domain << 32) | (bus << 8) | slot`.
     pub bdf: u64,
+    pub console_mem_size: u64,
     pub max_user_va: u64,
     pub pci_config_mirror_base: u32,
     pub pci_config_mirror_size: u32,
@@ -3177,6 +3202,7 @@ impl Default for SystemInfo {
             bar3: 0,
             io: 0,
             bdf: 0,
+            console_mem_size: 0,
             max_user_va: 0,
             pci_config_mirror_base: 0,
             pci_config_mirror_size: 0,
@@ -3217,6 +3243,8 @@ pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
     wr64(out, 0x10, s.bar3)?;
     wr64(out, 0x18, s.io)?;
     wr64(out, 0x20, s.bdf)?;
+    // 580 _nv054780rm stores ReservedConsoleDispMemSize at RPC header + 0x60.
+    wr64(out, 0x40, s.console_mem_size)?;
     wr64(out, 0x48, s.max_user_va)?;
     wr32(out, 0x50, s.pci_config_mirror_base)?; // pciConfigMirrorBase
     wr32(out, 0x54, s.pci_config_mirror_size)?; // pciConfigMirrorSize
@@ -3409,8 +3437,8 @@ pub struct StaticInfo {
     /// The client heap: the largest region that is not protected, less its reserved part.
     pub heap_base: u64,
     pub heap_limit: u64,
-    /// GSP-RM 615: what the heap size the stock CPU-RM reports depends on in this region table
-    /// (`fb_heap_gmc::PmaRegions::total`); all zero when not known (580).
+    /// What the heap size the stock CPU-RM reports depends on in this region table
+    /// (`fb_heap_gmc::PmaRegions::total`).
     pub pma: crate::gpu::fb_heap_gmc::PmaRegions,
     /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
     /// decoded (580).
@@ -3530,6 +3558,9 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
         let e = FB_REGIONS + 8 + i * FB_REGION_BYTES;
         let (base, limit, reserved) = (rd64(b, e)?, rd64(b, e + 8)?, rd64(b, e + 16)?);
         let protected = rd8(b, e + 0x1e)? != 0;
+        s.pma
+            .add_region(base, limit, reserved, protected)
+            .ok_or(Error::BadLayout)?;
         if protected || limit <= base {
             continue;
         }
@@ -3875,6 +3906,43 @@ mod tests {
             || now.set(now.get() + 1000),
         );
         (done, reads.get(), now.get() - 1_000_000)
+    }
+
+    #[test]
+    fn gb20x_evict_sysmem_stops_on_bus_loss() {
+        for start in [u32::MAX, 201] {
+            let mut reads = [start, u32::MAX].into_iter();
+            gb20x_evict_sysmem(
+                |_| Some(reads.next().unwrap()),
+                || panic!("polled after bus loss"),
+            );
+            assert_eq!(reads.len(), usize::from(start == u32::MAX));
+        }
+    }
+
+    #[test]
+    fn gb20x_evict_sysmem_token_order() {
+        let mut reads = [
+            (0x10_f800, 0),
+            (0x10_f804, 0xffff_ff74), // 140 behind, still pending
+            (0x10_f804, 0xffff_ff73), // 141 behind
+            (0x10_f810, 0x7fff_ffff),
+            (0x10_f814, 0x8000_0000), // newer token after wrap
+            (0xb8_0f10, 7),
+            (0xb8_0f14, 0x8000_0007),
+            (0xb8_0f14, 7), // final sample after timeout
+        ]
+        .into_iter();
+        let mut timeouts = [false, true].into_iter();
+        gb20x_evict_sysmem(
+            |reg| {
+                let (expected, value) = reads.next().unwrap();
+                assert_eq!(reg, expected);
+                Some(value)
+            },
+            || timeouts.next().unwrap(),
+        );
+        assert_eq!((reads.len(), timeouts.len()), (0, 0));
     }
 
     #[test]
@@ -4748,6 +4816,7 @@ mod tests {
         };
         let s = SystemInfo {
             bdf: (1u64 << 32) | (0xb3 << 8) | 2,
+            console_mem_size: 0x30_0000,
             pci_config_mirror_base: 0x09_2000,
             pci_config_mirror_size: 0x1000,
             behind_bridge: true,
@@ -4766,6 +4835,7 @@ mod tests {
         };
         write_system_info(&mut buf, &s).unwrap();
         assert_eq!(rd64(&buf, 0x20).unwrap(), s.bdf);
+        assert_eq!(rd64(&buf, 0x40).unwrap(), s.console_mem_size);
         assert_eq!(rd32(&buf, 0x50).unwrap(), 0x09_2000);
         assert_eq!(rd32(&buf, 0x54).unwrap(), 0x1000);
         assert_eq!(rd64(&buf, 0x70).unwrap(), 1);

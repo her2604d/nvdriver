@@ -421,6 +421,13 @@ impl Transport {
         self.failed
     }
 
+    /// Marks the transport failed (e.g. after observing a halted PMU Falcon) so subsequent
+    /// `execute*` calls immediately return `Err(INVALID_STATE)` without allocating or publishing
+    /// commands to a dead PMU.
+    pub fn mark_failed(&mut self) {
+        self.failed = true;
+    }
+
     /// Returns whether the most recent `execute*` call completed its queue-head
     /// doorbell store (`Io::write32` returned `Ok(())`), so the PMU may have observed it.
     pub fn last_execute_published(&self) -> bool {

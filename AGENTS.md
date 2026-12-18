@@ -46,6 +46,8 @@ We are building a clean-room Rust driver that matches the **exact behavior** of 
 4. **Validation gate.**
    - Always pass 36/36 `tools/validate_all.sh` (including `check_kernel_module.py`: 0 GOT relocations, 0 `memcpy`/`memset`/`memmove`, stack <= 1,024 bytes, no SIMD, and `tests/kernel-module-gate/test_gate_cases.py`: while IBT is enforced, every data relocation that resolves to code must resolve to an instruction boundary and a target's entity is identified from the ELF tables rather than from a printed name (including the header-0 escape fields for extended section numbering, and a raw reserved `st_shndx` read as a special value rather than a section reference), so a printed form belonging to two entities, a shared truncation or a duplicate full name, is refused as unattributable, and the export set counts only defined symbol-table entries so a name that is only referenced is not an export, and the gate test sets `NV_RS_KERNEL_IBT=1` rather than reading the host's kernel config so a refusal expectation holds on a non-IBT host; a green check with IBT not enforced means the rule was skipped, not that the targets resolved) on a quiet tree before any hardware run.
 
+5. **`unsafe` carries a reason.** Every `unsafe` block you add or change gets a `// SAFETY:` comment saying why it is sound (the invariant that holds at that point), directly above it.
+
 ---
 
 ## 2. Machine safety rules (geodd03)
@@ -108,6 +110,8 @@ Do not change, disarm or work around any of these. If one of them fires, the fir
 - **Automated review approval is required before merging code changes.** Agents are only allowed to merge PRs containing code changes after an approved automated review on the latest head commit with no unresolved actionable findings.
 - **Primary reviewer (CodeRabbit):** Wait for CodeRabbit to complete its review (never merge while CodeRabbit is `Review in progress`, unreviewed, or has unresolved actionable findings).
 - **Rate-limit fallback (Greptile):** When CodeRabbit is `Review rate limited`, do not merge unreviewed — either wait for CodeRabbit quota to refill (`@coderabbitai review`) **or** trigger `@greptileai` and confirm a completed Greptile review on the latest head commit with all actionable findings resolved before merging.
+- **Reviewer of a different model family.** A PR built by an agent is reviewed by an agent of a different model family than the builder, in a fresh session. The PR body states `model-family: <name>` of the builder. Agents commit with `git commit -s` using the identity of the human who directed them. This adds to the automated review above and replaces none of it.
+- **Do-not-touch list.** Do not change `.github/`, `install.sh`, `dkms.conf`, `packaging/` or `rust-toolchain.toml` unless the task names them, and say so in the PR when it does. The evidence trees `reports/`, `captures/`, `analysis/` and `licenses/` are never hand-edited; only output that the repo's own gates and generators write there (for example `make modules` rewriting `reports/kernel-module-codegen-validation.json`) may change, unless the task names them.
 
 ---
 

@@ -1,7 +1,7 @@
 # Kepler in nvdriver: upstream status, and what a Kepler target would actually require
 
 Date: 2026-12-17
-Checked against upstream `master` at `9dae9383` and the live GitHub issue/PR list.
+Checked against upstream `master` at `87e819b4` and the live GitHub issue/PR list.
 
 ## The short version
 
@@ -10,7 +10,7 @@ support"** (opened by Rito95-bot, label `needs volunteer`).  The
 analysis is no longer unstarted: #1238 and #1608 merged metadata-only recovery
 of the 470 per-chip compute/graphics/channel/copy class sets, media-class
 identities, chip tuples, HAL surface, V1 MMU geometry, and complete RM-control
-catalogue.  **No Kepler admission or runtime path exists.**
+catalogue.  **No landed upstream Kepler admission or runtime path exists.**
 
 The maintainer's stated position (ehartford, issue #5, 2026-12-01):
 
@@ -54,6 +54,10 @@ decision.
 | #1636 | merged | Stock-parity `GR_GET_CAPS` control for Maxwell/Pascal; no Kepler arm |
 | #1774 | merged | Reads the VGX branding fuse for the Maxwell/Pascal `GR_GET_CAPS` cap bit; no Kepler arm |
 | #758 | merged | Composes and places the five-client GP104 WPR image; loading it on GP104 remains separate, and there is no Kepler arm |
+| #1521 | merged | Stock `Model`/`Video BIOS` procfs and `BIOS_GET_INFO_V2` on the native Maxwell/Pascal/GV100 path; no Kepler arm |
+| #1679 | merged | P106-090 VBIOS power limits, SKU/brand, and thermal thresholds; no Kepler arm |
+| #1787 | merged | GP106 live memory-clock readback; no Kepler arm |
+| #1791 | merged | GM200 BLCG/SLCG tables and stock oracle, test-only; no production path or Kepler arm |
 | #611 | closed | `PRI_FIFO_EMPTY` wait polarity |
 | #617 / #1045 | merged | Maxwell per-FBPA VRAM sizing and GM107 copy-engine enable order |
 | #856 | closed | Maxwell runlist/CCSR/UVM bring-up proposal, not merged |
@@ -235,6 +239,12 @@ The canonical `nvdriver/nvdriver` issue and PR lists were checked on
 | #1636 | merged | Maxwell/Pascal `GR_GET_CAPS`; no Kepler arm |
 | #1774 | merged | Maxwell/Pascal VGX branding-fuse `GR_GET_CAPS` cap bit; no Kepler arm |
 | #758 | merged | GP104/Pascal WPR image composition and placement; no Kepler arm |
+| #1521 | merged | Native Maxwell/Pascal/GV100 `Model`/VBIOS and `BIOS_GET_INFO_V2` parity; no Kepler arm |
+| #1679 | merged | P106-090 VBIOS power-limit, SKU/brand, and thermal telemetry; no Kepler arm |
+| #1787 | merged | GP106 live memory-clock readback; no Kepler arm |
+| #1791 | merged | GM200 BLCG/SLCG tables and stock oracle, test-only; no production path or Kepler arm |
+| #1750 | open | GM200 idle clock/power-gating runtime work remains open; #1791 is test-only groundwork |
+| #1762 | open | GP10x NAFLL decoding remains open; #1787 fixes only GP106 memory-clock readback |
 
 **No landed upstream Kepler admission or runtime path exists.**  The dated
 2026-12-11 fork census found no other complete Kepler runtime implementation,

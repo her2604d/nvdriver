@@ -166,6 +166,12 @@ fn describe(img: &[u8]) -> String {
         Err(_) => s.push_str("\"offset\":\"PANIC\""),
     }
     s.push('}');
+    let extended = catch_unwind(AssertUnwindSafe(|| exercise(img)));
+    let _ = write!(
+        s,
+        ",\"extended\":\"{}\"",
+        if extended.is_ok() { "ok" } else { "PANIC" }
+    );
     s
 }
 
@@ -195,6 +201,70 @@ fn exercise(img: &[u8]) {
     }
     let mut sink = String::new();
     dump_bit(img, &mut sink);
+
+    // Exercise image-reachable tables through their BIT pointers on every corpus view.
+    let _ = nv_rs_core::gpu::vbios_devinit::parse_devinit_from_rom(img);
+    if let Some(bit) = locate_validated(img).and_then(|off| u32::try_from(off).ok()) {
+        if let Ok(header) = parse_bit_header(img, bit) {
+            for i in 0..usize::from(header.token_entries) {
+                let Ok(token) = read_bit_token(img, bit, &header, i) else {
+                    break;
+                };
+                match token.id {
+                    id if id == BitTokenId::BiosData as u8 => {
+                        let _ = nv_rs_core::gpu::rom_bit::parse_bit_bios_data(img, &token);
+                    }
+                    id if id == BitTokenId::Clock as u8 => {
+                        let _ = nv_rs_core::gpu::rom_bit::parse_bit_clock_ptrs(img, &token);
+                    }
+                    id if id == BitTokenId::Memory as u8 => {
+                        let _ = nv_rs_core::gpu::rom_bit::parse_bit_memory_ptrs(img, &token);
+                    }
+                    id if id == BitTokenId::Display as u8 => {
+                        let _ = nv_rs_core::gpu::rom_bit::parse_bit_display_ptrs(img, &token);
+                    }
+                    id if id == BitTokenId::Perf as u8 => {
+                        if let Ok(ptrs) = parse_bit_perf_ptrs(img, &token) {
+                            let mut words = [0;
+                                nv_rs_core::gpu::thermal_vbios_table::THERMAL_TABLE_MAX_RECORDS];
+                            let _ = nv_rs_core::gpu::thermal_vbios_table::thermal_table_records(
+                                img,
+                                ptrs.thermal_table_ptr,
+                                &mut words,
+                            );
+                            // The voltage map is BIT 'P' v2 data dword 8, not the voltage
+                            // table at dword 3 (`vbios_voltage_map` module docs).
+                            let map_ptr = (token.data_version >= 2)
+                                .then(|| {
+                                    let at = (token.data_ptr as usize).checked_add(32)?;
+                                    (token.data_size >= 36)
+                                        .then(|| img.get(at..at.checked_add(4)?))
+                                        .flatten()
+                                })
+                                .flatten()
+                                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                .filter(|&ptr| ptr != 0);
+                            if let Some((map_ptr, voltage)) = map_ptr.and_then(|ptr| {
+                                nv_rs_core::gpu::vbios_voltage_map::voltage_map20_header(img, ptr)
+                                    .map(|header| (ptr, header))
+                            }) {
+                                for entry in 0..voltage.entry_count {
+                                    let _ = nv_rs_core::gpu::vbios_voltage_map::voltage_map20_entry(
+                                        img, map_ptr, &voltage, entry,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Ok(fwsec) = nv_rs_core::gpu::ga10x_gsp::find_fwsec(img) {
+        let _ = nv_rs_core::gpu::ga10x_gsp::parse_fwsec(img, &fwsec);
+        let _ = nv_rs_core::gpu::ga10x_gsp::parse_fwsec_v2(img, &fwsec);
+    }
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {

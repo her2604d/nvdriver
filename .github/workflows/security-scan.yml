@@ -1,0 +1,48 @@
+name: security-scan
+
+# Advisory dependency checks. Not a required check (no path filter is used, so it
+# could become one later through the always-running aggregate pattern).
+#  - dependency-review-action: new vulnerable dependencies in the PR diff
+#    (pull_request only; needs the dependency graph, on for public repos).
+#  - cargo audit --file Cargo.lock: known advisories in the lock file, from a
+#    pinned prebuilt binary (no `cargo install`). Advisory only (see below).
+# Runs on pull_request, so fork PRs get no secrets. It needs none.
+on:
+  pull_request:
+  schedule:
+    - cron: "41 4 * * 1"          # weekly full audit of master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scan-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security-scan:
+    name: security-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit (prebuilt, pinned)
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit@0.23.0
+      - name: cargo audit (advisory)
+        run: cargo audit --file Cargo.lock
+        # Advisory period. Remove `continue-on-error` only on purpose, after the
+        # advisories found on master were reviewed (ignores go into
+        # .cargo/audit.toml, one dated comment each).
+        continue-on-error: true
+      - name: Dependency review (new vulnerable dependencies in the diff)
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high

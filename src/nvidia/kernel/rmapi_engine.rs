@@ -18,7 +18,7 @@ use nv_rs_core::gpu::gv100_irq_service::{
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
     PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
     PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_CLEAR_0,
-    PMC_INTR_EN_SET_0, XID_FIFO_CTXSW_TIMEOUT, XVE_EOI,
+    PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE, XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -232,6 +232,11 @@ impl FatalFaultBatch {
             let slot = unsafe { self.faults[i].assume_init_mut() };
             if slot.inst_ptr == inst_ptr && slot.xid_code == xid_code {
                 slot.ex_mask |= summary.exception;
+                if xid_code == XID_PBDMA_ERROR {
+                    slot.detail |= summary.gpc_detail;
+                    slot.warp_esr |= summary.warp_esr;
+                    return;
+                }
                 if slot.detail == 0 {
                     slot.detail = summary.gpc_detail;
                 }
@@ -389,7 +394,7 @@ fn log_gv100_service_outcome(
     err: u32,
     pmc0: u32,
 ) {
-    if outcome.pbdma_id_mask != 0 || outcome.pbdma_intr0 != 0 || outcome.pbdma_intr1 != 0 {
+    if (outcome.pbdma_intr0 & !PPBDMA_INTR_0_DEVICE) != 0 || outcome.pbdma_intr1 != 0 {
         unsafe {
             nv_rs_gv100_irq_diag_log(
                 gpu_id,
@@ -421,7 +426,9 @@ fn log_gv100_service_outcome(
         }
     }
     let gr_other = outcome.pgraph_serviced & !(0x10 | 0x0020_0000);
-    let pgraph_fatal = outcome.fatal_xid != 0 && outcome.fatal_xid != XID_FIFO_CTXSW_TIMEOUT;
+    let pgraph_fatal = outcome.fatal_xid != 0
+        && outcome.fatal_xid != XID_FIFO_CTXSW_TIMEOUT
+        && outcome.fatal_xid != XID_PBDMA_ERROR;
     if gr_other != 0
         || (!pgraph_fatal
             && (outcome.pgraph_exception != 0 || outcome.pgraph_sm_global_esr != 0))

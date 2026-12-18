@@ -1184,3 +1184,17 @@ fn a_failure_after_the_doorbell_keeps_the_command_memory() {
     assert!(!transport.last_execute_published());
     assert_eq!(command_free(&transport), before - 0x40);
 }
+
+#[test]
+fn mark_failed_blocks_future_execute_without_consuming_command_memory() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    assert!(!transport.has_failed());
+    transport.mark_failed();
+    assert!(transport.has_failed());
+
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Err(INVALID_STATE));
+    assert!(!transport.last_execute_published());
+    assert_eq!(command_free(&transport), before);
+}

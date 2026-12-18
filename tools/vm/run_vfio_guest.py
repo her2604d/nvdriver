@@ -1246,7 +1246,7 @@ def git_cmd(repo: Path, *a: str, extra: Sequence[str] = ()) -> str:
     return shlex.join(["env", *unset, "git", "--no-optional-locks", "-c", f"safe.directory={repo}", *extra, "-C", str(repo), *a])
 
 def tree_identity(repo: Optional[Path] = None) -> Any:
-    """What the guest sees of the checkout (it is exported read-only): HEAD; a SHA-256 over `git diff --binary
+    """What the guest sees of the checkout (it is exported read-only): HEAD; a SHA-256 over `git diff-index -p --binary
     HEAD`; one over the content and exec bit of every tracked file as it is on disk (so skip-worktree or
     filemode settings cannot hide an edit); one over the sorted untracked, non-ignored files. Git never takes
     optional locks (no index rewrite as root). Any failure, or an unreadable untracked file, gives "unknown",
@@ -1259,7 +1259,9 @@ def tree_identity(repo: Optional[Path] = None) -> Any:
         return [os.fsdecode(n) for n in git(*a).split(b"\0") if n]
     try:
         head = git("rev-parse", "HEAD").decode().strip()
-        diff = hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "HEAD")).hexdigest()
+        # diff-index, not diff: `git diff` refreshes and rewrites the index when it holds a racily-clean timestamp,
+        # even with --no-optional-locks; the plumbing never writes it and prints the same patch.
+        diff = hashlib.sha256(git("diff-index", "-p", "--binary", "--no-ext-diff", "HEAD")).hexdigest()
         tracked = names("ls-files", "-z")
         untracked = names("ls-files", "-z", "--others", "--exclude-standard")
         bad = next((n for n in untracked if not (repo / n).is_symlink() and file_sha256(str(repo / n)) is None), None)
