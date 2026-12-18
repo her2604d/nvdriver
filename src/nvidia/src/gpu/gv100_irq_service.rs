@@ -737,7 +737,7 @@ pub fn select_pbdma_device_clear_mask(
     datas: &[u32; PPBDMA_METHOD_SLOTS as usize],
 ) -> Option<u8> {
     for &m in methods {
-        if m == u32::MAX {
+        if is_pri_fault_word(m) {
             return None;
         }
     }
@@ -942,6 +942,11 @@ pub struct ServiceOutcome {
     pub fatal_inst_ptr: u64,
     pub stuck_mask: u32,
     pub rearmed_mask: u32,
+    /// Bitmask of PMC stall sources that encountered a fatal/unreadable status error
+    /// during `StormGuardedServicer::service_into_inner`, allowing callers (such as
+    /// `refresh_pgraph_irq_servicer`) to distinguish a PFIFO-only probe failure from a
+    /// PGRAPH or PMC-level readback failure.
+    pub error_source_mask: u32,
 }
 
 use super::bar0_poll::is_pri_fault_word;
@@ -1044,13 +1049,19 @@ pub fn service_pbdma_intr_with_sink(
     let reg1 = PPBDMA_INTR_1_BASE + p * PPBDMA_STRIDE;
     let i0 = io.read32(reg0)?;
     let i1 = io.read32(reg1)?;
-    let valid_i0 = if i0 != u32::MAX { i0 } else { 0 };
-    let valid_i1 = if i1 != u32::MAX { i1 } else { 0 };
+    let valid_i0 = if !is_pri_fault_word(i0) { i0 } else { 0 };
+    let valid_i1 = if !is_pri_fault_word(i1) { i1 } else { 0 };
     let fatal_i0 = valid_i0 & !PPBDMA_INTR_0_DEVICE;
     let is_fatal = capture_fatal && (fatal_i0 != 0 || valid_i1 != 0);
     if is_fatal && !sink.can_accept() {
-        // Preserve pending PBDMA bits in hardware until the recovery
-        // ring has capacity so no cleared fatal Xid 32 is ever dropped.
+        // Preserve pending fatal PBDMA bits in hardware until the recovery ring has
+        // capacity so no cleared fatal Xid 32 is ever dropped, while still servicing
+        // and acknowledging benign `DEVICE` SW-method interrupts that need no record.
+        if (valid_i0 & PPBDMA_INTR_0_DEVICE) != 0 && service_pbdma_device_methods(io, p)? {
+            outcome.pbdma_id_mask |= 1u32 << p;
+            outcome.pbdma_intr0 |= PPBDMA_INTR_0_DEVICE;
+            io.write32(reg0, PPBDMA_INTR_0_DEVICE)?;
+        }
         return Ok(PbdmaServiceStep::DeferredForSink);
     }
     let pbdma_ctx = if is_fatal {
@@ -1361,7 +1372,6 @@ impl StormGuardedServicer {
                         {
                             defer_pbdma = true;
                             deferred_for_batch = true;
-                            break;
                         }
                     }
                 }
@@ -1384,12 +1394,12 @@ impl StormGuardedServicer {
                 let mut sched_err = u32::MAX;
                 for _ in 0..PFIFO_SCHED_ERROR_MAX_READS {
                     let v = io.read32(PFIFO_INTR_SCHED_ERROR)?;
-                    if v != u32::MAX {
+                    if !is_pri_fault_word(v) {
                         sched_err = v;
                         break;
                     }
                 }
-                if sched_err == u32::MAX {
+                if is_pri_fault_word(sched_err) {
                     // Leave bit 8 pending without W1C and isolate PFIFO cleanly instead
                     // of aborting healthy PGRAPH service when scheduler status stays unreadable.
                     defer_sched_bit = true;
@@ -1403,7 +1413,11 @@ impl StormGuardedServicer {
                         } else {
                             let cur_ctx = io.read32(FECS_CURRENT_CTX)?;
                             let summary = PgraphExceptionSummary {
-                                current_ctx: if cur_ctx == u32::MAX { 0 } else { cur_ctx },
+                                current_ctx: if is_pri_fault_word(cur_ctx) {
+                                    0
+                                } else {
+                                    cur_ctx
+                                },
                                 ..PgraphExceptionSummary::default()
                             };
                             if outcome.fatal_xid == 0 {
@@ -1459,6 +1473,18 @@ impl StormGuardedServicer {
         Ok((drained, deferred_for_batch))
     }
 
+    #[inline]
+    fn tag_err<T>(
+        res: Result<T, NvStatus>,
+        outcome: &mut ServiceOutcome,
+        mask: u32,
+    ) -> Result<T, NvStatus> {
+        if res.is_err() {
+            outcome.error_source_mask |= mask;
+        }
+        res
+    }
+
     fn read_remaining_pmc(&self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
         let raw = io.read32(PMC_INTR_0)?;
         if raw == u32::MAX {
@@ -1485,19 +1511,30 @@ impl StormGuardedServicer {
             if !*pfifo_drained || *pfifo_budget == 0 {
                 break;
             }
-            let fresh_fifo = io.read32(PFIFO_INTR_0)?;
-            if fresh_fifo == u32::MAX {
-                return Err(NvStatus(0x40));
-            }
+            let fresh_fifo = Self::tag_err(
+                io.read32(PFIFO_INTR_0).and_then(|v| {
+                    if v == u32::MAX {
+                        Err(NvStatus(0x40))
+                    } else {
+                        Ok(v)
+                    }
+                }),
+                outcome,
+                PMC_BIT_PFIFO,
+            )?;
             if fresh_fifo == 0 {
                 // Parent rollup remained asserted without serviceable leaf work.
                 *pfifo_drained = false;
                 break;
             }
-            let (drained2, deferred2) = self.drain_pfifo_intr(io, outcome, sink, pfifo_budget)?;
+            let (drained2, deferred2) = Self::tag_err(
+                self.drain_pfifo_intr(io, outcome, sink, pfifo_budget),
+                outcome,
+                PMC_BIT_PFIFO,
+            )?;
             *pfifo_drained = drained2;
             *pfifo_deferred_for_batch = deferred2;
-            *remaining = self.read_remaining_pmc(io)?;
+            *remaining = Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
         }
         Ok(())
     }
@@ -1543,16 +1580,25 @@ impl StormGuardedServicer {
         sink: &mut impl FatalFaultSink,
         rearm_hw: bool,
     ) -> Result<(), NvStatus> {
+        outcome.error_source_mask = 0;
         if rearm_hw && self.active_mask != 0 {
-            let en = io.read32(PMC_INTR_EN_0)?;
+            let en = Self::tag_err(io.read32(PMC_INTR_EN_0), outcome, self.active_mask)?;
             if en == u32::MAX || (en & self.active_mask) != 0 {
-                Self::mask_stall(io, self.active_mask)?;
+                Self::tag_err(
+                    Self::mask_stall(io, self.active_mask),
+                    outcome,
+                    self.active_mask,
+                )?;
             }
         }
         let mut pfifo_budget = MAX_PFIFO_DRAIN_PASSES;
         let (mut pfifo_drained, mut pfifo_deferred_for_batch) =
             if (self.active_mask & PMC_BIT_PFIFO) != 0 {
-                self.drain_pfifo_intr(io, outcome, sink, &mut pfifo_budget)?
+                Self::tag_err(
+                    self.drain_pfifo_intr(io, outcome, sink, &mut pfifo_budget),
+                    outcome,
+                    PMC_BIT_PFIFO,
+                )?
             } else {
                 (false, false)
             };
@@ -1560,29 +1606,37 @@ impl StormGuardedServicer {
         let mut pgraph_budget = MAX_PFIFO_DRAIN_PASSES;
         let (mut pgraph_drained, mut pgraph_deferred_for_batch) =
             if (self.active_mask & PMC_BIT_PGRAPH) != 0 {
-                self.drain_pgraph_intr(io, outcome, sink, &mut pgraph_budget)?
+                Self::tag_err(
+                    self.drain_pgraph_intr(io, outcome, sink, &mut pgraph_budget),
+                    outcome,
+                    PMC_BIT_PGRAPH,
+                )?
             } else {
                 (false, false)
             };
 
         if (self.active_mask & PMC_BIT_PMU) != 0 {
-            let pmu_intr = io.read32(PPWR_FALCON_IRQSTAT)?;
+            let pmu_intr = Self::tag_err(io.read32(PPWR_FALCON_IRQSTAT), outcome, PMC_BIT_PMU)?;
             if pmu_intr != 0 {
-                io.write32(PPWR_FALCON_IRQSCLR, pmu_intr)?;
+                Self::tag_err(
+                    io.write32(PPWR_FALCON_IRQSCLR, pmu_intr),
+                    outcome,
+                    PMC_BIT_PMU,
+                )?;
             }
         }
 
         if (self.active_mask & PMC_BIT_THERM) != 0 {
-            let therm_intr = io.read32(THERM_INTR_0)?;
+            let therm_intr = Self::tag_err(io.read32(THERM_INTR_0), outcome, PMC_BIT_THERM)?;
             if therm_intr != 0 {
-                io.write32(THERM_INTR_0, therm_intr)?;
+                Self::tag_err(io.write32(THERM_INTR_0, therm_intr), outcome, PMC_BIT_THERM)?;
             }
         }
 
         if (self.active_mask & PMC_BIT_HUB) != 0 {
-            let hub_intr = io.read32(PFB_NISO_INTR)?;
+            let hub_intr = Self::tag_err(io.read32(PFB_NISO_INTR), outcome, PMC_BIT_HUB)?;
             if hub_intr != 0 {
-                io.write32(PFB_NISO_INTR, hub_intr)?;
+                Self::tag_err(io.write32(PFB_NISO_INTR, hub_intr), outcome, PMC_BIT_HUB)?;
             }
         }
 
@@ -1591,7 +1645,7 @@ impl StormGuardedServicer {
         // a PGRAPH/PFIFO fault intentionally deferred because the caller's fatal batch reached
         // capacity (to be drained on the immediate next IRQ pass), or a racing PGRAPH/PFIFO
         // interrupt arriving after its leaf already drained to 0 within remaining budget.
-        let mut remaining = self.read_remaining_pmc(io)?;
+        let mut remaining = Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
         loop {
             self.evaluate_remaining_pfifo(
                 io,
@@ -1606,18 +1660,31 @@ impl StormGuardedServicer {
                 if pgraph_deferred_for_batch {
                     remaining &= !PMC_BIT_PGRAPH;
                 } else {
-                    let fresh_gr = io.read32(PGRAPH_INTR)?;
-                    if fresh_gr == u32::MAX {
-                        return Err(NvStatus(0x40));
-                    }
-                    if fresh_gr == PGRAPH_INTR_SW_METHOD {
+                    let fresh_gr = Self::tag_err(
+                        io.read32(PGRAPH_INTR).and_then(|v| {
+                            if v == u32::MAX {
+                                Err(NvStatus(0x40))
+                            } else {
+                                Ok(v)
+                            }
+                        }),
+                        outcome,
+                        PMC_BIT_PGRAPH,
+                    )?;
+                    if fresh_gr == PGRAPH_INTR_SW_METHOD
+                        || ((fresh_gr & PGRAPH_INTR_EXCEPTION) != 0 && !sink.can_accept())
+                    {
                         remaining &= !PMC_BIT_PGRAPH;
                     } else if fresh_gr != 0 && pgraph_drained && pgraph_budget != 0 {
-                        let (drained2, deferred2) =
-                            self.drain_pgraph_intr(io, outcome, sink, &mut pgraph_budget)?;
+                        let (drained2, deferred2) = Self::tag_err(
+                            self.drain_pgraph_intr(io, outcome, sink, &mut pgraph_budget),
+                            outcome,
+                            PMC_BIT_PGRAPH,
+                        )?;
                         pgraph_drained = drained2;
                         pgraph_deferred_for_batch = deferred2;
-                        remaining = self.read_remaining_pmc(io)?;
+                        remaining =
+                            Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
                         continue;
                     }
                 }
@@ -1625,7 +1692,7 @@ impl StormGuardedServicer {
             break;
         }
         if remaining != 0 {
-            Self::mask_stall(io, remaining)?;
+            Self::tag_err(Self::mask_stall(io, remaining), outcome, remaining)?;
             self.active_mask &= !remaining;
             self.stuck_mask |= remaining;
         }
@@ -1633,9 +1700,13 @@ impl StormGuardedServicer {
         outcome.rearmed_mask = if rearm_hw { self.active_mask } else { 0 };
 
         if rearm_hw && self.active_mask != 0 {
-            io.write32(XVE_EOI, 0)?;
-            io.write32(PMC_INTR_EN_SET_0, self.active_mask)?;
-            let _ = io.read32(PMC_INTR_EN_0)?;
+            Self::tag_err(
+                io.write32(XVE_EOI, 0)
+                    .and_then(|()| io.write32(PMC_INTR_EN_SET_0, self.active_mask))
+                    .and_then(|()| io.read32(PMC_INTR_EN_0).map(|_| ())),
+                outcome,
+                self.active_mask,
+            )?;
         }
 
         self.total_serviced = self.total_serviced.saturating_add(1);
@@ -1728,7 +1799,12 @@ mod tests {
                 }
                 // Subordinate PBDMA interrupt registers are W1C; clearing the last
                 // pending PBDMA bit also drops the PFIFO_INTR_0 rollup bit.
-                offset if offset == PPBDMA_INTR_0_BASE || offset == PPBDMA_INTR_1_BASE => {
+                offset
+                    if (0..GV100_PBDMA_COUNT).any(|p| {
+                        offset == PPBDMA_INTR_0_BASE + p * PPBDMA_STRIDE
+                            || offset == PPBDMA_INTR_1_BASE + p * PPBDMA_STRIDE
+                    }) =>
+                {
                     let cur = self.get(offset);
                     self.regs.insert(offset, cur & !value);
                     let rollup_pending = (0..GV100_PBDMA_COUNT).any(|p| {
@@ -4300,5 +4376,280 @@ mod tests {
         assert_eq!(out.fatal_xid, XID_PBDMA_ERROR);
         assert_eq!(out.fatal_inst_ptr, 0x0001_2345u64 << 12);
         assert_eq!(gpu.get(PPBDMA_INTR_0_BASE), 0);
+    }
+
+    #[test]
+    fn pbdma_rejects_pri_error_words_in_either_bank_while_preserving_valid_bank() {
+        let mut gpu = FakeGpu::new();
+        // Case A: INTR_0 == 0, INTR_1 == 0xbadf_1000 (PRI error) -> must NOT W1C or submit Xid 32.
+        gpu.set(PPBDMA_INTR_0_BASE, 0);
+        gpu.set(PPBDMA_INTR_1_BASE, 0xbadf_1000);
+        let mut out = ServiceOutcome::default();
+        let mut recorded: std::vec::Vec<(PgraphExceptionSummary, u32)> = std::vec::Vec::new();
+        struct VecSink<'a>(&'a mut std::vec::Vec<(PgraphExceptionSummary, u32)>);
+        impl FatalFaultSink for VecSink<'_> {
+            fn can_accept(&mut self) -> bool {
+                true
+            }
+            fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+                self.0.push((summary, xid_code));
+            }
+        }
+        let step =
+            service_pbdma_intr_with_sink(&mut gpu, 0, &mut out, &mut VecSink(&mut recorded), true)
+                .expect("read succeeds");
+        assert_eq!(step, PbdmaServiceStep::Serviced);
+        assert!(recorded.is_empty(), "PRI fault word must not report Xid 32");
+        assert_eq!(out.pbdma_intr1, 0);
+        assert_eq!(
+            gpu.get(PPBDMA_INTR_1_BASE),
+            0xbadf_1000,
+            "PRI fault word must not be written back"
+        );
+
+        // Case B: INTR_0 == 0xbad0_0008 (PRI error), INTR_1 == 0x4 (valid fatal) ->
+        // ignores INTR_0 while capturing and acknowledging INTR_1.
+        gpu.set(PPBDMA_INTR_0_BASE, 0xbad0_0008);
+        gpu.set(PPBDMA_INTR_1_BASE, 0x4);
+        gpu.set(PFIFO_PBDMA_STATUS_INST_BASE, 0x8002_2222);
+        let mut out2 = ServiceOutcome::default();
+        let step2 =
+            service_pbdma_intr_with_sink(&mut gpu, 0, &mut out2, &mut VecSink(&mut recorded), true)
+                .expect("read succeeds");
+        assert_eq!(step2, PbdmaServiceStep::Serviced);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].1, XID_PBDMA_ERROR);
+        assert_eq!(recorded[0].0.exception, 0);
+        assert_eq!(recorded[0].0.gpc_detail, 0x4);
+        assert_eq!(gpu.get(PPBDMA_INTR_0_BASE), 0xbad0_0008);
+        assert_eq!(gpu.get(PPBDMA_INTR_1_BASE), 0);
+    }
+
+    #[test]
+    fn pbdma_services_device_even_when_fatal_sink_is_full() {
+        struct FullSink;
+        impl FatalFaultSink for FullSink {
+            fn can_accept(&mut self) -> bool {
+                false
+            }
+            fn record(&mut self, _summary: PgraphExceptionSummary, _xid_code: u32) {
+                panic!("full sink must not receive fatal record");
+            }
+        }
+
+        // Case A: PBDMA 0 has BOTH DEVICE and fatal MEMDAT_TIMEOUT (0x8) while PBDMA 1 has DEVICE;
+        // fatal sink is full -> PBDMA 0 clears METHOD0/DATA0 and acknowledges DEVICE while keeping
+        // 0x8 pending, AND PBDMA 1 also services DEVICE in the same drain pass.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PFIFO_INTR_0, PFIFO_INTR_0_PBDMA_INTR);
+        gpu.set(PFIFO_INTR_PBDMA_ID, (1 << 0) | (1 << 1));
+        gpu.set(PPBDMA_INTR_0_BASE, PPBDMA_INTR_0_DEVICE | 0x8);
+        gpu.set(PPBDMA_METHOD0_BASE, 0x8005_0100);
+        gpu.set(PPBDMA_METHOD0_BASE + 4, 0x1234_5678);
+        gpu.set(PPBDMA_INTR_0_BASE + PPBDMA_STRIDE, PPBDMA_INTR_0_DEVICE);
+        gpu.set(PPBDMA_METHOD0_BASE + PPBDMA_STRIDE, 0x8005_0100);
+        gpu.set(PPBDMA_METHOD0_BASE + PPBDMA_STRIDE + 4, 0x8765_4321);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO);
+        let mut out = ServiceOutcome::default();
+        let mut sink = FullSink;
+        svc.drain_masked_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .expect("drain succeeds with backpressure");
+        assert_eq!(
+            svc.stuck_mask, 0,
+            "deferred fatal must not quarantine PFIFO"
+        );
+        assert_eq!(gpu.get(PPBDMA_METHOD0_BASE), PPBDMA_METHOD_CLEAR_NOP);
+        assert_eq!(gpu.get(PPBDMA_METHOD0_BASE + 4), 0);
+        assert_eq!(
+            gpu.get(PPBDMA_INTR_0_BASE),
+            0x8,
+            "DEVICE must be acknowledged while fatal 0x8 remains pending"
+        );
+        assert_eq!(
+            gpu.get(PPBDMA_INTR_0_BASE + PPBDMA_STRIDE),
+            0,
+            "second PBDMA's DEVICE must also be serviced in the same pass"
+        );
+
+        // Case B: Invalid method slot read (`u32::MAX` or PRI fault `0xbadf_1000`) leaves
+        // DEVICE pending alongside fatal bits.
+        for bad_slot in [u32::MAX, 0xbadf_1000] {
+            let mut gpu2 = FakeGpu::new();
+            gpu2.set(PPBDMA_INTR_0_BASE, PPBDMA_INTR_0_DEVICE | 0x8);
+            gpu2.set(PPBDMA_METHOD0_BASE, bad_slot);
+            let mut out2 = ServiceOutcome::default();
+            let step = service_pbdma_intr_with_sink(&mut gpu2, 0, &mut out2, &mut sink, true)
+                .expect("invalid slot returns DeferredForSink");
+            assert_eq!(step, PbdmaServiceStep::DeferredForSink);
+            assert_eq!(
+                gpu2.get(PPBDMA_INTR_0_BASE),
+                PPBDMA_INTR_0_DEVICE | 0x8,
+                "invalid slot read {bad_slot:#010x} must leave DEVICE pending"
+            );
+        }
+    }
+
+    #[test]
+    fn pgraph_backpressure_checked_on_final_pmc_recheck_even_at_zero_budget() {
+        struct FullSink;
+        impl FatalFaultSink for FullSink {
+            fn can_accept(&mut self) -> bool {
+                false
+            }
+            fn record(&mut self, _summary: PgraphExceptionSummary, _xid_code: u32) {}
+        }
+        struct PostTailExceptionGpu {
+            inner: FakeGpu,
+            sw_remaining: u32,
+            inject_after_tail: bool,
+            inject_bit: u32,
+        }
+        impl RegisterIo for PostTailExceptionGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PMC_INTR_0 && self.inject_after_tail && self.sw_remaining == 0 {
+                    // Arrive strictly AFTER drain_pgraph_intr's tail read returned 0 (at budget 0),
+                    // right before the PMC recheck samples PMC_INTR_0 + PGRAPH_INTR.
+                    self.inject_after_tail = false;
+                    self.inner.set(PGRAPH_INTR, self.inject_bit);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)?;
+                if offset == PGRAPH_INTR && (value & PGRAPH_INTR_SW_METHOD) != 0 {
+                    if self.sw_remaining > 0 {
+                        self.sw_remaining -= 1;
+                        if self.sw_remaining > 0 {
+                            self.inner.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        // (1) PGRAPH_INTR_EXCEPTION arriving after tail==0 at budget==0 while sink is full
+        //     must NOT quarantine PGRAPH and must keep the exception pending.
+        let mut io = PostTailExceptionGpu {
+            inner: FakeGpu::new(),
+            sw_remaining: 64,
+            inject_after_tail: true,
+            inject_bit: PGRAPH_INTR_EXCEPTION,
+        };
+        io.inner.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        io.inner.set(PGRAPH_TRAPPED_ADDR, 0x023c);
+        io.inner.set(PGRAPH_TRAPPED_DATA_LO, 1);
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut out = ServiceOutcome::default();
+        let mut sink = FullSink;
+        svc.thread_service_into_with_sink(&mut io, &mut out, &mut sink)
+            .expect("service succeeds");
+        assert_eq!(out.sw_methods_serviced, 64);
+        assert_eq!(io.inner.get(PGRAPH_INTR), PGRAPH_INTR_EXCEPTION);
+        assert_eq!(svc.stuck_mask, 0);
+        assert_eq!(svc.active_mask, PMC_BIT_PGRAPH);
+
+        // (2) Non-exception stuck source (0x1) arriving at budget==0 is still quarantined.
+        let mut io2 = PostTailExceptionGpu {
+            inner: FakeGpu::new(),
+            sw_remaining: 64,
+            inject_after_tail: true,
+            inject_bit: 0x1,
+        };
+        io2.inner.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        io2.inner.set(PGRAPH_TRAPPED_ADDR, 0x023c);
+        io2.inner.set(PGRAPH_TRAPPED_DATA_LO, 1);
+        let mut svc2 = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut out2 = ServiceOutcome::default();
+        svc2.thread_service_into_with_sink(&mut io2, &mut out2, &mut sink)
+            .expect("service quarantines non-exception stuck source");
+        assert_eq!(svc2.stuck_mask, PMC_BIT_PGRAPH);
+        assert_eq!(svc2.active_mask, 0);
+    }
+
+    #[test]
+    fn pfifo_sched_error_retries_pri_fault_words_before_ack_or_isolation() {
+        struct ScriptedSchedGpu {
+            inner: FakeGpu,
+            reads: std::collections::VecDeque<u32>,
+        }
+        impl RegisterIo for ScriptedSchedGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PFIFO_INTR_SCHED_ERROR {
+                    if let Some(v) = self.reads.pop_front() {
+                        return Ok(v);
+                    }
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        // Case A: First read returns PRI fault `0xbadf_1000`, second returns CTXSW_TIMEOUT ->
+        // retries instead of clearing bit 0x100 as non-timeout, and captures Xid 8.
+        let mut io = ScriptedSchedGpu {
+            inner: FakeGpu::new(),
+            reads: std::collections::VecDeque::from([0xbadf_1000, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT]),
+        };
+        io.inner.set(PFIFO_INTR_0, 0x0000_0100);
+        io.inner.set(FECS_CURRENT_CTX, 0x8003_3333);
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let out = svc.drain_masked(&mut io).expect("retry captures Xid 8");
+        assert_eq!(out.fatal_xid, XID_FIFO_CTXSW_TIMEOUT);
+        assert_eq!(out.fatal_inst_ptr, 0x0003_3333u64 << 12);
+        assert_eq!(io.inner.get(PFIFO_INTR_0), 0);
+        assert_eq!(svc.stuck_mask, 0);
+
+        // Case B: Persistent PRI fault `0xbadf_1000` across all 4 reads -> keeps bit 0x100
+        // pending and isolates PFIFO without aborting healthy PGRAPH.
+        let mut io2 = ScriptedSchedGpu {
+            inner: FakeGpu::new(),
+            reads: std::collections::VecDeque::from([0xbadf_1000; 4]),
+        };
+        io2.inner.set(PFIFO_INTR_0, 0x0000_0100);
+        let mut svc2 = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let out2 = svc2
+            .drain_masked(&mut io2)
+            .expect("persistent PRI fault isolates PFIFO cleanly");
+        assert_eq!(io2.inner.get(PFIFO_INTR_0), 0x0000_0100);
+        assert_eq!(out2.stuck_mask, PMC_BIT_PFIFO);
+        assert_eq!(svc2.active_mask, PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn drain_tags_failing_error_source_mask_for_pfifo_pgraph_and_pmc() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PFIFO_INTR_0, u32::MAX);
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut out = ServiceOutcome::default();
+        let mut noop = ();
+        assert_eq!(
+            svc.drain_masked_into_with_sink(&mut gpu, &mut out, &mut noop),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(out.error_source_mask, PMC_BIT_PFIFO);
+
+        let mut gpu2 = FakeGpu::new();
+        gpu2.set(PGRAPH_INTR, u32::MAX);
+        let mut svc2 = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut out2 = ServiceOutcome::default();
+        assert_eq!(
+            svc2.drain_masked_into_with_sink(&mut gpu2, &mut out2, &mut noop),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(out2.error_source_mask, PMC_BIT_PGRAPH);
+
+        let mut gpu3 = FakeGpu::new();
+        gpu3.stuck_pmc = u32::MAX;
+        let mut svc3 = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut out3 = ServiceOutcome::default();
+        assert_eq!(
+            svc3.drain_masked_into_with_sink(&mut gpu3, &mut out3, &mut noop),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(out3.error_source_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
     }
 }
