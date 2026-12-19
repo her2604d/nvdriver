@@ -13667,31 +13667,42 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                 struct nv_rs_pgraph_rc_gpu_queue *q = &nv_rs_pgraph_rc_gpus[i];
                 if (q->gpu_id == poll_gpu_id && q->epoch == poll_epoch) {
                     q->poll_inflight = false;
-                    if (!nv_rs_pgraph_rc_stopping && poll_blocked_runtime_gen != 0 &&
-                        poll_retries < NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
-                        u8 next_retries = (u8)(poll_retries + 1u);
-                        unsigned long retry_at = jiffies + max(1UL, msecs_to_jiffies(5));
-                        /* Always bind quiesce retries to the activation on which quiesce was
-                         * attempted (even if the initial poll was wildcard gen 0), while never
-                         * letting an older generation overwrite a newer queued activation.
-                         * Delay only this GPU's retry so healthy peer GPUs advance immediately. */
-                        if (!q->poll_retry_needed) {
-                            q->poll_retry_needed = true;
-                            q->poll_runtime_gen = poll_blocked_runtime_gen;
-                            q->poll_retries = next_retries;
-                            q->poll_delayed = true;
-                            q->poll_not_before = retry_at;
-                        } else if (q->poll_runtime_gen == 0 ||
-                                   q->poll_runtime_gen == poll_blocked_runtime_gen) {
-                            if (next_retries > q->poll_retries)
+                    if (!nv_rs_pgraph_rc_stopping && poll_blocked_runtime_gen != 0) {
+                        if (poll_retries < NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
+                            u8 next_retries = (u8)(poll_retries + 1u);
+                            unsigned long retry_at = jiffies + max(1UL, msecs_to_jiffies(5));
+                            /* Always bind quiesce/service retries to the activation on which it was
+                             * attempted (even if the initial poll was wildcard gen 0), while never
+                             * letting an older generation overwrite a newer queued activation.
+                             * Delay only this GPU's retry so healthy peer GPUs advance immediately. */
+                            if (!q->poll_retry_needed) {
+                                q->poll_retry_needed = true;
+                                q->poll_runtime_gen = poll_blocked_runtime_gen;
                                 q->poll_retries = next_retries;
-                            q->poll_delayed = true;
-                            q->poll_not_before = retry_at;
-                        } else if (poll_blocked_runtime_gen > q->poll_runtime_gen) {
-                            q->poll_runtime_gen = poll_blocked_runtime_gen;
-                            q->poll_retries = next_retries;
-                            q->poll_delayed = true;
-                            q->poll_not_before = retry_at;
+                                q->poll_delayed = true;
+                                q->poll_not_before = retry_at;
+                            } else if (q->poll_runtime_gen == 0 ||
+                                       q->poll_runtime_gen == poll_blocked_runtime_gen) {
+                                if (next_retries > q->poll_retries)
+                                    q->poll_retries = next_retries;
+                                q->poll_delayed = true;
+                                q->poll_not_before = retry_at;
+                            } else if (poll_blocked_runtime_gen > q->poll_runtime_gen) {
+                                q->poll_runtime_gen = poll_blocked_runtime_gen;
+                                q->poll_retries = next_retries;
+                                q->poll_delayed = true;
+                                q->poll_not_before = retry_at;
+                            }
+                        } else if (q->poll_retry_needed &&
+                                   q->poll_runtime_gen == poll_blocked_runtime_gen) {
+                            /* Retry budget exhausted for this generation: drop any same-generation
+                             * self-requeue (e.g. mixed sink deferral + I/O failure) so retries
+                             * cannot reset to 0 and spin unboundedly. */
+                            q->poll_retry_needed = false;
+                            q->poll_runtime_gen = 0;
+                            q->poll_retries = 0;
+                            q->poll_delayed = false;
+                            q->poll_not_before = 0;
                         }
                     }
                     if (nv_rs_pgraph_rc_gpu_idle_locked(q))
