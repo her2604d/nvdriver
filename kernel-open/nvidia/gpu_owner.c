@@ -23,6 +23,7 @@
 #include <crypto/hash.h>
 #include "firmware_store.h"
 #include "clock_store_adapter.h"
+#include "nv_rs_wq.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
@@ -721,14 +722,433 @@ static bool disable_cuda_p2;
 module_param(disable_cuda_p2, bool, 0444);
 MODULE_PARM_DESC(disable_cuda_p2, "Opt-in: ignore CUDA Force-P2 memory downclock control (0x00801909) on GSP-RM GPUs to keep full P0 memory clocks during CUDA compute (default: 0)");
 bool nv_rs_disable_cuda_p2(void) { return disable_cuda_p2; }
+#define NV_RS_GSP_CLK_MAX_MIN_MHZ 210u
+#define NV_RS_GSP_CLK_MAX_MAX_MHZ 5000u
+#define NV_RS_GSP_CLK_RETRY_MAX 5
+
 static int gpc_clk_offset_mhz;
-module_param(gpc_clk_offset_mhz, int, 0444);
-MODULE_PARM_DESC(gpc_clk_offset_mhz, "Opt-in GSP-RM GPU core (GPCCLK) VF offset in MHz, clamped to VBIOS bounds (default: 0)");
-int nv_rs_gpc_clk_offset_mhz(void) { return gpc_clk_offset_mhz; }
 static int mem_clk_offset_mhz;
-module_param(mem_clk_offset_mhz, int, 0444);
-MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6), clamped to VBIOS bounds (default: 0)");
-int nv_rs_mem_clk_offset_mhz(void) { return mem_clk_offset_mhz; }
+static unsigned int gpc_clk_max_mhz;
+static char gpc_clk_offset_map[256] = "";
+static char mem_clk_offset_map[256] = "";
+static char gpc_clk_max_map[256] = "";
+static atomic_t gsp_clk_override_gen = ATOMIC_INIT(0);
+static atomic_t gsp_clk_any_override = ATOMIC_INIT(0);
+static atomic_t gsp_clk_exiting = ATOMIC_INIT(0);
+static atomic_t gsp_clk_retry_count = ATOMIC_INIT(0);
+
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_rmapi_node_lock(void);
+extern void nv_rs_rmapi_node_unlock(void);
+extern bool nv_rs_ga10x_sync_clock_overrides(void);
+#endif
+
+static void nv_rs_gsp_clk_override_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(gsp_clk_override_work, nv_rs_gsp_clk_override_work_fn);
+
+static void nv_rs_gsp_clk_queue_retry_locked(void)
+{
+    int cur;
+    unsigned int delay_ms;
+
+    if (!nv_rs_gpu_module_init_committed() || atomic_read(&gsp_clk_exiting))
+        return;
+    if (delayed_work_pending(&gsp_clk_override_work))
+        return;
+    cur = atomic_read(&gsp_clk_retry_count);
+    if (cur < 0 || cur >= NV_RS_GSP_CLK_RETRY_MAX)
+        return;
+    atomic_set(&gsp_clk_retry_count, cur + 1);
+    delay_ms = 250u << (unsigned int)cur;
+    queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work,
+                       msecs_to_jiffies(delay_ms));
+}
+
+void nv_rs_gsp_clk_override_schedule_retry(void)
+{
+    kernel_param_lock(THIS_MODULE);
+    nv_rs_gsp_clk_queue_retry_locked();
+    kernel_param_unlock(THIS_MODULE);
+}
+
+static void nv_rs_gsp_clk_override_work_fn(struct work_struct *work)
+{
+    int gen_before;
+    bool ok = true;
+
+    (void)work;
+    if (atomic_read(&gsp_clk_exiting))
+        return;
+    gen_before = atomic_read(&gsp_clk_override_gen);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_rmapi_node_lock();
+    if (!atomic_read(&gsp_clk_exiting))
+        ok = nv_rs_ga10x_sync_clock_overrides();
+    nv_rs_rmapi_node_unlock();
+#endif
+    if (ok) {
+        atomic_set(&gsp_clk_retry_count, 0);
+        return;
+    }
+    /* Serialize retry scheduling with nv_rs_gsp_clk_override_exit() and sysfs bumps. */
+    kernel_param_lock(THIS_MODULE);
+    if (atomic_read(&gsp_clk_override_gen) == gen_before)
+        nv_rs_gsp_clk_queue_retry_locked();
+    kernel_param_unlock(THIS_MODULE);
+}
+
+static void nv_rs_gsp_clk_override_bump(void)
+{
+    bool any = gpc_clk_offset_mhz != 0 ||
+               mem_clk_offset_mhz != 0 ||
+               gpc_clk_max_mhz != 0 ||
+               gpc_clk_offset_map[0] != '\0' ||
+               mem_clk_offset_map[0] != '\0' ||
+               gpc_clk_max_map[0] != '\0';
+
+    atomic_set(&gsp_clk_any_override, any ? 1 : 0);
+    smp_wmb();
+    atomic_inc(&gsp_clk_override_gen);
+    atomic_set(&gsp_clk_retry_count, 0);
+    if (nv_rs_gpu_module_init_committed() && !atomic_read(&gsp_clk_exiting))
+        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work, 0);
+}
+
+static int gsp_clk_int_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_int(val, kp);
+    if (ret == 0)
+        nv_rs_gsp_clk_override_bump();
+    return ret;
+}
+
+static const struct kernel_param_ops gsp_clk_int_ops = {
+    .set = gsp_clk_int_set,
+    .get = param_get_int,
+};
+
+static int gsp_clk_max_mhz_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int parsed = 0;
+    int ret = kstrtouint(val, 0, &parsed);
+    if (ret != 0)
+        return ret;
+    if (parsed != 0 &&
+        (parsed < NV_RS_GSP_CLK_MAX_MIN_MHZ || parsed > NV_RS_GSP_CLK_MAX_MAX_MHZ))
+        return -EINVAL;
+    WRITE_ONCE(*(unsigned int *)kp->arg, parsed);
+    nv_rs_gsp_clk_override_bump();
+    return 0;
+}
+
+static const struct kernel_param_ops gsp_clk_max_mhz_ops = {
+    .set = gsp_clk_max_mhz_set,
+    .get = param_get_uint,
+};
+
+static bool gsp_clk_is_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static void gsp_clk_trim(const char **p, size_t *len)
+{
+    while (*len > 0 && gsp_clk_is_space((*p)[0])) {
+        (*p)++;
+        (*len)--;
+    }
+    while (*len > 0 && gsp_clk_is_space((*p)[*len - 1]))
+        (*len)--;
+}
+
+static bool gsp_clk_parse_hex_u16(const char *s, size_t len, u16 *out)
+{
+    u32 acc = 0;
+    size_t i;
+
+    if (len == 0)
+        return false;
+    for (i = 0; i < len; i++) {
+        u32 d;
+        char c = s[i];
+        if (c >= '0' && c <= '9')
+            d = (u32)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            d = (u32)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            d = (u32)(c - 'A' + 10);
+        else
+            return false;
+        acc = (acc << 4) | d;
+        if (acc > 0xffffu)
+            return false;
+    }
+    *out = (u16)acc;
+    return true;
+}
+
+static bool gsp_clk_parse_dec_u32(const char *s, size_t len, u32 *out)
+{
+    u64 acc = 0;
+    size_t i;
+
+    if (len == 0)
+        return false;
+    for (i = 0; i < len; i++) {
+        char c = s[i];
+        if (c < '0' || c > '9')
+            return false;
+        acc = acc * 10ULL + (u64)(c - '0');
+        if (acc > 0xffffffffULL)
+            return false;
+    }
+    *out = (u32)acc;
+    return true;
+}
+
+static bool gsp_clk_parse_bdf_prefix(const char *s, size_t len)
+{
+    const char *dot = NULL;
+    const char *c1 = NULL;
+    const char *c2 = NULL;
+    size_t i;
+    size_t dev_len;
+    u16 dom = 0, bus = 0, dev = 0, func = 0;
+
+    for (i = len; i > 0; i--) {
+        if (s[i - 1] == '.') {
+            dot = s + (i - 1);
+            break;
+        }
+    }
+    if (!dot)
+        return false;
+    if (!gsp_clk_parse_hex_u16(dot + 1, (size_t)((s + len) - (dot + 1)), &func) || func > 0xffu)
+        return false;
+    dev_len = (size_t)(dot - s);
+    for (i = 0; i < dev_len; i++) {
+        if (s[i] == ':') {
+            if (!c1)
+                c1 = s + i;
+            else if (!c2)
+                c2 = s + i;
+            else
+                return false;
+        }
+    }
+    if (!c1)
+        return false;
+    if (c2) {
+        if (!gsp_clk_parse_hex_u16(s, (size_t)(c1 - s), &dom))
+            return false;
+        if (!gsp_clk_parse_hex_u16(c1 + 1, (size_t)(c2 - (c1 + 1)), &bus) || bus > 0xffu)
+            return false;
+        if (!gsp_clk_parse_hex_u16(c2 + 1, (size_t)(dot - (c2 + 1)), &dev) || dev > 0xffu)
+            return false;
+    } else {
+        if (!gsp_clk_parse_hex_u16(s, (size_t)(c1 - s), &bus) || bus > 0xffu)
+            return false;
+        if (!gsp_clk_parse_hex_u16(c1 + 1, (size_t)(dot - (c1 + 1)), &dev) || dev > 0xffu)
+            return false;
+    }
+    return true;
+}
+
+static bool gsp_clk_parse_dec_i32(const char *s, size_t len)
+{
+    bool neg = false;
+    u32 mag = 0;
+
+    if (len == 0)
+        return false;
+    if (s[0] == '-') {
+        neg = true;
+        s++;
+        len--;
+    } else if (s[0] == '+') {
+        s++;
+        len--;
+    }
+    if (!gsp_clk_parse_dec_u32(s, len, &mag))
+        return false;
+    if (neg)
+        return mag <= 0x80000000u;
+    return mag <= 0x7fffffffu;
+}
+
+static bool gsp_clk_map_valid(const char *val, bool is_signed)
+{
+    const char *p;
+    const char *end;
+    size_t total_len;
+
+    if (!val)
+        return false;
+    p = val;
+    total_len = strlen(val);
+    gsp_clk_trim(&p, &total_len);
+    if (total_len == 0)
+        return true;
+    end = p + total_len;
+    while (p < end) {
+        const char *comma = p;
+        const char *entry = p;
+        const char *eq = NULL;
+        const char *bdf;
+        const char *v;
+        size_t entry_len, bdf_len, v_len, i;
+        u32 mhz = 0;
+
+        while (comma < end && *comma != ',')
+            comma++;
+        entry_len = (size_t)(comma - entry);
+        gsp_clk_trim(&entry, &entry_len);
+        if (entry_len == 0)
+            return false;
+        for (i = 0; i < entry_len; i++) {
+            if (entry[i] == '=') {
+                eq = entry + i;
+                break;
+            }
+        }
+        if (!eq)
+            return false;
+        bdf = entry;
+        bdf_len = (size_t)(eq - entry);
+        v = eq + 1;
+        v_len = (size_t)((entry + entry_len) - (eq + 1));
+        gsp_clk_trim(&bdf, &bdf_len);
+        gsp_clk_trim(&v, &v_len);
+        if (!gsp_clk_parse_bdf_prefix(bdf, bdf_len))
+            return false;
+        if (is_signed) {
+            if (!gsp_clk_parse_dec_i32(v, v_len))
+                return false;
+        } else {
+            if (!gsp_clk_parse_dec_u32(v, v_len, &mhz))
+                return false;
+            if (mhz != 0 &&
+                (mhz < NV_RS_GSP_CLK_MAX_MIN_MHZ || mhz > NV_RS_GSP_CLK_MAX_MAX_MHZ))
+                return false;
+        }
+        if (comma == end)
+            break;
+        p = comma + 1;
+        if (p == end)
+            return false;
+    }
+    return true;
+}
+
+static int gsp_clk_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0)
+        nv_rs_gsp_clk_override_bump();
+    return ret;
+}
+
+static int gsp_clk_offset_map_set(const char *val, const struct kernel_param *kp)
+{
+    if (!gsp_clk_map_valid(val, true))
+        return -EINVAL;
+    return gsp_clk_map_set(val, kp);
+}
+
+static int gsp_clk_max_map_set(const char *val, const struct kernel_param *kp)
+{
+    if (!gsp_clk_map_valid(val, false))
+        return -EINVAL;
+    return gsp_clk_map_set(val, kp);
+}
+
+static const struct kernel_param_ops gsp_clk_offset_map_ops = {
+    .set = gsp_clk_offset_map_set,
+    .get = param_get_string,
+};
+
+static const struct kernel_param_ops gsp_clk_max_map_ops = {
+    .set = gsp_clk_max_map_set,
+    .get = param_get_string,
+};
+
+static struct kparam_string gpc_clk_offset_map_kps = {
+    .maxlen = sizeof(gpc_clk_offset_map),
+    .string = gpc_clk_offset_map,
+};
+static struct kparam_string mem_clk_offset_map_kps = {
+    .maxlen = sizeof(mem_clk_offset_map),
+    .string = mem_clk_offset_map,
+};
+static struct kparam_string gpc_clk_max_map_kps = {
+    .maxlen = sizeof(gpc_clk_max_map),
+    .string = gpc_clk_max_map,
+};
+
+module_param_cb(gpc_clk_offset_mhz, &gsp_clk_int_ops, &gpc_clk_offset_mhz, 0644);
+MODULE_PARM_DESC(gpc_clk_offset_mhz, "Opt-in GSP-RM GPU core (GPCCLK) VF offset in MHz, clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
+module_param_cb(mem_clk_offset_mhz, &gsp_clk_int_ops, &mem_clk_offset_mhz, 0644);
+MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6), clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
+module_param_cb(gpc_clk_max_mhz, &gsp_clk_max_mhz_ops, &gpc_clk_max_mhz, 0644);
+MODULE_PARM_DESC(gpc_clk_max_mhz, "Opt-in GSP-RM GPU core (GPCCLK) frequency ceiling in MHz via 0x2080_e0af (0=unlocked default; 210..5000 MHz, runtime-writable via sysfs)");
+module_param_cb(gpc_clk_offset_map, &gsp_clk_offset_map_ops, &gpc_clk_offset_map_kps, 0644);
+MODULE_PARM_DESC(gpc_clk_offset_map, "Optional per-PCI-BDF GSP-RM GPCCLK VF offset overrides in MHz, e.g. '0000:01:00.0=+180,02:00.0=-100' (runtime-writable via sysfs)");
+module_param_cb(mem_clk_offset_map, &gsp_clk_offset_map_ops, &mem_clk_offset_map_kps, 0644);
+MODULE_PARM_DESC(mem_clk_offset_map, "Optional per-PCI-BDF GSP-RM effective MCLK VF offset overrides in MHz, e.g. '0000:01:00.0=500,02:00.0=0' (runtime-writable via sysfs)");
+module_param_cb(gpc_clk_max_map, &gsp_clk_max_map_ops, &gpc_clk_max_map_kps, 0644);
+MODULE_PARM_DESC(gpc_clk_max_map, "Optional per-PCI-BDF GSP-RM GPCCLK frequency ceiling overrides in MHz, e.g. '0000:01:00.0=2550,02:00.0=0' (runtime-writable via sysfs)");
+
+static size_t nv_rs_copy_param_string_locked(const char *src, size_t src_cap, u8 *out, size_t cap)
+{
+    size_t n, i;
+    if (!out || !cap)
+        return 0;
+    n = strnlen(src, src_cap);
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)src[i]);
+        barrier();
+    }
+    return n;
+}
+
+int nv_rs_gpc_clk_offset_mhz(void) { return READ_ONCE(gpc_clk_offset_mhz); }
+int nv_rs_mem_clk_offset_mhz(void) { return READ_ONCE(mem_clk_offset_mhz); }
+u32 nv_rs_gpc_clk_max_mhz(void) { return READ_ONCE(gpc_clk_max_mhz); }
+bool nv_rs_gsp_clk_any_override_configured(void)
+{
+    return atomic_read(&gsp_clk_any_override) != 0;
+}
+void nv_rs_gsp_clk_override_snapshot(struct nv_rs_gsp_clk_snapshot *out)
+{
+    if (!out)
+        return;
+    kernel_param_lock(THIS_MODULE);
+    out->gen = (u32)atomic_read(&gsp_clk_override_gen);
+    out->gpc_offset_mhz = (s32)READ_ONCE(gpc_clk_offset_mhz);
+    out->mem_offset_mhz = (s32)READ_ONCE(mem_clk_offset_mhz);
+    out->gpc_max_mhz = (u32)READ_ONCE(gpc_clk_max_mhz);
+    out->gpc_map_len = (u16)nv_rs_copy_param_string_locked(
+        gpc_clk_offset_map, sizeof(gpc_clk_offset_map), out->gpc_map, sizeof(out->gpc_map));
+    out->mem_map_len = (u16)nv_rs_copy_param_string_locked(
+        mem_clk_offset_map, sizeof(mem_clk_offset_map), out->mem_map, sizeof(out->mem_map));
+    out->max_map_len = (u16)nv_rs_copy_param_string_locked(
+        gpc_clk_max_map, sizeof(gpc_clk_max_map), out->max_map, sizeof(out->max_map));
+    out->_pad = 0;
+    kernel_param_unlock(THIS_MODULE);
+}
+void nv_rs_gsp_clk_override_exit(void)
+{
+    /* Serialize with sysfs param setters and retry re-arming (which hold kernel_param_lock
+     * while checking gsp_clk_exiting and queuing work), then release the lock before
+     * cancel_delayed_work_sync so an in-flight worker calling nv_rs_gsp_clk_override_snapshot
+     * cannot deadlock. */
+    kernel_param_lock(THIS_MODULE);
+    atomic_set(&gsp_clk_exiting, 1);
+    kernel_param_unlock(THIS_MODULE);
+    cancel_delayed_work_sync(&gsp_clk_override_work);
+}
 static bool dyn_bar1_p2p = true;
 module_param(dyn_bar1_p2p, bool, 0444);
 MODULE_PARM_DESC(dyn_bar1_p2p, "Enable Dynamic BAR1 P2P (RMDynBar1P2PEnable=1 + RMDisableFeatureDisablement=1) in GSP-RM registry (default: 1)");

@@ -56,7 +56,35 @@ typedef struct { int locked; } spinlock_t;
 
 #define module_param(name, type, perm) \
     static void mock_set_##name(unsigned int v) { name = v; }
+struct kernel_param { void *arg; };
+struct kernel_param_ops {
+    int (*set)(const char *val, const struct kernel_param *kp);
+    int (*get)(char *buffer, const struct kernel_param *kp);
+};
+static inline int kstrtouint(const char *s, unsigned int base, unsigned int *res)
+{
+    unsigned int v = 0;
+    (void)base;
+    if (!s || !*s)
+        return -22;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10u + (unsigned int)(*s - '0');
+        s++;
+    }
+    if (*s != '\0' && *s != '\n')
+        return -22;
+    *res = v;
+    return 0;
+}
+static inline int param_get_uint(char *buffer, const struct kernel_param *kp)
+{
+    return snprintf(buffer, 32, "%u\n", *(unsigned int *)kp->arg);
+}
+#define module_param_cb(name, ops, arg, perm) \
+    static inline void mock_set_##name(unsigned int v) { name = v; }
 #define MODULE_PARM_DESC(name, desc)
+static unsigned int mock_pin_guard_warns;
+#define pr_warn_ratelimited(fmt, ...) do { mock_pin_guard_warns++; } while (0)
 
 struct pci_dev;
 
@@ -93,6 +121,10 @@ enum hwmon_sensor_types {
 #define hwmon_power_average 1
 #define hwmon_power_cap 2
 #define hwmon_in_input 1
+#define hwmon_in_label 2
+#define hwmon_curr_input 1
+#define hwmon_curr_crit 2
+#define hwmon_curr_label 3
 #define BIT(x) (1UL << (x))
 #define HWMON_T_INPUT BIT(0)
 #define HWMON_T_MAX BIT(1)
@@ -103,6 +135,10 @@ enum hwmon_sensor_types {
 #define HWMON_P_AVERAGE BIT(0)
 #define HWMON_P_CAP BIT(1)
 #define HWMON_I_INPUT BIT(0)
+#define HWMON_I_LABEL BIT(hwmon_in_label)
+#define HWMON_C_INPUT BIT(0)
+#define HWMON_C_CRIT BIT(1)
+#define HWMON_C_LABEL BIT(hwmon_curr_label)
 struct hwmon_channel_info { enum hwmon_sensor_types type; const u32 *config; };
 #define HWMON_CHANNEL_INFO(stype, ...) \
     &(struct hwmon_channel_info){ .type = hwmon_##stype, .config = (u32[]){ __VA_ARGS__ } }

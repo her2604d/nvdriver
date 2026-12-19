@@ -1248,6 +1248,7 @@ int nv_rs_pci_driver_register(void)
     nv_rs_acpi_power_init();
     error = pci_register_driver(&nv_rs_driver);
     if (error) {
+        nv_rs_gsp_clk_override_exit();
         nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
@@ -1259,6 +1260,7 @@ int nv_rs_pci_driver_register(void)
     if (error) {
         nv_rs_rmapi_stop_backing_reclaim();
         pci_unregister_driver(&nv_rs_driver);
+        nv_rs_gsp_clk_override_exit();
         nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
@@ -1273,6 +1275,7 @@ void nv_rs_pci_driver_unregister(void)
     nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+    nv_rs_gsp_clk_override_exit();
     nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();

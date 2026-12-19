@@ -792,7 +792,7 @@ static void test_hotspot_and_vram_temp_channels(void)
     long v = 0;
     struct nv_rs_hwmon_sample m;
 
-    CHECK(sizeof(struct nv_rs_hwmon_sample) == 64, "nv_rs_hwmon_sample is 64 bytes");
+    CHECK(sizeof(struct nv_rs_hwmon_sample) == 120, "nv_rs_hwmon_sample is 120 bytes");
     CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_temp, hwmon_temp_input, 1) == 0444,
           "temp2_input is visible");
     CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_temp, hwmon_temp_label, 1) == 0444,
@@ -863,6 +863,196 @@ static void test_hotspot_and_vram_temp_channels(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
+{
+    const char *label = NULL;
+    long v = 0;
+    struct nv_rs_hwmon_sample m;
+    struct kernel_param kp = { .arg = &hwmon_12vhpwr_pins };
+
+    /* 1. Default mode 0 hides curr1..6 and in1..6 while keeping in0 visible. */
+    mock_set_hwmon_12vhpwr_pins(0);
+    CHECK(nv_rs_hwmon_12vhpwr_pins() == 0, "default hwmon_12vhpwr_pins is 0");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_in, hwmon_in_input, 0) == 0444,
+          "in0_input remains visible when hwmon_12vhpwr_pins=0");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_in, hwmon_in_input, 1) == 0,
+          "in1_input hidden when hwmon_12vhpwr_pins=0");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_curr, hwmon_curr_input, 0) == 0,
+          "curr1_input hidden when hwmon_12vhpwr_pins=0");
+
+    /* 2. Parameter setter validates 0..=2 and rejects out-of-range values. */
+    CHECK(nv_rs_hwmon_12vhpwr_pins_set("3", &kp) == -EINVAL,
+          "hwmon_12vhpwr_pins rejects value > 2");
+    CHECK(nv_rs_hwmon_12vhpwr_pins_set("1", &kp) == 0 && nv_rs_hwmon_12vhpwr_pins() == 1,
+          "hwmon_12vhpwr_pins accepts 1");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_curr, hwmon_curr_input, 0) == 0444 &&
+          nv_rs_hwmon_is_visible(NULL, hwmon_curr, hwmon_curr_label, 5) == 0444 &&
+          nv_rs_hwmon_is_visible(NULL, hwmon_curr, hwmon_curr_crit, 5) == 0444 &&
+          nv_rs_hwmon_is_visible(NULL, hwmon_curr, hwmon_curr_input, 6) == 0,
+          "curr1..6 visible and curr7 hidden when hwmon_12vhpwr_pins=1");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_in, hwmon_in_input, 1) == 0444 &&
+          nv_rs_hwmon_is_visible(NULL, hwmon_in, hwmon_in_label, 6) == 0444 &&
+          nv_rs_hwmon_is_visible(NULL, hwmon_in, hwmon_in_input, 7) == 0,
+          "in1..6 visible and in7 hidden when hwmon_12vhpwr_pins=1");
+
+    /* 3. 12V-2x6 per-pin telemetry: labels, crit=9500 mA, readings, and guard alert. */
+    reset_slot();
+    mock_pin_guard_warns = 0;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 32) == 0, "register 12vhpwr slot");
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_NONE,
+          "unbound slot reports PIN_SRC_NONE");
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_curr, hwmon_curr_label, 0, &label) == 0 &&
+          strcmp(label, "pwr_ch1") == 0,
+          "generic label before first sample");
+
+    memset(&mock_sample, 0, sizeof(mock_sample));
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    mock_sample.temp_mc = 55000;
+    mock_sample.pin_valid_mask = 0x3f;
+    mock_sample.pin_source = NV_RS_HWMON_PIN_SRC_12VHPWR;
+    mock_sample.pin_guard_flags = NV_RS_HWMON_PIN_GUARD_OVERCURRENT | NV_RS_HWMON_PIN_GUARD_IMBALANCE;
+    mock_sample.curr_pin_ma[0] = 9650;
+    mock_sample.in_pin_mv[0] = 12040;
+    mock_sample.curr_pin_ma[5] = 5800;
+    mock_sample.in_pin_mv[5] = 12110;
+    mock_jiffies += 1000;
+
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 9650,
+          "curr1_input reports pin1 mA");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 1, &v) == 0 && v == 12040,
+          "in1_input reports pin1 mV");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 5800,
+          "curr6_input reports pin6 mA");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 6, &v) == 0 && v == 12110,
+          "in6_input reports pin6 mV");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_crit, 0, &v) == 0 &&
+          v == NV_RS_HWMON_12VHPWR_CRIT_MA,
+          "curr1_crit reports 9500 mA for 12VHPWR source");
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_curr, hwmon_curr_label, 0, &label) == 0 &&
+          strcmp(label, "12vhpwr_pin1") == 0,
+          "curr1_label switches to 12vhpwr_pin1");
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_in, hwmon_in_label, 6, &label) == 0 &&
+          strcmp(label, "12vhpwr_pin6") == 0,
+          "in6_label switches to 12vhpwr_pin6");
+    CHECK(mock_pin_guard_warns == 1, "12VHPWR guard alert logged on overcurrent/imbalance");
+
+    /* 3b. Source immutability: once bound to 12VHPWR connector pins, PMGR rail mirrors
+     *     cannot flip the same registered slot's labels or readings to PMGR rails. */
+    memset(&m, 0, sizeof(m));
+    m.valid_mask = NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    m.pin_valid_mask = 0x03;
+    m.pin_source = NV_RS_HWMON_PIN_SRC_PMGR_RAIL;
+    m.curr_pin_ma[0] = 3210;
+    m.in_pin_mv[0] = 12288;
+    m.curr_pin_ma[1] = 49096;
+    m.in_pin_mv[1] = 750;
+    nv_rs_hwmon_update_sample(32, &m);
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_curr, hwmon_curr_label, 0, &label) == 0 &&
+          strcmp(label, "12vhpwr_pin1") == 0,
+          "12VHPWR-bound slot rejects PMGR rail source flip");
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_12VHPWR,
+          "bound pin source stays 12VHPWR");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 9650,
+          "12VHPWR-bound slot keeps connector pin reading intact");
+
+    /* 4. PMGR multi-rail source on a separate GPU registration: pwr_railN labels, absent -ENODATA, crit -ENODATA. */
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 32) == 0, "re-register slot for PMGR rails");
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_NONE,
+          "re-registered slot resets bound pin source");
+    mock_set_hwmon_poll_ms(0); /* passive mirror only */
+    CHECK(nv_rs_hwmon_poll_ms() == 0, "hwmon_poll_ms accessor reflects passive mode");
+    nv_rs_hwmon_update_sample(32, &m);
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_PMGR_RAIL,
+          "PMGR mirror binds pin source to PMGR_RAIL");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 3210,
+          "PMGR rail1 current served");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 2, &v) == 0 && v == 750,
+          "PMGR rail2 voltage served");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 2, &v) == -ENODATA,
+          "unpopulated rail3 returns -ENODATA");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_crit, 0, &v) == -ENODATA,
+          "curr1_crit returns -ENODATA for heterogeneous PMGR rails");
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_curr, hwmon_curr_label, 1, &label) == 0 &&
+          strcmp(label, "pwr_rail2") == 0,
+          "PMGR rail2 label is pwr_rail2");
+
+    /* 4b. Incremental PMGR subset mirror: updating rail3 preserves still-fresh rail1/rail2
+     *     while expiring each rail against its own acquisition timestamp. */
+    {
+        struct nv_rs_hwmon_sample sub;
+        memset(&sub, 0, sizeof(sub));
+        sub.valid_mask = NV_RS_HWMON_VALID_PIN_TELEMETRY;
+        sub.pin_valid_mask = 0x04;
+        sub.pin_source = NV_RS_HWMON_PIN_SRC_PMGR_RAIL;
+        sub.curr_pin_ma[2] = 7777;
+        sub.in_pin_mv[2] = 12050;
+        mock_jiffies += 1000;
+        nv_rs_hwmon_update_sample(32, &sub);
+        CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 3210,
+              "partial PMGR mirror preserves still-fresh rail1");
+        CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 2, &v) == 0 && v == 7777,
+              "partial PMGR mirror adds rail3");
+        mock_jiffies += 1200; /* rail1/rail2 age=2200ms (expired), rail3 age=1200ms (fresh) */
+        CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+              "rail1 expires on its own timestamp while rail3 stays fresh");
+        CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 2, &v) == 0 && v == 7777,
+              "rail3 stays fresh after earlier rails expire");
+    }
+
+    /* 5. TTL expiry invalidates pin channels cleanly. */
+    mock_jiffies += 2500;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+          "expired pin telemetry returns -ENODATA");
+
+    /* 6. Independent 2 s pin TTL persists at 1500 ms even with hwmon_poll_ms=100 (-ENODEV),
+     *    expires after 2000 ms, and still invalidates immediately on acquisition error (-EIO). */
+    mock_set_hwmon_poll_ms(100);
+    mock_poll_rc = -ENODEV;
+    nv_rs_hwmon_update_sample(32, &m);
+    mock_jiffies += 1500;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 3210,
+          "pin telemetry uses independent 2s TTL at 1500ms under hwmon_poll_ms=100");
+    mock_jiffies += 501;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+          "pin telemetry expires past 2000ms under hwmon_poll_ms=100");
+    nv_rs_hwmon_update_sample(32, &m);
+    mock_poll_rc = -5;
+    mock_jiffies += 200;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+          "acquisition error invalidates pin telemetry immediately");
+    mock_poll_rc = 0;
+
+    /* 7. Acquisition-time deadline: a poll returning pin_acq_age_ms=1500 under hwmon_poll_ms=2000
+     *    leaves only 500 ms of served lifetime (expires past 2000 ms total age, not 3500 ms),
+     *    and pin_acq_age_ms>=2000 is rejected immediately on publication. */
+    mock_set_hwmon_poll_ms(2000);
+    memset(&mock_sample, 0, sizeof(mock_sample));
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    mock_sample.pin_valid_mask = 0x01;
+    mock_sample.pin_source = NV_RS_HWMON_PIN_SRC_PMGR_RAIL;
+    mock_sample.curr_pin_ma[0] = 4321;
+    mock_sample.in_pin_mv[0] = 12100;
+    mock_sample.pin_acq_age_ms = 1500;
+    mock_jiffies += 2500;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 4321,
+          "aged pin sample (1500ms) served while total age < 2000ms");
+    mock_jiffies += 400; /* total age = 1900 ms < 2000 ms; throttled poll skipped */
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 4321,
+          "aged pin sample remains valid at 1900ms total age");
+    mock_jiffies += 200; /* total age = 2100 ms >= 2000 ms; throttled poll skipped */
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+          "aged pin sample expires past 2000ms acquisition deadline");
+    mock_sample.pin_acq_age_ms = 2000;
+    mock_jiffies += 2500;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+          "pin sample already >= 2000ms old is rejected on publication");
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+    mock_set_hwmon_12vhpwr_pins(0);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -883,6 +1073,7 @@ static void test_disabled_hwmon_stubs(void)
 
     memset(&m, 0, sizeof(m));
     memset(&mock_hwmon, 0, sizeof(mock_hwmon));
+    CHECK(nv_rs_hwmon_12vhpwr_pins() == 0, "disabled hwmon reports hwmon_12vhpwr_pins=0");
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 77) == 0, "disabled register_dev succeeds as no-op");
     CHECK(nv_rs_hwmon_register_dev_poll(&mock_dev, 77, NULL, NULL) == 0,
           "disabled register_dev_poll succeeds as no-op");
@@ -928,6 +1119,7 @@ int main(void)
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
     test_hotspot_and_vram_temp_channels();
+    test_12vhpwr_pin_and_pmgr_rail_channels();
 #else
     test_disabled_hwmon_stubs();
 #endif

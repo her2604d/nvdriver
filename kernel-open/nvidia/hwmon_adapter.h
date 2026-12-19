@@ -21,8 +21,17 @@ struct pci_dev;
 #define NV_RS_HWMON_VALID_PSTATE       (1u << 10)
 #define NV_RS_HWMON_VALID_TEMP_HOTSPOT (1u << 11)
 #define NV_RS_HWMON_VALID_TEMP_MEM     (1u << 12)
+#define NV_RS_HWMON_VALID_PIN_TELEMETRY (1u << 13)
 
-/* Layout-identical to Rust `nv_rs_core::gpu::hwmon_telemetry::HwmonSample` (64 bytes). */
+#define NV_RS_HWMON_PIN_COUNT 6u
+#define NV_RS_HWMON_PIN_SRC_NONE 0u
+#define NV_RS_HWMON_PIN_SRC_PMGR_RAIL 1u
+#define NV_RS_HWMON_PIN_SRC_12VHPWR 2u
+#define NV_RS_HWMON_PIN_GUARD_OVERCURRENT (1u << 0)
+#define NV_RS_HWMON_PIN_GUARD_IMBALANCE   (1u << 1)
+#define NV_RS_HWMON_12VHPWR_CRIT_MA 9500
+
+/* Layout-identical to Rust `nv_rs_core::gpu::hwmon_telemetry::HwmonSample` (120 bytes). */
 struct nv_rs_hwmon_sample {
     u32 valid_mask;
     s32 temp_mc;
@@ -38,6 +47,13 @@ struct nv_rs_hwmon_sample {
     u32 pstate;
     s32 temp_hotspot_mc;
     s32 temp_mem_mc;
+    u8 pin_valid_mask;
+    u8 pin_source;
+    u8 pin_guard_flags;
+    u8 _pin_pad;
+    u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
+    u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
+    u32 pin_acq_age_ms;
 };
 
 /* Optional on-demand telemetry poll callback for platform/non-GSP GPUs. */
@@ -75,5 +91,10 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
 
 /* Record completion of a full telemetry poll so on-demand sysfs reads observe the cooldown. */
 void nv_rs_hwmon_mark_polled(u32 gpu_id);
+
+/* Opt-in 12VHPWR/12V-2x6 per-pin & PMGR multi-rail mode (0=off, 1=allowlisted+PMGR, 2=force-probe). */
+u32 nv_rs_hwmon_12vhpwr_pins(void);
+u32 nv_rs_hwmon_poll_ms(void);
+u8 nv_rs_hwmon_bound_pin_source(u32 gpu_id);
 
 #endif

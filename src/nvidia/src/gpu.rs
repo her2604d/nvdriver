@@ -133,6 +133,7 @@ pub mod gv100_pmu_tables;
 pub mod hbm_clock;
 pub mod hdcp;
 pub mod host_time;
+pub mod hwmon_12vhpwr;
 pub mod hwmon_telemetry;
 pub mod hwpm;
 pub mod inforom_spi;

@@ -747,7 +747,6 @@ bool nv_rs_rmapi_os_pages_wb(void *pages, u64 count)
     test_os_pages_wb_calls++;
     return test_os_pages_wb_ok;
 }
-
 u32 nv_rs_pci_relaxed_ordering_mode(void)
 {
     return 0;
