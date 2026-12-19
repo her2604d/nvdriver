@@ -15186,10 +15186,12 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                                 q->poll_not_before = retry_at;
                             }
                         } else if (q->poll_retry_needed &&
-                                   q->poll_runtime_gen == poll_blocked_runtime_gen) {
+                                   (q->poll_runtime_gen == 0 ||
+                                    q->poll_runtime_gen == poll_blocked_runtime_gen)) {
                             /* Retry budget exhausted for this generation: drop any same-generation
-                             * self-requeue (e.g. mixed sink deferral + I/O failure) so retries
-                             * cannot reset to 0 and spin unboundedly. */
+                             * self-requeue or ring-full wildcard retry originated during the
+                             * exhausted pass so retries cannot reset to 0 and spin unboundedly.
+                             * Keep any newer nonzero generation queued. */
                             q->poll_retry_needed = false;
                             q->poll_runtime_gen = 0;
                             q->poll_retries = 0;

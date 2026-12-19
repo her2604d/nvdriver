@@ -3431,6 +3431,10 @@ pub struct LiveEngine {
     /// True when hardware disable of the replayable MMU fault buffer failed during
     /// teardown so DMA backing memory stays retained until a retry confirms disable.
     fault_ring_disable_pending: bool,
+    /// True when restoring `NV_PGRAPH_FIFO` (`0x400500`) bit 0 failed after
+    /// acknowledging a PGRAPH interrupt, so subsequent polls retry the restore even
+    /// when `0x400100` reads zero.
+    pgraph_fifo_restore_pending: bool,
     /// Persistent kernel UVM CE channel entries per runlist so RM user runlist
     /// rebuilds (`runlist_begin`) preserve stock `nvidia-uvm.ko`'s paging channels.
     pub uvm_rl_entries: [KernelVec<(u16, u16, u64, u64)>; MAX_RUNLISTS],
@@ -3671,6 +3675,7 @@ impl LiveEngine {
             fault_ring_dev: core::ptr::null_mut(),
             fault_ring_entries: 0,
             fault_ring_disable_pending: false,
+            pgraph_fifo_restore_pending: false,
             uvm_rl_entries: [const { KernelVec::new() }; MAX_RUNLISTS],
             p2p_peers: [P2pPeerSlot::empty(); 8],
             nvlink_ready: false,
@@ -3838,6 +3843,7 @@ impl LiveEngine {
         self.failed_pte_restores_overflow = false;
         self.unresolved_pd_migrations.clear_and_free();
         self.external_pd_roots.clear_and_free();
+        self.pgraph_fifo_restore_pending = false;
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -8526,6 +8532,9 @@ impl LiveEngine {
                 Ok(PbdmaServiceStep::Serviced) => {}
                 Ok(PbdmaServiceStep::DeferredForSink) => {
                     any_deferred = true;
+                    if (outcome.pbdma_device_error_mask & (1u32 << p)) != 0 {
+                        any_error = true;
+                    }
                 }
                 Ok(PbdmaServiceStep::DeviceIncomplete) | Err(_) => {
                     any_error = true;
@@ -9943,8 +9952,15 @@ impl LiveEngine {
             }
             self.pending_bar0_retire = false;
         }
-        if !self.fault_ring_disable_pending
-            && !self.pt_quiescence_unconfirmed()
+        if self.fault_ring_disable_pending {
+            self.pci = pci;
+            let ring_ok = self.disable_replayable_fault_ring_hw();
+            self.pci = core::ptr::null_mut();
+            if !ring_ok {
+                return false;
+            }
+        }
+        if !self.pt_quiescence_unconfirmed()
             && !self.has_pascal_userd_bar1()
             && !self.has_bar1_pinned_vram()
         {
@@ -9965,6 +9981,7 @@ impl LiveEngine {
             self.note_internal_window();
         }
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
+        self.pgraph_fifo_restore_pending = false;
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.scrub_ce.init_retry_pending = false;
@@ -9972,7 +9989,11 @@ impl LiveEngine {
         let dyn_bar1_clean = self.restore_dynamic_bar1().is_ok();
         let ext_bar1_clean = self.restore_bar1_extended_pde1().is_ok();
         let gv100_bar1_clean = dyn_bar1_clean && ext_bar1_clean;
-        let fault_ring_clean = self.disable_replayable_fault_buffer();
+        let fault_ring_clean = if self.fault_ring.enabled {
+            self.disable_replayable_fault_buffer()
+        } else {
+            self.disable_replayable_fault_ring_hw()
+        };
         let irq_quiesced_early = self.disarm_pgraph_irq_checked();
         let mut runlist_clean = self.used_runlists == 0 || (self.active && !self.pci.is_null());
         let mut scheduler_clean = true;
@@ -11778,6 +11799,25 @@ impl LiveEngine {
             let _ = self.write_pascal_register(0x259c, queued);
         }
         units & !queued
+        }
+    }
+
+    fn restore_pgraph_fifo_access(&mut self) -> bool {
+        match self.read_pri_register(0x40_0500) {
+            Some(ctl) => {
+                if (ctl & 1) != 0 || self.pci_write32_checked(0x40_0500, ctl | 1).is_ok() {
+                    self.pgraph_fifo_restore_pending = false;
+                    true
+                } else {
+                    self.pgraph_fifo_restore_pending = true;
+                    false
+                }
+            }
+            None => {
+                self.pgraph_fifo_restore_pending = true;
+                false
+            }
+        }
     }
 
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
@@ -11819,6 +11859,9 @@ impl LiveEngine {
                 PfifoPollOutcome::RetryableIoError => io_err = true,
             }
         }
+        if self.pgraph_fifo_restore_pending && !self.restore_pgraph_fifo_access() {
+            io_err = true;
+        }
         let mut trap_failed = false;
         for _ in 0..64 {
             // A successful BAR read can still return a PRI error word.
@@ -11837,30 +11880,23 @@ impl LiveEngine {
                     self.read_pri_register(0x40_0708),
                     self.read_pri_register(0x40_0500),
                 ) {
-                    let method = trap_addr & 0x3ffc;
-                    let mut rmw_ok = true;
-                    let rmw_write: Option<(u64, u32)> = match method {
-                        // NVC3C0_SET_RESERVED_SW_METHOD07 (`_nv033593rm`, slot +0xb70)
-                        0x023c => match trap_data & 3 {
-                            1 => match self.read_pri_register(0x40_7024) {
-                                Some(v) => Some((0x40_7024, v & !0x0200_0000)),
-                                None => {
-                                    rmw_ok = false;
-                                    None
-                                }
+                    if self.pci_write32_checked(0x40_0500, ctl | 0x1_0000).is_ok() {
+                        let method = trap_addr & 0x3ffc;
+                        let rmw_ok = match method {
+                            // NVC3C0_SET_RESERVED_SW_METHOD07 (`_nv033593rm`, slot +0xb70)
+                            0x023c => match trap_data & 3 {
+                                1 => self.read_pri_register(0x40_7024).is_some_and(|v| {
+                                    self.pci_write32_checked(0x40_7024, v & !0x0200_0000)
+                                        .is_ok()
+                                }),
+                                2 => self.read_pri_register(0x40_7024).is_some_and(|v| {
+                                    self.pci_write32_checked(0x40_7024, v | 0x0200_0000)
+                                        .is_ok()
+                                }),
+                                _ => true,
                             },
-                            2 => match self.read_pri_register(0x40_7024) {
-                                Some(v) => Some((0x40_7024, v | 0x0200_0000)),
-                                None => {
-                                    rmw_ok = false;
-                                    None
-                                }
-                            },
-                            _ => None,
-                        },
-                        // NVC3C0_SET_RESERVED_SW_METHOD06 (`_nv033606rm`, slot +0xb60)
-                        0x0238 => match self.read_pri_register(0x41_9bf0) {
-                            Some(mut v) => {
+                            // NVC3C0_SET_RESERVED_SW_METHOD06 (`_nv033606rm`, slot +0xb60)
+                            0x0238 => self.read_pri_register(0x41_9bf0).is_some_and(|mut v| {
                                 if (trap_data & 2) != 0 {
                                     v |= 0x20;
                                 } else {
@@ -11871,37 +11907,28 @@ impl LiveEngine {
                                 } else {
                                     v &= !0x400;
                                 }
-                                Some((0x41_9bf0, v))
-                            }
-                            None => {
-                                rmw_ok = false;
-                                None
-                            }
-                        },
-                        // NVC3C0_SET_RESERVED_SW_METHOD12 (`_nv033585rm`, slot +0xb78)
-                        0x0250 => match self.read_pri_register(0x41_9bf0) {
-                            Some(v) => {
+                                self.pci_write32_checked(0x41_9bf0, v).is_ok()
+                            }),
+                            // NVC3C0_SET_RESERVED_SW_METHOD12 (`_nv033585rm`, slot +0xb78)
+                            0x0250 => self.read_pri_register(0x41_9bf0).is_some_and(|v| {
                                 let next = if (trap_data & 1) != 0 {
                                     v | 0x1000_0000
                                 } else {
                                     v & !0x1000_0000
                                 };
-                                Some((0x41_9bf0, next))
+                                self.pci_write32_checked(0x41_9bf0, next).is_ok()
+                            }),
+                            _ => true,
+                        };
+                        if rmw_ok && self.pci_write32_checked(0x40_0100, 0x10).is_ok() {
+                            method_serviced = true;
+                        } else {
+                            if (ctl & 0x1_0000) == 0 {
+                                let _ = self.pci_write32_checked(0x40_0500, ctl);
                             }
-                            None => {
-                                rmw_ok = false;
-                                None
-                            }
-                        },
-                        _ => None,
-                    };
-                    if rmw_ok
-                        && self.pci_write32_checked(0x40_0500, ctl | 0x1_0000).is_ok()
-                        && rmw_write
-                            .is_none_or(|(reg, val)| self.pci_write32_checked(reg, val).is_ok())
-                        && self.pci_write32_checked(0x40_0100, 0x10).is_ok()
-                    {
-                        method_serviced = true;
+                            trap_failed = true;
+                            io_err = true;
+                        }
                     } else {
                         trap_failed = true;
                         io_err = true;
@@ -11947,6 +11974,7 @@ impl LiveEngine {
                     }
                     if clear_res.is_err() {
                         ack_mask &= !0x0020_0000;
+                        io_err = true;
                     }
                 }
             }
@@ -11958,15 +11986,8 @@ impl LiveEngine {
             } else if !method_serviced {
                 break;
             }
-            match self.read_pri_register(0x40_0500) {
-                Some(ctl) => {
-                    if (ctl & 1) == 0 && self.pci_write32_checked(0x40_0500, ctl | 1).is_err() {
-                        io_err = true;
-                    }
-                }
-                None => {
-                    io_err = true;
-                }
+            if !self.restore_pgraph_fifo_access() {
+                io_err = true;
             }
         }
         if io_err && !pci_is_removed(self.pci) {
@@ -14132,6 +14153,7 @@ impl LiveEnginePool {
             engine.free_fault_ring_backing();
             engine.fault_ring.enabled = false;
             engine.fault_ring_disable_pending = false;
+            engine.pgraph_fifo_restore_pending = false;
             engine.clear_and_free();
             engine.bar1_ext_pdb = 0;
             engine.bar1_ext_pde1 = 0;
@@ -31062,6 +31084,27 @@ mod tests {
         clear_deferred_pfifo_poll_for_gpu(gpu_id);
         mock.with(|m| m.extra_regs.clear());
 
+        // Same-PBDMA case: PBDMA 0 has BOTH a deferred fatal fault AND a DEVICE W1C error.
+        mock.with(|m| {
+            m.extra_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
+            m.extra_regs
+                .insert(0x4_0108, PPBDMA_INTR_0_DEVICE | (1 << 16));
+            m.extra_regs.insert(0x4_00c0, 0xbadf_0000);
+        });
+        TEST_DEFERRED_POLL_COUNT.store(0, Ordering::SeqCst);
+        assert_eq!(
+            pool.service_interrupts_for_gpu_outcome(gpu_id, &mut full_batch),
+            PfifoPollOutcome::RetryableIoError,
+            "same-PBDMA sink deferral + DEVICE error must return RetryableIoError"
+        );
+        assert_eq!(
+            TEST_DEFERRED_POLL_COUNT.load(Ordering::SeqCst),
+            1,
+            "same-PBDMA capacity deferral notification must still be preserved"
+        );
+        clear_deferred_pfifo_poll_for_gpu(gpu_id);
+        mock.with(|m| m.extra_regs.clear());
+
         // Outer site: runlist 0x2a00 W1C failure while bridge owns PBDMA returns RetryableIoError.
         assert!(pbdma_poll_gate_for_bar0(bar0, true));
         mock.with(|m| {
@@ -31083,7 +31126,9 @@ mod tests {
         });
 
         // (4c) PGRAPH SW method trap rejects PRI-fault RMW input without acking 0x10
-        //      while still acknowledging independent PGRAPH interrupt bits.
+        //      while still acknowledging independent PGRAPH interrupt bits, and
+        //      `clear_pgraph_exceptions_into` errors report RetryableIoError while leaving
+        //      `0x0020_0000` pending.
         mock.with(|m| {
             m.pgraph_intr_val = 0x10 | 0x200;
             m.extra_regs.insert(0x40_0704, 0x023c);
@@ -31106,6 +31151,53 @@ mod tests {
             0xbadf_0000,
             "control register 0x40_7024 must not be overwritten on unreadable RMW input"
         );
+        // Exception cleanup error (`0x40_4000` FE HWW ESR reset fails) must return
+        // RetryableIoError and leave `0x0020_0000` pending instead of reporting Complete.
+        mock.with(|m| {
+            m.extra_regs.clear();
+            m.pgraph_intr_val = 0x0020_0000;
+            m.extra_regs.insert(0x40_0108, 0x1);
+            m.fail_reg_write = Some(0x40_4000);
+        });
+        assert_eq!(
+            pool.service_interrupts_for_gpu_outcome(gpu_id, &mut trap_batch),
+            PfifoPollOutcome::RetryableIoError,
+            "failed clear_pgraph_exceptions_into must return RetryableIoError"
+        );
+        assert_eq!(
+            mock.with(|m| m.pgraph_intr_val),
+            0x0020_0000,
+            "exception bit 0x0020_0000 must stay pending after cleanup error"
+        );
+        // Failed PGRAPH FIFO restore (`0x40_0500`) after acking the last interrupt is retained
+        // and retried on the next poll even when `0x40_0100` is zero.
+        mock.with(|m| {
+            m.fail_reg_write = Some(0x40_0500);
+            m.extra_regs.clear();
+            m.extra_regs.insert(0x40_0500, 0);
+            m.pgraph_intr_val = 0x200;
+        });
+        assert_eq!(
+            pool.service_interrupts_for_gpu_outcome(gpu_id, &mut trap_batch),
+            PfifoPollOutcome::RetryableIoError,
+            "failed 0x40_0500 FIFO restore must report RetryableIoError"
+        );
+        assert_eq!(mock.with(|m| m.pgraph_intr_val), 0);
+        assert!(pool.engines[0].pgraph_fifo_restore_pending);
+        // Still failing `0x40_0500` on zero `0x40_0100` proves the retry attempts restore.
+        assert_eq!(
+            pool.service_interrupts_for_gpu_outcome(gpu_id, &mut trap_batch),
+            PfifoPollOutcome::RetryableIoError,
+            "zero-status retry must re-attempt 0x40_0500 restore while pending"
+        );
+        assert!(pool.engines[0].pgraph_fifo_restore_pending);
+        mock.with(|m| m.fail_reg_write = None);
+        assert_eq!(
+            pool.service_interrupts_for_gpu_outcome(gpu_id, &mut trap_batch),
+            PfifoPollOutcome::Complete,
+            "retry with zero 0x40_0100 must finish pending 0x40_0500 FIFO restore"
+        );
+        assert!(!pool.engines[0].pgraph_fifo_restore_pending);
         mock.with(|m| {
             m.pgraph_intr_val = 0;
             m.extra_regs.clear();
@@ -31133,17 +31225,34 @@ mod tests {
         assert!(!pool.engines[0].fault_ring_cpu.is_null());
         // SAFETY: host test counter read.
         assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 0);
-        // Once hardware disable recovers, device-local rollback frees DMA backing
-        // still without stopping the shared UVM fault poller.
+        // Once hardware disable recovers, retained `retry_retirement` finishes ring cleanup
+        // without stopping the shared UVM fault poller for surviving peer GPUs.
+        let saved_active = pool.engines[0].active;
+        let saved_pci = pool.engines[0].pci;
+        pool.engines[0].active = false;
+        pool.engines[0].pci = core::ptr::null_mut();
+        assert!(!pool.engines[0].retry_retirement(pci));
+        assert_eq!(
+            TEST_UVM_FAULT_POLL_STOPS.load(Ordering::SeqCst),
+            0,
+            "retained retirement retry must not stop peer UVM fault polling on failure"
+        );
         mock.with(|m| {
             m.fail_reg_write = None;
         });
-        assert!(pool.engines[0].disable_replayable_fault_ring_hw());
-        assert_eq!(TEST_UVM_FAULT_POLL_STOPS.load(Ordering::SeqCst), 0);
+        assert!(pool.engines[0].retry_retirement(pci));
+        assert_eq!(
+            TEST_UVM_FAULT_POLL_STOPS.load(Ordering::SeqCst),
+            0,
+            "retained retirement retry must not stop peer UVM fault polling on success"
+        );
         assert!(!pool.engines[0].fault_ring_disable_pending);
         assert!(pool.engines[0].fault_ring_cpu.is_null());
         // SAFETY: host test counter read.
         assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 1);
+        pool.engines[0].gpu_id = gpu_id;
+        pool.engines[0].active = saved_active;
+        pool.engines[0].pci = saved_pci;
         // Second test: `ring.enable` fails on `FAULT_BUFFER_HI` (`0x10_0e3c`), and
         // device-local rollback disables `0x10_0e48` and frees DMA backing immediately
         // without stopping the shared fault poller.

@@ -57,6 +57,7 @@ struct Pci {
     trap_addr: Option<u32>,
     trap_data: Option<u32>,
     rmw_val: Option<u32>,
+    fail_write_reg: Option<u64>,
     accesses: Vec<(char, u64, u32)>,
 }
 
@@ -79,8 +80,13 @@ unsafe fn nv_rs_pci_read32(pci: *mut Pci, reg: u64, out: *mut u32) -> i32 {
 }
 
 unsafe fn nv_rs_pci_write32(pci: *mut Pci, reg: u64, value: u32) -> i32 {
-    unsafe { &mut *pci }.accesses.push(('w', reg, value));
-    0
+    let pci = unsafe { &mut *pci };
+    pci.accesses.push(('w', reg, value));
+    if pci.fail_write_reg == Some(reg) {
+        -5
+    } else {
+        0
+    }
 }
 
 struct LiveEngine {
@@ -88,6 +94,7 @@ struct LiveEngine {
     pci: *mut Pci,
     gpu_id: u32,
     runtime_gen: u64,
+    pgraph_fifo_restore_pending: bool,
 }
 
 #[derive(Default)]
@@ -140,11 +147,18 @@ fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
         trap_addr: Some(0),
         trap_data: Some(0),
         rmw_val: Some(0),
+        fail_write_reg: None,
         accesses: Vec::new(),
     };
     let mut batch = FatalFaultBatch;
-    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }
-        .service_interrupts(&mut batch);
+    LiveEngine {
+        active: true,
+        pci: &mut pci,
+        gpu_id: 0,
+        runtime_gen: 1,
+        pgraph_fifo_restore_pending: false,
+    }
+    .service_interrupts(&mut batch);
     pci.accesses
 }
 
@@ -180,15 +194,60 @@ fn invalid_trap_inputs_leave_method_pending_and_service_other_bits() {
         trap_addr: Some(0x023c),
         trap_data: Some(1),
         rmw_val: Some(0xbadf_0000),
+        fail_write_reg: None,
         accesses: Vec::new(),
     };
     let mut batch = FatalFaultBatch;
-    let outcome = LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }
-        .service_interrupts_outcome(&mut batch);
+    let outcome = LiveEngine {
+        active: true,
+        pci: &mut pci,
+        gpu_id: 0,
+        runtime_gen: 1,
+        pgraph_fifo_restore_pending: false,
+    }
+    .service_interrupts_outcome(&mut batch);
     assert_eq!(outcome, PfifoPollOutcome::RetryableIoError);
     let writes: Vec<_> = pci.accesses.iter().copied()
         .filter(|&(op, _, _)| op == 'w').collect();
-    assert_eq!(writes, vec![('w', 0x40_0100, 0x200), ('w', 0x40_0500, 1)]);
+    assert_eq!(
+        writes,
+        vec![
+            ('w', 0x40_0500, 0x1_0000),
+            ('w', 0x40_0500, 0),
+            ('w', 0x40_0100, 0x200),
+            ('w', 0x40_0500, 1),
+        ]
+    );
+}
+
+#[test]
+fn failed_fifo_restore_retries_on_zero_status_poll() {
+    let mut pci = Pci {
+        status: [Some(0x200), Some(0)].into(),
+        trap_addr: Some(0),
+        trap_data: Some(0),
+        rmw_val: Some(0),
+        fail_write_reg: Some(0x40_0500),
+        accesses: Vec::new(),
+    };
+    let mut batch = FatalFaultBatch;
+    let mut eng = LiveEngine {
+        active: true,
+        pci: &mut pci,
+        gpu_id: 0,
+        runtime_gen: 1,
+        pgraph_fifo_restore_pending: false,
+    };
+    assert_eq!(eng.service_interrupts_outcome(&mut batch), PfifoPollOutcome::RetryableIoError);
+    assert!(eng.pgraph_fifo_restore_pending);
+    unsafe { &mut *eng.pci }.fail_write_reg = None;
+    unsafe { &mut *eng.pci }.status.push_back(Some(0));
+    unsafe { &mut *eng.pci }.accesses.clear();
+    assert_eq!(eng.service_interrupts_outcome(&mut batch), PfifoPollOutcome::Complete);
+    assert!(!eng.pgraph_fifo_restore_pending);
+    let writes: Vec<_> = unsafe { &*eng.pci }.accesses.iter().copied()
+        .filter(|&(op, _, _)| op == 'w').collect();
+    assert_eq!(writes, vec![('w', 0x40_0500, 1)]);
 }
 """
 
@@ -200,7 +259,8 @@ class GrInterruptServiceTests(unittest.TestCase):
         methods = re.findall(
             r"^    (?:pub(?:\(crate\))? )?fn (?:pci_read32_checked|"
             r"pci_write32_checked|read_pci_checked|read_pri_register|"
-            r"service_interrupts_outcome|service_interrupts)\(.*?^    \}",
+            r"restore_pgraph_fifo_access|service_interrupts_outcome|"
+            r"service_interrupts)\(.*?^    \}",
             live, re.MULTILINE | re.DOTALL,
         )
         reader = re.search(

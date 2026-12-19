@@ -1076,8 +1076,7 @@ pub fn service_pbdma_intr_with_sink(
                         outcome.pbdma_device_error_mask |= 1u32 << p;
                     }
                 }
-                Ok(false) => {}
-                Err(_) => {
+                Ok(false) | Err(_) => {
                     outcome.pbdma_device_error_mask |= 1u32 << p;
                 }
             }
