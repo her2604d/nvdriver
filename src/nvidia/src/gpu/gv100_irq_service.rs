@@ -1056,11 +1056,15 @@ pub fn service_pbdma_intr_with_sink(
     let reg1 = PPBDMA_INTR_1_BASE + p * PPBDMA_STRIDE;
     let i0 = io.read32(reg0)?;
     let i1 = io.read32(reg1)?;
+    let unreadable_bank = is_pri_fault_word(i0) || is_pri_fault_word(i1);
     let valid_i0 = if !is_pri_fault_word(i0) { i0 } else { 0 };
     let valid_i1 = if !is_pri_fault_word(i1) { i1 } else { 0 };
     let fatal_i0 = valid_i0 & !PPBDMA_INTR_0_DEVICE;
     let is_fatal = capture_fatal && (fatal_i0 != 0 || valid_i1 != 0);
     if is_fatal && !sink.can_accept() {
+        if unreadable_bank {
+            outcome.pbdma_device_error_mask |= 1u32 << p;
+        }
         // Preserve pending fatal PBDMA bits in hardware until the recovery ring has
         // capacity so no cleared fatal Xid 32 is ever dropped, while still servicing
         // and acknowledging benign `DEVICE` SW-method interrupts that need no record.
@@ -1129,7 +1133,7 @@ pub fn service_pbdma_intr_with_sink(
     if let Some(e) = w_err {
         return Err(e);
     }
-    if device_incomplete {
+    if device_incomplete || unreadable_bank {
         return Ok(PbdmaServiceStep::DeviceIncomplete);
     }
     Ok(PbdmaServiceStep::Serviced)
@@ -1389,7 +1393,10 @@ impl StormGuardedServicer {
             *budget -= 1;
             if (fifo & PFIFO_INTR_0_RUNLIST_EVENT) != 0 {
                 let rl_evt = io.read32(PFIFO_INTR_RUNLIST)?;
-                if rl_evt != 0 && rl_evt != u32::MAX {
+                if is_pri_fault_word(rl_evt) {
+                    return Err(NvStatus(0x40));
+                }
+                if rl_evt != 0 {
                     io.write32(PFIFO_INTR_RUNLIST, rl_evt)?;
                 }
             }
@@ -1415,7 +1422,10 @@ impl StormGuardedServicer {
             }
             if (fifo & PFIFO_INTR_0_MMU_FAULT) != 0 {
                 let fault_id = io.read32(PFIFO_INTR_MMU_FAULT_ID)?;
-                if fault_id != 0 && fault_id != u32::MAX {
+                if is_pri_fault_word(fault_id) {
+                    return Err(NvStatus(0x40));
+                }
+                if fault_id != 0 {
                     io.write32(PFIFO_INTR_MMU_FAULT_ID, fault_id)?;
                 }
             }
@@ -1813,6 +1823,17 @@ mod tests {
                         fifo & !PFIFO_INTR_0_RUNLIST_EVENT
                     } else {
                         fifo | PFIFO_INTR_0_RUNLIST_EVENT
+                    };
+                    self.regs.insert(PFIFO_INTR_0, next_fifo);
+                }
+                PFIFO_INTR_MMU_FAULT_ID => {
+                    let next = self.get(PFIFO_INTR_MMU_FAULT_ID) & !value;
+                    self.regs.insert(PFIFO_INTR_MMU_FAULT_ID, next);
+                    let fifo = self.get(PFIFO_INTR_0);
+                    let next_fifo = if next == 0 {
+                        fifo & !PFIFO_INTR_0_MMU_FAULT
+                    } else {
+                        fifo | PFIFO_INTR_0_MMU_FAULT
                     };
                     self.regs.insert(PFIFO_INTR_0, next_fifo);
                 }
@@ -4445,7 +4466,7 @@ mod tests {
         let step =
             service_pbdma_intr_with_sink(&mut gpu, 0, &mut out, &mut VecSink(&mut recorded), true)
                 .expect("read succeeds");
-        assert_eq!(step, PbdmaServiceStep::Serviced);
+        assert_eq!(step, PbdmaServiceStep::DeviceIncomplete);
         assert!(recorded.is_empty(), "PRI fault word must not report Xid 32");
         assert_eq!(out.pbdma_intr1, 0);
         assert_eq!(
@@ -4455,7 +4476,7 @@ mod tests {
         );
 
         // Case B: INTR_0 == 0xbad0_0008 (PRI error), INTR_1 == 0x4 (valid fatal) ->
-        // ignores INTR_0 while capturing and acknowledging INTR_1.
+        // ignores INTR_0 while capturing and acknowledging INTR_1, still returning incomplete.
         gpu.set(PPBDMA_INTR_0_BASE, 0xbad0_0008);
         gpu.set(PPBDMA_INTR_1_BASE, 0x4);
         gpu.set(PFIFO_PBDMA_STATUS_INST_BASE, 0x8002_2222);
@@ -4463,7 +4484,7 @@ mod tests {
         let step2 =
             service_pbdma_intr_with_sink(&mut gpu, 0, &mut out2, &mut VecSink(&mut recorded), true)
                 .expect("read succeeds");
-        assert_eq!(step2, PbdmaServiceStep::Serviced);
+        assert_eq!(step2, PbdmaServiceStep::DeviceIncomplete);
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].1, XID_PBDMA_ERROR);
         assert_eq!(recorded[0].0.exception, 0);
@@ -4891,5 +4912,56 @@ mod tests {
             StormGuardedServicer::mask_stall(&mut FixedEn0(0x200), mask),
             Ok(())
         );
+    }
+
+    #[test]
+    fn drain_pfifo_rejects_pri_fault_words_in_mmu_fault_id_and_runlist() {
+        // Case A: PFIFO_INTR_MMU_FAULT_ID returns PRI error `0xbadf_1000` -> rejected
+        // without W1C, PFIFO source tagged with error, pending bits preserved.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_INTR_0, PMC_BIT_PFIFO);
+        gpu.set(PFIFO_INTR_0, PFIFO_INTR_0_MMU_FAULT);
+        gpu.set(PFIFO_INTR_MMU_FAULT_ID, 0xbadf_1000);
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut out = ServiceOutcome::default();
+        let err = svc
+            .drain_masked_into_with_sink(&mut gpu, &mut out, &mut ())
+            .expect_err("PRI fault word in MMU_FAULT_ID must report error");
+        assert_eq!(err, NvStatus(0x40));
+        assert_eq!(out.error_source_mask & PMC_BIT_PFIFO, PMC_BIT_PFIFO);
+        assert_eq!(gpu.get(PFIFO_INTR_MMU_FAULT_ID), 0xbadf_1000);
+        assert_eq!(gpu.get(PFIFO_INTR_0), PFIFO_INTR_0_MMU_FAULT);
+
+        // Case B: PFIFO_INTR_RUNLIST returns PRI error `0xbad0_0001` -> rejected without W1C.
+        let mut gpu2 = FakeGpu::new();
+        gpu2.set(PMC_INTR_0, PMC_BIT_PFIFO);
+        gpu2.set(PFIFO_INTR_0, PFIFO_INTR_0_RUNLIST_EVENT);
+        gpu2.set(PFIFO_INTR_RUNLIST, 0xbad0_0001);
+        let mut svc2 = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut out2 = ServiceOutcome::default();
+        let err2 = svc2
+            .drain_masked_into_with_sink(&mut gpu2, &mut out2, &mut ())
+            .expect_err("PRI fault word in PFIFO_INTR_RUNLIST must report error");
+        assert_eq!(err2, NvStatus(0x40));
+        assert_eq!(out2.error_source_mask & PMC_BIT_PFIFO, PMC_BIT_PFIFO);
+        assert_eq!(gpu2.get(PFIFO_INTR_RUNLIST), 0xbad0_0001);
+        assert_eq!(gpu2.get(PFIFO_INTR_0), PFIFO_INTR_0_RUNLIST_EVENT);
+
+        // Case C: readable words still acknowledge cleanly.
+        let mut gpu3 = FakeGpu::new();
+        gpu3.set(PMC_INTR_0, PMC_BIT_PFIFO);
+        gpu3.set(
+            PFIFO_INTR_0,
+            PFIFO_INTR_0_RUNLIST_EVENT | PFIFO_INTR_0_MMU_FAULT,
+        );
+        gpu3.set(PFIFO_INTR_RUNLIST, 0x3);
+        gpu3.set(PFIFO_INTR_MMU_FAULT_ID, 0x5);
+        let mut svc3 = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut out3 = ServiceOutcome::default();
+        svc3.drain_masked_into_with_sink(&mut gpu3, &mut out3, &mut ())
+            .expect("readable runlist and MMU fault ID words must drain cleanly");
+        assert_eq!(gpu3.get(PFIFO_INTR_RUNLIST), 0);
+        assert_eq!(gpu3.get(PFIFO_INTR_MMU_FAULT_ID), 0);
+        assert_eq!(gpu3.get(PFIFO_INTR_0), 0);
     }
 }

@@ -31084,7 +31084,7 @@ mod tests {
         clear_deferred_pfifo_poll_for_gpu(gpu_id);
         mock.with(|m| m.extra_regs.clear());
 
-        // Same-PBDMA case: PBDMA 0 has BOTH a deferred fatal fault AND a DEVICE W1C error.
+        // Same-PBDMA case 1: PBDMA 0 has BOTH a deferred fatal fault AND unreadable METHOD0.
         mock.with(|m| {
             m.extra_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
             m.extra_regs
@@ -31095,7 +31095,7 @@ mod tests {
         assert_eq!(
             pool.service_interrupts_for_gpu_outcome(gpu_id, &mut full_batch),
             PfifoPollOutcome::RetryableIoError,
-            "same-PBDMA sink deferral + DEVICE error must return RetryableIoError"
+            "same-PBDMA sink deferral + unreadable METHOD0 must return RetryableIoError"
         );
         assert_eq!(
             TEST_DEFERRED_POLL_COUNT.load(Ordering::SeqCst),
@@ -31104,6 +31104,32 @@ mod tests {
         );
         clear_deferred_pfifo_poll_for_gpu(gpu_id);
         mock.with(|m| m.extra_regs.clear());
+
+        // Same-PBDMA case 2: readable METHOD0 clears slots, then DEVICE W1C (`0x4_0108`) fails.
+        mock.with(|m| {
+            m.extra_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
+            m.extra_regs
+                .insert(0x4_0108, PPBDMA_INTR_0_DEVICE | (1 << 16));
+            m.extra_regs.insert(0x4_00c0, 0x8000_0000);
+            m.extra_regs.insert(0x4_0000, 0x8000_5678);
+            m.fail_reg_write = Some(0x4_0108);
+        });
+        TEST_DEFERRED_POLL_COUNT.store(0, Ordering::SeqCst);
+        assert_eq!(
+            pool.service_interrupts_for_gpu_outcome(gpu_id, &mut full_batch),
+            PfifoPollOutcome::RetryableIoError,
+            "same-PBDMA sink deferral + failed 0x4_0108 DEVICE W1C must return RetryableIoError"
+        );
+        assert_eq!(
+            TEST_DEFERRED_POLL_COUNT.load(Ordering::SeqCst),
+            1,
+            "same-PBDMA capacity deferral notification must still be preserved on W1C error"
+        );
+        clear_deferred_pfifo_poll_for_gpu(gpu_id);
+        mock.with(|m| {
+            m.fail_reg_write = None;
+            m.extra_regs.clear();
+        });
 
         // Outer site: runlist 0x2a00 W1C failure while bridge owns PBDMA returns RetryableIoError.
         assert!(pbdma_poll_gate_for_bar0(bar0, true));

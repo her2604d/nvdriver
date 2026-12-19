@@ -14653,6 +14653,7 @@ struct nv_rs_pgraph_rc_gpu_queue {
     unsigned long req_not_before;
     bool poll_retry_needed;
     bool poll_inflight;
+    bool poll_external_queued;
     bool poll_delayed;
     u64 poll_runtime_gen;
     unsigned long poll_not_before;
@@ -14673,6 +14674,7 @@ static u32 nv_rs_pgraph_rc_inflight_gpu_id;
 static u64 nv_rs_pgraph_rc_inflight_inst_ptr;
 static bool nv_rs_pgraph_rc_inflight_stale;
 static bool nv_rs_pgraph_rc_stopping;
+static struct task_struct *nv_rs_pgraph_rc_poll_task;
 
 static bool nv_rs_pgraph_rc_inflight_is_stale(void)
 {
@@ -14748,6 +14750,7 @@ static void nv_rs_pgraph_rc_clear_gpu_locked(struct nv_rs_pgraph_rc_gpu_queue *q
     q->req_not_before = 0;
     q->poll_retry_needed = false;
     q->poll_inflight = false;
+    q->poll_external_queued = false;
     q->poll_delayed = false;
     q->poll_runtime_gen = 0;
     q->poll_not_before = 0;
@@ -14817,6 +14820,8 @@ u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry)
                 }
                 q->poll_runtime_gen = 0;
                 q->poll_retry_needed = true;
+                if (!(q->poll_inflight && READ_ONCE(nv_rs_pgraph_rc_poll_task) == current))
+                    q->poll_external_queued = true;
                 queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
             }
         }
@@ -14879,6 +14884,8 @@ void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id, u64 runtime_gen)
                 q->poll_not_before = 0;
             }
             q->poll_retry_needed = true;
+            if (!(q->poll_inflight && READ_ONCE(nv_rs_pgraph_rc_poll_task) == current))
+                q->poll_external_queued = true;
             queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
         }
     }
@@ -15055,6 +15062,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                         poll_runtime_gen = q->poll_runtime_gen;
                         poll_retries = q->poll_retries;
                         q->poll_retry_needed = false;
+                        q->poll_external_queued = false;
                         q->poll_delayed = false;
                         q->poll_not_before = 0;
                         q->poll_runtime_gen = 0;
@@ -15142,8 +15150,10 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         }
         if (poll_gpu_id != 0 && nv_rs_rmapi_state) {
             nv_rs_rmapi_lock_acquire();
+            WRITE_ONCE(nv_rs_pgraph_rc_poll_task, current);
             poll_blocked_runtime_gen =
                 nv_rs_rmapi_service_interrupts_for_gpu(poll_gpu_id, poll_runtime_gen);
+            WRITE_ONCE(nv_rs_pgraph_rc_poll_task, NULL);
             mutex_unlock(&nv_rs_rmapi_lock);
             if (poll_blocked_runtime_gen != 0 &&
                 poll_retries >= NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
@@ -15185,13 +15195,13 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                                 q->poll_delayed = true;
                                 q->poll_not_before = retry_at;
                             }
-                        } else if (q->poll_retry_needed &&
+                        } else if (q->poll_retry_needed && !q->poll_external_queued &&
                                    (q->poll_runtime_gen == 0 ||
                                     q->poll_runtime_gen == poll_blocked_runtime_gen)) {
-                            /* Retry budget exhausted for this generation: drop any same-generation
-                             * self-requeue or ring-full wildcard retry originated during the
-                             * exhausted pass so retries cannot reset to 0 and spin unboundedly.
-                             * Keep any newer nonzero generation queued. */
+                            /* Retry budget exhausted for this generation: drop only synchronous
+                             * self-requeues originated during this exhausted pass; preserve any
+                             * independent bridge handback, GR-reset rearm, or newer-generation
+                             * wakeup queued concurrently from another thread. */
                             q->poll_retry_needed = false;
                             q->poll_runtime_gen = 0;
                             q->poll_retries = 0;
