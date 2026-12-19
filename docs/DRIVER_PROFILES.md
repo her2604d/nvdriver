@@ -98,6 +98,10 @@ configuration, e.g. debug-only classes) and are not compared with the tree.
 `facts.json` carries a generation record: the sha256 of every data file and oracle vector one `add` wrote. It is
 written last, and `releases()` (so `generate` and `report`) refuses a release whose files do not match it, as an
 interrupted or overlapping `add` leaves them; run `add` for that release again.
+The record lists the data files of nvdriver's own generation (`GENERATION_DATA` in `tools/driver_profile.py`), so a
+release that a checkout of an earlier nvdriver extracted (before `rpc.json`, say) is refused the same way, and with
+it every `generate` and `report` that reads it. `add` of one release does not refresh the others: re-`add` each such
+release from its own clean tree (the inputs of a completed `add` are reused, see above) before the next `generate`.
 In a checkout without the Rust profile module the vectors may be absent; the report then lists each one as
 not compared, and a key or control change whose use in nvdriver's code cannot be looked up there as blocking.
 
@@ -116,8 +120,13 @@ The report lists, per section, what changed:
 7. **Reference functions** nvdriver cites (`kgsp*_IMPL`, `_kgsp*`, ...) whose body changed (`body_sha256` in
    `references.json`: comments removed and whitespace collapsed outside string and character literals, which stay
    as written; a release extracted before that field compares its older digest).
+8. **GSP-RM RPC interface** (`rpc.json`, `tools/gsp_rpc_profile.py`, `crate::gpu::gsp_event`): RPC functions
+   nvidia_rs sends with a fixed number that were renumbered or removed, event handlers of `_kgspProcessRpcEvent` that
+   are new or whose body changed, request layouts nvidia_rs encodes, and what `kgspInitRm` sends once GSP-RM answers.
+   The 580.178.04 interface built into nvdriver is `analysis/gsp-rpc/580.178.04.json`
+   (`src/nvidia/src/gpu/gsp_event_base.rs`, `python3 tools/gsp_rpc_profile.py --base [--check]`).
 
-Every item of sections 2 to 7 is ported REA-first (AGENTS.md section 1) or found not to matter, then closed by
+Every item of sections 2 to 8 is ported REA-first (AGENTS.md section 1) or found not to matter, then closed by
 adding its id to `analysis/driver-profiles/<release>/reviewed.json`
 (`{"<id>": {"evidence": "<digest from the report>", "note": "what was done, commit"}}`) and running
 `python3 tools/driver_profile.py generate`. The digest covers the data the item was raised on: when a re-extraction

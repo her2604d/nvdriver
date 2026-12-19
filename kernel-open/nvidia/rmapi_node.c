@@ -1407,6 +1407,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
         .unpriv_profiling = nv_rs_unpriv_profiling(),
         .nvlink = nv_rs_nvlink_enabled(),
         .enable_resizable_bar = nv_rs_pci_resizable_bar_enabled(),
+        .enable_pcie_relaxed_ordering = nv_rs_pci_relaxed_ordering_mode(),
     };
 
     (void)v;
@@ -1515,8 +1516,8 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
 {
     struct nv_rs_rmapi_gpu_node *node = m->private;
     unsigned long flags;
-    u16 vid = 0, did = 0, svid = 0, sdid = 0;
-    u32 irq = 0, gpu_id = 0, boot0 = 0;
+    u16 did = 0, svid = 0, sdid = 0;
+    u32 irq = 0, gpu_id = 0;
     u64 dma_mask = 0;
     int minor = -1;
     int rate = node ? atomic_read(&node->tensor_fp32_rate) : 0;
@@ -1536,7 +1537,6 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
     if (node) {
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         if (node->live && node->pdev) {
-            vid = node->pdev->vendor;
             did = node->pdev->device;
             svid = node->pdev->subsystem_vendor;
             sdid = node->pdev->subsystem_device;
@@ -1554,7 +1554,6 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
             is_platform = true;
         }
         gpu_id = node->gpu_id;
-        boot0 = node->boot0;
         minor = node->minor_index;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     }
@@ -1574,31 +1573,8 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
     model = nv_rs_device_name(did, svid, sdid, &model_len);
     seq_printf(m, "Model: \t\t %.*s\n", (int)model_len, model);
     seq_printf(m, "IRQ:   \t\t %u\n", irq);
-    if (have_pdev) {
-        if (!have_uuid) {
-            u32 pci_dev_id = ((u32)did << 16) | (u32)vid;
-            u32 pci_sub_id = ((u32)sdid << 16) | (u32)svid;
-            u32 w0 = pci_dev_id ^ 0x56313030u;
-            u32 w1 = pci_sub_id ^ boot0;
-            u32 w2 = gpu_id ^ 0x4e565253u;
-            u32 w3 = ((boot0 << 13) | (boot0 >> 19)) ^ ((gpu_id >> 5) | (gpu_id << 27));
-            uuid[0] = (u8)w0;
-            uuid[1] = (u8)(w0 >> 8);
-            uuid[2] = (u8)(w0 >> 16);
-            uuid[3] = (u8)(w0 >> 24);
-            uuid[4] = (u8)w1;
-            uuid[5] = (u8)(w1 >> 8);
-            uuid[6] = (u8)(w1 >> 16);
-            uuid[7] = (u8)(w1 >> 24);
-            uuid[8] = (u8)w2;
-            uuid[9] = (u8)(w2 >> 8);
-            uuid[10] = (u8)(w2 >> 16);
-            uuid[11] = (u8)(w2 >> 24);
-            uuid[12] = (u8)w3;
-            uuid[13] = (u8)(w3 >> 8);
-            uuid[14] = (u8)(w3 >> 16);
-            uuid[15] = (u8)(w3 >> 24);
-        }
+    /* stock nv_procfs_read_gpu_info: print placeholder until first open populates the hardware UUID */
+    if (have_uuid) {
         seq_printf(m, "GPU UUID: \t GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
                    uuid[0], uuid[1], uuid[2], uuid[3],
                    uuid[4], uuid[5], uuid[6], uuid[7],

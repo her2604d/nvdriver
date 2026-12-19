@@ -160,8 +160,9 @@
  "generation": {
   "data/class-db.json": "b490dd0e37cb4885c3c6931c9068f9aaa483b5beae5ad84d6f3c5716e4fc0ed1",
   "data/keys.json": "71677d0bfadd69f57a18c39686bacf30c74944478686c0a6f209908fad5d84f3",
-  "data/references.json": "3e9068c0a6687e042b03fffe16aa590f9f8033148b0117e141368ba98f5ba6da",
+  "data/references.json": "da32f5addbbad3f5c087a7ea4d3e838c4775977a0eab098857e1279b661b92e1",
   "data/rmapi-tables-open.json": "2731946e86f7fa5db0303832c49c2e8e95e86a53884f552d7e452b886f194fe1",
+  "data/rpc.json": "334a4bfb64b7507e8f46f172b4576dc2ba9e17b52633e9059ad9bc180b5a6a32",
   "data/sources.json": "a8d710b1bee51489c356f416e895ca3fbf8c19958e63354c9d06a300fbf5ca7c",
   "data/uvm.json": "73ccc525826d94d874741a844cd1e57e70103da317c3552e1ddcb633a8c75c67",
   "vectors/gmcapi.rs": "cea3ed5174ead249f45fc664598ebedae4f2e2afb440b0e220a74645e2bc41d6",

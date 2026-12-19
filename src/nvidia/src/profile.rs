@@ -46,6 +46,8 @@ pub struct DriverProfile {
     pub tables: Tables,
     /// The CPU-RM class database per AD10x chip (`gpuBuildClassDB`).
     pub class_db: &'static [ChipClasses],
+    /// The GSP-RM RPC interface: function/event numbers, `_kgspProcessRpcEvent`'s dispatch, structure layouts.
+    pub rpc: &'static crate::gpu::gsp_event::RpcAbi,
     pub uvm: Uvm,
     pub rusd: Rusd,
     pub defaults: Defaults,

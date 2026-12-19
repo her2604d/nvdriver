@@ -825,27 +825,19 @@ pub fn closing_mask(block: &Block, live: &PageMask, start: u64, end: u64) -> Pag
 // through these functions, so the tests below check the ones it runs.
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The bound of an eagerly backed managed mmap (`uvm_managed` 0 and 1, and a mode-2 mmap that runs as mode 1): every
-/// page is allocated at mmap, so one mmap may not take more than 256 MiB at once. Stock has no such bound (its mmap
-/// allocates only the block table); a lazy range has none either.
-pub const EAGER_MAX_BYTES: u64 = 256 << 20;
-
 /// Pages a managed range may hold: the kernel keeps them in a `u32` (16 TiB of VA).
 pub const RANGE_MAX_PAGES: u64 = u32::MAX as u64;
 
 /// Whether a managed mmap of `length` bytes may be backed (the kernel's `managed_map_cpu_gpu`, which answers
-/// NV_ERR_NO_MEMORY otherwise): a non-zero multiple of 4 KiB; eager at most [`EAGER_MAX_BYTES`]; lazy bounded only by
-/// the VA (at most [`RANGE_MAX_PAGES`] pages) and the block table's own allocation, which may fail as stock's
+/// NV_ERR_NO_MEMORY otherwise): a non-zero multiple of 4 KiB, with at most [`RANGE_MAX_PAGES`] pages (16 TiB of VA).
+/// Stock `nvidia-uvm` imposes no 256 MiB per-mapping cap; an eager range's live pages are bounded by the host-RAM
+/// budget in `eager_pages_admit`, and a lazy range by its block table's own allocation, which may fail as stock's
 /// `uvm_kvmalloc_zero` of the table does (uvm_va_range.c:226-233, NV_ERR_NO_MEMORY at :252-253).
-pub fn mmap_length_ok(lazy: bool, length: u64) -> bool {
+pub fn mmap_length_ok(_lazy: bool, length: u64) -> bool {
     if length == 0 || !length.is_multiple_of(PAGE_SIZE) {
         return false;
     }
-    if lazy {
-        length / PAGE_SIZE <= RANGE_MAX_PAGES
-    } else {
-        length <= EAGER_MAX_BYTES
-    }
+    length / PAGE_SIZE <= RANGE_MAX_PAGES
 }
 
 /// Default `uvm_managed` mode (stage S4b lazy sysmem; stages S5/S6 modes 3 and 4 are opt-in until hardware-validated).

@@ -64,6 +64,8 @@ struct Mock {
     /// Optional post-clear failure for `managed_unmap_gpu`: clears the matching mapping before
     /// returning the injected status (modelling a post-clear TLB invalidate timeout).
     managed_unmap_post_clear_fail: Option<(&'static str, NvStatus)>,
+    /// Recorded `ManagedUnmapReason` for each `managed_unmap_gpu` call.
+    managed_unmap_reasons: Vec<ManagedUnmapReason>,
     /// Every `prepare_external_replace_tables` call observed (even when succeeding).
     prepare_replace_calls: Vec<String>,
     /// Every `release_external_replace_reservations` call observed.
@@ -604,7 +606,9 @@ impl Backend for Mock {
         token: u64,
         base: u64,
         length: u64,
+        reason: ManagedUnmapReason,
     ) -> Result<NvStatus, Unavailable> {
+        self.managed_unmap_reasons.push(reason);
         let key = format!("managed_unmap_gpu {token:x} {base:x} {length:x}");
         let st = self.step("managed_unmap_gpu", key.clone());
         if st != status::OK {
@@ -4470,6 +4474,11 @@ fn set_range_group_matches_580_layout_and_non_migratable_migration() {
             "managed_unmap_gpu 101 50020000 20000",
         ]
     );
+    assert_eq!(
+        core::mem::take(&mut mock.managed_unmap_reasons),
+        vec![ManagedUnmapReason::ExplicitRevoke],
+        "CPU-preferred non-migratable UVM_SET_RANGE_GROUP must pass ExplicitRevoke"
+    );
     let rg_at = |file: &File<32, 4>, addr: u64| -> u64 {
         file.va_space()
             .unwrap()
@@ -5783,29 +5792,24 @@ fn ranges_stay_sorted_through_a_managed_split_and_vma_close() {
 }
 
 #[test]
-fn eager_uvm_kernel_pages_have_a_request_cap_and_a_host_budget() {
+fn eager_uvm_kernel_pages_have_a_host_budget() {
     const G: u64 = 1 << 30;
     let budget = 64 * G; // half of a 128 GiB host
-                         // ordinary pools and managed ranges fit
+                         // ordinary pools and managed ranges fit, including a large single managed mmap (> 256 MiB)
     assert!(eager_pages_admit(0, 0x1000, budget));
-    assert!(eager_pages_admit(G, EAGER_MAX_BYTES, budget));
-    // path 1: one 64 GiB UVM_ALLOC_SEMAPHORE_POOL
+    assert!(eager_pages_admit(G, 256 << 20, budget));
+    assert!(eager_pages_admit(0, 4 * G, budget), "4 GiB managed mmap");
+    assert!(eager_pages_admit(G, 8 * G, budget), "8 GiB managed mmap");
+    // a single request may use the whole budget but no more
+    assert!(eager_pages_admit(0, 64 * G, budget));
     assert!(
-        !eager_pages_admit(0, 64 * G, budget),
-        "64 GiB pool admitted"
+        !eager_pages_admit(0, 64 * G + 0x1000, budget),
+        "over budget"
     );
+    // many mmaps: the live total stops at the budget
+    assert!(eager_pages_admit(budget - 4 * G, 4 * G, budget));
     assert!(
-        !eager_pages_admit(0, EAGER_MAX_BYTES + 0x1000, budget),
-        "request cap"
-    );
-    // path 2: many 256 MiB mmaps; the live total stops at the budget
-    assert!(eager_pages_admit(
-        budget - EAGER_MAX_BYTES,
-        EAGER_MAX_BYTES,
-        budget
-    ));
-    assert!(
-        !eager_pages_admit(budget - EAGER_MAX_BYTES + 0x1000, EAGER_MAX_BYTES, budget),
+        !eager_pages_admit(budget - 4 * G + 0x1000, 4 * G, budget),
         "budget"
     );
     assert!(
@@ -8483,4 +8487,119 @@ fn tools_ioctls_follow_uvm_tools_c() {
         false,
     );
     assert_eq!((result, ioctl::get64(&block, 24)), (status::NO_MEMORY.0, 0));
+}
+
+#[test]
+fn managed_unmap_gpu_distinguishes_cpu_migrate_from_explicit_revoke() {
+    fn run(file: &mut File<32, 4>, mock: &mut Mock, cmd: u32, block: &mut [u8]) -> u32 {
+        assert_eq!(
+            file.ioctl(&ENV, mock, cmd, block, MmTarget::NotUvm)
+                .unwrap(),
+            0
+        );
+        let off = ioctl::route_of(cmd).unwrap().status;
+        u32::from_le_bytes(block[off..off + 4].try_into().unwrap())
+    }
+
+    let mut file = File::<32, 4>::open();
+    let mut mock = Mock::default();
+
+    let mut init = vec![0u8; 0x10];
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &mut init),
+        0
+    );
+    let mut reg_gpu = vec![0u8; 0x28];
+    reg_gpu[0..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_REGISTER_GPU, &mut reg_gpu),
+        0
+    );
+    let mut reg_va = vec![0u8; 0x20];
+    reg_va[0..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_REGISTER_GPU_VASPACE,
+            &mut reg_va
+        ),
+        0
+    );
+    let start = 0x5000_0000u64;
+    let len = 0x2_0000u64;
+    let vma = Vma {
+        start,
+        end: start + len,
+        offset: start,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma).unwrap(), 0);
+    let _ = mock.taken();
+    mock.managed_unmap_reasons.clear();
+
+    // 1. UVM_MIGRATE(CPU) -> CpuMigrate.
+    let mut mig = vec![0u8; 0x50];
+    put64(&mut mig, 0, start);
+    put64(&mut mig, 8, len);
+    mig[16..32].copy_from_slice(&CPU_UUID);
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_MIGRATE, &mut mig), 0);
+    assert_eq!(
+        core::mem::take(&mut mock.managed_unmap_reasons),
+        vec![ManagedUnmapReason::CpuMigrate]
+    );
+
+    // 2. UVM_DISCARD(UVM_DISCARD_FLAGS_UNMAP=1) -> ExplicitRevoke.
+    let mut disc = vec![0u8; 0x20];
+    put64(&mut disc, 0, start);
+    put64(&mut disc, 8, len);
+    put64(&mut disc, 16, 1);
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_DISCARD, &mut disc), 0);
+    assert_eq!(
+        core::mem::take(&mut mock.managed_unmap_reasons),
+        vec![ManagedUnmapReason::ExplicitRevoke]
+    );
+
+    // 3. UVM_MIGRATE_RANGE_GROUP(CPU) -> CpuMigrate.
+    let mut create_rg = vec![0u8; 0x10];
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_RANGE_GROUP,
+            &mut create_rg
+        ),
+        0
+    );
+    let rg_id = ioctl::get64(&create_rg, 0);
+    let mut set_rg = vec![0u8; 0x20];
+    put64(&mut set_rg, 0, rg_id);
+    put64(&mut set_rg, 8, start);
+    put64(&mut set_rg, 16, len);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_RANGE_GROUP,
+            &mut set_rg
+        ),
+        0
+    );
+    let mut mig_rg = vec![0u8; 0x20];
+    put64(&mut mig_rg, 0, rg_id);
+    mig_rg[8..24].copy_from_slice(&CPU_UUID);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_MIGRATE_RANGE_GROUP,
+            &mut mig_rg
+        ),
+        0
+    );
+    assert_eq!(
+        core::mem::take(&mut mock.managed_unmap_reasons),
+        vec![ManagedUnmapReason::CpuMigrate]
+    );
 }

@@ -217,6 +217,12 @@ DRM_IOCTL_SPECS: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = (
     ),
 )
 
+# 620 additions registered by nvidia_rs_drm.c but absent from the stock 580 header, checked against
+# nvidia_rs_drm.c only. Empty until nvidia_rs_drm.c implements one (0x1d SEMSURF_EXPORT_TO_SYNCOBJ_POINT and
+# 0x1e SYNCOBJ_GET_SYNCFD come with the 620 explicit-sync change); decode_nv_drm.py names the others from
+# the stock 620 header when it is installed.
+DRM_IOCTL_SPECS_620: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = ()
+
 DRM_HELPER_STRUCTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("drm_nvidia_crtc_crc32", ("value", "supported", "__pad0", "__pad1")),
     (
@@ -317,15 +323,33 @@ def extract_rust_struct_block(source_text: str, struct_name: str) -> tuple[str, 
     return m.group(0), fields
 
 
-def build_drm_probe_body() -> str:
-    """Emit C main() printing JSON for all 24 DRM ioctls, helper structs, and constants."""
+def struct_layout_printf(struct_name: str, fields) -> list[str]:
+    """C printf lines emitting a struct's JSON size, alignment and per-field offset/size."""
+    lines = [
+        f'    printf("      \\"struct_size\\": %zu,\\n", sizeof(struct {struct_name}));',
+        f'    printf("      \\"struct_align\\": %zu,\\n", _Alignof(struct {struct_name}));',
+        '    printf("      \\"fields\\": {\\n");',
+    ]
+    for j, field in enumerate(fields):
+        fcomma = "," if j + 1 < len(fields) else ""
+        lines.append(
+            f'    printf("        \\"{field}\\": {{\\"offset\\": %zu, \\"size\\": %zu}}{fcomma}\\n", '
+            f"offsetof(struct {struct_name}, {field}), "
+            f"sizeof(((struct {struct_name} *)0)->{field}));"
+        )
+    lines.append('    printf("      }\\n");')
+    return lines
+
+
+def build_drm_probe_body(specs=DRM_IOCTL_SPECS) -> str:
+    """Emit C main() printing JSON for the given DRM ioctls, helper structs, and constants."""
     lines = [
         "int main(void) {",
         '    printf("{\\n");',
         '    printf("  \\"ioctls\\": {\\n");',
     ]
-    for i, (suffix, _idx, struct_name, fields) in enumerate(DRM_IOCTL_SPECS):
-        comma = "," if i + 1 < len(DRM_IOCTL_SPECS) else ""
+    for i, (suffix, _idx, struct_name, fields) in enumerate(specs):
+        comma = "," if i + 1 < len(specs) else ""
         cmd_macro = f"DRM_NVIDIA_{suffix}"
         ioctl_macro = f"DRM_IOCTL_NVIDIA_{suffix}"
         lines.append(f'    printf("    \\"{suffix}\\": {{\\n");')
@@ -342,21 +366,7 @@ def build_drm_probe_body() -> str:
             lines.append('    printf("      \\"fields\\": {}\\n");')
         else:
             lines.append(f'    printf("      \\"struct_name\\": \\"{struct_name}\\",\\n");')
-            lines.append(
-                f'    printf("      \\"struct_size\\": %zu,\\n", sizeof(struct {struct_name}));'
-            )
-            lines.append(
-                f'    printf("      \\"struct_align\\": %zu,\\n", _Alignof(struct {struct_name}));'
-            )
-            lines.append('    printf("      \\"fields\\": {\\n");')
-            for j, field in enumerate(fields):
-                fcomma = "," if j + 1 < len(fields) else ""
-                lines.append(
-                    f'    printf("        \\"{field}\\": {{\\"offset\\": %zu, \\"size\\": %zu}}{fcomma}\\n", '
-                    f"offsetof(struct {struct_name}, {field}), "
-                    f"sizeof(((struct {struct_name} *)0)->{field}));"
-                )
-            lines.append('    printf("      }\\n");')
+            lines += struct_layout_printf(struct_name, fields)
         lines.append(f'    printf("    }}{comma}\\n");')
 
     lines.append('    printf("  },\\n");')
@@ -364,21 +374,7 @@ def build_drm_probe_body() -> str:
     for i, (struct_name, fields) in enumerate(DRM_HELPER_STRUCTS):
         comma = "," if i + 1 < len(DRM_HELPER_STRUCTS) else ""
         lines.append(f'    printf("    \\"{struct_name}\\": {{\\n");')
-        lines.append(
-            f'    printf("      \\"struct_size\\": %zu,\\n", sizeof(struct {struct_name}));'
-        )
-        lines.append(
-            f'    printf("      \\"struct_align\\": %zu,\\n", _Alignof(struct {struct_name}));'
-        )
-        lines.append('    printf("      \\"fields\\": {\\n");')
-        for j, field in enumerate(fields):
-            fcomma = "," if j + 1 < len(fields) else ""
-            lines.append(
-                f'    printf("        \\"{field}\\": {{\\"offset\\": %zu, \\"size\\": %zu}}{fcomma}\\n", '
-                f"offsetof(struct {struct_name}, {field}), "
-                f"sizeof(((struct {struct_name} *)0)->{field}));"
-            )
-        lines.append('    printf("      }\\n");')
+        lines += struct_layout_printf(struct_name, fields)
         lines.append(f'    printf("    }}{comma}\\n");')
 
     lines.append('    printf("  },\\n");')
@@ -393,6 +389,24 @@ def build_drm_probe_body() -> str:
     lines.append("    return 0;")
     lines.append("}")
     return "\n".join(lines) + "\n"
+
+
+def rs_drm_probe_source(specs=DRM_IOCTL_SPECS) -> str:
+    """C probe source: the UAPI block of nvidia_rs_drm.c compiled against kernel <drm/drm.h>."""
+    return (
+        "#include <stdio.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stddef.h>\n"
+        "#include <drm/drm.h>\n\n"
+        "typedef uint8_t  u8;\n"
+        "typedef uint16_t u16;\n"
+        "typedef uint32_t u32;\n"
+        "typedef uint64_t u64;\n"
+        "typedef int32_t  s32;\n\n"
+        + extract_rs_drm_uapi_section(RS_DRM_C.read_text(encoding="utf-8"))
+        + "\n"
+        + build_drm_probe_body(specs)
+    )
 
 
 def compile_and_run_c(source: str, extra_args: list[str], label: str) -> dict:
@@ -469,12 +483,13 @@ def verify_drm_ioctl_abi() -> dict:
                 "extra_in_spec": sorted(spec_structs - stock_structs),
             }
         )
-    if rs_table_suffixes != spec_suffixes:
+    rs_spec_suffixes = spec_suffixes | {s for s, _, _, _ in DRM_IOCTL_SPECS_620}
+    if rs_table_suffixes != rs_spec_suffixes:
         completeness_diffs.append(
             {
                 "check": "nvidia_rs_drm_ioctl_table_registration",
-                "missing_in_table": sorted(spec_suffixes - rs_table_suffixes),
-                "extra_in_table": sorted(rs_table_suffixes - spec_suffixes),
+                "missing_in_table": sorted(rs_spec_suffixes - rs_table_suffixes),
+                "extra_in_table": sorted(rs_table_suffixes - rs_spec_suffixes),
             }
         )
 
@@ -499,6 +514,12 @@ def verify_drm_ioctl_abi() -> dict:
                     "rs_fields": parsed_rs_fields,
                     "spec_fields": list(fields),
                 }
+            )
+    for _suffix, _idx, st_name, fields in DRM_IOCTL_SPECS_620:
+        parsed_rs_fields = extract_c_struct_fields(rs_uapi_snippet, st_name)
+        if tuple(parsed_rs_fields) != fields:
+            completeness_diffs.append(
+                {"check": f"rs_fields:{st_name}", "rs_fields": parsed_rs_fields, "spec_fields": list(fields)}
             )
     for st_name, fields in DRM_HELPER_STRUCTS:
         parsed_stock_fields = extract_c_struct_fields(stock_text, st_name)
@@ -528,20 +549,7 @@ def verify_drm_ioctl_abi() -> dict:
         '#include "nvidia-drm-ioctl.h"\n\n'
         + probe_body
     )
-    rs_probe_src = (
-        "#include <stdio.h>\n"
-        "#include <stdint.h>\n"
-        "#include <stddef.h>\n"
-        "#include <drm/drm.h>\n\n"
-        "typedef uint8_t  u8;\n"
-        "typedef uint16_t u16;\n"
-        "typedef uint32_t u32;\n"
-        "typedef uint64_t u64;\n"
-        "typedef int32_t  s32;\n\n"
-        + rs_uapi_snippet
-        + "\n"
-        + probe_body
-    )
+    rs_probe_src = rs_drm_probe_source()
 
     stock_data = compile_and_run_c(
         stock_probe_src,

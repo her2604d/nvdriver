@@ -417,9 +417,21 @@ fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Optio
 /// 1,803,000 kHz result remains a GPC2CLK hypothesis, not a hardware measurement. This function
 /// returns the table value; downstream CUDA-facing scaling is separate.
 ///
-/// Returns `None` for any other version, on a header that is not exactly the 1.0 layout,
-/// when the selected entry's P-state byte is not in `0x01..=0x0f`, the declared table falls
-/// outside the PROM, or its clock is outside the GPU range.
+/// Header size: Maxwell ships `0x17` (older builds) and `0x18` (GM200 `84.00.45`/`84.00.4B`,
+/// GM204 `84.04.88`, GM206 `84.06.3D` and later). [O] In 11 of 260 GM20x images (maintainer
+/// comments on PR #1366) the `0x18` header has the same byte positions, byte 23 is `0xff`, rows
+/// start at `table + 0x18` and the table ends at the next BIT 'P' table. [A] Static REA of
+/// 580.178.04 `_nv000272rm` (`0x063f15b0`) accepts sizes from `0x10`, reads 23 bytes for `0x17`
+/// and 24 for larger sizes, and starts rows at table + the declared size, so header byte
+/// positions (byte 16 -> slot `0x12`) do not move with the size. Byte 23 only comes from the
+/// ROM for `0x18`+ and does not feed `0x400`. [D] This decoder accepts only `0x17` and `0x18`
+/// and starts rows at the declared size; other sizes are not guessed. Offline ROM structure
+/// only, no hardware run: [O] the ASUS GTX 980 Ti (`84.00.4B.00.03`, header `0x18`) row 0 holds
+/// 2582 MHz, i.e. 1,291,000 kHz, the value stock reports.
+///
+/// Returns `None` for any other version or header size, on a header that is not the 1.0
+/// layout, when the selected entry's P-state byte is not in `0x01..=0x0f`, the declared table
+/// falls outside the PROM, or its clock is outside the GPU range.
 #[inline(never)]
 fn prom_vpstate_v10_boost_khz(
     rd32: &mut impl FnMut(u64) -> u32,
@@ -427,7 +439,10 @@ fn prom_vpstate_v10_boost_khz(
     image0_end: u32,
     expansion_delta: u32,
 ) -> Option<u32> {
-    const HEADER_BYTES: u32 = 0x17;
+    /// Declared header sizes this decoder accepts; rows start at `table + size`.
+    const HEADER_SIZES: [u32; 2] = [0x17, 0x18];
+    /// Shortest accepted header: every byte this decoder reads lies inside it.
+    const MIN_HEADER_BYTES: u32 = 0x17;
     /// Header byte holding the zero-based Table 1.0 row index for slot `0x12` (`0x400`).
     const BOOST_ROW_BYTE: u32 = 16;
     const ENTRY_STRIDE: u32 = 7;
@@ -435,13 +450,16 @@ fn prom_vpstate_v10_boost_khz(
     let vptr = adjust_prom_ptr(vpstate_raw, image0_end, expansion_delta)?;
     // Check the version before reading anything else: a failed page fetch for another table's
     // bytes would discard the result of the 2.0 decoder.
-    if vptr.checked_add(HEADER_BYTES)? > PROM_BYTES || prom_u8(rd32, vptr) != 0x10 {
+    if vptr.checked_add(MIN_HEADER_BYTES)? > PROM_BYTES || prom_u8(rd32, vptr) != 0x10 {
+        return None;
+    }
+    let header_bytes = u32::from(prom_u8(rd32, vptr + 1));
+    if !HEADER_SIZES.contains(&header_bytes) || vptr.checked_add(header_bytes)? > PROM_BYTES {
         return None;
     }
     let entry_count = u32::from(prom_u8(rd32, vptr + 5));
     let boost_row = u32::from(prom_u8(rd32, vptr + BOOST_ROW_BYTE));
-    if u32::from(prom_u8(rd32, vptr + 1)) != HEADER_BYTES
-        || u32::from(prom_u8(rd32, vptr + 2)) != 5
+    if u32::from(prom_u8(rd32, vptr + 2)) != 5
         || u32::from(prom_u8(rd32, vptr + 3)) != 2
         || u32::from(prom_u8(rd32, vptr + 4)) != 1
         || entry_count == 0
@@ -449,7 +467,7 @@ fn prom_vpstate_v10_boost_khz(
     {
         return None;
     }
-    let entries = vptr.checked_add(HEADER_BYTES)?;
+    let entries = vptr.checked_add(header_bytes)?;
     let table_end = entries.checked_add(entry_count.checked_mul(ENTRY_STRIDE)?)?;
     if table_end > PROM_BYTES {
         return None;
@@ -1769,6 +1787,123 @@ pub fn fan_cooler_get_status(live_fan_pwm_fxp16: Option<u32>, params: &mut [u8])
     }
 }
 
+/// Hardware `NV_THERM` threshold registers captured after Devinit/PMU initialization on
+/// Pascal (`GP10x`) and Volta (`GV100`) GPUs (`0x20808546`, `_nv016237rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThermalEventRegs {
+    /// `NV_THERM_I2CS_SENSOR_01` (`0x20054`) — dedicated thermal shutdown (`hw_evt = 0x11`).
+    pub shutdown_20054: u32,
+    /// `NV_THERM_SENSOR_9` (`0x204a0`) — TSENSE hotspot offset (`therm->0x7044`).
+    pub offset_204a0: u32,
+    /// `NV_THERM_EVT_EXT_OVERT` (`0x2070c`, `hw_evt = 0x03`, API event `0x0a`).
+    pub evt_ext_overt_2070c: u32,
+    /// `NV_THERM_EVT_THERMAL_0` (`0x20714`, `hw_evt = 0x05`, API event `0x0c`).
+    pub evt_thermal0_20714: u32,
+    /// `NV_THERM_EVT_THERMAL_1` (`0x20718`, `hw_evt = 0x06`, API event `0x0d`).
+    pub evt_thermal1_20718: u32,
+}
+
+impl ThermalEventRegs {
+    /// Reads the five `NV_THERM` threshold registers from BAR0.
+    ///
+    /// A failed read is stored as `u32::MAX` so individual unreadable slots fall back rather
+    /// than misdecoding stale words.
+    pub fn read_with(mut try_rd: impl FnMut(u64) -> Option<u32>) -> Option<Self> {
+        let rd_or_invalid =
+            |try_rd: &mut dyn FnMut(u64) -> Option<u32>, off: u64| try_rd(off).unwrap_or(u32::MAX);
+        let regs = Self {
+            shutdown_20054: rd_or_invalid(&mut try_rd, 0x2_0054),
+            offset_204a0: rd_or_invalid(&mut try_rd, 0x2_04a0),
+            evt_ext_overt_2070c: rd_or_invalid(&mut try_rd, 0x2_070c),
+            evt_thermal0_20714: rd_or_invalid(&mut try_rd, 0x2_0714),
+            evt_thermal1_20718: rd_or_invalid(&mut try_rd, 0x2_0718),
+        };
+        let any_valid = [
+            regs.shutdown_20054,
+            regs.evt_ext_overt_2070c,
+            regs.evt_thermal0_20714,
+            regs.evt_thermal1_20718,
+        ]
+        .into_iter()
+        .any(Self::is_programmed_word);
+        any_valid.then_some(regs)
+    }
+
+    fn is_programmed_word(word: u32) -> bool {
+        word != 0 && word != u32::MAX && !crate::gpu::bar0_poll::is_pri_fault_word(word)
+    }
+
+    /// Decodes Pascal/Volta signed 14-bit `SFXP9.5` bits `[16:3]` into `SFXP24.8`
+    /// (`((reg << 15) as i32 >> 18) << 3`), matching `_nv059341rm`, `_nv059337rm`,
+    /// `_nv058936rm`, and `_nv059298rm`.
+    #[inline]
+    pub fn decode_nv_therm_temp_fxp(reg: u32) -> i32 {
+        (((reg << 15) as i32) >> 18) << 3
+    }
+
+    /// Decodes one `0x20808546` event from captured `NV_THERM` registers, matching
+    /// `_nv016237rm` + `_nv058936rm`/`_nv059341rm`/`_nv059331rm`/`_nv059081rm`/`_nv059358rm`.
+    ///
+    /// Returns `(temp_fxp, factor_a, factor_b, flags)`.
+    pub fn decode_event(
+        &self,
+        event_id: u8,
+        apply_offset: bool,
+        pre_gp106: bool,
+    ) -> Option<(u32, u32, u32, u8)> {
+        let reg = match event_id {
+            0x0a => self.evt_ext_overt_2070c,
+            0x0c => self.evt_thermal0_20714,
+            0x0d => self.evt_thermal1_20718,
+            0x16 => self.shutdown_20054,
+            _ => return None,
+        };
+        if !Self::is_programmed_word(reg) {
+            return None;
+        }
+        let mut temp_fxp = Self::decode_nv_therm_temp_fxp(reg);
+        if temp_fxp <= 0 {
+            return None;
+        }
+        let raw_flags = ((reg >> 20) & 0xf) as u8;
+        let max_flag = if pre_gp106 { 3 } else { 8 };
+        let (factor_a, factor_b, mut flags) = if event_id == 0x16 {
+            let flags = if pre_gp106 {
+                0
+            } else if raw_flags <= max_flag {
+                raw_flags
+            } else {
+                return None;
+            };
+            (1u32, 1u32, flags)
+        } else {
+            if raw_flags > max_flag {
+                return None;
+            }
+            let slow_idx = (reg >> 24) & 0x3f;
+            let div = slow_idx + 2;
+            let factor_a = (0x200 + (div >> 1)) / div;
+            (factor_a, 1u32 << 8, raw_flags)
+        };
+        let offset_fxp = (self.offset_204a0 != u32::MAX
+            && !crate::gpu::bar0_poll::is_pri_fault_word(self.offset_204a0))
+        .then(|| Self::decode_nv_therm_temp_fxp(self.offset_204a0));
+        if !apply_offset {
+            if flags == 1 {
+                temp_fxp = temp_fxp.saturating_sub(offset_fxp?);
+                flags = 0;
+            }
+        } else if flags == 0 {
+            temp_fxp = temp_fxp.saturating_add(offset_fxp?);
+            flags = 1;
+        }
+        if temp_fxp <= 0 {
+            return None;
+        }
+        Some((temp_fxp as u32, factor_a, factor_b, flags))
+    }
+}
+
 /// 0x20808546 `_nv058647rm` -> `_nv016237rm` (`NV2080_CTRL_CMD_THERMAL_GENERIC_CTRL` /
 /// thermal event temperature thresholds, 24 bytes).
 #[inline(never)]
@@ -1776,14 +1911,34 @@ pub fn thermal_event_temp(params: &mut [u8]) -> NvStatus {
     thermal_event_temp_for_board(false, params)
 }
 
-/// 0x20808546 with the P106-090 (`10de:1c09`) board thresholds: stock 580.196.07
-/// `nvidia-smi -q` reports GPU Shutdown Temp 101 C and GPU Slowdown Temp 98 C on that
-/// board [O], instead of the GV100 90 C / 87 C programme.
+/// 0x20808546 (`_nv016237rm`) using the board's live `NV_THERM_EVT_*` / `NV_THERM_I2CS_SENSOR_01`
+/// / `NV_THERM_SENSOR_9` BAR0 threshold registers when captured after Devinit (`GP10x`/`GV100`),
+/// falling back to per-board (`P106-090` `10de:1c09` vs `GV100`) constants when unattached.
 #[inline(never)]
 pub fn thermal_event_temp_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
+    if params.len() < 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let event_id = params[0];
+    let apply_offset = params[8] != 0;
+    let [arch, impl_, _] = gpu.arch();
+    let pascal_or_volta = matches!(arch, 0x130 | 0x140);
+    if pascal_or_volta {
+        let pre_gp106 = matches!((arch, impl_), (0x130, 0 | 2 | 4));
+        if let Some((temp_fxp, factor_a, factor_b, flags)) = gpu
+            .thermal_event_regs
+            .and_then(|regs| regs.decode_event(event_id, apply_offset, pre_gp106))
+        {
+            put(params, 0x04, temp_fxp);
+            put(params, 0x0c, factor_a);
+            put(params, 0x10, factor_b);
+            params[0x14] = flags;
+            return status::OK;
+        }
+    }
     thermal_event_temp_for_board(gpu.pci_device_id >> 16 == 0x1c09, params)
 }
 
@@ -2332,6 +2487,15 @@ pub const GV100_PCIE_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 250_000,
 };
 
+/// Quadro RTX 6000 (`TU102GL`, `10de:1e30`) fallback board envelope: min 100 W,
+/// default and max 260 W, as stock 580.178.04 `nvidia-smi -q` reports on that board [T].
+/// Used when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read).
+pub const TU102_QUADRO_RTX_6000_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 100_000,
+    default_mw: 260_000,
+    max_mw: 260_000,
+};
+
 /// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
 /// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
@@ -2340,6 +2504,8 @@ pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimi
         GP100_PCIE_16GB_PWR_LIMITS
     } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
         GV100_PCIE_PWR_LIMITS
+    } else if arch[0] == 0x160 && dev == 0x1e30 {
+        TU102_QUADRO_RTX_6000_PWR_LIMITS
     } else {
         pwr_limits_for_arch(arch)
     }
@@ -3671,6 +3837,209 @@ pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<
     None
 }
 
+/// Whether 580.178.04 builds its VOLT 3.x rail, device and policy objects from this VBIOS.
+///
+/// The volt load `_nv060807rm` calls `_nv060808rm`, which builds the three groups in turn
+/// (`_nv060970rm`, `_nv060941rm`, `_nv060945rm`). When all of them succeed it sets OBJVOLT
+/// `+0x152`, and `0x20802605` (`_nv058697rm`) then answers `NOT_SUPPORTED`. When one of them
+/// finds no table or an empty group it returns `0x56`, and the load takes the legacy speedo and
+/// voltage-map path (`_nv060929rm`) instead.
+///
+/// The three tables are BIT `'P'` version 2 dwords 26, 27 and 28. `_nv037435rm` stores them at
+/// VBIOS object `+0x440`/`+0x444`/`+0x448`, and its format reader fetches them only from a
+/// token of `0x74` bytes or more (`29d`). A shorter token leaves all three at 0.
+///
+/// `Some(true)`: all three tables are present and each holds an entry that stock constructs.
+/// `Some(false)`: a table is absent, or no entry of it is constructed (legacy path).
+/// `None`: the VBIOS has no BIT `'P'` version 2 token, or holds a table this function does not
+/// model. Unmodelled tables are versions other than `0x1x`, and headers or entries whose size
+/// makes stock fail the whole volt load with `0x40`.
+///
+/// Not modelled: an entry of a constructed type whose construction fails at run time. Stock
+/// frees such an entry; a device of type 1 or 2 also depends on the rail group, a GPIO and a
+/// PWM source. Such an entry is counted as constructed here.
+///
+/// REA records: `reports/vbios-voltage-map-rea/` for the legacy path. Hardware: stock
+/// 580.196.07 answers the VOLT 3.x rail and device controls `0x2080b202`/`0x2080b205` on a
+/// V100, so it built these groups there (`HANDOFF.md`, section 0-Z).
+#[inline(never)]
+pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+    // `_nv037435rm` reads BIT 'P' v2 dwords 26.. only with its `29d` format (token > 0x73 bytes).
+    const MIN_TOKEN_BYTES: u32 = 0x74;
+    const RAIL_SLOT: u32 = 26 * 4;
+    const DEVICE_SLOT: u32 = 27 * 4;
+    const POLICY_SLOT: u32 = 28 * 4;
+
+    let (token_ptr, token_size, image0_end, expansion_delta) = prom_bit_perf_v2_token(&mut rd32)?;
+    if token_size < MIN_TOKEN_BYTES {
+        return Some(false);
+    }
+    // Stock order: rails, then devices, then policies; the first empty group ends the chain.
+    let locate = (token_ptr, image0_end, expansion_delta);
+    let Some(rails) = Volt3xTable::at_slot(&mut rd32, locate, RAIL_SLOT)? else {
+        return Some(false);
+    };
+    if !rails.rails_built()? {
+        return Some(false);
+    }
+    let Some(devices) = Volt3xTable::at_slot(&mut rd32, locate, DEVICE_SLOT)? else {
+        return Some(false);
+    };
+    if !devices.devices_built(&mut rd32)? {
+        return Some(false);
+    }
+    let Some(policies) = Volt3xTable::at_slot(&mut rd32, locate, POLICY_SLOT)? else {
+        return Some(false);
+    };
+    policies.policies_built(&mut rd32)
+}
+
+/// The data pointer and size of the first BIT `'P'` version 2 token whose data lies inside the
+/// PROM window, with the expansion-ROM image-0 end and delta used to adjust table pointers.
+///
+/// [`prom_perf_tables`] finds the same token, but it also reads the BIT `'C'` clock token. On the
+/// ACPI `_ROM` path a failed page read anywhere marks the whole read as failed. So that loop is not
+/// shared: a failure in the unrelated clock table must not discard the VOLT 3.x classification.
+fn prom_bit_perf_v2_token(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
+    const TOKEN_PERF: u8 = 0x50;
+
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut *rd32)?;
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut *rd32);
+    let mut i = 0u32;
+    while i < tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        i += 1;
+        if prom_u8(rd32, p) != TOKEN_PERF || prom_u8(rd32, p + 1) != 2 {
+            continue;
+        }
+        let size = u32::from(prom_u16(rd32, p + 2));
+        let Some(dptr) = adjust_prom_ptr(
+            prom_bit_token_pointer(rd32, p, tok_sz),
+            image0_end,
+            expansion_delta,
+        ) else {
+            continue;
+        };
+        if size <= PROM_BYTES - dptr {
+            return Some((dptr, size, image0_end, expansion_delta));
+        }
+    }
+    None
+}
+
+/// The common header of the VBIOS VOLT 3.x rail, device and policy tables (stock reads it
+/// with the format at `DAT_05d6976f`: version, header size, entry size, entry count, byte 4).
+#[derive(Clone, Copy)]
+struct Volt3xTable {
+    ptr: u32,
+    version: u8,
+    header_size: u32,
+    entry_size: u32,
+    count: u32,
+    byte4: u8,
+}
+
+impl Volt3xTable {
+    /// The table that BIT `'P'` dword `slot` points at. `Some(None)`: the pointer is 0 (stock's
+    /// `0x56`, no table). `None`: the pointer or the header lies outside the PROM window.
+    fn at_slot(
+        rd32: &mut impl FnMut(u64) -> u32,
+        (dptr, image0_end, expansion_delta): (u32, u32, u32),
+        slot: u32,
+    ) -> Option<Option<Self>> {
+        let raw = prom_u32(rd32, dptr.checked_add(slot)?);
+        if raw == 0 {
+            return Some(None);
+        }
+        let ptr = adjust_prom_ptr(raw, image0_end, expansion_delta)?;
+        Self::read(rd32, ptr).map(Some)
+    }
+
+    fn read(rd32: &mut impl FnMut(u64) -> u32, ptr: u32) -> Option<Self> {
+        if ptr.checked_add(5)? > PROM_BYTES {
+            return None;
+        }
+        let header_size = u32::from(prom_u8(rd32, ptr + 1));
+        // The whole declared header must lie inside the window, whatever the entry count.
+        if ptr.checked_add(header_size)? > PROM_BYTES {
+            return None;
+        }
+        Some(Self {
+            ptr,
+            version: prom_u8(rd32, ptr),
+            header_size,
+            entry_size: u32::from(prom_u8(rd32, ptr + 2)),
+            count: u32::from(prom_u8(rd32, ptr + 3)),
+            byte4: prom_u8(rd32, ptr + 4),
+        })
+    }
+
+    /// The type byte (entry byte 0) of every entry, until `pred` holds for one. `None` when an
+    /// entry lies outside the PROM window.
+    fn any_entry_type(
+        &self,
+        rd32: &mut impl FnMut(u64) -> u32,
+        pred: impl Fn(u8) -> bool,
+    ) -> Option<bool> {
+        let mut n = 0u32;
+        while n < self.count {
+            let entry = self
+                .ptr
+                .checked_add(self.header_size)?
+                .checked_add(n.checked_mul(self.entry_size)?)?;
+            if entry.checked_add(self.entry_size)? > PROM_BYTES {
+                return None;
+            }
+            if pred(prom_u8(rd32, entry)) {
+                return Some(true);
+            }
+            n += 1;
+        }
+        Some(false)
+    }
+
+    /// `_nv000277rm` version `0x1x` -> `_nv000915rm`: header of 5 bytes or more, volt-domain
+    /// HAL (byte 4) 0 or 1, entry size 7 or more (`0x40` otherwise). Entry `i` is built when
+    /// `_nv060958rm(HAL, i)` is non-zero; for HAL 0 and 1 that holds for entry 0, so the group
+    /// is built when the table has an entry.
+    fn rails_built(&self) -> Option<bool> {
+        if self.version & 0xf0 != 0x10
+            || self.header_size < 5
+            || self.byte4 > 1
+            || self.entry_size < 7
+        {
+            return None;
+        }
+        if self.count == 0 {
+            return Some(false);
+        }
+        // Entry 0 must lie inside the PROM window; stock would read it before building it.
+        let end = self
+            .ptr
+            .checked_add(self.header_size)?
+            .checked_add(self.entry_size)?;
+        (end <= PROM_BYTES).then_some(true)
+    }
+
+    /// `_nv000275rm`: version `0x1x` only, header of 4 bytes or more, entry size `0x18` or more
+    /// (`0x40` otherwise). Entry types 1 and 2 build a device; other types are skipped.
+    fn devices_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+        if self.version & 0xf0 != 0x10 || self.header_size < 4 || self.entry_size < 0x18 {
+            return None;
+        }
+        self.any_entry_type(rd32, |t| t == 1 || t == 2)
+    }
+
+    /// `_nv000276rm` version `0x1x` branch: header size 4 or 5 and more, entry size 9 or more
+    /// (`0x40` otherwise). Entry types 1 to 5 build a policy; other types are skipped.
+    fn policies_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+        if self.version & 0xf0 != 0x10 || self.header_size < 4 || self.entry_size < 9 {
+            return None;
+        }
+        self.any_entry_type(rd32, |t| (1..=5).contains(&t))
+    }
+}
+
 /// Reads the Total GPU Power (TGP) policy envelope `(min_mw, default_mw, max_mw)` from
 /// PROM VBIOS Power Policy Table 3.x (`BIT 'P'` slot `0x2c`, header `+0x0a` = `tgpPolicyIdx`,
 /// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW — matching
@@ -4472,6 +4841,24 @@ mod tests {
         let gv11b = pwr_limits_for_arch([0x150, 0xb, 0xa2]);
         assert_eq!(gv11b, GV11B_PWR_LIMITS);
         assert_eq!(pwr_limits_for_arch([0x140, 0, 0xa1]), GV100_PWR_LIMITS);
+        // Quadro RTX 6000 (TU102GL 10de:1e30): stock 580.178.04 reports min 100 W,
+        // default/max 260 W [T]; a different Turing board keeps the generic fallback.
+        assert_eq!(
+            pwr_limits_for_board([0x160, 2, 0xa1], 0x1e30_10de),
+            TU102_QUADRO_RTX_6000_PWR_LIMITS
+        );
+        assert_eq!(
+            TU102_QUADRO_RTX_6000_PWR_LIMITS,
+            PwrLimits {
+                min_mw: 100_000,
+                default_mw: 260_000,
+                max_mw: 260_000,
+            }
+        );
+        assert_eq!(
+            pwr_limits_for_board([0x160, 2, 0xa1], 0x1e04_10de),
+            GV100_PWR_LIMITS
+        );
 
         let mut info = [0u8; 8620];
         assert_eq!(
@@ -5183,7 +5570,7 @@ mod tests {
     /// 0x300, a virtual P-state table pointer at BIT `'P'`+0x38 of 0x500, and the given
     /// Virtual P-state Table 1.0 header bytes / clock entries there. Only these synthetic
     /// bytes are written, at the offsets in the header itself.
-    fn prom_with_vpstate_v10(header: &[u8; 0x17], entries: &[[u8; 7]]) -> [u8; 0x800] {
+    fn prom_with_vpstate_v10(header: &[u8], entries: &[[u8; 7]]) -> [u8; 0x800] {
         let mut prom = [0u8; 0x800];
         bit_header_at(&mut prom, 0x100, 12, 6, 1, true);
         prom[0x10c] = 0x50; // 'P' v2
@@ -5204,6 +5591,83 @@ mod tests {
         0x10, 0x17, 0x05, 0x02, 0x01, 0x29, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff,
         0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0xff, 0x01,
     ];
+
+    /// Synthetic `0x18`-byte header (GM20x later builds): the `0x17` bytes plus an `0xff` byte 23.
+    fn vpstate_v10_header_0x18(rows: u8) -> [u8; 0x18] {
+        let mut h = [0u8; 0x18];
+        h[..0x17].copy_from_slice(&VPSTATE_V10_HEADER);
+        h[1] = 0x18;
+        h[5] = rows;
+        h[23] = 0xff;
+        h
+    }
+
+    /// A `0x18` header starts rows at `table + 0x18`: row 0 of 2582 MHz gives 1,291,000 kHz, and
+    /// the selector byte keeps its position (byte 16).
+    #[test]
+    fn read_prom_vbios_p0_clocks_reads_vpstate_v10_header_0x18() {
+        let row0 = [0x0f, 0x00, 0x00, 0x00, 0x00, 0x16, 0x0a]; // 0x0a16 = 2582
+        let row1 = [0x0f, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x01]; // 270
+        let prom = prom_with_vpstate_v10(&vpstate_v10_header_0x18(3), &[row0, row1]);
+        assert_eq!(
+            read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
+            Some(1_291_000)
+        );
+        let mut h = vpstate_v10_header_0x18(3);
+        h[16] = 1;
+        let prom = prom_with_vpstate_v10(&h, &[row0, row1]);
+        assert_eq!(
+            read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
+            Some(135_000)
+        );
+        // Rows read from table + 0x17 would start with the 0xff pad, not a P-state.
+        let mut prom = prom_with_vpstate_v10(&vpstate_v10_header_0x18(1), &[row0]);
+        assert_eq!(prom[0x517], 0xff);
+        prom[0x517] = 0x0f; // a stray row at the 0x17 offset must not be used
+        assert_eq!(
+            read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
+            Some(1_291_000)
+        );
+    }
+
+    /// Header sizes other than `0x17`/`0x18` are rejected, and a `0x18` table is bounds-checked
+    /// with its declared size.
+    #[test]
+    fn read_prom_vbios_p0_clocks_rejects_bad_vpstate_v10_header_size() {
+        let row0 = [0x0f, 0x00, 0x00, 0x00, 0x00, 0x16, 0x0a];
+        for size in [0x00u8, 0x10, 0x16, 0x19, 0x20, 0xff] {
+            let mut h = vpstate_v10_header_0x18(1);
+            h[1] = size;
+            let prom = prom_with_vpstate_v10(&h, &[row0]);
+            assert_eq!(
+                read_prom_vbios_clocks(prom_reader(&prom)),
+                None,
+                "{size:#x}"
+            );
+        }
+        // 0x18 header whose one row ends 1 byte past the PROM (a 0x17 header would just fit).
+        extern crate std;
+        let mut prom = std::vec![0u8; PROM_BYTES as usize];
+        prom[..0x800].copy_from_slice(&prom_with_vpstate_v10(&vpstate_v10_header_0x18(1), &[row0]));
+        let table = PROM_BYTES as usize - 0x18 - 6;
+        prom[0x300 + 0x38..0x300 + 0x3c].copy_from_slice(&(table as u32).to_le_bytes());
+        prom[table..table + 0x18].copy_from_slice(&vpstate_v10_header_0x18(1));
+        assert_eq!(read_prom_vbios_clocks(prom_reader(&prom)), None);
+    }
+
+    /// The `0x17` path is unchanged: rows start at `table + 0x17`.
+    #[test]
+    fn read_prom_vbios_p0_clocks_keeps_vpstate_v10_header_0x17() {
+        let prom = prom_with_vpstate_v10(
+            &VPSTATE_V10_HEADER,
+            &[[0x0f, 0x00, 0x00, 0x00, 0x00, 0x16, 0x0a]],
+        );
+        assert_eq!(prom[0x500 + 1], 0x17);
+        assert_eq!(
+            read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
+            Some(1_291_000)
+        );
+    }
 
     /// Maxwell's Virtual P-state Table 1.0 supplies the 0x400 boost clock on its own; the other
     /// three fields stay 0 (not provided) for the caller's architecture defaults.
@@ -5517,6 +5981,172 @@ mod tests {
             gsp_pmgr_legacy_policy_remap_candidates(0x2080_e61e, 8, 0x01, Some(0x08)),
             [None, None, None]
         );
+    }
+
+    /// A PROM with one BIT `'P'` v2 token of `token_size` bytes at `0x200` whose dwords 26, 27
+    /// and 28 point at the rail, device and policy tables. The table bytes are the headers and
+    /// first entries of real Pascal/Volta images (`0x10` tables, see `read_prom_vbios_volt3x_built`).
+    fn volt3x_prom(token_size: u16, rails: &[u8], devices: &[u8], policies: &[u8]) -> [u8; 0x600] {
+        let mut prom = [0u8; 0x600];
+        prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x1b8] = 12;
+        prom[0x1b9] = 6;
+        prom[0x1ba] = 1;
+        let sum = prom[0x1b0..0x1bb]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        prom[0x1bb] = sum.wrapping_neg();
+        let size = token_size.to_le_bytes();
+        prom[0x1bc..0x1c2].copy_from_slice(&[b'P', 0x02, size[0], size[1], 0x00, 0x02]);
+        for (slot, ptr, table) in [
+            (26, 0x300u32, rails),
+            (27, 0x340, devices),
+            (28, 0x480, policies),
+        ] {
+            if !table.is_empty() {
+                prom[0x200 + slot * 4..0x204 + slot * 4].copy_from_slice(&ptr.to_le_bytes());
+                prom[ptr as usize..ptr as usize + table.len()].copy_from_slice(table);
+            }
+        }
+        prom
+    }
+
+    // GV100 (TechPowerUp image `NVIDIA.TeslaV100.16384.170728.rom`): rail table `10 05 0c 01 00`, device table
+    // `10 04 18 08` (one PWM device, type 2, then seven type 0), policy table `10 05 11 01 00`
+    // (one policy of type 4).
+    const GV100_RAILS: [u8; 17] = [
+        0x10, 0x05, 0x0c, 0x01, 0x00, 0x00, 0x35, 0x0c, 0x00, 0x00, 0xff, 0x02, 0x00, 0x01, 0x03,
+        0xff, 0x01,
+    ];
+    const GV100_POLICIES: [u8; 22] = [
+        0x10, 0x05, 0x11, 0x01, 0x00, 0x04, 0x00, 0x00, 0xff, 0xff, 0xc8, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x50, 0xc3, 0x00, 0x00,
+    ];
+    // GP102 (GTX 1080 Ti, Tesla P40): one policy of type 1 in 9-byte entries.
+    const GP102_POLICIES: [u8; 14] = [
+        0x10, 0x05, 0x09, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    fn volt3x_devices(types: [u8; 8]) -> [u8; 4 + 8 * 0x18] {
+        let mut t = [0u8; 4 + 8 * 0x18];
+        t[..4].copy_from_slice(&[0x10, 0x04, 0x18, 0x08]);
+        for (i, ty) in types.iter().enumerate() {
+            t[4 + i * 0x18] = *ty;
+        }
+        t
+    }
+
+    #[test]
+    fn volt3x_built_on_volta_and_pascal_tables() {
+        let devices = volt3x_devices([2, 0, 0, 0, 0, 0, 0, 0]);
+        let gv100 = volt3x_prom(0xa0, &GV100_RAILS, &devices, &GV100_POLICIES);
+        assert_eq!(
+            read_prom_vbios_volt3x_built(prom_reader(&gv100)),
+            Some(true)
+        );
+        let gp102 = volt3x_prom(0x9c, &GV100_RAILS, &devices, &GP102_POLICIES);
+        assert_eq!(
+            read_prom_vbios_volt3x_built(prom_reader(&gp102)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn volt3x_not_built_takes_the_legacy_path() {
+        let devices = volt3x_devices([2, 0, 0, 0, 0, 0, 0, 0]);
+        // GM107/GM200: a 0x68-byte token; `_nv037435rm` reads dwords 0..25 only.
+        let short = volt3x_prom(0x68, &GV100_RAILS, &devices, &GV100_POLICIES);
+        assert_eq!(
+            read_prom_vbios_volt3x_built(prom_reader(&short)),
+            Some(false)
+        );
+        // 0x73 bytes is still the `26d` format.
+        let short = volt3x_prom(0x73, &GV100_RAILS, &devices, &GV100_POLICIES);
+        assert_eq!(
+            read_prom_vbios_volt3x_built(prom_reader(&short)),
+            Some(false)
+        );
+        // A missing table, a table with no entry, or no entry of a type stock builds.
+        for prom in [
+            volt3x_prom(0xa0, &[], &devices, &GV100_POLICIES),
+            volt3x_prom(0xa0, &GV100_RAILS, &[], &GV100_POLICIES),
+            volt3x_prom(0xa0, &GV100_RAILS, &devices, &[]),
+            volt3x_prom(
+                0xa0,
+                &[0x10, 0x05, 0x0c, 0x00, 0x00],
+                &devices,
+                &GV100_POLICIES,
+            ),
+            volt3x_prom(
+                0xa0,
+                &GV100_RAILS,
+                &volt3x_devices([0, 3, 0, 0, 0, 0, 0, 0]),
+                &GV100_POLICIES,
+            ),
+        ] {
+            assert_eq!(
+                read_prom_vbios_volt3x_built(prom_reader(&prom)),
+                Some(false)
+            );
+        }
+        let mut policy_type_6 = GV100_POLICIES;
+        policy_type_6[5] = 6;
+        let prom = volt3x_prom(0xa0, &GV100_RAILS, &devices, &policy_type_6);
+        assert_eq!(
+            read_prom_vbios_volt3x_built(prom_reader(&prom)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn volt3x_tables_must_fit_the_prom_window() {
+        extern crate std;
+        let devices = volt3x_devices([2, 0, 0, 0, 0, 0, 0, 0]);
+        let base = volt3x_prom(0xa0, &GV100_RAILS, &devices, &GV100_POLICIES);
+        let mut prom = std::vec![0u8; PROM_BYTES as usize];
+        prom[..base.len()].copy_from_slice(&base);
+        assert_eq!(read_prom_vbios_volt3x_built(prom_reader(&prom)), Some(true));
+        // A rail header that fits, with its first 12-byte entry past the end of the window.
+        let rails_at = PROM_BYTES - 5;
+        prom[0x200 + 26 * 4..0x204 + 26 * 4].copy_from_slice(&rails_at.to_le_bytes());
+        prom[rails_at as usize..].copy_from_slice(&GV100_RAILS[..5]);
+        assert_eq!(read_prom_vbios_volt3x_built(prom_reader(&prom)), None);
+        // An empty rail table (count 0) whose declared 0x20-byte header runs past the window.
+        prom[rails_at as usize..].copy_from_slice(&[0x10, 0x20, 0x0c, 0x00, 0x00]);
+        assert_eq!(read_prom_vbios_volt3x_built(prom_reader(&prom)), None);
+        // Rails back in place; a device table whose type-2 entry is cut by the end of the window.
+        prom[0x200 + 26 * 4..0x204 + 26 * 4].copy_from_slice(&0x300u32.to_le_bytes());
+        let devices_at = PROM_BYTES - 4 - 0x10;
+        prom[0x200 + 27 * 4..0x204 + 27 * 4].copy_from_slice(&devices_at.to_le_bytes());
+        prom[devices_at as usize..].copy_from_slice(&devices[..4 + 0x10]);
+        assert_eq!(read_prom_vbios_volt3x_built(prom_reader(&prom)), None);
+    }
+
+    #[test]
+    fn volt3x_unmodelled_tables_are_unknown() {
+        let devices = volt3x_devices([2, 0, 0, 0, 0, 0, 0, 0]);
+        let mut rails_v20 = GV100_RAILS;
+        rails_v20[0] = 0x20;
+        let mut rails_hal_2 = GV100_RAILS;
+        rails_hal_2[4] = 2;
+        let mut rails_entry_6 = GV100_RAILS;
+        rails_entry_6[2] = 6;
+        let mut devices_entry_17 = devices;
+        devices_entry_17[2] = 0x17;
+        let mut policies_v20 = GV100_POLICIES;
+        policies_v20[0] = 0x20;
+        let mut policies_entry_8 = GV100_POLICIES;
+        policies_entry_8[2] = 8;
+        for prom in [
+            volt3x_prom(0xa0, &rails_v20, &devices, &GV100_POLICIES),
+            volt3x_prom(0xa0, &rails_hal_2, &devices, &GV100_POLICIES),
+            volt3x_prom(0xa0, &rails_entry_6, &devices, &GV100_POLICIES),
+            volt3x_prom(0xa0, &GV100_RAILS, &devices_entry_17, &GV100_POLICIES),
+            volt3x_prom(0xa0, &GV100_RAILS, &devices, &policies_v20),
+            volt3x_prom(0xa0, &GV100_RAILS, &devices, &policies_entry_8),
+        ] {
+            assert_eq!(read_prom_vbios_volt3x_built(prom_reader(&prom)), None);
+        }
     }
 
     #[test]

@@ -994,10 +994,10 @@ bool nv_rs_uvm_pt_location_vid(void)
     return !uvm_page_table_location || strcmp(uvm_page_table_location, "sys") != 0;
 }
 
-static bool uvm_sysfs_compat;
+static bool uvm_sysfs_compat = true;
 module_param(uvm_sysfs_compat, bool, 0444);
 MODULE_PARM_DESC(uvm_sysfs_compat,
-                 "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 0)");
+                 "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 1; set 0 to disable)");
 static bool nv_rs_sysfs_nvidia_uvm_linked;
 
 int nv_rs_uvm_node_init(void)

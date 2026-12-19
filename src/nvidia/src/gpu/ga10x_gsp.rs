@@ -3563,6 +3563,14 @@ pub const REGISTRY: [(&[u8], u32); 3] = [
 /// `RmLogonRC = 1`, which both boot paths send after [`REGISTRY`] (see [`write_registry_with_options`]).
 pub const LOGON_RC: (&[u8], u32) = (b"RmLogonRC\0", 1);
 
+/// Stock 580 `osRmInitRm` (`nv-reg.h:700-716`) registry keys enabled when
+/// `NVreg_EnablePCIERelaxedOrderingMode != 0`:
+/// `RmSetPCIERelaxedOrdering = 1` (`NV_REG_STR_RM_SET_PCIE_TLP_RELAXED_ORDERING_FORCE_ENABLE`).
+pub const PCIE_RELAXED_ORDERING_REGISTRY: [(&[u8], u32); 2] = [
+    (b"EnablePCIERelaxedOrderingMode\0", 1),
+    (b"RmSetPCIERelaxedOrdering\0", 1),
+];
+
 /// Feature-unlock options encoded into the `SET_REGISTRY` boot RPC alongside [`REGISTRY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootRegistryOptions {
@@ -3570,6 +3578,7 @@ pub struct BootRegistryOptions {
     pub enable_dyn_bar1_p2p: bool,
     pub unpriv_profiling: bool,
     pub disable_ecc: bool,
+    pub enable_pcie_relaxed_ordering: bool,
 }
 
 impl Default for BootRegistryOptions {
@@ -3579,6 +3588,7 @@ impl Default for BootRegistryOptions {
             enable_dyn_bar1_p2p: true,
             unpriv_profiling: true,
             disable_ecc: false,
+            enable_pcie_relaxed_ordering: false,
         }
     }
 }
@@ -3586,6 +3596,48 @@ impl Default for BootRegistryOptions {
 /// Encodes only the 3 base [`REGISTRY`] keys into `out`.
 pub fn write_registry(out: &mut [u8]) -> Result<usize> {
     write_registry_entries(out, &REGISTRY)
+}
+
+/// Iterates [`REGISTRY`], [`LOGON_RC`], and opt-in/default feature-unlock keys for `opts`
+/// in canonical order.
+fn for_each_boot_registry_entry<F: FnMut(&'static [u8], u32)>(
+    opts: &BootRegistryOptions,
+    mut f: F,
+) {
+    for &(name, val) in REGISTRY.iter() {
+        f(name, val);
+    }
+    f(LOGON_RC.0, LOGON_RC.1);
+    if opts.enable_resizable_bar {
+        f(b"EnableResizableBar\0", 1);
+    }
+    if opts.enable_dyn_bar1_p2p {
+        f(b"RMDynBar1P2PEnable\0", 1);
+        f(b"RMDisableFeatureDisablement\0", 1);
+        f(b"RMForceP2PType\0", 2);
+    }
+    if opts.unpriv_profiling {
+        f(b"RMRestrictProfilingToAdminUsers\0", 0);
+    }
+    if opts.disable_ecc {
+        f(b"RMEnableEcc\0", 0);
+    }
+    if opts.enable_pcie_relaxed_ordering {
+        for &(name, val) in PCIE_RELAXED_ORDERING_REGISTRY.iter() {
+            f(name, val);
+        }
+    }
+}
+
+/// Populates `table` with [`REGISTRY`], [`LOGON_RC`], and enabled [`BootRegistryOptions`] keys
+/// before merging user `NVreg_RegistryDwords` / `NVreg_RegistryDwordsPerDevice`.
+pub fn populate_boot_registry(
+    table: &mut crate::gpu::registry_options::MergedDwordTable,
+    opts: &BootRegistryOptions,
+) {
+    for_each_boot_registry_entry(opts, |name, val| {
+        let _ = table.push_builtin(name, val);
+    });
 }
 
 /// Encodes [`REGISTRY`], [`LOGON_RC`], and opt-in/default feature-unlock keys (`EnableResizableBar`,
@@ -3596,35 +3648,24 @@ pub fn write_registry(out: &mut [u8]) -> Result<usize> {
 /// with every other module parameter (`os_registry_init` -> `RmPackageRegistry`); GSP-RM reads it before it reports
 /// Xids through `EVENT_OS_ERROR_LOG` (see [`crate::gpu::gsp_xid`]).
 pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -> Result<usize> {
-    let mut entries: [(&[u8], u32); 10] = [(b"\0", 0); 10];
+    let mut entries: [(&[u8], u32); 12] = [(b"\0", 0); 12];
     let mut n = 0usize;
-    for &(name, val) in REGISTRY.iter() {
+    for_each_boot_registry_entry(opts, |name, val| {
         entries[n] = (name, val);
         n += 1;
-    }
-    entries[n] = LOGON_RC;
-    n += 1;
-    if opts.enable_resizable_bar {
-        entries[n] = (b"EnableResizableBar\0", 1);
-        n += 1;
-    }
-    if opts.enable_dyn_bar1_p2p {
-        entries[n] = (b"RMDynBar1P2PEnable\0", 1);
-        n += 1;
-        entries[n] = (b"RMDisableFeatureDisablement\0", 1);
-        n += 1;
-        entries[n] = (b"RMForceP2PType\0", 2);
-        n += 1;
-    }
-    if opts.unpriv_profiling {
-        entries[n] = (b"RMRestrictProfilingToAdminUsers\0", 0);
-        n += 1;
-    }
-    if opts.disable_ecc {
-        entries[n] = (b"RMEnableEcc\0", 0);
-        n += 1;
-    }
+    });
     write_registry_entries(out, &entries[..n])
+}
+
+/// Encodes a [`crate::gpu::registry_options::MergedDwordTable`] into `PACKED_REGISTRY_TABLE`
+/// format for 580 `SET_REGISTRY` (`0x49`).
+pub fn write_registry_from_table(
+    out: &mut [u8],
+    table: &crate::gpu::registry_options::MergedDwordTable,
+) -> Result<usize> {
+    write_registry_raw(out, table.len(), table.packed_size(), |i| {
+        (table.name_nul(i), table.value(i))
+    })
 }
 
 fn write_registry_entries(out: &mut [u8], entries: &[(&[u8], u32)]) -> Result<usize> {
@@ -3633,15 +3674,25 @@ fn write_registry_entries(out: &mut [u8], entries: &[(&[u8], u32)]) -> Result<us
     for (name, _) in entries.iter() {
         size += name.len();
     }
+    write_registry_raw(out, n, size, |i| entries[i])
+}
+
+fn write_registry_raw<'a, F: Fn(usize) -> (&'a [u8], u32)>(
+    out: &mut [u8],
+    count: usize,
+    size: usize,
+    entry_at: F,
+) -> Result<usize> {
     span(out, 0, size)?;
     wr32(out, 0, size as u32)?;
-    wr32(out, 4, n as u32)?;
-    let mut str_off = 8 + n * 16;
-    for (i, (name, value)) in entries.iter().enumerate() {
+    wr32(out, 4, count as u32)?;
+    let mut str_off = 8 + count * 16;
+    for i in 0..count {
+        let (name, value) = entry_at(i);
         let e = 8 + i * 16;
         wr32(out, e, str_off as u32)?;
         wr8(out, e + 4, 1)?; // REGISTRY_TABLE_ENTRY_TYPE_DWORD
-        wr32(out, e + 8, *value)?;
+        wr32(out, e + 8, value)?;
         wr32(out, e + 12, 4)?;
         copy(span_mut(out, str_off, name.len())?, name);
         str_off += name.len();
@@ -5340,6 +5391,7 @@ mod tests {
             enable_dyn_bar1_p2p: true,
             unpriv_profiling: true,
             disable_ecc: true,
+            enable_pcie_relaxed_ordering: false,
         };
         let mut full = [0u8; 512];
         let full_len = write_registry_with_options(&mut full, &opts).unwrap();
@@ -5387,6 +5439,119 @@ mod tests {
             write_registry_with_options(&mut small, &opts),
             Err(Error::Truncated)
         );
+
+        // Opt-in PCIe Relaxed Ordering appends stock osRmInitRm keys and stays within 512 B.
+        let ro_opts = BootRegistryOptions {
+            enable_pcie_relaxed_ordering: true,
+            ..opts
+        };
+        let mut ro_buf = [0u8; 512];
+        let ro_len = write_registry_with_options(&mut ro_buf, &ro_opts).unwrap();
+        assert_eq!(rd32(&ro_buf, 0).unwrap() as usize, ro_len);
+        assert_eq!(rd32(&ro_buf, 4).unwrap(), 12);
+        assert!(ro_len <= 512);
+        let mut saw_mode = false;
+        let mut saw_force = false;
+        for i in 0..12usize {
+            let e = 8 + i * 16;
+            let name_off = rd32(&ro_buf, e).unwrap() as usize;
+            let val = rd32(&ro_buf, e + 8).unwrap();
+            let nul = ro_buf[name_off..ro_len]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap();
+            match &ro_buf[name_off..name_off + nul] {
+                b"EnablePCIERelaxedOrderingMode" => {
+                    assert_eq!(val, 1);
+                    saw_mode = true;
+                }
+                b"RmSetPCIERelaxedOrdering" => {
+                    assert_eq!(val, 1);
+                    saw_force = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_mode && saw_force);
+
+        let gsp = include_str!("../../kernel/ga10x_gsp.rs");
+        assert!(gsp.contains("nv_rs_pci_relaxed_ordering_active"));
+        assert!(gsp.contains("gsp_gmc::populate_boot_registry_with_options("));
+    }
+
+    #[test]
+    fn merged_boot_registry_matches_static_bytes_and_applies_user_dwords() {
+        use crate::gpu::gv100::load::access::PciAddress;
+        use crate::gpu::registry_options::MergedDwordTable;
+
+        let opts = BootRegistryOptions {
+            enable_resizable_bar: true,
+            enable_dyn_bar1_p2p: true,
+            unpriv_profiling: true,
+            disable_ecc: true,
+            enable_pcie_relaxed_ordering: false,
+        };
+        let mut expected = [0u8; 512];
+        let expected_len = write_registry_with_options(&mut expected, &opts).unwrap();
+
+        let mut table = MergedDwordTable::new();
+        populate_boot_registry(&mut table, &opts);
+        assert_eq!(table.packed_size(), expected_len);
+        let mut actual = [0u8; 512];
+        let actual_len = write_registry_from_table(&mut actual, &table).unwrap();
+        assert_eq!(actual_len, expected_len);
+        assert_eq!(&actual[..actual_len], &expected[..expected_len]);
+
+        let dev = PciAddress {
+            domain: 0,
+            bus: 1,
+            slot: 0,
+            function: 0,
+        };
+        table.apply_user_options(
+            b"RMBlcg=0x2; RMElcg=0x2; rmlogonrc=0",
+            b"pci=0000:01:00.0; RMBlcg=0x1; RMSlcg=0x2; pci=0000:02:00.0; RMSlcg=0",
+            dev,
+        );
+        let mut merged_buf = vec![0u8; table.packed_size()];
+        let n = write_registry_from_table(&mut merged_buf, &table).unwrap();
+        assert_eq!(n, table.packed_size());
+        assert_eq!(rd32(&merged_buf, 0).unwrap() as usize, n);
+        assert_eq!(rd32(&merged_buf, 4).unwrap(), 13);
+
+        let mut saw_blcg = None;
+        let mut saw_elcg = None;
+        let mut saw_slcg = None;
+        let mut saw_logon = None;
+        for i in 0..13usize {
+            let e = 8 + i * 16;
+            let name_off = rd32(&merged_buf, e).unwrap() as usize;
+            let val = rd32(&merged_buf, e + 8).unwrap();
+            let nul = merged_buf[name_off..n]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap();
+            match &merged_buf[name_off..name_off + nul] {
+                b"RMBlcg" => saw_blcg = Some(val),
+                b"RMElcg" => saw_elcg = Some(val),
+                b"RMSlcg" => saw_slcg = Some(val),
+                b"RmLogonRC" => saw_logon = Some(val),
+                _ => {}
+            }
+        }
+        assert_eq!(saw_blcg, Some(1));
+        assert_eq!(saw_elcg, Some(2));
+        assert_eq!(saw_slcg, Some(2));
+        assert_eq!(saw_logon, Some(0));
+
+        // Kernel boot paths forward user DWORDs on both 580 SET_REGISTRY and 615/620 GMCAPI,
+        // while keeping `disable_ecc=1` authoritative over conflicting user `RMEnableEcc` entries.
+        let gsp = include_str!("../../kernel/ga10x_gsp.rs");
+        assert!(gsp.contains("fn build_merged_registry("));
+        assert!(gsp.contains("fw::write_registry_from_table("));
+        assert!(gsp.contains("gsp_gmc::encode_system_info_with_registry("));
+        assert!(gsp.contains("enforce_builtin(b\"RMEnableEcc\\0\", 0)"));
+        assert!(!gsp.contains("Bytes::zeroed(512)"));
     }
 
     #[test]

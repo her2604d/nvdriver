@@ -798,24 +798,19 @@ fn prefetch_matches_the_stock_heuristic() {
 // ---- stage S4b: lazy population (`uvm_managed=2`) ----
 
 #[test]
-fn the_mmap_bound_is_gone_for_lazy_ranges_only() {
-    // plan S4b: "managed_alloc_1g and an 8 GiB allocation succeed"; eager modes keep the 256 MiB bound
-    for len in [256 * MIB, 1024 * MIB, 8192 * MIB, 4096] {
-        assert!(mmap_length_ok(true, len), "lazy {len:#x}");
-    }
-    assert!(mmap_length_ok(false, 256 * MIB));
-    for len in [256 * MIB + 4096, 1024 * MIB, 8192 * MIB] {
-        assert!(!mmap_length_ok(false, len), "eager {len:#x}");
-    }
+fn the_mmap_bound_is_gone_for_eager_and_lazy_ranges() {
+    // Stock `uvm_mmap` imposes no 256 MiB per-mapping cap: 1 GiB and 8 GiB allocations succeed in both
+    // eager and lazy modes; the range's page count is a u32 (16 TiB of VA).
     for lazy in [false, true] {
+        for len in [256 * MIB, 256 * MIB + 4096, 1024 * MIB, 8192 * MIB, 4096] {
+            assert!(mmap_length_ok(lazy, len), "lazy={lazy} {len:#x}");
+        }
         assert!(!mmap_length_ok(lazy, 0));
         assert!(!mmap_length_ok(lazy, 4095));
         assert!(!mmap_length_ok(lazy, MIB + 1));
+        assert!(mmap_length_ok(lazy, RANGE_MAX_PAGES * PAGE_SIZE));
+        assert!(!mmap_length_ok(lazy, (RANGE_MAX_PAGES + 1) * PAGE_SIZE));
     }
-    // the range's page count is a u32: 16 TiB of VA
-    assert!(mmap_length_ok(true, RANGE_MAX_PAGES * PAGE_SIZE));
-    assert!(!mmap_length_ok(true, (RANGE_MAX_PAGES + 1) * PAGE_SIZE));
-    assert_eq!(EAGER_MAX_BYTES, 256 * MIB);
 }
 
 #[test]

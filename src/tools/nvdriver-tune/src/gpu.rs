@@ -478,4 +478,14 @@ mod tests {
         );
         assert_eq!(minor, Some(3));
     }
+
+    #[test]
+    fn parse_proc_info_ignores_uninitialized_placeholder_uuid() {
+        let txt = "Model: \t\t Tesla V100-SXM2-32GB\n\
+                   GPU UUID: \t GPU-????????-????-????-????-????????????\n\
+                   Device Minor: \t 0\n";
+        let (uuid, minor) = parse_proc_gpu_info(txt);
+        assert_eq!(uuid, None);
+        assert_eq!(minor, Some(0));
+    }
 }

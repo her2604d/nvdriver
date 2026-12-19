@@ -16,11 +16,13 @@ struct pci_dev;
 #define NV_RS_HWMON_VALID_VOLT      (1u << 5)
 #define NV_RS_HWMON_VALID_GPC_CLK   (1u << 6)
 #define NV_RS_HWMON_VALID_MEM_CLK   (1u << 7)
-#define NV_RS_HWMON_VALID_GPU_UTIL  (1u << 8)
-#define NV_RS_HWMON_VALID_MEM_UTIL  (1u << 9)
-#define NV_RS_HWMON_VALID_PSTATE    (1u << 10)
+#define NV_RS_HWMON_VALID_GPU_UTIL     (1u << 8)
+#define NV_RS_HWMON_VALID_MEM_UTIL     (1u << 9)
+#define NV_RS_HWMON_VALID_PSTATE       (1u << 10)
+#define NV_RS_HWMON_VALID_TEMP_HOTSPOT (1u << 11)
+#define NV_RS_HWMON_VALID_TEMP_MEM     (1u << 12)
 
-/* Layout-identical to Rust `nv_rs_core::gpu::hwmon_telemetry::HwmonSample` (56 bytes). */
+/* Layout-identical to Rust `nv_rs_core::gpu::hwmon_telemetry::HwmonSample` (64 bytes). */
 struct nv_rs_hwmon_sample {
     u32 valid_mask;
     s32 temp_mc;
@@ -34,6 +36,8 @@ struct nv_rs_hwmon_sample {
     u32 gpu_util_pct;
     u32 mem_util_pct;
     u32 pstate;
+    s32 temp_hotspot_mc;
+    s32 temp_mem_mc;
 };
 
 /* Optional on-demand telemetry poll callback for platform/non-GSP GPUs. */

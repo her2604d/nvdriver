@@ -89,9 +89,11 @@ impl Stage {
 
 /// Translates a GV100 class ID to the corresponding Maxwell (`0x110`/`0x120`), Pascal (`0x130`),
 /// Turing (`0x160`), Ampere (`0x170`), Hopper (`0x180`), Ada (`0x190`), Blackwell
-/// (`0x1a0`/`0x1b0`), or Rubin (`0x1c0`) class ID using the shared `chip_arch::primary_classes`
-/// table, or returns `None` when the class does not exist on that architecture (e.g. `0xc361`
-/// Volta doorbell / `0xc369` fault buffer on Maxwell).
+/// (`0x1a0`/`0x1b0`), or Rubin (`0x1c0`) class ID using the shared `chip_arch::primary_classes`,
+/// `chip_arch::ChipProfile::usermode_class` and `gpu::display::MediaEngineProfile` tables, or
+/// returns `None` when the class does not exist on that architecture (e.g. the Kepler/Maxwell/
+/// Pascal doorbell `0xc361`, the Maxwell fault buffer `0xc369`, or NVENC on GA100/Hopper).
+/// Turing's usermode doorbell is `0xc461` and its NVDEC/NVENC classes are `0xc4b0`/`0xc4b7`.
 ///
 /// 3D graphics classes (`0xc397` -> `0xb097`/`0xb197`/`0xc097`/`0xc197`/`0xc597`/`0xc697`/`0xc797`/
 /// `0xc997`/`0xcb97`/`0xcd97`/`0xce97`/`0xcf97`) are attached to GR (`0xd334df00`), not
@@ -99,6 +101,7 @@ impl Stage {
 /// expose 3D render classes for PRIME offload (#172).
 pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
     use crate::gpu::chip_arch::{primary_classes_for_chip, ArchFamily};
+    use crate::gpu::display::MediaEngineProfile;
     if (arch[0] & 0xf) != 0 {
         return Some(class);
     }
@@ -112,8 +115,14 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         0xc397 => Some(classes.graphics as u32),
         0xc3b5 => Some(classes.copy as u32),
         0xc361 => match family {
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
-            _ => Some(class),
+            ArchFamily::Kepler
+            | ArchFamily::Maxwell1
+            | ArchFamily::Maxwell2
+            | ArchFamily::Pascal => None,
+            ArchFamily::Volta => Some(0xc361),
+            ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
+            ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
+            ArchFamily::Blackwell2 | ArchFamily::Rubin => Some(0xc761),
         },
         0xc369 => match family {
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => None,
@@ -126,6 +135,8 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
         0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
         0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
+        0xc3b0 => Some(MediaEngineProfile::for_chip(family, arch[1]).nvdec_class),
+        0xc3b7 => MediaEngineProfile::for_chip(family, arch[1]).nvenc_class,
         other => Some(other),
     }
 }
@@ -360,6 +371,98 @@ mod tests {
         assert_eq!(map_class_for_arch([0x100, 6, 0], 0xc397), Some(0xa197));
         assert_eq!(map_class_for_arch([0x100, 8, 0], 0xc3c0), Some(0xa1c0));
         assert_eq!(map_class_for_arch([0x100, 8, 0], 0xc36f), Some(0xa06f));
+    }
+
+    #[test]
+    fn map_class_for_arch_maps_doorbell_and_media_classes_per_chip_profile() {
+        use crate::gpu::chip_arch::profile_for;
+        use crate::gpu::display::MediaEngineProfile;
+        // Discrete chips covering every family, with TU102/TU104/TU106 and the TU116/TU117
+        // split called out explicitly so a Turing regression that only checks TU102 is caught.
+        let cases = [
+            (0x0e, 4),   // GK104 (Kepler)
+            (0x11, 7),   // GM107: stock 580 reports NVA0B0 / NVC0B7 (special case)
+            (0x11, 8),   // GM108
+            (0x12, 4),   // GM204
+            (0x13, 0),   // GP100
+            (0x13, 2),   // GP102
+            (0x13, 4),   // GP104
+            (0x14, 0),   // GV100
+            (0x16, 2),   // TU102
+            (0x16, 4),   // TU104
+            (0x16, 6),   // TU106
+            (0x16, 7),   // TU117
+            (0x16, 8),   // TU116
+            (0x17, 0),   // GA100 (no NVENC)
+            (0x17, 2),   // GA102
+            (0x18, 0),   // GH100 (no NVENC)
+            (0x19, 2),   // AD102
+            (0x1a, 0),   // GB100
+            (0x1b, 2),   // GB202
+            (0x1b, 0xb), // GB20B
+            (0x1c, 0),   // GR100 (Rubin)
+        ];
+        for (boot42_arch, boot42_impl) in cases {
+            let profile = profile_for(boot42_arch, boot42_impl).expect("profile");
+            let arch = [boot42_arch << 4, boot42_impl, 0xa1];
+            assert_eq!(
+                map_class_for_arch(arch, 0xc361),
+                profile.usermode_class.map(u32::from),
+                "usermode class for arch {boot42_arch:#x} impl {boot42_impl:#x}"
+            );
+            if (boot42_arch, boot42_impl) == (0x11, 7) {
+                assert_eq!(map_class_for_arch(arch, 0xc3b0), Some(0xa0b0));
+                assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc0b7));
+                continue;
+            }
+            let media = MediaEngineProfile::for_chip(profile.family, boot42_impl);
+            assert_eq!(
+                map_class_for_arch(arch, 0xc3b0),
+                Some(media.nvdec_class),
+                "NVDEC class for arch {boot42_arch:#x} impl {boot42_impl:#x}"
+            );
+            assert_eq!(
+                map_class_for_arch(arch, 0xc3b7),
+                media.nvenc_class,
+                "NVENC class for arch {boot42_arch:#x} impl {boot42_impl:#x}"
+            );
+        }
+        // Turing's class IDs differ from Volta's for all three media/usermode classes.
+        let tu106 = [0x160, 6, 0xa1];
+        assert_eq!(map_class_for_arch(tu106, 0xc3b0), Some(0xc4b0));
+        assert_eq!(map_class_for_arch(tu106, 0xc3b7), Some(0xc4b7));
+        assert_eq!(map_class_for_arch(tu106, 0xc361), Some(0xc461));
+        // GA100 has no NVENC class; Hopper exposes none either.
+        assert_eq!(map_class_for_arch([0x170, 0, 0xa1], 0xc3b7), None);
+        assert_eq!(map_class_for_arch([0x180, 0, 0xa1], 0xc3b7), None);
+    }
+
+    #[test]
+    fn tu106_class_list_maps_turing_media_and_usermode_classes() {
+        let classes_for = |impl_: u32| {
+            let mut list = [0u8; 800];
+            let count =
+                class_list_for_arch([0x160, impl_, 0xa1], Stage::Swept(PRESENT), 200, &mut list)
+                    .expect("Turing class list");
+            (0..count as usize)
+                .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        for impl_ in [2u32, 4, 6] {
+            let classes = classes_for(impl_);
+            for expected in [0xc46f, 0xc5c0, 0xc597, 0xc5b5, 0xc4b0, 0xc4b7, 0xc461] {
+                assert!(
+                    classes.contains(&expected),
+                    "arch 0x160 impl {impl_:#x} missing {expected:#x}"
+                );
+            }
+            for stale in [0xc36f, 0xc3c0, 0xc397, 0xc3b5, 0xc3b0, 0xc3b7, 0xc361] {
+                assert!(
+                    !classes.contains(&stale),
+                    "arch 0x160 impl {impl_:#x} kept Volta class {stale:#x}"
+                );
+            }
+        }
     }
 
     #[test]

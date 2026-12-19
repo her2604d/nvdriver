@@ -539,6 +539,80 @@ mod tests {
         assert!(buf[..n as usize * 8]
             .windows(10)
             .any(|w| w == b"RmLogonRC\0"));
+
+        let mut ro_buf = [0u8; 4096];
+        let ro_n = encode_system_info(
+            &mut ro_buf,
+            &full_system_info(&[], &[], &BOOT_REGISTRY_RELAXED_ORDERING),
+        )
+        .unwrap();
+        assert!(ro_n > n);
+        assert!(ro_buf[..ro_n as usize * 8]
+            .windows(b"EnablePCIERelaxedOrderingMode\0".len())
+            .any(|w| w == b"EnablePCIERelaxedOrderingMode\0"));
+        assert!(ro_buf[..ro_n as usize * 8]
+            .windows(b"RmSetPCIERelaxedOrdering\0".len())
+            .any(|w| w == b"RmSetPCIERelaxedOrdering\0"));
+    }
+
+    #[test]
+    fn encode_system_info_with_merged_registry_matches_boot_and_forwards_user_dwords() {
+        use crate::gpu::gv100::load::access::PciAddress;
+        use crate::gpu::nvkv::{decode, Value};
+        use crate::gpu::registry_options::MergedDwordTable;
+
+        let si_base = full_system_info(&[], &[], &BOOT_REGISTRY);
+        let mut expected = [0u8; 4096];
+        let expected_words = encode_system_info(&mut expected, &si_base).unwrap();
+
+        let mut table = MergedDwordTable::new();
+        populate_boot_registry(&mut table);
+        let mut actual = [0u8; 4096];
+        let actual_words =
+            encode_system_info_with_registry(&mut actual, &si_base, Some(&table)).unwrap();
+        assert_eq!(actual_words, expected_words);
+        assert_eq!(
+            &actual[..actual_words as usize * 8],
+            &expected[..expected_words as usize * 8]
+        );
+
+        let dev = PciAddress {
+            domain: 0,
+            bus: 1,
+            slot: 0,
+            function: 0,
+        };
+        table.apply_user_options(
+            b"RMPowerFeature=0x4; rmlogonrc=0",
+            b"pci=01:00.0; RMBlcg=0x2; pci=02:00.0; RMElcg=0x2",
+            dev,
+        );
+        let mut merged = [0u8; 4096];
+        let merged_words =
+            encode_system_info_with_registry(&mut merged, &si_base, Some(&table)).unwrap();
+
+        let keys = &crate::profile::keys().si;
+        let mut pairs: std::vec::Vec<(std::vec::Vec<u8>, u32)> = std::vec::Vec::new();
+        let mut pending_name: Option<std::vec::Vec<u8>> = None;
+        decode(&merged[..merged_words as usize * 8], merged_words, |item| {
+            if item.key == keys.regkey_name {
+                if let Value::Array8(b) = item.value {
+                    pending_name = Some(b.to_vec());
+                }
+            } else if item.key == keys.regkey_value_u32 {
+                if let (Some(name), Value::U32(val)) = (pending_name.take(), item.value) {
+                    pairs.push((name, val));
+                }
+            }
+            true
+        })
+        .unwrap();
+
+        assert_eq!(pairs.len(), 6);
+        assert!(pairs.contains(&(b"RmLogonRC\0".to_vec(), 0)));
+        assert!(pairs.contains(&(b"RMPowerFeature\0".to_vec(), 4)));
+        assert!(pairs.contains(&(b"RMBlcg\0".to_vec(), 2)));
+        assert!(!pairs.iter().any(|(n, _)| n == b"RMElcg\0"));
     }
 
     mod static_vectors {
@@ -761,22 +835,37 @@ pub struct RegEntry<'a> {
     pub value: RegValue<'a>,
 }
 
+const fn reg_dword(e: (&'static [u8], u32)) -> RegEntry<'static> {
+    RegEntry {
+        name: e.0,
+        value: RegValue::Dword(e.1),
+    }
+}
+
 /// The registry the 615 `GSP_INIT` sends in [`SystemInfo::registry`]: the 580 path's base
 /// [`crate::gpu::ga10x_gsp::REGISTRY`] keys and [`crate::gpu::ga10x_gsp::LOGON_RC`], which the 580 path sends in
 /// `SET_REGISTRY` and stock CPU-RM sends with its other `nv-reg.h` defaults.
 pub const BOOT_REGISTRY: [RegEntry<'static>; 4] = {
     use crate::gpu::ga10x_gsp::{LOGON_RC, REGISTRY};
-    const fn dword(e: (&'static [u8], u32)) -> RegEntry<'static> {
-        RegEntry {
-            name: e.0,
-            value: RegValue::Dword(e.1),
-        }
-    }
     [
-        dword(REGISTRY[0]),
-        dword(REGISTRY[1]),
-        dword(REGISTRY[2]),
-        dword(LOGON_RC),
+        reg_dword(REGISTRY[0]),
+        reg_dword(REGISTRY[1]),
+        reg_dword(REGISTRY[2]),
+        reg_dword(LOGON_RC),
+    ]
+};
+
+/// [`BOOT_REGISTRY`] plus the two stock `osRmInitRm` PCIe Relaxed Ordering keys sent when
+/// `NVreg_EnablePCIERelaxedOrderingMode != 0`.
+pub const BOOT_REGISTRY_RELAXED_ORDERING: [RegEntry<'static>; 6] = {
+    use crate::gpu::ga10x_gsp::PCIE_RELAXED_ORDERING_REGISTRY;
+    [
+        BOOT_REGISTRY[0],
+        BOOT_REGISTRY[1],
+        BOOT_REGISTRY[2],
+        BOOT_REGISTRY[3],
+        reg_dword(PCIE_RELAXED_ORDERING_REGISTRY[0]),
+        reg_dword(PCIE_RELAXED_ORDERING_REGISTRY[1]),
     ]
 };
 
@@ -898,12 +987,80 @@ fn flag(field: crate::profile::gmc_keys::Field, on: bool) -> u64 {
     field.num64(u64::from(on))
 }
 
+/// Populates `table` with [`BOOT_REGISTRY`] (plus PCIe Relaxed Ordering keys when enabled)
+/// before merging user `NVreg_RegistryDwords` and `NVreg_RegistryDwordsPerDevice` for
+/// 615/620 GMCAPI `SystemInfo::registry`.
+pub fn populate_boot_registry_with_options(
+    table: &mut crate::gpu::registry_options::MergedDwordTable,
+    enable_pcie_relaxed_ordering: bool,
+) {
+    let entries: &[RegEntry<'static>] = if enable_pcie_relaxed_ordering {
+        &BOOT_REGISTRY_RELAXED_ORDERING
+    } else {
+        &BOOT_REGISTRY
+    };
+    for entry in entries.iter() {
+        if let RegValue::Dword(v) = entry.value {
+            let _ = table.push_builtin(entry.name, v);
+        }
+    }
+}
+
+/// Populates `table` with [`BOOT_REGISTRY`] before merging user `NVreg_RegistryDwords` and
+/// `NVreg_RegistryDwordsPerDevice` for 615/620 GMCAPI `SystemInfo::registry`.
+pub fn populate_boot_registry(table: &mut crate::gpu::registry_options::MergedDwordTable) {
+    populate_boot_registry_with_options(table, false);
+}
+
+fn encode_reg_entry(
+    e: &mut crate::gpu::nvkv::Encoder<'_>,
+    si: &crate::profile::gmc_keys::SiKeys,
+    name: &[u8],
+    value: RegValue<'_>,
+) -> core::result::Result<(), SystemInfoError> {
+    // `pEntry->length == 0` entries are skipped before anything else (a DWORD's length is 4)
+    if matches!(value, RegValue::Binary(b) | RegValue::String(b) if b.is_empty()) {
+        return Ok(());
+    }
+    let name_len = name.iter().position(|&b| b == 0).unwrap_or(name.len()) + 1;
+    if name_len > REGKEY_NAME_MAX_LEN {
+        return Err(SystemInfoError::RegistryNameTooLong);
+    }
+    match value {
+        RegValue::Dword(v) => {
+            e.string8(0, si.regkey_name, name, name_len);
+            e.imm32(0, si.regkey_value_u32, v);
+        }
+        RegValue::Binary(b) => {
+            if b.len() <= 4096 {
+                e.string8(0, si.regkey_name, name, name_len);
+                e.array8(0, si.regkey_value_binary, b);
+            }
+        }
+        RegValue::String(v) => {
+            e.string8(0, si.regkey_name, name, name_len);
+            e.string8(0, si.regkey_value_string, v, v.len());
+        }
+    }
+    Ok(())
+}
+
 /// `_kgspEncodeSystemInfo` with `_kgspEncodePackedRegistryKeys`: the NVKV payload of `GMCAPI_CMD_GSP_INIT`.
 /// Returns the number of NVKV words. Key order, opcodes and grouping follow the reference call by call
 /// (checked by `tools/oracle_sysinfo_615.py`).
 pub fn encode_system_info(
     out: &mut [u8],
     s: &SystemInfo<'_>,
+) -> core::result::Result<u64, SystemInfoError> {
+    encode_system_info_with_registry(out, s, None)
+}
+
+/// Same as [`encode_system_info`], but when `table` is `Some` emits its merged DWORD registry
+/// entries instead of `s.registry` without requiring a stack-allocated `RegEntry` array.
+pub fn encode_system_info_with_registry(
+    out: &mut [u8],
+    s: &SystemInfo<'_>,
+    table: Option<&crate::gpu::registry_options::MergedDwordTable>,
 ) -> core::result::Result<u64, SystemInfoError> {
     let si = &crate::profile::keys().si;
     use crate::gpu::nvkv::Encoder;
@@ -1116,30 +1273,18 @@ pub fn encode_system_info(
         si.unstable_interface_support_rpc.num64(1) | si.unstable_interface_support_events.num64(1);
     e.imm32(0, si.unstable_interface_support, unstable as u32);
 
-    for r in s.registry {
-        // `pEntry->length == 0` entries are skipped before anything else (a DWORD's length is 4)
-        if matches!(r.value, RegValue::Binary(b) | RegValue::String(b) if b.is_empty()) {
-            continue;
+    if let Some(table) = table {
+        for i in 0..table.len() {
+            encode_reg_entry(
+                &mut e,
+                si,
+                table.name_nul(i),
+                RegValue::Dword(table.value(i)),
+            )?;
         }
-        let name_len = r.name.iter().position(|&b| b == 0).unwrap_or(r.name.len()) + 1;
-        if name_len > REGKEY_NAME_MAX_LEN {
-            return Err(SystemInfoError::RegistryNameTooLong);
-        }
-        match r.value {
-            RegValue::Dword(v) => {
-                e.string8(0, si.regkey_name, r.name, name_len);
-                e.imm32(0, si.regkey_value_u32, v);
-            }
-            RegValue::Binary(b) => {
-                if b.len() <= 4096 {
-                    e.string8(0, si.regkey_name, r.name, name_len);
-                    e.array8(0, si.regkey_value_binary, b);
-                }
-            }
-            RegValue::String(v) => {
-                e.string8(0, si.regkey_name, r.name, name_len);
-                e.string8(0, si.regkey_value_string, v, v.len());
-            }
+    } else {
+        for r in s.registry {
+            encode_reg_entry(&mut e, si, r.name, r.value)?;
         }
     }
     if !e.fits() {

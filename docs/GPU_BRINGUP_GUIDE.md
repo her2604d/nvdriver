@@ -370,6 +370,9 @@ When opening a **GPU Bring-Up Report** issue on GitHub, please include:
 4. **Userspace results:** Output of `nvidia-smi`, `cuInit`, and the first failing RM/UVM control hex code (if any).
 5. **Stock baseline comparison (optional):** Output of the same command under stock `nvidia.ko` for side-by-side parity reference.
 
+For inference workloads, [record how the weights are mapped](INFERENCE_MEMORY.md)
+and report startup, prefill and decode separately.
+
 ---
 
 ## 7. Step 5 — Exact-Logic REA Workflow (Fixing Divergences)

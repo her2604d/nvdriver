@@ -519,6 +519,14 @@ and a single NVENC session once another process holds 100 MiB; fresh `cuMemAlloc
 the CE scrubber (#932, #1579), and on master `ac1dd0bb` 3 GiB takes `26 ms` (stock `26-28 ms`) with clean zero checks and no stall of other clients; injected MMU faults produce no stock-format `NVRM: Xid`
 line; `total_mem` is `123.75 MiB` above stock; CUDA MPS clients fail (#1625); and on `2294243b`, setting a display mode with `nvidia_rs_drm modeset=1` corrupts guest kernel memory ([#1612 report](https://github.com/nvdriver/nvdriver/issues/1612#issuecomment-7728936661)).
 
+### GeForce RTX 2060 SUPER (TU106, 8 GiB, 256 MiB BAR1), VFIO guest from a Ubuntu 24.04 live USB, kernel 6.8 (`580.178.04` GSP-RM) — [full report](docs/FIELD-REPORT-rtx2060super-tu106-vfio.md)
+
+Single display card in a disposable `tools/vm/run_vfio_guest.py` guest on bare `master` `0ec167a0` (no PRs stacked),
+host booted from a live USB stick. Clean GSP-RM boot and unload on every run that reached the GPU, `nvidia-smi` works, and the CUDA Parity
+Suite passes **`37/37`** with current CUDA 12 libraries; `24/25` digests equal the recorded GV100 parity runs (`cufft`
+differs, not compared against stock on this card). With Ubuntu's CUDA `12.0.1` libraries a second context fails every
+time after two `RM_MAP_MEMORY` `0x1f` maps outside the static 256 MiB BAR1 window, a deterministic reproducer for #1577.
+
 ### RTX 500 Ada Generation Laptop GPU (AD107GLM, 4 GiB), VFIO guest on a laptop host, Ubuntu 24.04 kernel 6.8 (`580.196.07` GSP-RM) — [full report](docs/FIELD-REPORT-rtx-500-ada-laptop-ad107-vfio.md)
 
 Compute/encode-only dGPU (every connector is wired to the Intel iGPU, no MUX) passed through to a QEMU guest on bare

@@ -127,6 +127,36 @@ def nvml_cases():
         must(len(made) == 1 and not os.path.exists(made[0]), made)
     finally:
         m.os.path.isfile, m.subprocess.run, m.tempfile.mkdtemp = o_isfile, o_run, o_mk
+    # An unlaunchable umount must not hide a body error or remove a live mount.
+    import contextlib
+    import io
+    from unittest.mock import patch
+    for body_fails in (False, True):
+        pv = m.ProcView()
+        pv.mnt = "/fake/procview"
+        original = ValueError("body failed")
+        stderr = io.StringIO()
+        with patch.object(m.subprocess, "run", side_effect=FileNotFoundError("umount")), \
+             patch.object(m.os, "rmdir") as remove, contextlib.redirect_stderr(stderr):
+            if body_fails:
+                try:
+                    try:
+                        raise original
+                    finally:
+                        pv.__exit__(*__import__("sys").exc_info())
+                except ValueError as e:
+                    must(e is original, "body exception was replaced")
+                else:
+                    raise AssertionError("body exception was suppressed")
+                must("WARNING: umount /fake/procview failed" in stderr.getvalue(), stderr.getvalue())
+            else:
+                try:
+                    pv.__exit__(None, None, None)
+                except RuntimeError as e:
+                    must("umount /fake/procview failed" in str(e), str(e))
+                else:
+                    raise AssertionError("failed umount was ignored")
+            must(not remove.called, "rmdir attempted under a potentially live mount")
     # a requested lane that only skipped is not a pass
     import argparse
     ns = lambda pw: argparse.Namespace(allow_power_limit_test=pw)

@@ -568,6 +568,22 @@ pub const fn lpwr_a709_value(architecture: u32, implementation: u32) -> u32 {
 // Unified `#[inline(never)]` dispatcher
 // ---------------------------------------------------------------------------
 
+/// `_nv058697rm` (`0x20802605`, 20 bytes). Stock answers `NOT_SUPPORTED` when OBJVOLT `+0x152`
+/// is set, which `_nv060808rm` does once it has built the VOLT 3.x rail, device and policy
+/// groups (`volt3x_built`, from [`super::nvml_ctrl::read_prom_vbios_volt3x_built`]). Otherwise
+/// stock copies the legacy speedo and voltage-map block. This reply still has 20 zero bytes for
+/// that block: the speedo and voltage-map fields are not reproduced yet (#1383).
+pub fn volt_get_rail_info_2605(params: &mut [u8], volt3x_built: Option<bool>) -> NvStatus {
+    const PARAMS_BYTES: usize = 20;
+    if params.len() < PARAMS_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if volt3x_built == Some(true) {
+        return status::NOT_SUPPORTED;
+    }
+    zero_and_return(params, PARAMS_BYTES, status::OK)
+}
+
 /// Dispatch an extended REA-verified RM control. Returns `Some(status)` if handled here,
 /// or `None` if the command is not in this module.
 #[inline(never)]
@@ -632,7 +648,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_BUS_GET_PEX_UTIL_LIST_1821 => zero_and_return(params, 1, status::OK),
 
         // ---- Subdevice: VOLT (`0x208026xx`) & LPWR (`0x208028xx`) ----
-        CMD_VOLT_GET_RAIL_INFO_2605 => zero_and_return(params, 20, status::OK),
+        CMD_VOLT_GET_RAIL_INFO_2605 => volt_get_rail_info_2605(params, None),
         CMD_VOLT_GET_DEVICE_INFO_2620 => zero_and_return(params, 56, status::OK),
         CMD_LPWR_GET_STATE_2806 => zero_and_return(params, 4, status::OK),
 

@@ -1171,7 +1171,10 @@ class ProcView:
 
     def __exit__(self, *exc):
         if self.mnt:
-            u = subprocess.run(["umount", self.mnt], capture_output=True, text=True)
+            try:
+                u = subprocess.run(["umount", self.mnt], capture_output=True, text=True)
+            except OSError as e:
+                u = subprocess.CompletedProcess([], 127, "", str(e))
             if u.returncode:
                 # still mounted: do not rmdir under a live mount; always report it
                 msg = f"umount {self.mnt} failed rc={u.returncode}: {u.stderr.strip()}"

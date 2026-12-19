@@ -111,6 +111,12 @@ ifeq ($(shell grep -Eq '^struct[[:space:]]+drm_atomic_commit[[:space:]]*\{' $(NV
 ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_COMMIT
 endif
 
+# Plane and CRTC initial state comes from .atomic_create_state (7.3); 7.4 removed .reset and
+# drm_atomic_helper_{plane,crtc}_reset.
+ifeq ($(shell grep -q 'drm_atomic_helper_plane_create_state' $(srctree)/include/drm/drm_atomic_state_helper.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_CREATE_STATE
+endif
+
 NV_RS_DRM_MODESET_HELPER_H := $(srctree)/include/drm/drm_modeset_helper_vtables.h
 ifeq ($(shell grep -A1 'mode_valid.*struct drm_connector \*connector' $(NV_RS_DRM_MODESET_HELPER_H) 2>/dev/null | grep -q 'const struct drm_display_mode' && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_CONN_MODE_VALID_CONST

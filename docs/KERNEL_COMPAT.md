@@ -1,6 +1,6 @@
 # Kernel-version compat guards
 
-Conditional compile guards and version-independent stock-parity patterns in the `kernel-open` C shims for Linux 5.15 through 7.3+.
+Conditional compile guards and version-independent stock-parity patterns in the `kernel-open` C shims for Linux 5.15 through 7.4+.
 
 ## Stock-parity version-independent patterns
 
@@ -28,6 +28,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `drm_mode_config_funcs.fb_create` & `drm_helper_mode_fill_fb_struct` `info` parameter | **6.17** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO`) |
 | `drm_gem_object_funcs.vmap` `struct iosys_map` / `<linux/iosys-map.h>` | **5.18** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_IOSYS_MAP` / `NV_RS_HAVE_LINUX_IOSYS_MAP_H`) |
 | `struct drm_atomic_state` → `struct drm_atomic_commit` in the plane / CRTC atomic helper callbacks | definition in `drm_atomic.h` (seen in **7.3**) | `nvidia-drm/nvidia_rs_drm.c` ×5 (via `NV_RS_HAVE_DRM_ATOMIC_COMMIT` from `kernel-open/compat_probes.mk`) |
+| `drm_plane_funcs.reset` / `drm_crtc_funcs.reset` + `drm_atomic_helper_{plane,crtc}_reset` → `.atomic_create_state` + `drm_atomic_helper_{plane,crtc}_create_state` | declaration in `drm_atomic_state_helper.h` (hook added in **7.3**, `.reset` removed in **7.4**) | `nvidia-drm/nvidia_rs_drm.c` ×2 (via `NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE` from `kernel-open/compat_probes.mk`) |
 | `drm_connector_helper_funcs.mode_valid` `const struct drm_display_mode *` | **6.15** (`drm_modeset_helper_vtables.h`) | `nvidia-drm/nvidia_rs_drm.c` (`nv_rs_conn_mode_valid`, via `NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST`) |
 | `struct drm_connector::eld_mutex` | declaration in `drm/drm_connector.h` (**6.6**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_CONN_ELD_MUTEX` from `kernel-open/compat_probes.mk`) |
 | `struct drm_display_info::has_audio` | declaration in `drm/drm_connector.h` (**6.5**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO` from `kernel-open/compat_probes.mk`, fallback `drm_detect_monitor_audio`) |

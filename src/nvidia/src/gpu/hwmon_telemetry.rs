@@ -82,9 +82,11 @@ pub const VALID_MEM_CLK: u32 = 1 << 7;
 pub const VALID_GPU_UTIL: u32 = 1 << 8;
 pub const VALID_MEM_UTIL: u32 = 1 << 9;
 pub const VALID_PSTATE: u32 = 1 << 10;
+pub const VALID_TEMP_HOTSPOT: u32 = 1 << 11;
+pub const VALID_TEMP_MEM: u32 = 1 << 12;
 
 /// C-ABI telemetry snapshot shared between Rust GSP-RM polling and `hwmon_adapter.c`.
-/// Must stay layout-identical to `struct nv_rs_hwmon_sample` in `hwmon_adapter.h`.
+/// Must stay layout-identical to `struct nv_rs_hwmon_sample` in `hwmon_adapter.h` (64 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HwmonSample {
@@ -100,7 +102,10 @@ pub struct HwmonSample {
     pub gpu_util_pct: u32,
     pub mem_util_pct: u32,
     pub pstate: u32,
+    pub temp_hotspot_mc: i32,
+    pub temp_mem_mc: i32,
 }
+const _: () = assert!(core::mem::size_of::<HwmonSample>() == 64);
 
 impl HwmonSample {
     /// Builds a field-masked snapshot containing ONLY measurements that actually
@@ -187,35 +192,137 @@ pub fn fxp24_8_to_millic(raw: i32) -> i32 {
     fxp24_8_to_millic_i64(raw).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
-/// Extracts the primary GPU thermal channel index from a `0x2080_853a` reply.
-pub fn parse_thermal_channel_info(buf: &[u8]) -> Option<u8> {
-    if buf.len() < 0x28 {
-        return None;
+/// Thermal channel types (`NV2080_CTRL_THERMAL_THERM_CHANNEL_TYPE_*`) stored at
+/// `0x30 + idx * 0x2c + 1` in `0x2080_853a` (`THERMAL_CHANNEL_GET_INFO`, 1456 B).
+pub const THERM_CH_TYPE_GPU_AVG: u8 = 0;
+pub const THERM_CH_TYPE_GPU_MAX: u8 = 1;
+pub const THERM_CH_TYPE_MEMORY: u8 = 3;
+
+const THERM_INFO_CHANNELS_OFF: usize = 0x30;
+const THERM_INFO_CHANNEL_STRIDE: usize = 0x2c;
+
+/// Discovered GPU thermal channel indices from `0x2080_853a` (`THERMAL_CHANNEL_GET_INFO`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThermalChannelMap {
+    /// `temp1`: primary GPU edge / average temperature channel.
+    pub gpu_edge: Option<u8>,
+    /// `temp2`: GPU hotspot / max temperature channel (only set when distinct from `gpu_edge`).
+    pub gpu_hotspot: Option<u8>,
+    /// `temp3`: VRAM (GDDR6/6X/7 or HBM) junction temperature channel.
+    pub vram_junc: Option<u8>,
+}
+
+impl ThermalChannelMap {
+    pub const fn is_empty(&self) -> bool {
+        self.gpu_edge.is_none() && self.gpu_hotspot.is_none() && self.vram_junc.is_none()
     }
-    let pri_gpu_avg = buf[0x24];
-    if pri_gpu_avg < 32 {
-        return Some(pri_gpu_avg);
+
+    /// Bitmask of all discovered thermal channels for a single `0x2080_853b` RPC.
+    pub const fn poll_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        if let Some(ch) = self.gpu_edge {
+            if ch < 32 {
+                mask |= 1u32 << ch;
+            }
+        }
+        if let Some(ch) = self.gpu_hotspot {
+            if ch < 32 {
+                mask |= 1u32 << ch;
+            }
+        }
+        if let Some(ch) = self.vram_junc {
+            if ch < 32 {
+                mask |= 1u32 << ch;
+            }
+        }
+        mask
     }
-    let pri_gpu_max = buf[0x25];
-    if pri_gpu_max < 32 {
-        return Some(pri_gpu_max);
-    }
-    let mask = rd32(buf, 0x04)?;
-    if mask != 0 {
-        Some(mask.trailing_zeros() as u8)
+}
+
+fn valid_therm_ch(ch: u8, mask: u32) -> Option<u8> {
+    if ch < 32 && (mask == 0 || (mask & (1u32 << ch)) != 0) {
+        Some(ch)
     } else {
         None
     }
 }
 
-/// Encodes a `0x2080_853b` (`THERMAL_CHANNEL_GET_STATUS`) request for channel `ch`.
-pub fn encode_thermal_channel_status_req(buf: &mut [u8], ch: u8) -> bool {
-    if buf.len() < LEN_THERMAL_CHANNEL_GET_STATUS || ch >= 32 {
+fn find_therm_ch_by_type(
+    buf: &[u8],
+    mask: u32,
+    ch_type: u8,
+    skip_a: Option<u8>,
+    skip_b: Option<u8>,
+) -> Option<u8> {
+    let mut i = 0u8;
+    while i < 32 {
+        if (mask & (1u32 << i)) != 0 && Some(i) != skip_a && Some(i) != skip_b {
+            let off = THERM_INFO_CHANNELS_OFF + usize::from(i) * THERM_INFO_CHANNEL_STRIDE;
+            if off + 2 <= buf.len() && buf[off] != 0 && buf[off + 1] == ch_type {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses GPU edge, GPU hotspot, and VRAM junction channel indices from a `0x2080_853a` reply.
+///
+/// Reads `priChIdx[]` at `+0x24` (`GPU_AVG`), `+0x25` (`GPU_MAX`), and `+0x27` (`MEMORY`),
+/// falling back to the per-channel table at `+0x30 + i * 0x2c` when a primary index is
+/// absent (`0xff`). `gpu_hotspot` is populated only when distinct from `gpu_edge`, and
+/// `vram_junc` is populated only when distinct from both GPU channels.
+pub fn parse_thermal_channels(buf: &[u8]) -> ThermalChannelMap {
+    if buf.len() < 0x28 {
+        return ThermalChannelMap::default();
+    }
+    let mask = rd32(buf, 0x04).unwrap_or(0);
+    let pri_avg = valid_therm_ch(buf[0x24], mask);
+    let pri_max = valid_therm_ch(buf[0x25], mask);
+    let pri_mem = valid_therm_ch(buf[0x27], mask);
+
+    let gpu_edge = pri_avg
+        .or(pri_max)
+        .or_else(|| find_therm_ch_by_type(buf, mask, THERM_CH_TYPE_GPU_AVG, None, None))
+        .or_else(|| (mask != 0).then(|| mask.trailing_zeros() as u8));
+
+    let gpu_hotspot = pri_max
+        .filter(|&c| Some(c) != gpu_edge)
+        .or_else(|| find_therm_ch_by_type(buf, mask, THERM_CH_TYPE_GPU_MAX, gpu_edge, None));
+
+    let vram_junc = pri_mem
+        .filter(|&c| Some(c) != gpu_edge && Some(c) != gpu_hotspot)
+        .or_else(|| find_therm_ch_by_type(buf, mask, THERM_CH_TYPE_MEMORY, gpu_edge, gpu_hotspot));
+
+    ThermalChannelMap {
+        gpu_edge,
+        gpu_hotspot,
+        vram_junc,
+    }
+}
+
+/// Extracts the primary GPU thermal channel index from a `0x2080_853a` reply.
+pub fn parse_thermal_channel_info(buf: &[u8]) -> Option<u8> {
+    parse_thermal_channels(buf).gpu_edge
+}
+
+/// Encodes a `0x2080_853b` (`THERMAL_CHANNEL_GET_STATUS`) request for `channel_mask`.
+pub fn encode_thermal_channel_status_mask_req(buf: &mut [u8], channel_mask: u32) -> bool {
+    if buf.len() < LEN_THERMAL_CHANNEL_GET_STATUS || channel_mask == 0 {
         return false;
     }
     wr32(buf, 0x00, 1);
-    wr32(buf, 0x04, 1u32 << ch);
+    wr32(buf, 0x04, channel_mask);
     true
+}
+
+/// Encodes a `0x2080_853b` (`THERMAL_CHANNEL_GET_STATUS`) request for channel `ch`.
+pub fn encode_thermal_channel_status_req(buf: &mut [u8], ch: u8) -> bool {
+    if ch >= 32 {
+        return false;
+    }
+    encode_thermal_channel_status_mask_req(buf, 1u32 << ch)
 }
 
 /// Decodes GPU temperature in millidegrees Celsius from a `0x2080_853b` reply.
@@ -243,6 +350,38 @@ pub fn decode_thermal_channel_status(buf: &[u8], ch: Option<u8>) -> Option<i32> 
     } else {
         None
     }
+}
+
+/// Decodes GPU edge, hotspot, and VRAM junction temperatures from a single `0x2080_853b` reply
+/// into `out`, setting the corresponding `VALID_TEMP*` bits.
+pub fn decode_thermal_channels_status(
+    buf: &[u8],
+    map: ThermalChannelMap,
+    out: &mut HwmonSample,
+) -> bool {
+    let mut hit = false;
+    if let Some(ch) = map.gpu_edge {
+        if let Some(mc) = decode_thermal_channel_status(buf, Some(ch)) {
+            out.temp_mc = mc;
+            out.valid_mask |= VALID_TEMP;
+            hit = true;
+        }
+    }
+    if let Some(ch) = map.gpu_hotspot {
+        if let Some(mc) = decode_thermal_channel_status(buf, Some(ch)) {
+            out.temp_hotspot_mc = mc;
+            out.valid_mask |= VALID_TEMP_HOTSPOT;
+            hit = true;
+        }
+    }
+    if let Some(ch) = map.vram_junc {
+        if let Some(mc) = decode_thermal_channel_status(buf, Some(ch)) {
+            out.temp_mem_mc = mc;
+            out.valid_mask |= VALID_TEMP_MEM;
+            hit = true;
+        }
+    }
+    hit
 }
 
 /// Encodes a `0x2080_8546` (`THERMAL_EVENT_TEMP`) request for `event_id`.
@@ -549,14 +688,33 @@ pub fn mirror_control_reply_with_volt(
     primary_volt_rail: Option<u8>,
     out: &mut HwmonSample,
 ) -> bool {
+    mirror_control_reply_with_channels(
+        cmd,
+        params,
+        ThermalChannelMap {
+            gpu_edge: primary_therm_ch,
+            gpu_hotspot: None,
+            vram_junc: None,
+        },
+        primary_volt_rail,
+        out,
+    )
+}
+
+/// Full zero-extra-RPC reply sniffer mirroring GPU edge, hotspot, and VRAM junction temperatures
+/// alongside power, clocks, utilization, P-state, and core logic voltage.
+#[inline(never)]
+pub fn mirror_control_reply_with_channels(
+    cmd: u32,
+    params: &[u8],
+    therm_map: ThermalChannelMap,
+    primary_volt_rail: Option<u8>,
+    out: &mut HwmonSample,
+) -> bool {
     match cmd {
         CMD_THERMAL_CHANNEL_GET_STATUS => {
-            if let Some(ch) = primary_therm_ch {
-                if let Some(mc) = decode_thermal_channel_status(params, Some(ch)) {
-                    out.temp_mc = mc;
-                    out.valid_mask |= VALID_TEMP;
-                    return true;
-                }
+            if decode_thermal_channels_status(params, therm_map, out) {
+                return true;
             }
         }
         CMD_PMGR_PWR_MONITOR_GET_STATUS => {
@@ -1124,5 +1282,115 @@ mod tests {
         let p15 = HwmonSample::default().with_pstate(15);
         assert_eq!(p15.valid_mask, VALID_PSTATE);
         assert_eq!(p15.pstate, 15);
+    }
+
+    #[test]
+    fn thermal_channels_parse_edge_hotspot_and_vram_from_853a_and_decode_single_853b() {
+        // Real stock GV100 0x2080_853a layout (channels 0=GPU_AVG, 1=GPU_MAX, 28=MEMORY).
+        let mut gv100_info = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::thermal_channel_info(&mut gv100_info),
+            nv_rs_abi::NvStatus::OK
+        );
+        let map = parse_thermal_channels(&gv100_info);
+        assert_eq!(
+            map,
+            ThermalChannelMap {
+                gpu_edge: Some(0),
+                gpu_hotspot: Some(1),
+                vram_junc: Some(28),
+            }
+        );
+        assert_eq!(map.poll_mask(), (1 << 0) | (1 << 1) | (1 << 28));
+
+        // GP100 has GPU_AVG=0, GPU_MAX=1, no memory channel.
+        let mut gp100_info = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(&mut gp100_info),
+            nv_rs_abi::NvStatus::OK
+        );
+        let gp_map = parse_thermal_channels(&gp100_info);
+        assert_eq!(
+            gp_map,
+            ThermalChannelMap {
+                gpu_edge: Some(0),
+                gpu_hotspot: Some(1),
+                vram_junc: None,
+            }
+        );
+
+        // Single-sensor card where pri_gpu_avg == pri_gpu_max must not duplicate hotspot.
+        let mut single = [0xffu8; 0x30];
+        wr32(&mut single, 0x04, 1 << 2);
+        single[0x24] = 2;
+        single[0x25] = 2;
+        assert_eq!(
+            parse_thermal_channels(&single),
+            ThermalChannelMap {
+                gpu_edge: Some(2),
+                gpu_hotspot: None,
+                vram_junc: None,
+            }
+        );
+
+        // Table fallback when priChIdx[MEMORY] is 0xff but per-channel descriptor lists MEMORY.
+        let mut fallback = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
+        wr32(&mut fallback, 0x04, (1 << 0) | (1 << 4) | (1 << 9));
+        fallback[0x24] = 0;
+        fallback[0x25] = 0xff;
+        fallback[0x27] = 0xff;
+        fallback[0x30 + 4 * 0x2c] = 1;
+        fallback[0x30 + 4 * 0x2c + 1] = THERM_CH_TYPE_GPU_MAX;
+        fallback[0x30 + 9 * 0x2c] = 1;
+        fallback[0x30 + 9 * 0x2c + 1] = THERM_CH_TYPE_MEMORY;
+        let fb_map = parse_thermal_channels(&fallback);
+        assert_eq!(
+            fb_map,
+            ThermalChannelMap {
+                gpu_edge: Some(0),
+                gpu_hotspot: Some(4),
+                vram_junc: Some(9),
+            }
+        );
+
+        // Encode all three channels in one 0x2080_853b request and decode + mirror the reply.
+        let mut req = [0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(encode_thermal_channel_status_mask_req(
+            &mut req,
+            map.poll_mask()
+        ));
+        assert_eq!(rd32(&req, 0x04), Some(map.poll_mask()));
+        assert!(!encode_thermal_channel_status_mask_req(&mut req, 0));
+
+        // Populate distinct edge (64.5 C), hotspot (79.25 C), and VRAM (86.0 C) readings.
+        let slot_temp_off = |ch: usize| 0x28 + ch * 0x38 + 4;
+        wr32(&mut req, slot_temp_off(0), (64u32 << 8) | 128);
+        wr32(&mut req, slot_temp_off(1), (79u32 << 8) | 64);
+        wr32(&mut req, slot_temp_off(28), 86u32 << 8);
+
+        let mut sample = HwmonSample::default();
+        assert!(mirror_control_reply_with_channels(
+            CMD_THERMAL_CHANNEL_GET_STATUS,
+            &req,
+            map,
+            None,
+            &mut sample,
+        ));
+        assert_eq!(
+            sample.valid_mask,
+            VALID_TEMP | VALID_TEMP_HOTSPOT | VALID_TEMP_MEM
+        );
+        assert_eq!(sample.temp_mc, 64_500);
+        assert_eq!(sample.temp_hotspot_mc, 79_250);
+        assert_eq!(sample.temp_mem_mc, 86_000);
+
+        // Out-of-range hotspot (200 C) is filtered while valid edge and VRAM still publish.
+        wr32(&mut req, slot_temp_off(1), 200u32 << 8);
+        let mut filtered = HwmonSample::default();
+        assert!(decode_thermal_channels_status(&req, map, &mut filtered));
+        assert_eq!(filtered.valid_mask, VALID_TEMP | VALID_TEMP_MEM);
+        assert_eq!(filtered.temp_mc, 64_500);
+        assert_eq!(filtered.temp_hotspot_mc, 0);
+        assert_eq!(filtered.temp_mem_mc, 86_000);
     }
 }

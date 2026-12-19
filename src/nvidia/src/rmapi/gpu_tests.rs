@@ -4194,6 +4194,34 @@ fn perf_get_info_a034_keeps_the_padding_bytes() {
     assert_eq!(short, [0xa5u8; 19]);
 }
 
+/// `0x20802605` (`_nv058697rm`): `NOT_SUPPORTED`, with the parameters untouched, once stock built
+/// its VOLT 3.x groups (OBJVOLT `+0x152`); otherwise the 20-byte legacy block, still zero here.
+#[test]
+fn volt_get_rail_info_2605_follows_the_volt3x_groups() {
+    use super::ctrl_ext::volt_get_rail_info_2605;
+
+    let mut params = [0xaau8; 20];
+    assert_eq!(
+        volt_get_rail_info_2605(&mut params, Some(true)),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(params, [0xaau8; 20]);
+    for built in [Some(false), None] {
+        let mut params = [0xaau8; 20];
+        assert_eq!(volt_get_rail_info_2605(&mut params, built), status::OK);
+        assert_eq!(params, [0u8; 20]);
+    }
+    // The size check comes first, whatever the VOLT 3.x state.
+    for built in [Some(true), Some(false), None] {
+        let mut short = [0xaau8; 19];
+        assert_eq!(
+            volt_get_rail_info_2605(&mut short, built),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(short, [0xaau8; 19]);
+    }
+}
+
 /// `0x2080a709` (`_nv058610rm`) returns GPU+0x6b40 as a u64. Stock's HAL binder sets it to
 /// 8,000,000 on Maxwell and 20,000,000 on Pascal and GV100; other chips keep 0 here.
 #[test]
@@ -14389,6 +14417,169 @@ fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
             assert_eq!(word(&params, 4), expected << 8);
         }
     }
+}
+
+/// `0x20808546` decodes live `NV_THERM` hardware registers (`0x20054`, `0x204a0`, `0x2070c`,
+/// `0x20714`, `0x20718`) on Pascal/Volta matching `_nv016237rm` + `_nv058936rm`/`_nv059341rm`
+/// + `_nv059331rm`/`_nv059081rm` + `_nv059358rm`/`_nv059359rm`.
+#[test]
+fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
+    use crate::rmapi::nvml_ctrl::{self, ThermalEventRegs};
+
+    let mut gp104 = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    gp104.thermal_event_regs = ThermalEventRegs::read_with(|off| {
+        Some(match off {
+            0x2_0054 => 0x0000_5e00, // 94 C dedicated shutdown
+            0x2_04a0 => 0x0000_0b00, // +11 C TSENSE hotspot offset
+            0x2_070c => 0x0e10_6900, // EXT_OVERT: 105 C raw, flags=1, slow_idx=14 -> factor_a=0x20
+            0x2_0714 => 0x0e10_6800, // THERMAL_0: 104 C raw, flags=1, slow_idx=14 -> factor_a=0x20
+            0x2_0718 => 0x0210_6600, // THERMAL_1: 102 C raw, flags=1, slow_idx=2 -> factor_a=0x80
+            _ => 0,
+        })
+    });
+
+    let mut params = [0u8; 24];
+    for (event, exp_temp, exp_a, exp_b) in [
+        (0x0au8, 94u32 << 8, 0x20u32, 0x100u32),
+        (0x0c, 93 << 8, 0x20, 0x100),
+        (0x0d, 91 << 8, 0x80, 0x100),
+        (0x16, 94 << 8, 0x1, 0x1),
+    ] {
+        params.fill(0);
+        params[0] = event;
+        assert_eq!(
+            nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+            status::OK
+        );
+        assert_eq!(word(&params, 4), exp_temp, "event {event:#x} temp");
+        assert_eq!(word(&params, 0x0c), exp_a, "event {event:#x} factor_a");
+        assert_eq!(word(&params, 0x10), exp_b, "event {event:#x} factor_b");
+        assert_eq!(params[0x14], 0, "event {event:#x} flags");
+    }
+
+    // With apply_offset (`params[8] != 0`), flags=0 events add 0x204a0 and become flags=1,
+    // while already-offset flags=1 events keep their raw threshold and flags=1.
+    params.fill(0);
+    params[0] = 0x16;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 105 << 8);
+    assert_eq!(params[0x14], 1);
+
+    params.fill(0);
+    params[0] = 0x0d;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 102 << 8);
+    assert_eq!(params[0x14], 1);
+
+    // Pre-GP106 `_nv059358rm` forces flags=0 for 0x16 even if bits [23:20] are non-zero,
+    // while GP106/GV100 `_nv059359rm` preserves bits [23:20].
+    gp104.thermal_event_regs = Some(ThermalEventRegs {
+        shutdown_20054: 0x0070_5e00,
+        offset_204a0: 0xbadf_5040,
+        evt_ext_overt_2070c: 0,
+        evt_thermal0_20714: u32::MAX,
+        evt_thermal1_20718: 0x0210_6600,
+    });
+    params.fill(0);
+    params[0] = 0x16;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 94 << 8);
+    assert_eq!(params[0x14], 0);
+    // Unprogrammed / unreadable slots fall back cleanly per event rather than reporting 0 C.
+    params.fill(0);
+    params[0] = 0x0c;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 89 << 8);
+    // Unreadable 0x204a0 falls back when conversion is required, while events not needing
+    // conversion still succeed, and a readable 0x204a0 == 0 converts cleanly.
+    params.fill(0);
+    params[0] = 0x0d;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 87 << 8);
+    assert_eq!(params[0x14], 7);
+    params.fill(0);
+    params[0] = 0x0d;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 102 << 8);
+    assert_eq!(params[0x14], 1);
+    params.fill(0);
+    params[0] = 0x16;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 90 << 8);
+    assert_eq!(params[0x14], 7);
+
+    gp104.thermal_event_regs = Some(ThermalEventRegs {
+        shutdown_20054: 0x0000_5e00,
+        offset_204a0: 0,
+        evt_ext_overt_2070c: 0,
+        evt_thermal0_20714: 0,
+        evt_thermal1_20718: 0x0210_6600,
+    });
+    params.fill(0);
+    params[0] = 0x0d;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 102 << 8);
+    assert_eq!(params[0x14], 0);
+    params.fill(0);
+    params[0] = 0x16;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 94 << 8);
+    assert_eq!(params[0x14], 1);
+
+    let mut gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
+    gv100.thermal_event_regs = ThermalEventRegs::read_with(|off| match off {
+        0x2_0054 => Some(0x0070_5a00),
+        0x2_04a0 => Some(0),
+        0x2_070c..=0x2_0718 => Some(0),
+        _ => None,
+    });
+    params.fill(0);
+    params[0] = 0x16;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gv100, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 90 << 8);
+    assert_eq!(params[0x14], 7);
+
+    // Unprogrammed hardware snapshot returns None; signed SFXP9.5 decodes negative offsets.
+    assert_eq!(ThermalEventRegs::read_with(|_| Some(0)), None);
+    assert_eq!(
+        ThermalEventRegs::decode_nv_therm_temp_fxp((-5i32 << 8) as u32 & 0x1_fff8),
+        -5 << 8
+    );
 }
 
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on

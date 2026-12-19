@@ -320,6 +320,10 @@ pub(crate) struct Ga10xGpu {
     /// Cached static hwmon discovery metadata (valid all-zero; probed lazily with backoff).
     hwmon_disc: nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery,
     hwmon_therm_ch: u8,
+    hwmon_therm_hotspot_ch: u8,
+    hwmon_therm_mem_ch: u8,
+    /// Bit 0 = `hwmon_therm_ch`, bit 1 = `hwmon_therm_hotspot_ch`, bit 2 = `hwmon_therm_mem_ch`.
+    hwmon_therm_valid_bits: u8,
     hwmon_pwr_mask: u32,
     hwmon_pwr_policy_hint: u8,
     hwmon_pwr_policy_idx: u8,
@@ -1172,9 +1176,9 @@ impl Ga10xGpu {
                 |_| {},
             ) {
                 Ok(rsp) => {
-                    if let Some(ch) = ht::parse_thermal_channel_info(rsp) {
-                        self.hwmon_therm_ch = ch;
-                        self.hwmon_disc.therm_ch_state = ht::PROBE_READY;
+                    let map = ht::parse_thermal_channels(rsp);
+                    if !map.is_empty() {
+                        self.record_hwmon_therm_map(map);
                     } else {
                         self.hwmon_disc.therm_ch_state = ht::PROBE_UNSUPPORTED;
                     }
@@ -1461,18 +1465,50 @@ impl Ga10xGpu {
         true
     }
 
-    /// Records the primary GPU thermal channel index discovered from `0x2080_853a`.
-    pub(crate) fn record_hwmon_therm_ch(&mut self, ch: u8) {
-        if ch < 32 {
-            self.hwmon_therm_ch = ch;
+    /// Records discovered GPU edge, hotspot, and VRAM thermal channels from `0x2080_853a`.
+    pub(crate) fn record_hwmon_therm_map(
+        &mut self,
+        map: nv_rs_core::gpu::hwmon_telemetry::ThermalChannelMap,
+    ) {
+        let mut bits = 0u8;
+        if let Some(ch) = map.gpu_edge {
+            if ch < 32 {
+                self.hwmon_therm_ch = ch;
+                bits |= 1 << 0;
+            }
+        }
+        if let Some(ch) = map.gpu_hotspot {
+            if ch < 32 {
+                self.hwmon_therm_hotspot_ch = ch;
+                bits |= 1 << 1;
+            }
+        }
+        if let Some(ch) = map.vram_junc {
+            if ch < 32 {
+                self.hwmon_therm_mem_ch = ch;
+                bits |= 1 << 2;
+            }
+        }
+        if bits != 0 {
+            self.hwmon_therm_valid_bits = bits;
             self.hwmon_disc.therm_ch_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
         }
     }
 
-    /// Returns the discovered primary GPU thermal channel index, if known.
-    pub(crate) fn primary_hwmon_therm_ch(&self) -> Option<u8> {
-        (self.hwmon_disc.therm_ch_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY)
-            .then_some(self.hwmon_therm_ch)
+    /// Returns the discovered thermal channel map (edge, hotspot, VRAM), or empty if unknown.
+    pub(crate) fn hwmon_therm_map(&self) -> nv_rs_core::gpu::hwmon_telemetry::ThermalChannelMap {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        if self.hwmon_disc.therm_ch_state != ht::PROBE_READY {
+            return ht::ThermalChannelMap::default();
+        }
+        ht::ThermalChannelMap {
+            gpu_edge: ((self.hwmon_therm_valid_bits & (1 << 0)) != 0)
+                .then_some(self.hwmon_therm_ch),
+            gpu_hotspot: ((self.hwmon_therm_valid_bits & (1 << 1)) != 0)
+                .then_some(self.hwmon_therm_hotspot_ch),
+            vram_junc: ((self.hwmon_therm_valid_bits & (1 << 2)) != 0)
+                .then_some(self.hwmon_therm_mem_ch),
+        }
     }
 
     /// Records the primary GPU voltage rail mask and logic rail index discovered from `0x2080_b201`.
@@ -1518,20 +1554,18 @@ impl Ga10xGpu {
         if !transport_ok {
             return s;
         }
-        if self.hwmon_disc.therm_ch_state == ht::PROBE_READY {
-            let ch = self.hwmon_therm_ch;
+        let therm_map = self.hwmon_therm_map();
+        let therm_mask = therm_map.poll_mask();
+        if therm_mask != 0 {
             match self.scratch_subdev_control_status(
                 ht::CMD_THERMAL_CHANNEL_GET_STATUS,
                 ht::LEN_THERMAL_CHANNEL_GET_STATUS,
                 |buf| {
-                    let _ = ht::encode_thermal_channel_status_req(buf, ch);
+                    let _ = ht::encode_thermal_channel_status_mask_req(buf, therm_mask);
                 },
             ) {
                 Ok(rsp) => {
-                    if let Some(mc) = ht::decode_thermal_channel_status(rsp, Some(ch)) {
-                        s.temp_mc = mc;
-                        s.valid_mask |= ht::VALID_TEMP;
-                    }
+                    let _ = ht::decode_thermal_channels_status(rsp, therm_map, &mut s);
                 }
                 Err(SubdevCtrlErr::Transport) => return s,
                 Err(_) => {}
@@ -2076,6 +2110,13 @@ impl Ga10xGpu {
         };
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
+        // The 580 GSP-RM path does not decode a region table (`pma` all zero); Turing's stock CPU-RM total memory
+        // still follows from its heap range and `turing_total_from_usable`.
+        self.mem.turing_580_total = self.mem.info.pma == Default::default()
+            && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
+        if self.mem.turing_580_total {
+            self.mem.cap_client_to_stock_total();
+        }
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
         if r580_pma {
             self.mem.access_map = r580_access_map;

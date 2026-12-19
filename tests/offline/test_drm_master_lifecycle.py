@@ -294,6 +294,9 @@ static void drm_dev_unplug(struct drm_device *d) {
     g_events[g_event_count++] = (struct ev){ .kind = EV_UNPLUG, .dev = d };
 }
 static void drm_atomic_helper_shutdown(struct drm_device *d) { (void)d; }
+static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
+    (void)d; (void)s; (void)nb; return 0;
+}
 static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
     (void)d; (void)s; (void)nb; return 0;
 }

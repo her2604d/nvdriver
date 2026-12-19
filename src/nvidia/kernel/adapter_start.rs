@@ -2829,10 +2829,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             && fecs_size != u32::MAX
             && (fecs_size & 0xffff_0000) != 0xbadf_0000
         {
-            // Trigger golden GR context save via FECS when FECS responded with a valid image size.
-            let save_ops =
-                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE, 0);
-            let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
+            // Existing pre-GSP bring-up pushes FECS method 0x04 (`halt_pipeline`, not
+            // `FECS_METHOD_WFI_GOLDEN_SAVE` 0x09) with data 0 when FECS returned a valid size.
+            // Keep the wire sequence unchanged until stock 580 evidence settles whether 0x04
+            // should be dropped (#1918); full golden-save bring-up is tracked separately.
+            let halt_ops =
+                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0);
+            let _ = exec_legacy_mmio_ops(&mut guard, &halt_ops);
             u64::from(fecs_size)
         } else {
             0x18_0000

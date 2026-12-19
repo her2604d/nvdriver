@@ -1254,7 +1254,8 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     while i < n {
         let v = t + hs + i * es;
         let ty = vb.b(v)?;
-        let (pmu_type, b5) = match ty {
+        let class = pwr_policy_class(ty);
+        let (pmu_type, b5) = match class {
             0x0a => (0x0b, 3),
             0x04 => (0x03, 1),
             _ => {
@@ -1280,7 +1281,9 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
         o.u32(e + 0x6c, 0xffff_ffff)?;
         o.u32(e + 0x74, 0xfe)?;
         o.u32(e + 0x78, 0xffff_ffff)?;
-        if ty == 0x0a {
+        if class == 0x0a {
+            // Stock _nv053528rm exports object +0x348 to this payload at +0xc8.
+            o.u8(e + 0xc8, u8::from(ty & 0x20 != 0))?;
             o.u8(e + 0xd2, vb.b(v + 21)?)?;
             o.u8(e + 0xd5, vb.b(v + 18)?)?;
             o.u8(e + 0xd7, vb.b(v + 15)?)?;
@@ -1307,7 +1310,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     let mut i = 0;
     while i < n {
         let v = t + hs + i * es;
-        match vb.b(v)? {
+        match pwr_policy_class(vb.b(v)?) {
             0x0a => {
                 m0a |= 1 << i;
                 if vb.b(v + 34)? != 0 {
@@ -1366,6 +1369,15 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     let empty = vb.table(0x44)?;
     o.u32(sub2, 0x01 | 0xff << 8 | 0xff << 16)?;
     o.u16(sub2 + 4, u16::from(vb.b(empty + 3)?)) // [O] count only
+}
+
+/// Power Policy 3.x uses this entry type's low nibble as the class. Stock builds the class
+/// as `high_class << 4 | raw_type & 0x0f` (`_nv013040rm`); this helper assumes the high
+/// class nibble is zero, which holds for every GV100 image in the corpus. Class 0x0a also
+/// maps raw bit 5 to object state at +0x348 (serialized at policy payload +0xc8) and bit 7
+/// to +0x368.
+fn pwr_policy_class(raw_type: u8) -> u8 {
+    raw_type & 0x0f
 }
 
 /// The PWR_DEVICE status region stock rewrites before each power copy-out: an E32 header

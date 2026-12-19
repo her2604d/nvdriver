@@ -3,6 +3,9 @@ extern crate std;
 use std::vec;
 use std::vec::Vec;
 
+#[path = "gv100_pwr_policy_type_vectors.rs"]
+mod pwr_policy_type_vectors;
+
 /// Builds every group into a buffer laid out like the super-surface.
 fn build(vb: &Vbios<'_>) -> Vec<(usize, Vec<u8>)> {
     let mut out = Vec::new();
@@ -527,6 +530,60 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
     rom[p2 + 2..p2 + 6].copy_from_slice(&300_000u32.to_le_bytes());
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);
+}
+
+#[test]
+fn pwr_policy_raw_type_0x2a_uses_class_0x0a() {
+    let mut rom = rom_with_p(0x80);
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x100u32.to_le_bytes());
+    rom[0x40 + 0x4c..0x40 + 0x50].copy_from_slice(&0x300u32.to_le_bytes());
+    rom[0x40 + 0x44..0x40 + 0x48].copy_from_slice(&0x320u32.to_le_bytes());
+
+    let t = 0x100usize;
+    let hs = 0x20usize;
+    let es = 42usize;
+    rom[t..t + 4].copy_from_slice(&[0x30, hs as u8, es as u8, 2]);
+    let policy = t + hs;
+    rom[policy] = 0x2a;
+    rom[policy + 1] = 4;
+    rom[policy + 2..policy + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[policy + 6..policy + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[policy + 10..policy + 14].copy_from_slice(&300_000u32.to_le_bytes());
+    rom[policy + 16] = 7;
+    rom[policy + 21] = 11;
+    rom[policy + 41] = 1;
+    let other = policy + es;
+    rom[other] = 0x04;
+    rom[other + 1] = 5;
+    rom[other + 16] = 9;
+
+    // Empty related tables required by the serializer's trailing group headers.
+    rom[0x300..0x304].copy_from_slice(&[0x20, 6, 3, 0]);
+    rom[0x320..0x324].copy_from_slice(&[0x20, 6, 3, 0]);
+
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let index = GROUPS.iter().position(|g| g.class == 0x29).unwrap();
+    let mut buf = vec![0u8; GROUPS[index].region as usize];
+    emit(&vb, index, &mut |at, b| buf[at as usize] = b).expect("policy group builds");
+    let u32_at = |off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+
+    // Both rows enter the BOARDOBJGRP mask; Rust emits 0x2a through the class-0x0a branch.
+    assert_eq!(u32_at(8), 0x3);
+    let (_, stock_object_type, stock_object_flag, stock_payload_flag) =
+        *pwr_policy_type_vectors::CASES
+            .iter()
+            .find(|case| case.0 == 0x2a)
+            .expect("generated vectors include raw type 0x2a");
+    assert_eq!(u32_at(0xa0), u32::from(stock_object_type));
+    assert_eq!(u32_at(0xa0 + 0xe4), 0x94);
+    assert_eq!(buf[0xa0 + 0xc8], stock_payload_flag);
+    assert_eq!(stock_payload_flag, 1);
+    assert_eq!(u32_at(0x28), 0x1);
+    assert_eq!(u32_at(0x34), 0x2);
+    assert_eq!(u32_at(0xa0 + 0x1e0), 0x03);
+    assert_eq!(buf[0xa0 + 0xd2], 11);
+    assert_eq!(buf[0xa0 + 0x1e0 + 0xca], 9);
+    assert_eq!(stock_object_flag, 1);
 }
 
 #[test]

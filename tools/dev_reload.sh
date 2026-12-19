@@ -188,8 +188,8 @@ if [ -e /sys/module/nvidia_rs ]; then
     if [ -n "$H" ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"
         echo "$H"
-        # Nothing was torn down yet: put the service back.
-        [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
+        # Nothing was torn down yet: put the service back through the guarded restore path.
+        restore_persistence || :
         exit 1
     fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
@@ -209,7 +209,7 @@ if [ -e /sys/module/nvidia_rs ]; then
             # A timed-out worker may still unregister devices; do not race it.
             [ "$rmmod_rc" -ne 124 ] || exit 1
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-            [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
+            restore_persistence || :
             exit 1
         fi
     fi
@@ -223,7 +223,7 @@ if [ -e /sys/module/nvidia_rs ]; then
                 sudo insmod "$DRM_KO" $DRM_ARGS || echo "failed to restore $DRM_KO after nvidia_rs_modeset rmmod failure" >&2
             fi
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-            [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
+            restore_persistence || :
             exit 1
         fi
     fi

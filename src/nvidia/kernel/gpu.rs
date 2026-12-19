@@ -1157,19 +1157,9 @@ impl KernelGpu {
             }
             let architecture = (info.boot42 >> 24) & 63;
             let implementation = (info.boot42 >> 20) & 15;
-            let soc = hardware::soc_key(info.boot0);
             // Tuple admission does not establish a live HAL factory or hardware
             // state. Never fabricate factory slots/readiness from this match.
-            if !hardware::CHIPS.iter().any(|t| {
-                if t.soc == 0 {
-                    info.boot42 != 0
-                        && t.architecture != 0
-                        && t.architecture == architecture
-                        && t.implementation == implementation
-                } else {
-                    t.soc == soc
-                }
-            }) {
+            if !hardware::runtime_chip_admitted(info.boot0, info.boot42) {
                 return Err(-95);
             }
             // Original PCI probe begins with a conservative 32-bit DMA mask. A

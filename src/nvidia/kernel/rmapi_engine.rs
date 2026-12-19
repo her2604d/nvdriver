@@ -12685,6 +12685,10 @@ impl LiveEnginePool {
             .any(|e| e.active && e.fault_ring.enabled)
     }
 
+    pub fn gpu_fault_buffer_enabled(&self, gpu_id: u32) -> bool {
+        self.by_gpu(gpu_id).is_some_and(|e| e.fault_ring.enabled)
+    }
+
     pub fn service_all_replayable_faults(
         &mut self,
         mapper: &mut impl FaultPageMapper,
@@ -15917,10 +15921,15 @@ mod tests {
             if offset == 0x10_0e60 {
                 return Ok(self.hub_fault_status);
             }
-            if self.fail_gr_cur_ctx_read
-                && offset as u32 == nv_rs_core::gpu::gr_golden::GR_CUR_CTX
-            {
-                return Err(status::INVALID_STATE);
+            if self.fail_gr_cur_ctx_read {
+                use nv_rs_core::gpu::gr_golden as gg;
+                // GR is out of reset, so `wait_gr_idle` goes on to read `GR_CUR_CTX`: it
+                // treats a clear `PMC_ENABLE_GR` as idle without reading PGRAPH.
+                match offset as u32 {
+                    gg::PMC_ENABLE => return Ok(gg::PMC_ENABLE_GR),
+                    gg::GR_CUR_CTX => return Err(status::INVALID_STATE),
+                    _ => {}
+                }
             }
             if self.gr_busy_forever {
                 use nv_rs_core::gpu::gr_golden as gg;

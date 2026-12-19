@@ -3,6 +3,7 @@
 
 mod class_db;
 mod keys;
+mod rpc;
 mod tables;
 
 use crate::profile::*;
@@ -145,6 +146,7 @@ pub static PROFILE: DriverProfile = DriverProfile {
         resources: &tables::RESOURCES,
     },
     class_db: &class_db::CHIPS,
+    rpc: &rpc::RPC,
     uvm: Uvm {
         routes: &UVM_ROUTES,
         removed: &[0x9, 0xb, 0x12, 0x13, 0x17, 0x18, 0x1f, 0x28, 0x29, 0x35, 0x36, 0x37],

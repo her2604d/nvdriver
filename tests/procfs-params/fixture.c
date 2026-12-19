@@ -29,6 +29,7 @@ int main(int argc, char **argv)
         live.unpriv_profiling = false;
         live.nvlink = false;
         live.enable_resizable_bar = false;
+        live.enable_pcie_relaxed_ordering = 1;
         live.registry_dwords = "RMForceP2PType=2;RmLogonRC=0";
         live.registry_dwords_per_device = "pci=0000:01:00.0;EnableMSI=0";
         nv_rs_proc_params_render(stdout, &live);

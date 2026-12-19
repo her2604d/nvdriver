@@ -625,6 +625,7 @@ mod attach {
     struct PciRegIo<'a>(*mut c_void, Option<&'a Cell<bool>>);
     mod fsp {
         pub fn boots_through_fsp(_: super::GspFirmwareChipFamily) -> bool { false }
+        pub fn boots_through_cot(_: super::GspFirmwareChipFamily) -> bool { false }
         pub fn program_sysmem_flush(_: &mut super::PciRegIo<'_>, _: u64) -> Result<(), ()> { unreachable!() }
     }
     pub(crate) struct Ga10xGsp {

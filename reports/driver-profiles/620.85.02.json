@@ -401,6 +401,78 @@
    "blocking": true,
    "detail": "",
    "evidence": "86bd390ff013ca0d"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:functions:RESERVED_58",
+   "text": "`NV_VGPU_MSG_FUNCTION_RESERVED_58` new",
+   "blocking": false,
+   "detail": "",
+   "evidence": "cfb9078cd4b8bd6a"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:functions:RESET_CURRENT_GR_CONTEXT",
+   "text": "`NV_VGPU_MSG_FUNCTION_RESET_CURRENT_GR_CONTEXT` removed",
+   "blocking": false,
+   "detail": "",
+   "evidence": "2456326c727ecaf2"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:functions:SEND_GUEST_STUN_COMPLETION",
+   "text": "`NV_VGPU_MSG_FUNCTION_SEND_GUEST_STUN_COMPLETION` new",
+   "blocking": false,
+   "detail": "",
+   "evidence": "e610fe17731c94e7"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:dispatch:NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE",
+   "text": "`NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE`: handler `_kgspRpcNvlinkAbmFabricHealthMaskUpdate` body changed",
+   "blocking": true,
+   "detail": "",
+   "evidence": "45ed95b60acd79cb"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:dispatch:OS_ERROR_LOG",
+   "text": "`OS_ERROR_LOG`: handler `_kgspRpcOsErrorLog` body changed",
+   "blocking": true,
+   "detail": "",
+   "evidence": "e15880226a67c5f9"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:dispatch:POST_EVENT",
+   "text": "`POST_EVENT`: handler `_kgspRpcPostEvent` body changed",
+   "blocking": true,
+   "detail": "",
+   "evidence": "e3fccece0e939d5e"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:dispatch:RC_TRIGGERED",
+   "text": "`RC_TRIGGERED`: handler `_kgspRpcRCTriggered` body changed",
+   "blocking": true,
+   "detail": "",
+   "evidence": "c28377eb00f237b2"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:request:rpc_init_gsp_trace_crash_buffer",
+   "text": "request `rpc_init_gsp_trace_crash_buffer` layout changed (rpc_init_gsp_trace_crash_buffer_v03_00 -> rpc_init_gsp_trace_crash_buffer_v03_00) (sender encodes the base layout)",
+   "blocking": true,
+   "detail": "",
+   "evidence": "7be14a67662e7d85"
+  },
+  {
+   "section": "rpc",
+   "id": "rpc:boot:vgx_version",
+   "text": "kgspInitRm `vgx_version`: [47, 6] -> [48, 12]",
+   "blocking": false,
+   "detail": "",
+   "evidence": "2e1797d20d2562cc"
   }
  ]
 }

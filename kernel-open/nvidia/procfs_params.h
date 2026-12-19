@@ -35,6 +35,7 @@ struct nv_rs_proc_params_live {
     bool unpriv_profiling;                  /* unpriv_profiling -> RmProfilingAdminOnly (inverted) */
     bool nvlink;                            /* nvlink -> NvLinkDisable (inverted) */
     bool enable_resizable_bar;              /* enable_resizable_bar -> EnableResizableBar */
+    u32 enable_pcie_relaxed_ordering;       /* NVreg_EnablePCIERelaxedOrderingMode */
     const char *registry_dwords;            /* NVreg_RegistryDwords */
     const char *registry_dwords_per_device; /* NVreg_RegistryDwordsPerDevice */
 };
@@ -44,6 +45,7 @@ enum nv_rs_proc_param_source {
     NV_RS_PROC_PARAM_ENABLE_MSI,
     NV_RS_PROC_PARAM_PROFILING_ADMIN_ONLY,
     NV_RS_PROC_PARAM_NVLINK_DISABLE,
+    NV_RS_PROC_PARAM_PCIE_RELAXED_ORDERING,
     NV_RS_PROC_PARAM_RESIZABLE_BAR,
 };
 
@@ -80,7 +82,7 @@ static const struct nv_rs_proc_param nv_rs_proc_params[] = {
     { "DynamicPowerManagement", 3, NV_RS_PROC_PARAM_FIXED },
     { "DynamicPowerManagementVideoMemoryThreshold", 200, NV_RS_PROC_PARAM_FIXED },
     { "RegisterPCIDriver", 1, NV_RS_PROC_PARAM_FIXED },
-    { "EnablePCIERelaxedOrderingMode", 0, NV_RS_PROC_PARAM_FIXED },
+    { "EnablePCIERelaxedOrderingMode", 0, NV_RS_PROC_PARAM_PCIE_RELAXED_ORDERING },
     { "EnableResizableBar", 0, NV_RS_PROC_PARAM_RESIZABLE_BAR },
     /* 0x12: mode DEFAULT, policy ALLOW_FALLBACK (nv-firmware-registry.h). nvdriver has no option to turn GPU
      * firmware off: ga10x_gsp=0 only selects gsp_bringup's own GSP path. */
@@ -108,6 +110,8 @@ static inline u32 nv_rs_proc_param_value(const struct nv_rs_proc_param *p,
         return live->unpriv_profiling ? 0u : 1u;
     case NV_RS_PROC_PARAM_NVLINK_DISABLE:
         return live->nvlink ? 0u : 1u;
+    case NV_RS_PROC_PARAM_PCIE_RELAXED_ORDERING:
+        return live->enable_pcie_relaxed_ordering;
     case NV_RS_PROC_PARAM_RESIZABLE_BAR:
         return live->enable_resizable_bar ? 1u : 0u;
     case NV_RS_PROC_PARAM_FIXED:

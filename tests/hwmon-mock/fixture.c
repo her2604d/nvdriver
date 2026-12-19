@@ -779,6 +779,90 @@ static void test_custom_poll_callback_live_gpc_clock(void)
           "unregister drains poll_lock and clears poll_fn/poll_cookie before freeing slot");
 }
 
+static long read_temp_ch(int channel)
+{
+    long v = -999999;
+    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_temp, hwmon_temp_input, channel, &v);
+    return rc ? rc : v;
+}
+
+static void test_hotspot_and_vram_temp_channels(void)
+{
+    const char *label = NULL;
+    long v = 0;
+    struct nv_rs_hwmon_sample m;
+
+    CHECK(sizeof(struct nv_rs_hwmon_sample) == 64, "nv_rs_hwmon_sample is 64 bytes");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_temp, hwmon_temp_input, 1) == 0444,
+          "temp2_input is visible");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_temp, hwmon_temp_label, 1) == 0444,
+          "temp2_label is visible");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_temp, hwmon_temp_max, 1) == 0,
+          "temp2_max stays hidden");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_temp, hwmon_temp_input, 2) == 0444,
+          "temp3_input is visible");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_temp, hwmon_temp_label, 2) == 0444,
+          "temp3_label is visible");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_temp, hwmon_temp_input, 3) == 0,
+          "temp4_input stays hidden");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_power, hwmon_power_average, 1) == 0,
+          "power2 stays hidden");
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 31) == 0, "register hotspot/mem slot");
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_temp, hwmon_temp_label, 1, &label) == 0 &&
+          strcmp(label, "hotspot") == 0,
+          "temp2_label is hotspot");
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_temp, hwmon_temp_label, 2, &label) == 0 &&
+          strcmp(label, "mem") == 0,
+          "temp3_label is mem");
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_temp, hwmon_temp_label, 3, &label) == -EOPNOTSUPP,
+          "temp4_label refused");
+
+    /* Single poll serves edge, hotspot, and VRAM junction together. */
+    mock_sample.temp_mc = 64500;
+    mock_sample.temp_hotspot_mc = 79250;
+    mock_sample.temp_mem_mc = 86000;
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_TEMP |
+                             NV_RS_HWMON_VALID_TEMP_HOTSPOT |
+                             NV_RS_HWMON_VALID_TEMP_MEM;
+    mock_poll_rc = 0;
+    CHECK(read_temp_ch(0) == 64500, "temp1_input serves edge temp");
+    CHECK(read_temp_ch(1) == 79250, "temp2_input serves hotspot temp");
+    CHECK(read_temp_ch(2) == 86000, "temp3_input serves mem junction temp");
+    CHECK(mock_poll_calls == 1, "all three temp channels served from one poll");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_temp, hwmon_temp_max, 1, &v) == -EOPNOTSUPP,
+          "temp2_max read returns -EOPNOTSUPP");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_temp, hwmon_temp_input, 3, &v) == -EINVAL,
+          "temp4_input read returns -EINVAL");
+
+    /* Partial poll without VRAM channel invalidates temp3 while keeping edge/hotspot. */
+    mock_jiffies += 600;
+    mock_sample.temp_mc = 66000;
+    mock_sample.temp_hotspot_mc = 81000;
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_TEMP_HOTSPOT;
+    CHECK(read_temp_ch(0) == 66000, "edge updates on partial poll");
+    CHECK(read_temp_ch(1) == 81000, "hotspot updates on partial poll");
+    CHECK(read_temp_ch(2) == -ENODATA, "absent mem sensor returns -ENODATA");
+
+    /* Passive mirror mode (hwmon_poll_ms=0): temp2 and temp3 expire independently. */
+    mock_set_hwmon_poll_ms(0);
+    memset(&m, 0, sizeof(m));
+    m.temp_hotspot_mc = 77000;
+    m.valid_mask = NV_RS_HWMON_VALID_TEMP_HOTSPOT;
+    nv_rs_hwmon_update_sample(31, &m);
+    mock_jiffies += 1500;
+    memset(&m, 0, sizeof(m));
+    m.temp_mem_mc = 84000;
+    m.valid_mask = NV_RS_HWMON_VALID_TEMP_MEM;
+    nv_rs_hwmon_update_sample(31, &m);
+    mock_jiffies += 1000; /* hotspot age=2500ms (expired), mem age=1000ms (fresh) */
+    CHECK(read_temp_ch(1) == -ENODATA, "expired mirror hotspot returns -ENODATA");
+    CHECK(read_temp_ch(2) == 84000, "fresher mirror mem remains valid");
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -843,6 +927,7 @@ int main(void)
     test_removal_during_failing_poll_returns_enodata();
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
+    test_hotspot_and_vram_temp_channels();
 #else
     test_disabled_hwmon_stubs();
 #endif

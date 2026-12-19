@@ -692,6 +692,10 @@ void nv_rs_uvm_free_fault_ring(void *dev, void *cpu, u64 phys)
     (void)phys;
     test_fault_ring_free_calls++;
 }
+UNEXPECTED_KERNEL_CALL(u64, nv_rs_uvm_cpu_to_dma, u32, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_uvm_insert_page, void *, u64, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_cond_resched, void)
+UNEXPECTED_KERNEL_CALL(u64, nv_rs_uvm_eager_budget_bytes, void)
 
 static u32 test_os_pages_uc_calls;
 static u32 test_os_pages_wc_calls;
@@ -742,4 +746,15 @@ bool nv_rs_rmapi_os_pages_wb(void *pages, u64 count)
     (void)count;
     test_os_pages_wb_calls++;
     return test_os_pages_wb_ok;
+}
+
+u32 nv_rs_pci_relaxed_ordering_mode(void)
+{
+    return 0;
+}
+
+bool nv_rs_pci_relaxed_ordering_active(void *pci)
+{
+    (void)pci;
+    return false;
 }

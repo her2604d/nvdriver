@@ -86,6 +86,55 @@ pub const fn reserved_heap(usable: u64, access_map: u64, extra_context: u64) -> 
     round_up(fast + slow, PAGE_64K)
 }
 
+/// `userRegisterAccessMapSize` on Turing (`kgraphicsDoesUcodeSupportPrivAccessMap` is true for TU102..TU117 in
+/// g_kernel_graphics_nvoc.c; the map is the 512 KiB size `memmgrCalcReservedFbSpaceHal_GM107` calls "fairly large").
+pub const TURING_ACCESS_MAP: u64 = 0x8_0000;
+
+/// `memmgrCalcReservedFbSpaceHal_GM107` on the 580 GSP client (CPU-RM, Linux) for a Turing GPU:
+/// `memmgrGetMaxContextSize_TU102` reserves 120 MiB for GR contexts on top of PMA 32 MiB + CeUtils 7 MiB
+/// (there is no context-buffer pool on this client).
+pub const fn reserved_heap_turing(usable: u64, access_map: u64) -> u64 {
+    reserved_heap(usable, access_map, 120 * MIB)
+}
+
+/// The heap size the 580 CPU-RM reports for a Turing GPU whose GSP-RM region table gives `usable` bytes
+/// `[heap_base, heap_limit]`: `memmgrInitReservedMemory_GM107` first takes the CPU-RM reserved memory off
+/// `fbUsableMemSize` (the 64 KiB-aligned carve from the top of the last usable region, at most 64 KiB larger than
+/// the reservation), then `memmgrCalcReservedFbSpace` books [`reserved_heap_turing`] on the region that holds it.
+/// Returns 0 for a usable range too small for the CPU-RM reserved memory; `display` gives a KernelDisplay and its
+/// 64 KiB display instance memory in that reservation.
+pub const fn turing_total_from_usable(usable: u64, display: bool) -> u64 {
+    let cpu = cpu_rm_reserved(display, false);
+    if usable <= cpu {
+        return 0;
+    }
+    // cpu_rm_reserved is 64 KiB rounded, so the top-of-region carve is exactly that many bytes
+    let usable = usable - cpu;
+    let reserve = reserved_heap_turing(usable, TURING_ACCESS_MAP);
+    if usable >= reserve {
+        usable - reserve
+    } else {
+        usable
+    }
+}
+
+/// Caps the client heap extent `[client_base, client_last]` to `total` bytes when its extent is larger, keeping the
+/// stock CPU-RM's heap size (what CUDA calls total memory and `NV2080_CTRL_CMD_FB_GET_INFO_V2` reports as
+/// `HEAP_SIZE`): the stock reserved heap is unavailable to clients, so the kernel-side pool and the unused part of
+/// the reservation sit outside the client range instead of enlarging it. Returns `client_last` unchanged when there
+/// is no stock total (`0`) or the client extent is already within it.
+pub const fn cap_client_extent(client_base: u64, client_last: u64, total: u64) -> u64 {
+    if total == 0 || client_last < client_base {
+        return client_last;
+    }
+    let extent = client_last - client_base + 1;
+    if extent > total {
+        client_base + total - 1
+    } else {
+        client_last
+    }
+}
+
 /// `GF100_BUS_INSTANCEBLOCK_SIZE`
 const INSTANCE_BLOCK: u64 = 0x1000;
 /// `RM_PAGE_SIZE`

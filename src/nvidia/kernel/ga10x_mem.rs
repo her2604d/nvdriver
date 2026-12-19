@@ -133,6 +133,9 @@ pub(crate) struct Ga10xMem {
     /// The GPU's display is not fused off, so the stock CPU-RM has a KernelDisplay and its reserved memory holds
     /// display instance memory (`fb_heap_gmc::cpu_rm_reserved`).
     pub has_display: bool,
+    /// Turing on the 580 GSP-RM path: the stock CPU-RM's total memory is not the client heap extent but its
+    /// `memmgrCalcReservedFbSpaceHal_GM107` reservation off the GSP-RM heap (`fb_heap_gmc::turing_total_from_usable`).
+    pub turing_580_total: bool,
     map: *mut u64,
     pub int_used: u64,
     pub int_peak: u64,
@@ -199,11 +202,36 @@ impl PtWindow {
 
 impl Ga10xMem {
     /// The stock CPU-RM's `HEAP_SIZE` (CUDA's total memory); 0 when no modeled region table is available.
+    /// On the 580 Turing path the region table is not decoded: derive the total from the static-info heap
+    /// range and the Turing reserved heap (`fb_heap_gmc::turing_total_from_usable`).
     pub fn pma_total(&self) -> u64 {
         let reserved = nv_rs_core::gpu::fb_heap_gmc::cpu_rm_reserved(self.has_display, self.v3);
-        self.info
+        let pma = self
+            .info
             .pma
-            .total(self.access_map, reserved, self.pma_extra_context)
+            .total(self.access_map, reserved, self.pma_extra_context);
+        if pma != 0 {
+            return pma;
+        }
+        if self.turing_580_total && self.info.heap_limit >= self.info.heap_base {
+            let usable = self.info.heap_limit - self.info.heap_base + 1;
+            return nv_rs_core::gpu::fb_heap_gmc::turing_total_from_usable(
+                usable,
+                self.has_display,
+            );
+        }
+        0
+    }
+
+    /// Shrinks the client heap to the stock CPU-RM's total when that is smaller (580 Turing): the stock reserved heap
+    /// is not client memory, so `HEAP_FREE` and the allocator's capacity match stock instead of exceeding `HEAP_SIZE`.
+    pub fn cap_client_to_stock_total(&mut self) {
+        let total = self.pma_total();
+        self.client_last = nv_rs_core::gpu::fb_heap_gmc::cap_client_extent(
+            self.client_base,
+            self.client_last,
+            total,
+        );
     }
 
     #[inline(never)]

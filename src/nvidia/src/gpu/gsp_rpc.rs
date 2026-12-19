@@ -206,7 +206,9 @@ pub mod func {
     pub const NUM_FUNCTIONS_620: u32 = 233;
 }
 
-/// Exact 580.178.04 & 620.70.06 `NV_VGPU_MSG_EVENT_*` IDs (`rpc_global_enums.h`).
+/// `NV_VGPU_MSG_EVENT_*` IDs (`rpc_global_enums.h`): 580.178.04 up to `RECOVERY_ACTION`, then the 6xx numbering
+/// (`TRIGGER_BUGCHECK` is 0x1023 from 615.71.09; 580.178.04 gives 0x1023 to `NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE`).
+/// Each release's numbering: `gpu::gsp_event`.
 pub mod event {
     pub const FIRST_EVENT: u32 = 0x1000;
     pub const GSP_INIT_DONE: u32 = 0x1001;
@@ -221,8 +223,9 @@ pub mod event {
     pub const FECS_ERROR: u32 = 0x1021;
     pub const RECOVERY_ACTION: u32 = 0x1022;
     pub const TRIGGER_BUGCHECK: u32 = 0x1023;
+    /// 580.178.04's count (its 0x1023 is `NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE`).
     pub const NUM_EVENTS: u32 = 0x1024;
-    // 620.70.06 additions (`rpc_global_enums.h`):
+    // 615.71.09 / 620.70.06 additions (`rpc_global_enums.h`):
     pub const BIND_BAR2: u32 = 0x1024;
     pub const FORCED_DRIVER_SHUTDOWN: u32 = 0x1025;
     pub const GSP_LOAD_EXEC_GENERIC_BOOTLOADER: u32 = 0x1026;

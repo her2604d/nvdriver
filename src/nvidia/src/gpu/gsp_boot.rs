@@ -412,10 +412,10 @@ pub const fn wpr_params_for_profile(
 ) -> GspFamilyWprParams {
     use super::chip_arch::ArchFamily;
     let is_ga100 = matches!(profile.family, ArchFamily::Ampere) && profile.boot42_impl == 0x0;
-    let is_gb_tegra = matches!(
-        profile.family,
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin
-    ) && profile.boot42_impl == 0xb;
+    let is_gb_tegra = (matches!(profile.family, ArchFamily::Blackwell1)
+        && profile.boot42_impl == 0xb)
+        || (matches!(profile.family, ArchFamily::Blackwell2)
+            && matches!(profile.boot42_impl, 0xb | 0xc));
 
     match profile.family {
         ArchFamily::Turing => GspFamilyWprParams {
@@ -1740,7 +1740,7 @@ impl GspFirmwareChipFamily {
             (ArchFamily::Hopper, _) => Self::Gh100,
             (ArchFamily::Blackwell1, 0xb) => Self::Gb10y,
             (ArchFamily::Blackwell1, _) => Self::Gb10x,
-            (ArchFamily::Blackwell2, 0xb) => Self::Gb20y,
+            (ArchFamily::Blackwell2, 0xb | 0xc) => Self::Gb20y,
             (ArchFamily::Blackwell2 | ArchFamily::Rubin, _) => Self::Gb20x,
             _ => Self::Null,
         }
@@ -2516,6 +2516,55 @@ mod ada_class_tests {
         assert_eq!(cls.compute, 0xc9c0);
         assert_eq!(cls.copy_engine, 0xc7b5);
     }
+    #[test]
+    fn turing_tuples_select_tu10x_or_tu11x_assets_and_booters() {
+        use crate::gpu::chip_arch::{profile_for, BootId};
+        use crate::gpu::gsp_image::{signature_section_name, GspFwRelease};
+        use crate::gpu::gsp_ucode::{
+            booters_for, BOOTER_LOAD_TU102, BOOTER_LOAD_TU116, BOOTER_UNLOAD_TU102,
+            BOOTER_UNLOAD_TU116,
+        };
+        let boot = |implementation: u32| BootId::decode(0, ((0x16 << 4) | implementation) << 20);
+        // TU102 (2), TU104 (4), TU106 (6): Tu10x gsp_tu10x.bin + tu10x signature + TU102 booters.
+        for implementation in [2u32, 4, 6] {
+            assert_eq!(
+                GspFirmwareChipFamily::from_boot_id(&boot(implementation)),
+                GspFirmwareChipFamily::Tu10x,
+                "TU10x implementation {implementation}"
+            );
+            let profile = profile_for(0x16, implementation).expect("Turing profile");
+            assert_eq!(profile.gsp_firmware, Some("gsp_tu10x.bin"));
+            assert_eq!(
+                signature_section_name(&profile, false),
+                Some(".fwsignature_tu10x")
+            );
+            let (load, unload) =
+                booters_for(GspFirmwareChipFamily::Tu10x, GspFwRelease::V580_178_04)
+                    .expect("Tu10x booters");
+            assert_eq!(load, BOOTER_LOAD_TU102);
+            assert_eq!(unload, BOOTER_UNLOAD_TU102);
+            assert!(booters_for(GspFirmwareChipFamily::Tu10x, GspFwRelease::V580_196_07).is_some());
+        }
+        // TU117 (7) and TU116 (8): Tu11x container (gsp_tu10x.bin) + tu11x signature + TU116 booters.
+        for implementation in [7u32, 8] {
+            assert_eq!(
+                GspFirmwareChipFamily::from_boot_id(&boot(implementation)),
+                GspFirmwareChipFamily::Tu11x,
+                "TU11x implementation {implementation}"
+            );
+            let profile = profile_for(0x16, implementation).expect("Turing profile");
+            assert_eq!(profile.gsp_firmware, Some("gsp_tu10x.bin"));
+            assert_eq!(
+                signature_section_name(&profile, false),
+                Some(".fwsignature_tu11x")
+            );
+        }
+        let (load, unload) = booters_for(GspFirmwareChipFamily::Tu11x, GspFwRelease::V580_178_04)
+            .expect("Tu11x booters");
+        assert_eq!(load, BOOTER_LOAD_TU116);
+        assert_eq!(unload, BOOTER_UNLOAD_TU116);
+    }
+
     /// Every GSP architecture decodes to a non-Null family with a boot mode and
     /// a firmware path for the base release; pre-GSP architectures stay Null.
     #[test]

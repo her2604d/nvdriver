@@ -70,6 +70,7 @@ check:
 	cd $(ROOT) && python3 tools/driver_profile.py generate --check
 	cd $(ROOT) && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 	cd $(ROOT) && python3 tools/gen_uvm_nr_queue_vectors.py --check
+	cd $(ROOT) && python3 tools/gsp_rpc_profile.py --base --check
 	cd $(ROOT) && python3 tools/gen_uvm_push_vectors.py --check
 	cd $(ROOT) && python3 tools/gen_uvm_prefetch_vectors.py --check
 	cd $(ROOT) && python3 tools/generate_class_db_580.py --check

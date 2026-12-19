@@ -275,4 +275,46 @@ mod tests {
         assert_eq!(get::u32(&ctrl, 0x0010), Some(0));
         assert_eq!(get::u32(&ctrl, 0x0040), Some(0));
     }
+
+    #[test]
+    fn zero_bounds_parse_and_clamp_offsets_to_noop() {
+        // TU102 VBIOS/GFW bounds observed via 0x2080_9029: GPCCLK idx0 [0, 0 kHz],
+        // MCLK idx1 [0, 0 kHz] -> any offset request is clamped to 0 and nothing is patched.
+        let mut info = [0u8; GET_INFO_BYTES];
+        set::u32(&mut info, 0x00, 0x0000_00ff);
+        set::u32(&mut info, 0x04, 0x0000_0003);
+        set::u32(&mut info, 0x08, 0x0000_0101);
+        set::u32(&mut info, 0x0c, CLK_DOMAIN_GPCCLK);
+        set::u32(&mut info, 0x10, 0x0000_0001);
+        set::u32(&mut info, 0x18, 0);
+        set::u32(&mut info, 0x1c, 0);
+        set::u32(&mut info, 0x24, 0x0000_0101);
+        set::u32(&mut info, 0x28, CLK_DOMAIN_MCLK);
+        set::u32(&mut info, 0x2c, 0x0000_0004);
+        set::u32(&mut info, 0x34, 0);
+        set::u32(&mut info, 0x38, 0);
+        let domains = parse_prog_domains(&info).expect("valid 904-byte info");
+        assert_eq!(
+            domains.gpc,
+            Some(DomainRange {
+                index: 0,
+                min_khz: 0,
+                max_khz: 0,
+            })
+        );
+        assert_eq!(
+            domains.mclk,
+            Some(DomainRange {
+                index: 1,
+                min_khz: 0,
+                max_khz: 0,
+            })
+        );
+        let mut ctrl = rtx4060_ctrl_fixture();
+        let before = ctrl;
+        let applied = patch_control_offsets(&domains, &mut ctrl, 100, 500);
+        assert_eq!(applied, AppliedOffsets::default());
+        assert_eq!(applied.patched_mask, 0);
+        assert_eq!(ctrl, before);
+    }
 }

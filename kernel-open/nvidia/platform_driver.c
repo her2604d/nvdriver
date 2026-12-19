@@ -1038,8 +1038,10 @@ struct nv_rs_hwmon_sample {
     u32 gpu_util_pct;
     u32 mem_util_pct;
     u32 pstate;
+    s32 temp_hotspot_mc;
+    s32 temp_mem_mc;
 };
-_Static_assert(sizeof(struct nv_rs_hwmon_sample) == 56,
+_Static_assert(sizeof(struct nv_rs_hwmon_sample) == 64,
                "nv_rs_hwmon_sample ABI mismatch");
 typedef int (*nv_rs_hwmon_poll_fn)(void *cookie, struct nv_rs_hwmon_sample *out);
 static int nv_rs_mock_hwmon_registered;

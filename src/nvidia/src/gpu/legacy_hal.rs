@@ -1472,11 +1472,11 @@ pub mod pre_gsp_boot {
     pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_1: u32 = 0x0040_9044;
     pub const NV_PGRAPH_PRI_FECS_METHOD_DATA: u32 = 0x0040_9500;
     pub const NV_PGRAPH_PRI_FECS_METHOD_PUSH: u32 = 0x0040_9504;
+    pub const FECS_METHOD_HALT_PIPELINE: u32 = 0x0000_0004;
     pub const FECS_METHOD_WFI_GOLDEN_SAVE: u32 = 0x0000_0009;
     pub const FECS_METHOD_DISCOVER_IMAGE_SIZE: u32 = 0x0000_0010;
     pub const FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE: u32 = 0x0000_0016;
     pub const FECS_METHOD_DISCOVER_PM_IMAGE_SIZE: u32 = 0x0000_0025;
-    pub const FECS_METHOD_GOLDEN_IMAGE_SAVE: u32 = 0x0000_0004;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct AcrBootstrapPlan {
@@ -3211,5 +3211,16 @@ mod tests {
             bp_pos < acr_pos,
             "GM10x big-page mode init must run before ACR / engine bring-up"
         );
+    }
+
+    #[test]
+    fn fecs_method_constants_match_nvgpu_hardware_ids() {
+        // nvgpu hw_gr_*.h: halt_pipeline = 0x04, wfi_golden_save = 0x09,
+        // discover_image_size = 0x10.
+        assert_eq!(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0x04);
+        assert_eq!(pre_gsp_boot::FECS_METHOD_WFI_GOLDEN_SAVE, 0x09);
+        assert_eq!(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0x10);
+        let ops = pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0);
+        assert_eq!(ops.len(), 4);
     }
 }

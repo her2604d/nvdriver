@@ -596,10 +596,6 @@ fn merge_sorted_extents(extents: &mut [Extent]) -> usize {
     write + 1
 }
 
-/// Maximum overlapping/duped video extents tracked individually before falling back to
-/// exact cache rebuild on removal (typical Wayland desktop holds ~3–12 swapchain aliases).
-const MAX_VIDEO_ALIASES: usize = 256;
-
 /// Number of per-`(client, space)` virtual address-space extent caches (avoids thrashing
 /// between concurrent clients such as a game and the Wayland compositor).
 const VIRT_CACHE_SLOTS: usize = 4;
@@ -611,10 +607,6 @@ fn push_video_alias<A: RmAlloc>(
     ext: Extent,
 ) {
     if *overflow {
-        return;
-    }
-    if *len >= MAX_VIDEO_ALIASES {
-        *overflow = true;
         return;
     }
     if *len == aliases.len() && !aliases.try_push(ext) {
@@ -9171,6 +9163,119 @@ mod tests {
             .unwrap();
         check(&mut table, 1);
         check(&mut table, 0);
+    }
+
+    fn video_object(gpu: u32, handle: u32, offset: u64, bytes: u64, scatter_id: u32) -> Object {
+        Object {
+            client: 1,
+            handle,
+            gpu,
+            size: bytes,
+            backing: Backing::Video {
+                offset,
+                bytes,
+                page: PAGE_2M,
+                pte_kind: 0,
+                scatter_id,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        }
+    }
+
+    #[test]
+    fn video_cache_survives_frees_with_many_aliases() {
+        const BUFFERS: u32 = 300;
+        let backing = |i: u32| Backing::Video {
+            offset: u64::from(i) * 0x40_0000,
+            bytes: 0x20_0000,
+            page: PAGE_2M,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        // Each buffer is held by its object, a duplicate handle and a dma-buf export pin.
+        let fill = |table: &mut Table| {
+            for i in 0..BUFFERS {
+                let offset = u64::from(i) * 0x40_0000;
+                for handle in [1 + i, 0x1000 + i] {
+                    table
+                        .insert(video_object(7, handle, offset, 0x20_0000, 0))
+                        .unwrap();
+                }
+                assert!(table.pin_export(7, backing(i)));
+            }
+        };
+        let cached = |table: &mut Table| {
+            table.ensure_video_cache(7).unwrap();
+            table.video_cache.as_slice()[..table.video_cache_len].to_vec()
+        };
+        let rebuilt = |table: &mut Table| {
+            let _ = table.collect_video_extents(7).unwrap();
+            sort_extents_by_base(table.scratch.as_mut_slice());
+            let len = merge_sorted_extents(table.scratch.as_mut_slice());
+            table.scratch.as_slice()[..len].to_vec()
+        };
+
+        // Aliases recorded one by one on a live cache.
+        let mut table: Table = Table::new();
+        table.ensure_video_cache(7).unwrap();
+        fill(&mut table);
+        assert!(table.video_cache_valid && !table.video_aliases_overflow);
+        assert_eq!(table.video_aliases_len, 2 * BUFFERS as usize);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        for i in 0..BUFFERS {
+            table.remove(1, 1 + i).unwrap();
+            if i % 3 == 0 {
+                table.unpin_export(7, backing(i));
+            }
+            if i % 5 == 0 {
+                table.remove(1, 0x1000 + i).unwrap();
+            }
+            assert!(table.video_cache_valid);
+            assert_eq!(cached(&mut table), rebuilt(&mut table));
+        }
+
+        // Aliases recorded by a rebuild.
+        let mut table: Table = Table::new();
+        fill(&mut table);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        assert!(!table.video_aliases_overflow);
+        assert_eq!(table.video_aliases_len, 2 * BUFFERS as usize);
+        table.remove(1, 1).unwrap();
+        table.unpin_export(7, backing(0));
+        assert!(table.video_cache_valid);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        table.remove(1, 0x1000).unwrap();
+        assert!(table.video_cache_valid);
+        assert_eq!(table.video_cache_len, BUFFERS as usize - 1);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+
+        // An overlap the alias list cannot describe still ends in the exact rebuild.
+        table
+            .insert(video_object(7, 0x9000, 0x50_0000, 0x20_0000, 0))
+            .unwrap();
+        assert!(table.video_cache_valid && table.video_aliases_overflow);
+        table.remove(1, 3).unwrap();
+        table.remove(1, 0x1002).unwrap();
+        assert!(table.video_cache_valid);
+        table.unpin_export(7, backing(2));
+        assert!(!table.video_cache_valid);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        table.remove(1, 0x9000).unwrap();
+        assert!(!table.video_cache_valid);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        assert!(!table.video_aliases_overflow);
+        // A freed buffer that still covers a smaller live one does too.
+        table
+            .insert(video_object(7, 0x9001, 0x5000_0000, 0x10_0000, 0))
+            .unwrap();
+        table
+            .insert(video_object(7, 0x9002, 0x5000_0000, 0x1_0000, 0))
+            .unwrap();
+        table.remove(1, 0x9001).unwrap();
+        assert!(!table.video_cache_valid);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
     }
 
     #[test]
