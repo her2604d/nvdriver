@@ -5562,7 +5562,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(
             false
         };
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
-        let (eng_runtime_gen, pci_for_note) = {
+        let (poll_outcome, eng_runtime_gen, pci_for_note) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
             if deferred_rearm
@@ -5570,10 +5570,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(
             {
                 eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
             }
-            engines.service_interrupts_for_gpu(gpu_id, &mut follow_up_faults);
-            engines
+            let outcome =
+                engines.service_interrupts_for_gpu_outcome(gpu_id, &mut follow_up_faults);
+            let (rgen, pci) = engines
                 .by_gpu_mut(gpu_id)
-                .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci))
+                .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci));
+            (outcome, rgen, pci)
         };
         crate::rmapi_engine::schedule_pgraph_rc_batch(
             gpu_id,
@@ -5586,7 +5588,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(
                 crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
             }
         }
-        0
+        if poll_outcome == crate::rmapi_engine::PfifoPollOutcome::RetryableIoError {
+            eng_runtime_gen
+        } else {
+            0
+        }
     }
 }
 
@@ -8206,7 +8212,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                             // Service pending PFIFO/PGRAPH interrupts only AFTER full RMAPI
                             // client/object/class/param validation succeeded in `execute_full`,
                             // quiescing any live IRQ handle so polling never aliases the IRQ thread.
-                            let _ = nv_rs_rmapi_service_interrupts_for_gpu(gid, 0);
+                            let retry_gen = nv_rs_rmapi_service_interrupts_for_gpu(gid, 0);
+                            if retry_gen != 0 {
+                                crate::rmapi_engine::request_deferred_pfifo_poll(gid, retry_gen);
+                            }
                         } else if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
                                 set_gpu_power_limit_request_mw(gid, f.power_limit_request_mw);

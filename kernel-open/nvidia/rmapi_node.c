@@ -13656,7 +13656,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
             if (poll_blocked_runtime_gen != 0 &&
                 poll_retries >= NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
                 pr_err_ratelimited(
-                    "NVRM: GPU 0x%x: deferred interrupt poll IRQ quiesce failed after %u retries (runtime_gen=%llu)\n",
+                    "NVRM: GPU 0x%x: deferred interrupt poll quiesce/service failed after %u retries (runtime_gen=%llu)\n",
                     poll_gpu_id, (u32)poll_retries,
                     (unsigned long long)poll_blocked_runtime_gen);
             }

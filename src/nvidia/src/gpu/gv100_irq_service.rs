@@ -1015,14 +1015,15 @@ impl StormGuardedServicer {
 
     /// Clears only `mask` in the stall enable bank (`NV_PMC_INTR_EN_CLEAR_0 = 0x180`),
     /// flushes `NV_PMC_INTR_EN_0`, and verifies all `mask` bits read back clear (and that
-    /// the readback is not `u32::MAX`), preserving unrelated stall bits (such as Pascal's
-    /// `0x200` HUB replayable-fault enable) and the non-stall enable bank (`0x184`).
+    /// the readback is not a PRI fault word such as `u32::MAX` or `0xbad*`), preserving
+    /// unrelated stall bits (such as Pascal's `0x200` HUB replayable-fault enable) and the
+    /// non-stall enable bank (`0x184`).
     pub fn mask_stall(io: &mut impl RegisterIo, mask: u32) -> Result<(), NvStatus> {
         if mask != 0 {
             io.write32(PMC_INTR_EN_CLEAR_0, mask)?;
         }
         let en = io.read32(PMC_INTR_EN_0)?;
-        if en == u32::MAX || (en & mask) != 0 {
+        if is_pri_fault_word(en) || (en & mask) != 0 {
             return Err(NvStatus(0x40));
         }
         Ok(())
@@ -1046,7 +1047,7 @@ impl StormGuardedServicer {
         }
         io.write32(PMC_INTR_EN_CLEAR_0, self.active_mask)?;
         match io.read32(PMC_INTR_EN_0) {
-            Ok(en) if en != u32::MAX && (en & self.active_mask) == 0 => Ok(true),
+            Ok(en) if !is_pri_fault_word(en) && (en & self.active_mask) == 0 => Ok(true),
             _ => {
                 let _ = io.write32(PMC_INTR_EN_CLEAR_0, self.active_mask);
                 let _ = io.read32(PMC_INTR_EN_0);
@@ -4324,5 +4325,35 @@ mod tests {
             "new exception on final PMC recheck must not quarantine"
         );
         assert_eq!(svc_b.active_mask, PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn mask_stall_rejects_pri_fault_readback_while_allowing_unrelated_bits() {
+        struct FixedEn0(u32);
+        impl RegisterIo for FixedEn0 {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                assert_eq!(offset, PMC_INTR_EN_0);
+                Ok(self.0)
+            }
+            fn write32(&mut self, offset: u32, _value: u32) -> Result<(), NvStatus> {
+                assert_eq!(offset, PMC_INTR_EN_CLEAR_0);
+                Ok(())
+            }
+        }
+        let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+        // PRI error word `0xbadf_0000` has managed bits clear but must still fail closed.
+        assert_eq!(
+            StormGuardedServicer::mask_stall(&mut FixedEn0(0xbadf_0000), mask),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(
+            StormGuardedServicer::mask_stall(&mut FixedEn0(u32::MAX), mask),
+            Err(NvStatus(0x40))
+        );
+        // Readable value with unrelated HUB bit (`0x200`) set and managed bits clear succeeds.
+        assert_eq!(
+            StormGuardedServicer::mask_stall(&mut FixedEn0(0x200), mask),
+            Ok(())
+        );
     }
 }
