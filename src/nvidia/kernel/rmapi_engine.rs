@@ -3870,13 +3870,14 @@ impl LiveEngine {
             unsafe { nv_rs_uvm_fault_poll_start() };
         } else {
             // `ring.enable` writes `SIZE_ENABLE` before reading GET/PUT; record the
-            // backing and force a checked hardware disable before freeing DMA memory.
+            // backing and force a device-local hardware disable before freeing DMA
+            // memory without stopping the shared UVM fault poller for other GPUs.
             self.fault_ring_dev = dev;
             self.fault_ring_cpu = cpu;
             self.fault_ring_phys = phys;
             self.fault_ring_entries = entries;
             self.fault_ring_disable_pending = true;
-            let _ = self.disable_replayable_fault_buffer();
+            let _ = self.disable_replayable_fault_ring_hw();
         }
     }
 
@@ -3894,12 +3895,11 @@ impl LiveEngine {
         }
     }
 
-    /// Disables replayable MMU fault buffer queue 1 and frees the ring backing memory
-    /// only after the hardware disable write is confirmed. Returns `false` and retains
-    /// the DMA backing buffer when hardware disable fails so retirement retries it.
+    /// Device-local hardware disable of replayable MMU fault buffer queue 1 that
+    /// frees the DMA ring backing only after hardware disable is confirmed, without
+    /// stopping the shared UVM fault worker thread for other active GPUs.
     #[inline(never)]
-    pub fn disable_replayable_fault_buffer(&mut self) -> bool {
-        unsafe { nv_rs_uvm_fault_poll_stop() };
+    fn disable_replayable_fault_ring_hw(&mut self) -> bool {
         let has_ring_backing = !self.fault_ring_cpu.is_null() || !self.fault_ring_dev.is_null();
         let needs_hw_disable =
             self.fault_ring.enabled || self.fault_ring_disable_pending || has_ring_backing;
@@ -3945,6 +3945,17 @@ impl LiveEngine {
         }
         self.free_fault_ring_backing();
         true
+    }
+
+    /// Stops the shared UVM fault poller, disables replayable MMU fault buffer
+    /// queue 1, and frees the ring backing memory only after the hardware disable
+    /// write is confirmed. Returns `false` and retains the DMA backing buffer when
+    /// hardware disable fails so retirement retries it.
+    #[inline(never)]
+    pub fn disable_replayable_fault_buffer(&mut self) -> bool {
+        // SAFETY: stops the shared UVM fault poller before device teardown.
+        unsafe { nv_rs_uvm_fault_poll_stop() };
+        self.disable_replayable_fault_ring_hw()
     }
 
     /// Services pending GV100 replayable MMU faults from the hardware ring.
@@ -8566,14 +8577,10 @@ impl LiveEngine {
         if any_deferred && has_sink && self.gpu_id != 0 {
             request_deferred_pfifo_poll(self.gpu_id, self.runtime_gen);
         }
-        if any_deferred {
+        if any_error && !pci_is_removed(self.pci) {
+            PfifoPollOutcome::RetryableIoError
+        } else if any_deferred || any_error {
             PfifoPollOutcome::Deferred
-        } else if any_error {
-            if pci_is_removed(self.pci) {
-                PfifoPollOutcome::Deferred
-            } else {
-                PfifoPollOutcome::RetryableIoError
-            }
         } else {
             PfifoPollOutcome::Complete
         }
@@ -10639,7 +10646,7 @@ impl LiveEngine {
 
     fn read_pri_register(&self, reg: u32) -> Option<u32> {
         self.read_pci_checked(u64::from(reg))
-            .filter(|&value| value != u32::MAX && value >> 20 != 0xbad)
+            .filter(|&value| !is_pri_fault_word(value))
     }
 
     fn write_pascal_register(&self, reg: u64, value: u32) -> Result<(), i32> {
@@ -11812,58 +11819,97 @@ impl LiveEngine {
                 PfifoPollOutcome::RetryableIoError => io_err = true,
             }
         }
+        let mut trap_failed = false;
         for _ in 0..64 {
             // A successful BAR read can still return a PRI error word.
-            let Some(gr_intr) = self.read_pri_register(0x40_0100).filter(|&value| value != 0) else {
-                break;
-            };
-            if (gr_intr & 0x10) != 0 {
-                let trap_addr = self.rd32(0x40_0704);
-                let trap_data = self.rd32(0x40_0708);
-                let method = trap_addr & 0x3ffc;
-                let ctl = self.rd32(0x40_0500);
-                self.wr32(0x40_0500, ctl | 0x1_0000);
-                match method {
-                    // NVC3C0_SET_RESERVED_SW_METHOD07 (`_nv033593rm`, slot +0xb70)
-                    0x023c => match trap_data & 3 {
-                        1 => {
-                            let v = self.rd32(0x40_7024);
-                            self.wr32(0x40_7024, v & !0x0200_0000);
-                        }
-                        2 => {
-                            let v = self.rd32(0x40_7024);
-                            self.wr32(0x40_7024, v | 0x0200_0000);
-                        }
-                        _ => {}
-                    },
-                    // NVC3C0_SET_RESERVED_SW_METHOD06 (`_nv033606rm`, slot +0xb60)
-                    0x0238 => {
-                        let mut v = self.rd32(0x41_9bf0);
-                        if (trap_data & 2) != 0 {
-                            v |= 0x20;
-                        } else {
-                            v &= !0x20;
-                        }
-                        if (trap_data & 4) != 0 {
-                            v |= 0x400;
-                        } else {
-                            v &= !0x400;
-                        }
-                        self.wr32(0x41_9bf0, v);
-                    }
-                    // NVC3C0_SET_RESERVED_SW_METHOD12 (`_nv033585rm`, slot +0xb78)
-                    0x0250 => {
-                        let v = self.rd32(0x41_9bf0);
-                        let next = if (trap_data & 1) != 0 {
-                            v | 0x1000_0000
-                        } else {
-                            v & !0x1000_0000
-                        };
-                        self.wr32(0x41_9bf0, next);
-                    }
-                    _ => {}
+            let gr_intr = match self.pci_read32_checked(0x40_0100) {
+                Ok(0) => break,
+                Ok(value) if !is_pri_fault_word(value) => value,
+                _ => {
+                    io_err = true;
+                    break;
                 }
-                self.wr32(0x40_0100, 0x10);
+            };
+            let mut method_serviced = false;
+            if (gr_intr & 0x10) != 0 && !trap_failed {
+                if let (Some(trap_addr), Some(trap_data), Some(ctl)) = (
+                    self.read_pri_register(0x40_0704),
+                    self.read_pri_register(0x40_0708),
+                    self.read_pri_register(0x40_0500),
+                ) {
+                    let method = trap_addr & 0x3ffc;
+                    let mut rmw_ok = true;
+                    let rmw_write: Option<(u64, u32)> = match method {
+                        // NVC3C0_SET_RESERVED_SW_METHOD07 (`_nv033593rm`, slot +0xb70)
+                        0x023c => match trap_data & 3 {
+                            1 => match self.read_pri_register(0x40_7024) {
+                                Some(v) => Some((0x40_7024, v & !0x0200_0000)),
+                                None => {
+                                    rmw_ok = false;
+                                    None
+                                }
+                            },
+                            2 => match self.read_pri_register(0x40_7024) {
+                                Some(v) => Some((0x40_7024, v | 0x0200_0000)),
+                                None => {
+                                    rmw_ok = false;
+                                    None
+                                }
+                            },
+                            _ => None,
+                        },
+                        // NVC3C0_SET_RESERVED_SW_METHOD06 (`_nv033606rm`, slot +0xb60)
+                        0x0238 => match self.read_pri_register(0x41_9bf0) {
+                            Some(mut v) => {
+                                if (trap_data & 2) != 0 {
+                                    v |= 0x20;
+                                } else {
+                                    v &= !0x20;
+                                }
+                                if (trap_data & 4) != 0 {
+                                    v |= 0x400;
+                                } else {
+                                    v &= !0x400;
+                                }
+                                Some((0x41_9bf0, v))
+                            }
+                            None => {
+                                rmw_ok = false;
+                                None
+                            }
+                        },
+                        // NVC3C0_SET_RESERVED_SW_METHOD12 (`_nv033585rm`, slot +0xb78)
+                        0x0250 => match self.read_pri_register(0x41_9bf0) {
+                            Some(v) => {
+                                let next = if (trap_data & 1) != 0 {
+                                    v | 0x1000_0000
+                                } else {
+                                    v & !0x1000_0000
+                                };
+                                Some((0x41_9bf0, next))
+                            }
+                            None => {
+                                rmw_ok = false;
+                                None
+                            }
+                        },
+                        _ => None,
+                    };
+                    if rmw_ok
+                        && self.pci_write32_checked(0x40_0500, ctl | 0x1_0000).is_ok()
+                        && rmw_write
+                            .is_none_or(|(reg, val)| self.pci_write32_checked(reg, val).is_ok())
+                        && self.pci_write32_checked(0x40_0100, 0x10).is_ok()
+                    {
+                        method_serviced = true;
+                    } else {
+                        trap_failed = true;
+                        io_err = true;
+                    }
+                } else {
+                    trap_failed = true;
+                    io_err = true;
+                }
             }
             let mut ack_mask = gr_intr & !0x10;
             if (gr_intr & 0x0020_0000) != 0 {
@@ -11905,23 +11951,28 @@ impl LiveEngine {
                 }
             }
             if ack_mask != 0 {
-                self.wr32(0x40_0100, ack_mask);
-            } else if (gr_intr & 0x10) == 0 {
+                if self.pci_write32_checked(0x40_0100, ack_mask).is_err() {
+                    io_err = true;
+                    break;
+                }
+            } else if !method_serviced {
                 break;
             }
-            let ctl = self.rd32(0x40_0500);
-            if (ctl & 1) == 0 {
-                self.wr32(0x40_0500, ctl | 1);
+            match self.read_pri_register(0x40_0500) {
+                Some(ctl) => {
+                    if (ctl & 1) == 0 && self.pci_write32_checked(0x40_0500, ctl | 1).is_err() {
+                        io_err = true;
+                    }
+                }
+                None => {
+                    io_err = true;
+                }
             }
         }
-        if deferred {
+        if io_err && !pci_is_removed(self.pci) {
+            PfifoPollOutcome::RetryableIoError
+        } else if deferred || io_err {
             PfifoPollOutcome::Deferred
-        } else if io_err {
-            if pci_is_removed(self.pci) {
-                PfifoPollOutcome::Deferred
-            } else {
-                PfifoPollOutcome::RetryableIoError
-            }
         } else {
             PfifoPollOutcome::Complete
         }
@@ -16674,8 +16725,13 @@ mod tests {
     ) {
     }
 
+    static TEST_UVM_FAULT_POLL_STOPS: AtomicU32 = AtomicU32::new(0);
+    static TEST_UVM_ALLOC_FAULT_RING_OK: AtomicBool = AtomicBool::new(false);
+
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_uvm_fault_poll_stop() {}
+    extern "C" fn nv_rs_uvm_fault_poll_stop() {
+        TEST_UVM_FAULT_POLL_STOPS.fetch_add(1, Ordering::SeqCst);
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_pgraph_rc_reserve_slot(_gpu_id: u32, _mark_poll_retry: bool) -> u64 {
@@ -16737,11 +16793,21 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_alloc_fault_ring(
         _gpu_id: u32,
-        _phys: *mut u64,
-        _cpu: *mut *mut c_void,
-        _dev: *mut *mut c_void,
-        _entries: *mut u32,
+        phys: *mut u64,
+        cpu: *mut *mut c_void,
+        dev: *mut *mut c_void,
+        entries: *mut u32,
     ) -> i32 {
+        if TEST_UVM_ALLOC_FAULT_RING_OK.load(Ordering::SeqCst) {
+            // SAFETY: caller passes valid stack out-pointers in host tests.
+            unsafe {
+                *phys = 0x8800_0000;
+                *cpu = 0xfeed_2000 as *mut c_void;
+                *dev = 0xdead_2000 as *mut c_void;
+                *entries = 512;
+            }
+            return 0;
+        }
         -19
     }
 
@@ -30969,6 +31035,136 @@ mod tests {
         );
         clear_deferred_pfifo_poll_for_gpu(gpu_id);
         mock.with(|m| m.extra_regs.clear());
+
+        // (4b) Mixed deferral + retryable I/O error keeps RetryableIoError at BOTH
+        //      selection sites while preserving sink and bridge deferred notifications.
+        // Inner site: PBDMA 0 defers on full sink + PBDMA 1 has unreadable DEVICE method.
+        mock.with(|m| {
+            m.extra_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
+            m.extra_regs.insert(0x4_0108, 1 << 16);
+            m.extra_regs.insert(0x4_00c0, 0x8000_0000);
+            m.extra_regs.insert(0x4_0000, 0x8000_5678);
+            // PBDMA 1 (`base = 0x4_2000`): DEVICE pending with unreadable method slot 0.
+            m.extra_regs.insert(0x4_2108, PPBDMA_INTR_0_DEVICE);
+            m.extra_regs.insert(0x4_20c0, 0xbadf_0000);
+        });
+        TEST_DEFERRED_POLL_COUNT.store(0, Ordering::SeqCst);
+        assert_eq!(
+            pool.service_interrupts_for_gpu_outcome(gpu_id, &mut full_batch),
+            PfifoPollOutcome::RetryableIoError,
+            "mixed sink deferral + PBDMA I/O error must return RetryableIoError"
+        );
+        assert_eq!(
+            TEST_DEFERRED_POLL_COUNT.load(Ordering::SeqCst),
+            1,
+            "sink deferral notification must still be emitted alongside RetryableIoError"
+        );
+        clear_deferred_pfifo_poll_for_gpu(gpu_id);
+        mock.with(|m| m.extra_regs.clear());
+
+        // Outer site: runlist 0x2a00 W1C failure while bridge owns PBDMA returns RetryableIoError.
+        assert!(pbdma_poll_gate_for_bar0(bar0, true));
+        mock.with(|m| {
+            m.extra_regs.insert(0x2100, 0x4000_0000 | PFIFO_INTR_0_PBDMA_INTR);
+            m.extra_regs.insert(0x2a00, 0x1);
+            m.fail_reg_write = Some(0x2a00);
+        });
+        let mut mixed_batch = FatalFaultBatch::new(gpu_id);
+        assert_eq!(
+            pool.service_interrupts_for_gpu_outcome(gpu_id, &mut mixed_batch),
+            PfifoPollOutcome::RetryableIoError,
+            "runlist W1C error + bridge-busy deferral must return RetryableIoError"
+        );
+        assert!(pbdma_poll_gate_for_bar0(bar0, false));
+        clear_deferred_pfifo_poll_for_gpu(gpu_id);
+        mock.with(|m| {
+            m.fail_reg_write = None;
+            m.extra_regs.clear();
+        });
+
+        // (4c) PGRAPH SW method trap rejects PRI-fault RMW input without acking 0x10
+        //      while still acknowledging independent PGRAPH interrupt bits.
+        mock.with(|m| {
+            m.pgraph_intr_val = 0x10 | 0x200;
+            m.extra_regs.insert(0x40_0704, 0x023c);
+            m.extra_regs.insert(0x40_0708, 1);
+            m.extra_regs.insert(0x40_7024, 0xbadf_0000);
+        });
+        let mut trap_batch = FatalFaultBatch::new(gpu_id);
+        assert_eq!(
+            pool.service_interrupts_for_gpu_outcome(gpu_id, &mut trap_batch),
+            PfifoPollOutcome::RetryableIoError,
+            "unreadable PGRAPH trap RMW input must return RetryableIoError"
+        );
+        assert_eq!(
+            mock.with(|m| m.pgraph_intr_val),
+            0x10,
+            "bit 0x10 must remain pending while independent bit 0x200 is acknowledged"
+        );
+        assert_eq!(
+            mock.with(|m| *m.extra_regs.get(&0x40_7024).unwrap()),
+            0xbadf_0000,
+            "control register 0x40_7024 must not be overwritten on unreadable RMW input"
+        );
+        mock.with(|m| {
+            m.pgraph_intr_val = 0;
+            m.extra_regs.clear();
+        });
+
+        // (4d) `enable_replayable_fault_buffer` rollback performs a device-local hardware
+        //      disable without stopping the shared UVM fault poller for other active GPUs.
+        // SAFETY: host test counter reset.
+        unsafe { nv_rs_test_fault_ring_free_reset() };
+        TEST_UVM_FAULT_POLL_STOPS.store(0, Ordering::SeqCst);
+        TEST_UVM_ALLOC_FAULT_RING_OK.store(true, Ordering::SeqCst);
+        pool.engines[0].arch_mode = EngineArchMode::VoltaGv100;
+        // First test rollback when hardware disable ALSO fails: DMA backing is retained
+        // with `fault_ring_disable_pending = true`, and shared UVM fault poller stays running.
+        mock.with(|m| {
+            m.fail_reg_write = Some(0x10_0e48);
+        });
+        pool.engines[0].enable_replayable_fault_buffer();
+        assert_eq!(
+            TEST_UVM_FAULT_POLL_STOPS.load(Ordering::SeqCst),
+            0,
+            "ring-enable rollback must not stop the shared UVM fault poller"
+        );
+        assert!(pool.engines[0].fault_ring_disable_pending);
+        assert!(!pool.engines[0].fault_ring_cpu.is_null());
+        // SAFETY: host test counter read.
+        assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 0);
+        // Once hardware disable recovers, device-local rollback frees DMA backing
+        // still without stopping the shared UVM fault poller.
+        mock.with(|m| {
+            m.fail_reg_write = None;
+        });
+        assert!(pool.engines[0].disable_replayable_fault_ring_hw());
+        assert_eq!(TEST_UVM_FAULT_POLL_STOPS.load(Ordering::SeqCst), 0);
+        assert!(!pool.engines[0].fault_ring_disable_pending);
+        assert!(pool.engines[0].fault_ring_cpu.is_null());
+        // SAFETY: host test counter read.
+        assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 1);
+        // Second test: `ring.enable` fails on `FAULT_BUFFER_HI` (`0x10_0e3c`), and
+        // device-local rollback disables `0x10_0e48` and frees DMA backing immediately
+        // without stopping the shared fault poller.
+        mock.with(|m| {
+            m.fail_reg_write = Some(0x10_0e3c);
+        });
+        pool.engines[0].enable_replayable_fault_buffer();
+        assert_eq!(
+            TEST_UVM_FAULT_POLL_STOPS.load(Ordering::SeqCst),
+            0,
+            "successful ring-enable rollback must still leave shared fault poller running"
+        );
+        assert!(!pool.engines[0].fault_ring_disable_pending);
+        assert!(pool.engines[0].fault_ring_cpu.is_null());
+        // SAFETY: host test counter read.
+        assert_eq!(unsafe { nv_rs_test_fault_ring_free_count() }, 2);
+        TEST_UVM_ALLOC_FAULT_RING_OK.store(false, Ordering::SeqCst);
+        mock.with(|m| {
+            m.fail_reg_write = None;
+            m.extra_regs.clear();
+        });
 
         // (5) Failed hardware disable of the replayable fault buffer retains DMA backing and
         //     keeps retirement unclean until a retry confirms disable (GV100 and Pascal).
