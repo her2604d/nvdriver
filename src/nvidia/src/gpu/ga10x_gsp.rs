@@ -633,7 +633,14 @@ pub struct GspDynamicBar1Plan {
 /// Returns `None` on:
 /// - MMU v3 GPUs (`v3 == true`, Hopper/Blackwell),
 /// - ReBAR GPUs whose PCI BAR1 already covers `[0, client_last]` 1:1 (AD102 32 GiB, GA100 64 GiB),
-/// - degenerate layouts that cannot leave at least 16 MiB of dynamic BAR1 VA above `static_end`.
+/// - degenerate layouts that cannot leave at least 16 MiB of dynamic BAR1 VA above `static_end`,
+/// - hybrid layouts whose static prefix contains no probeable client 4 KiB page
+///   (`bar1_plan_has_static_client_probe`) when BAR1 still reaches the client heap. When the
+///   aperture stops below the client heap (`client_base >= bar1_usable`, e.g. a 64 MiB BAR1
+///   with a 74.375 MiB GSP-RM heap base), there is no static client page at all: the plan is
+///   accepted with `static_end` holding only the minimum static prefix (2 MiB) below the
+///   dynamic VA range, and boot verification moves to the dynamic BAR1 round-trip check
+///   (`Ga10xMem::bar1_dyn_check`) after the root switch.
 pub const fn plan_gsp_dynamic_bar1(
     bar1_usable: u64,
     int_top: u64,
@@ -715,7 +722,9 @@ pub const fn plan_gsp_dynamic_bar1(
     {
         return None;
     }
-    if bar1_probe_va(client_base, client_last, static_end).is_none() {
+    if client_base < bar1_usable
+        && !bar1_plan_has_static_client_probe(bar1_usable, static_end, client_base, client_last)
+    {
         return None;
     }
     Some(GspDynamicBar1Plan {
@@ -724,6 +733,20 @@ pub const fn plan_gsp_dynamic_bar1(
         dynamic_va_end,
         force_64k: force_64k_for_aperture(bar1_usable),
     })
+}
+
+/// Whether a hybrid dynamic BAR1 plan has a client 4 KiB page inside its permanent static 1:1
+/// prefix, so `bar1_identity` can verify the root switch with the static BAR1 round-trip probe
+/// (`bar1_check`). False on the small-BAR1 geometry (`client_base >= bar1_usable`, e.g. a 64 MiB
+/// BAR1 below a 74.375 MiB GSP-RM heap base): the client heap lies wholly above the static
+/// prefix, so the plan is verified through the dynamic BAR1 round-trip check instead.
+pub const fn bar1_plan_has_static_client_probe(
+    bar1_usable: u64,
+    static_end: u64,
+    client_base: u64,
+    client_last: u64,
+) -> bool {
+    client_base < bar1_usable && bar1_probe_va(client_base, client_last, static_end).is_some()
 }
 
 /// Chooses a 64 KiB-aligned VRAM physical page inside `[client_base, client_last]` above
@@ -6020,6 +6043,49 @@ mod tests {
             plan_gsp_dynamic_bar1(256 * MIB, 98 * MIB, 98 * MIB, 12 * GIB - 1, true),
             None
         );
+    }
+
+    #[test]
+    fn plan_gsp_dynamic_bar1_accepts_a_bar1_below_the_client_heap() {
+        const MIB: u64 = 1 << 20;
+
+        // CMP 50HX (TU102-100, 10 GiB, BAR1 64 MiB, GSP-RM heap base 0x4a6_0000 = 74.375 MiB,
+        // kernel-side pool above the aperture): the client heap starts above BAR1, so the plan
+        // keeps only the minimum 2 MiB static prefix and hands [2 MiB, 64 MiB - 4 KiB) to dynamic
+        // BAR1, with no static client page to probe.
+        let cmp50hx = plan_gsp_dynamic_bar1(64 * MIB, 0x273e00000, 0x4a6_0000, 0x26eb_fffff, false)
+            .expect("64 MiB BAR1 below the client heap must enable hybrid dynamic BAR1");
+        assert_eq!(cmp50hx.static_end, 2 * MIB);
+        assert_eq!(cmp50hx.dynamic_va_start, 2 * MIB);
+        assert_eq!(cmp50hx.dynamic_va_end, 0x03ff_0000);
+        assert!(cmp50hx.force_64k);
+        assert!(!bar1_plan_has_static_client_probe(
+            64 * MIB,
+            cmp50hx.static_end,
+            0x4a6_0000,
+            0x26eb_fffff
+        ));
+        assert_eq!(
+            bar1_dyn_probe_phys(0x4a6_0000, 0x26eb_fffff, cmp50hx.static_end, 64 * MIB),
+            Some(0x4a6_0000)
+        );
+
+        // A 10 MiB BAR1 leaves only 7.9375 MiB of dynamic VA above the 2 MiB static prefix
+        // (< 16 MiB minimum): still rejected.
+        assert_eq!(
+            plan_gsp_dynamic_bar1(10 * MIB, 0x273e00000, 0x4a6_0000, 0x26eb_fffff, false),
+            None
+        );
+
+        // The 256 MiB non-ReBAR case keeps its static client prefix and static probe page.
+        let tu106 = plan_gsp_dynamic_bar1(256 * MIB, 98 * MIB, 98 * MIB, 0x1_f3d6_ffff, false)
+            .expect("TU106 keeps the hybrid plan");
+        assert!(bar1_plan_has_static_client_probe(
+            256 * MIB,
+            tu106.static_end,
+            98 * MIB,
+            0x1_f3d6_ffff
+        ));
     }
 
     #[test]
