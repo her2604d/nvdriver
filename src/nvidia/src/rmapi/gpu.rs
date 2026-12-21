@@ -3985,7 +3985,7 @@ pub(super) fn gpu_info_v2_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     let max_count = params.len().saturating_sub(4) / 8;
-    let count = get(params, 0) as usize;
+    let count = crate::le::get::u32(params, 0).unwrap_or(0) as usize;
     if count == 0 || count > max_count {
         return status::INVALID_ARGUMENT;
     }
@@ -4117,7 +4117,7 @@ fn bus_info_v2_for_family(
     link_caps: Option<cpu_rm_info::LinkCaps>,
     params: &mut [u8],
 ) -> NvStatus {
-    let count = get(params, 0) as usize;
+    let count = crate::le::get::u32(params, 0).unwrap_or(0) as usize;
     if count == 0 || count > BUS_INFO_MAX_LIST_SIZE || params.len() < 4 + 8 * count {
         return status::INVALID_ARGUMENT;
     }
@@ -10552,6 +10552,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             gpus: &*self.gpus,
             device: Some(device),
         };
+        // Check the VA before creating the GSP placeholder. The kernel selects
+        // the VEID before firmware sees the request, so a bad VA must fail here.
+        if self
+            .gpus
+            .facts(device.gpu_id)
+            .is_some_and(GpuFacts::uses_gsp_rm)
+        {
+            if params.len() < channel::SHARE_PARAMS {
+                return status::INVALID_ARGUMENT;
+            }
+            if let Err(st) = view.share_space(object.client, get(params, 0)) {
+                return st;
+            }
+            return self.child(object, Kind::BinaryApi);
+        }
         let result = classes.channels.share_alloc(
             &mut *self.engine,
             &view,
@@ -11413,7 +11428,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let is_gsp_only_class = matches!(
             object.class,
             0xa06c
-                | 0x9067
                 | 0x902d
                 | 0x9072
                 // NV2082_BINAPI_PRIVILEGED (`RS_FLAGS_ALLOC_RPC_TO_PHYS_RM`, like NV2081_BINAPI); the server's

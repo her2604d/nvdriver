@@ -33,6 +33,15 @@ struct Model {
     reply_copy_succeeded: bool,
     /// Byte written to `REQUEST_OFFSET + 4` by `interrupt_pass` (default `0`).
     reply_byte4: u8,
+    /// Optional GV100 fan session binding (`Some((expected_transport, id))`; `None` ptr matches any).
+    fan_binding: Option<(
+        Option<*const Transport>,
+        crate::gpu::fan_cooler::PmuFanIdentity,
+    )>,
+    /// Optional error returned by `init_done`.
+    fail_init_done: Option<NvStatus>,
+    /// `(unit, func, byte16)` captured on each published `LPQ_HEAD` store.
+    published_lpq: Vec<(u8, u8, u8)>,
 }
 
 impl Model {
@@ -52,6 +61,9 @@ impl Model {
             reply_copy_failed: false,
             reply_copy_succeeded: false,
             reply_byte4: 0,
+            fan_binding: None,
+            fail_init_done: None,
+            published_lpq: Vec::new(),
         }
     }
 
@@ -135,6 +147,11 @@ impl Io for Model {
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if offset == LPQ_HEAD {
+            let elem = self.element(value.wrapping_add(ELEMENTS - 1) % ELEMENTS);
+            self.published_lpq
+                .push((elem[0x15], elem[0x16], elem[0x24]));
+        }
         self.trace.push(format!("w:{offset:x}:{value:x}"));
         self.registers.insert(offset, value);
         Ok(())
@@ -217,6 +234,9 @@ impl Io for Model {
     }
 
     fn init_done(&mut self) -> Result<(), NvStatus> {
+        if let Some(err) = self.fail_init_done {
+            return Err(err);
+        }
         self.trace.push("n:2d".to_string());
         Ok(())
     }
@@ -801,6 +821,16 @@ impl Io for FailDoorbell {
     }
 }
 
+fn fail_doorbell(inner: Model) -> FailDoorbell {
+    FailDoorbell {
+        inner,
+        fail_head_read: false,
+        fail_head_write: true,
+        fail_surface_write: false,
+        fail_bus_flush: false,
+    }
+}
+
 #[test]
 fn last_execute_published_distinguishes_pre_and_post_doorbell_failures() {
     let (model, mut transport) = ready();
@@ -820,13 +850,7 @@ fn last_execute_published_distinguishes_pre_and_post_doorbell_failures() {
 
     // Per `Io::write32`'s contract, an `Err` guarantees no doorbell store reached hardware.
     let (model2, mut transport2) = ready();
-    let mut pre_store_write_err = FailDoorbell {
-        inner: model2,
-        fail_head_read: false,
-        fail_head_write: true,
-        fail_surface_write: false,
-        fail_bus_flush: false,
-    };
+    let mut pre_store_write_err = fail_doorbell(model2);
     let mut request2 = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
         transport2.execute(&mut pre_store_write_err, &mut request2),
@@ -3287,5 +3311,764 @@ fn execute_outcome_late_short_non_sticky_and_unrelated_controls() {
             run_checked(&mut transport, &mut gated, &mut hshub_update()),
             (out, reply)
         );
+    }
+}
+
+mod fan_session_tests {
+    use super::*;
+    use crate::gpu::fan_cooler::{
+        verified_summary, Gv100CoolingSession, PmuFanIdentity, PmuFanIo, PmuFanOwnership,
+        VbiosCoolingConfig, VbiosFanTableSummary,
+    };
+
+    const PASSIVE_SUMMARY: VbiosFanTableSummary = verified_summary(0, 0, 0, 0);
+    const ACTIVE_SCI_SUMMARY: VbiosFanTableSummary = verified_summary(1, 1, 1, 1);
+    const ACTIVE_SCI_SLOT1_SUMMARY: VbiosFanTableSummary = verified_summary(2, 1, 2, 2);
+    const ACTIVE_NON_SCI_SUMMARY: VbiosFanTableSummary = verified_summary(1, 1, 1, 0);
+
+    const FREE_UNCONFIRMED: (Option<PmuFanOwnership>, bool, bool, bool) =
+        (Some(PmuFanOwnership::NotLoaded), false, false, false);
+    const FREE_PASSIVE: (Option<PmuFanOwnership>, bool, bool, bool) =
+        (Some(PmuFanOwnership::NotLoaded), false, false, true);
+    const HELD_CONFIRMED: (Option<PmuFanOwnership>, bool, bool, bool) =
+        (Some(PmuFanOwnership::Loaded), true, true, true);
+    const HELD_UNCONFIRMED: (Option<PmuFanOwnership>, bool, bool, bool) =
+        (Some(PmuFanOwnership::Loaded), true, true, false);
+    const HELD_UNCERTAIN: (Option<PmuFanOwnership>, bool, bool, bool) =
+        (Some(PmuFanOwnership::LoadUncertain), true, true, false);
+    const UNBOUND_FAIL_CLOSED: (Option<PmuFanOwnership>, bool, bool, bool) =
+        (None, true, true, false);
+
+    impl PmuFanIo for Model {
+        fn pmu_fan_identity(&self, transport: &Transport) -> Option<PmuFanIdentity> {
+            let (expected, id) = self.fan_binding?;
+            expected
+                .is_none_or(|ptr| core::ptr::eq(transport, ptr))
+                .then_some(id)
+        }
+    }
+
+    impl PmuFanIo for EventModel {
+        fn pmu_fan_identity(&self, transport: &Transport) -> Option<PmuFanIdentity> {
+            self.inner.pmu_fan_identity(transport)
+        }
+    }
+
+    impl PmuFanIo for FailDoorbell {
+        fn pmu_fan_identity(&self, transport: &Transport) -> Option<PmuFanIdentity> {
+            self.inner.pmu_fan_identity(transport)
+        }
+    }
+
+    fn bound_ready(gpu_id: u32, generation: u64) -> (Model, std::boxed::Box<Transport>) {
+        let (mut model, transport) = ready();
+        model.registers.insert(HPQ_HEAD, 0);
+        let transport = std::boxed::Box::new(transport);
+        model.fan_binding = Some((Some(&*transport), PmuFanIdentity { gpu_id, generation }));
+        (model, transport)
+    }
+
+    fn bound_model(transport: &Transport, gpu_id: u32, generation: u64) -> Model {
+        let mut model = Model::new(0);
+        model.registers.insert(HPQ_HEAD, 0);
+        model.fan_binding = Some((Some(transport), PmuFanIdentity { gpu_id, generation }));
+        model
+    }
+
+    fn schedule_reply(
+        model: &mut Model,
+        transport: &Transport,
+        flags: u8,
+        fw_status: u8,
+        number_delta: u16,
+        bad: u16,
+    ) {
+        let pass = model.passes + 1;
+        let pos = model.registers[&MSGQ_TAIL];
+        let number = transport.next_number.wrapping_add(number_delta);
+        model
+            .replies
+            .push((pass, pos, number, flags, fw_status, bad, 4));
+    }
+
+    fn reinit_model(model: &mut Model, transport: &mut Transport) -> Result<NvStatus, NvStatus> {
+        model.registers.insert(MSGQ_TAIL, 0);
+        model.registers.insert(MSGQ_HEAD, 0);
+        model.registers.insert(LPQ_HEAD, 0);
+        model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&init_message(&BTreeMap::new()));
+        let res = transport.receive_init(model);
+        if transport.is_ready() {
+            model.registers.insert(MSGQ_HEAD, 1);
+        }
+        res
+    }
+
+    fn session_tuple(
+        session: &Gv100CoolingSession,
+        transport: &Transport,
+        io: &impl PmuFanIo,
+    ) -> (Option<PmuFanOwnership>, bool, bool, bool) {
+        (
+            session.ownership(transport, io),
+            session.requires_unload(transport, io),
+            session.bars_direct_override(transport, io),
+            session.cooling_confirmed(transport, io),
+        )
+    }
+
+    fn ack_load(session: &mut Gv100CoolingSession, transport: &mut Transport, model: &mut Model) {
+        schedule_reply(model, transport, 0, 0, 0, 0);
+        assert_eq!(
+            session.load_pmu_fan(transport, model),
+            PmuFanLoadReply::AckOk
+        );
+    }
+
+    fn ack_unload(session: &mut Gv100CoolingSession, transport: &mut Transport, model: &mut Model) {
+        schedule_reply(model, transport, 0, 0, 0, 0);
+        assert_eq!(session.unload_pmu_fan(transport, model), Ok(()));
+    }
+
+    fn rejected_load(
+        session: &mut Gv100CoolingSession,
+        transport: &mut Transport,
+        model: &mut Model,
+    ) {
+        schedule_reply(model, transport, 0, 1, 0, 0);
+        assert_eq!(
+            session.load_pmu_fan(transport, model),
+            PmuFanLoadReply::Rejected(NOT_SUPPORTED.0)
+        );
+    }
+
+    fn new_configured_session(
+        summary: VbiosFanTableSummary,
+    ) -> (Model, std::boxed::Box<Transport>, Gv100CoolingSession) {
+        let (model, mut transport) = bound_ready(1, 1);
+        let mut session = Gv100CoolingSession::new(&mut transport, &model).unwrap();
+        assert_eq!(session.set_vbios(&mut transport, &model, summary), Ok(()));
+        (model, transport, session)
+    }
+
+    fn assert_unbound_and_rejected(
+        handle: &mut Gv100CoolingSession,
+        transport: &mut Transport,
+        model: &mut Model,
+    ) {
+        let pub_before = model.published_lpq.len();
+        let trace_before = model.trace.len();
+        assert_eq!(handle.vbios(transport, model), VbiosCoolingConfig::Unknown);
+        assert_eq!(session_tuple(handle, transport, model), UNBOUND_FAIL_CLOSED);
+        assert_eq!(
+            handle.set_vbios(transport, model, PASSIVE_SUMMARY),
+            Err(INVALID_STATE.0)
+        );
+        assert_eq!(
+            handle.load_pmu_fan(transport, model),
+            PmuFanLoadReply::Rejected(INVALID_STATE.0)
+        );
+        assert_eq!(
+            handle.unload_pmu_fan(transport, model),
+            Err(INVALID_STATE.0)
+        );
+        assert_eq!(model.published_lpq.len(), pub_before);
+        assert_eq!(model.trace.len(), trace_before);
+    }
+
+    fn dispatch_public_route<S: Io>(
+        transport: &mut Transport,
+        io: &mut S,
+        route: usize,
+        request: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        match route {
+            0 => transport.execute(io, request),
+            1 => transport.execute_on(io, Queue::Low, request),
+            2 => transport.execute_on(io, Queue::High, request),
+            3 => transport.execute_with_scratch(io, Queue::Low, request, 0x40),
+            4 => transport.execute_with_scratch(io, Queue::High, request, 0x40),
+            5 => transport.execute_with_scratch_for_fixed_surface(
+                io,
+                Queue::Low,
+                request,
+                0x40,
+                FixedSurface::VoltRailStatus,
+            ),
+            6 => transport.execute_with_scratch_for_fixed_surface(
+                io,
+                Queue::High,
+                request,
+                0x40,
+                FixedSurface::VoltRailStatus,
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Closes raw `FAN_LOAD` bypass across all 7 public execution route combinations,
+    /// payload lengths/flags/`bLoad` values, and both load/unload directions while
+    /// keeping adjacent unit/function and VOLT fixed-surface RPCs functional.
+    #[test]
+    fn fan_load_raw_public_routes_refused_in_both_directions_and_adjacent_rpcs_work() {
+        let (mut model, mut transport) = bound_ready(1, 1);
+        let free_before = command_free(&transport);
+
+        // Publish a legitimate call first so `last_execute_published()` starts `true`;
+        // the immediately following refused raw `FAN_LOAD` must clear it.
+        schedule_reply(&mut model, &transport, 0, 0, 0, 0);
+        assert_eq!(
+            transport.execute(&mut model, &mut hshub_update()),
+            Ok(NvStatus::OK)
+        );
+        assert!(transport.last_execute_published());
+        model.trace.clear();
+
+        // 273 unique vectors: 7 public routes x (4 lengths >16 x 3 bLoad + 1 length 16) x 3 flags.
+        let mut checked_vectors = 0usize;
+        for route in 0..7 {
+            for len in [16usize, 17, 20, 24, 32] {
+                let b_loads: &[Option<u8>] = if len > 16 {
+                    &[Some(0x00), Some(0x01), Some(0xff)]
+                } else {
+                    &[None]
+                };
+                for &b_load in b_loads {
+                    for flags in [0x00u8, 0x04, 0xfc] {
+                        let mut req = vec![0u8; len];
+                        req[0] = flags;
+                        req[1] = PMU_UNIT_FAN;
+                        req[2] = PMU_FUNC_FAN_LOAD;
+                        req[4] = 0x5a;
+                        req[0xc] = 0xa5;
+                        if let Some(b) = b_load {
+                            req[0x10] = b;
+                        }
+                        let orig = req.clone();
+                        assert_eq!(
+                            dispatch_public_route(&mut transport, &mut model, route, &mut req),
+                            Err(NOT_SUPPORTED),
+                            "route={route} len={len} b_load={b_load:?} flags={flags:#x}"
+                        );
+                        assert_eq!(req, orig);
+                        assert!(!transport.last_execute_published());
+                        assert!(model.trace.is_empty());
+                        checked_vectors += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked_vectors, 273);
+
+        // Edge shapes: short (<16) keeps `INVALID_ARGUMENT`, oversized and `flags & 3 != 0` keep `NOT_SUPPORTED`.
+        for mut short in [vec![0, PMU_UNIT_FAN, PMU_FUNC_FAN_LOAD], vec![0u8; 15]] {
+            short[1] = PMU_UNIT_FAN;
+            short[2] = PMU_FUNC_FAN_LOAD;
+            assert_eq!(
+                transport.execute(&mut model, &mut short),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+            assert!(!transport.last_execute_published());
+        }
+        let mut oversized = vec![0u8; REQUEST_BYTES_LIMIT + 4];
+        oversized[1] = PMU_UNIT_FAN;
+        oversized[2] = PMU_FUNC_FAN_LOAD;
+        assert_eq!(
+            transport.execute(&mut model, &mut oversized),
+            Err(NOT_SUPPORTED)
+        );
+        for low_flags in [1u8, 2, 3] {
+            let mut req = build_pmu_fan_load_rpc(true);
+            req[0] = low_flags;
+            assert_eq!(transport.execute(&mut model, &mut req), Err(NOT_SUPPORTED));
+        }
+        assert_eq!(command_free(&transport), free_before);
+        assert_eq!(transport.cancelled_mask, 0);
+        assert!(!transport.is_fixed_surface_held(FixedSurface::VoltRailStatus));
+        assert!(model.trace.is_empty());
+
+        // Both directions against a live `Gv100CoolingSession` (`NotLoaded` raw load, then
+        // acknowledged load, then `Loaded` raw unload) refuse all 7 routes and clear
+        // `last_execute_published()`.
+        let mut session = Gv100CoolingSession::new(&mut transport, &model).unwrap();
+        assert_eq!(
+            session.set_vbios(&mut transport, &model, ACTIVE_SCI_SUMMARY),
+            Ok(())
+        );
+        for (raw_load, expected) in [(true, FREE_UNCONFIRMED), (false, HELD_CONFIRMED)] {
+            if !raw_load {
+                ack_load(&mut session, &mut transport, &mut model);
+                assert!(transport.last_execute_published());
+            }
+            let pub_before = model.published_lpq.len();
+            for route in 0..7 {
+                let mut req = build_pmu_fan_load_rpc(raw_load);
+                assert_eq!(
+                    dispatch_public_route(&mut transport, &mut model, route, &mut req),
+                    Err(NOT_SUPPORTED)
+                );
+                assert!(!transport.last_execute_published());
+            }
+            assert_eq!(session_tuple(&session, &transport, &model), expected);
+            assert_eq!(model.published_lpq.len(), pub_before);
+        }
+
+        // Adjacent non-`FAN_LOAD` unit/func pairs still succeed on LPQ & HPQ, plus VOLT fixed surface.
+        for (unit, func) in [(0x12u8, 0x00u8), (0x12, 0x02), (0x11, 0x01), (0x13, 0x01)] {
+            let mut req = [0u8; 0x14];
+            req[1] = unit;
+            req[2] = func;
+            schedule_reply(&mut model, &transport, 0, 0, 0, 0);
+            assert_eq!(transport.execute(&mut model, &mut req), Ok(NvStatus::OK));
+        }
+        {
+            let (mut hpq_model, mut hpq_t) = ready();
+            hpq_model.registers.insert(HPQ_HEAD, 0);
+            enqueue_raw(&mut hpq_model, &reply_message(1, (1, 1, 1, 0, 0, 0, 4)));
+            let mut gated = EventModel::new(hpq_model);
+            gated.auto_pass_when_queued = true;
+            let mut req = [0u8; 0x14];
+            req[1] = PMU_UNIT_FAN;
+            req[2] = 0x00;
+            assert_eq!(
+                hpq_t.execute_on(&mut gated, Queue::High, &mut req),
+                Ok(NvStatus::OK)
+            );
+        }
+        schedule_reply(&mut model, &transport, 0, 0, 0, 0);
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut model,
+                Queue::Low,
+                &mut volt_rail_status_rpc(),
+                crate::gpu::pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES,
+                FixedSurface::VoltRailStatus,
+            ),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(session_tuple(&session, &transport, &model), HELD_CONFIRMED);
+
+        // Failed transport keeps `INVALID_STATE` precedence over `NOT_SUPPORTED`.
+        transport.mark_failed();
+        assert_eq!(
+            transport.execute(&mut model, &mut build_pmu_fan_load_rpc(true)),
+            Err(INVALID_STATE)
+        );
+    }
+
+    /// End-to-end session eligibility, distinct load/unload diagnostics, ambiguous
+    /// fresh passive unload, irregular reply controls (incl. `u32::MAX`), bounded
+    /// IRQ-gated load/unload, and borrowed sharing with VOLT.
+    #[test]
+    fn gv100_cooling_session_eligibility_diagnostics_irregular_and_volt_sharing() {
+        assert!(!core::mem::needs_drop::<Gv100CoolingSession>());
+
+        let (model, mut transport) = bound_ready(1, 1);
+        let def = Gv100CoolingSession::new(&mut transport, &model).unwrap();
+        assert_eq!(def.vbios(&transport, &model), VbiosCoolingConfig::Unknown);
+        assert_eq!(session_tuple(&def, &transport, &model), FREE_UNCONFIRMED);
+
+        for (summary, expected_vbios) in [
+            (VbiosFanTableSummary::default(), VbiosCoolingConfig::Unknown),
+            (PASSIVE_SUMMARY, VbiosCoolingConfig::ConfirmedPassive),
+            (
+                ACTIVE_NON_SCI_SUMMARY,
+                VbiosCoolingConfig::Active { sci_fan: false },
+            ),
+            (
+                ACTIVE_SCI_SUMMARY,
+                VbiosCoolingConfig::Active { sci_fan: true },
+            ),
+        ] {
+            let (mut model, mut t, mut s) = new_configured_session(summary);
+            let free_expected = if expected_vbios == VbiosCoolingConfig::ConfirmedPassive {
+                FREE_PASSIVE
+            } else {
+                FREE_UNCONFIRMED
+            };
+            assert_eq!(s.vbios(&t, &model), expected_vbios);
+            assert_eq!(session_tuple(&s, &t, &model), free_expected);
+
+            // Pre-doorbell refusal via existing `FailDoorbell` -> `Rejected(0x40)`, zero LPQ publish.
+            let mut fail_db = fail_doorbell(model);
+            assert_eq!(
+                s.load_pmu_fan(&mut t, &mut fail_db),
+                PmuFanLoadReply::Rejected(INVALID_STATE.0)
+            );
+            model = fail_db.inner;
+            assert!(model.published_lpq.is_empty());
+
+            // Firmware non-OK full reply -> `Rejected(NOT_SUPPORTED.0)`, stays `NotLoaded`.
+            rejected_load(&mut s, &mut t, &mut model);
+            assert_eq!(s.ownership(&t, &model), Some(PmuFanOwnership::NotLoaded));
+
+            // Full `AckOk` load -> `Loaded`; only `Active { sci_fan: true }` confirms cooling.
+            ack_load(&mut s, &mut t, &mut model);
+            assert_eq!(
+                session_tuple(&s, &t, &model),
+                if matches!(expected_vbios, VbiosCoolingConfig::Active { sci_fan: true }) {
+                    HELD_CONFIRMED
+                } else {
+                    HELD_UNCONFIRMED
+                }
+            );
+
+            // Short reply (`flags=2`) on unload -> `Err(0x8000_0000)` + `LoadUncertain`.
+            schedule_reply(&mut model, &t, 2, 0, 0, 0);
+            assert_eq!(s.unload_pmu_fan(&mut t, &mut model), Err(0x8000_0000));
+            assert_eq!(session_tuple(&s, &t, &model), HELD_UNCERTAIN);
+
+            // Clean `AckOk` unload releases ownership and restores passive confirmation if passive.
+            ack_unload(&mut s, &mut t, &mut model);
+            assert_eq!(session_tuple(&s, &t, &model), free_expected);
+            assert_eq!(
+                model.published_lpq,
+                [(0x12, 1, 1), (0x12, 1, 1), (0x12, 1, 0), (0x12, 1, 0)]
+            );
+        }
+
+        // Ambiguous unload from fresh `ConfirmedPassive` (`NotLoaded`) blocks passive confirmation
+        // until acknowledged unload clears debt; pre-doorbell unload refusal leaves it free.
+        {
+            let (model, mut t, mut s) = new_configured_session(PASSIVE_SUMMARY);
+            assert_eq!(session_tuple(&s, &t, &model), FREE_PASSIVE);
+            let mut fail_db = fail_doorbell(model);
+            assert_eq!(s.unload_pmu_fan(&mut t, &mut fail_db), Err(INVALID_STATE.0));
+            let mut model = fail_db.inner;
+            assert_eq!(session_tuple(&s, &t, &model), FREE_PASSIVE);
+            model.checks = vec![TIMEOUT.0];
+            assert_eq!(s.unload_pmu_fan(&mut t, &mut model), Err(0x8000_0065));
+            assert_eq!(session_tuple(&s, &t, &model), HELD_UNCERTAIN);
+            ack_unload(&mut s, &mut t, &mut model);
+            assert_eq!(session_tuple(&s, &t, &model), FREE_PASSIVE);
+        }
+
+        // Newly irregular frames (bad checksum and bad number), including at `irregular_messages == u32::MAX`,
+        // prevent BOTH load confirmation AND unload release, while a clean follow-up recovers cleanly.
+        for (number_delta, bad, start_max) in [(0u16, 1u16, false), (1, 0, false), (0, 1, true)] {
+            let (mut model, mut t, mut s) = new_configured_session(ACTIVE_SCI_SUMMARY);
+            if start_max {
+                t.irregular_messages = u32::MAX;
+            }
+            schedule_reply(&mut model, &t, 0, 0, number_delta, bad);
+            assert_eq!(
+                s.load_pmu_fan(&mut t, &mut model),
+                PmuFanLoadReply::Uncertain(0x8000_0000)
+            );
+            assert_eq!(session_tuple(&s, &t, &model), HELD_UNCERTAIN);
+            if start_max {
+                assert_eq!(t.irregular_messages, u32::MAX);
+            }
+            ack_load(&mut s, &mut t, &mut model);
+            assert_eq!(session_tuple(&s, &t, &model), HELD_CONFIRMED);
+            schedule_reply(&mut model, &t, 0, 0, number_delta, bad);
+            assert_eq!(s.unload_pmu_fan(&mut t, &mut model), Err(0x8000_0000));
+            assert_eq!(session_tuple(&s, &t, &model), HELD_UNCERTAIN);
+            ack_unload(&mut s, &mut t, &mut model);
+            assert_eq!(session_tuple(&s, &t, &model), FREE_UNCONFIRMED);
+        }
+
+        // Borrowed sharing with VOLT fixed-surface timeout holding & late retirement.
+        let (mut model, mut t, mut s) = new_configured_session(ACTIVE_SCI_SUMMARY);
+        ack_load(&mut s, &mut t, &mut model);
+        model.checks = vec![TIMEOUT.0];
+        assert_eq!(
+            t.execute_with_scratch_for_fixed_surface(
+                &mut model,
+                Queue::Low,
+                &mut volt_rail_status_rpc(),
+                crate::gpu::pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES,
+                FixedSurface::VoltRailStatus,
+            ),
+            Ok(TIMEOUT)
+        );
+        assert!(t.is_fixed_surface_held(FixedSurface::VoltRailStatus));
+        assert_eq!(session_tuple(&s, &t, &model), HELD_CONFIRMED);
+        model.reply_sequence = Some(2);
+        schedule_reply(&mut model, &t, 0, 0, 0, 0);
+        assert_eq!(
+            t.try_acquire_fixed_surface(&mut model, FixedSurface::VoltRailStatus),
+            Ok(NvStatus::OK)
+        );
+        assert!(!t.is_fixed_surface_held(FixedSurface::VoltRailStatus));
+        assert_eq!(session_tuple(&s, &t, &model), HELD_CONFIRMED);
+        ack_unload(&mut s, &mut t, &mut model);
+        assert_eq!(session_tuple(&s, &t, &model), FREE_UNCONFIRMED);
+
+        // Gated `EventModel` IRQ path with explicit IRQ re-arm and finite timeout bounds.
+        let (mut gated, t_gated) = EventModel::gated();
+        let mut t_gated = std::boxed::Box::new(t_gated);
+        gated.inner.fan_binding = Some((
+            Some(&*t_gated),
+            PmuFanIdentity {
+                gpu_id: 7,
+                generation: 1,
+            },
+        ));
+        let mut gs = Gv100CoolingSession::new(&mut t_gated, &gated).unwrap();
+        assert_eq!(
+            gs.set_vbios(&mut t_gated, &gated, ACTIVE_SCI_SUMMARY),
+            Ok(())
+        );
+        gated.inner.checks = vec![TIMEOUT.0];
+        schedule_reply(&mut gated.inner, &t_gated, 0, 0, 0, 0);
+        assert_eq!(
+            gs.load_pmu_fan(&mut t_gated, &mut gated),
+            PmuFanLoadReply::AckOk
+        );
+        assert_eq!(gated.irqstat, 0);
+        assert_eq!(session_tuple(&gs, &t_gated, &gated), HELD_CONFIRMED);
+        gated.irqstat = pmu_irq_service::BIT_MESSAGE;
+        gated.inner.checks = vec![TIMEOUT.0];
+        schedule_reply(&mut gated.inner, &t_gated, 0, 0, 0, 0);
+        assert_eq!(gs.unload_pmu_fan(&mut t_gated, &mut gated), Ok(()));
+        assert_eq!(gated.irqstat, 0);
+        assert_eq!(session_tuple(&gs, &t_gated, &gated), FREE_UNCONFIRMED);
+    }
+
+    /// Peers, transport identity (including pointer-ignoring providers and same-storage
+    /// `*transport = Transport::default()` rollover), live/failed conflict rejection,
+    /// `shut_down()`/`receive_init()` (`Ok` and `Err` `init_done`) boundaries, immediate
+    /// commit on `new`, and stale-provider protection before and after first writes.
+    #[test]
+    fn fan_session_identity_peers_rollover_boundaries_and_stale_provider_protection() {
+        let (mut io_a, mut a) = bound_ready(1, 1);
+        let (mut io_b, mut b) = bound_ready(2, 1);
+        assert!(Gv100CoolingSession::new(&mut a, &io_b).is_none());
+        assert!(Gv100CoolingSession::new(&mut b, &io_a).is_none());
+
+        // Peers share one authoritative state; ephemeral handle drop leaves `Loaded` intact.
+        let mut handle_a = Gv100CoolingSession::new(&mut a, &io_a).unwrap();
+        let handle_b = Gv100CoolingSession::new(&mut a, &io_a).unwrap();
+        assert_eq!(
+            handle_a.set_vbios(&mut a, &io_a, ACTIVE_SCI_SUMMARY),
+            Ok(())
+        );
+        assert_eq!(
+            handle_b.vbios(&a, &io_a),
+            VbiosCoolingConfig::Active { sci_fan: true }
+        );
+        ack_load(&mut handle_a, &mut a, &mut io_a);
+        {
+            let ephemeral = Gv100CoolingSession::new(&mut a, &io_a).unwrap();
+            assert_eq!(session_tuple(&ephemeral, &a, &io_a), HELD_CONFIRMED);
+        }
+        let handle_c = Gv100CoolingSession::new(&mut a, &io_a).unwrap();
+        for h in [&handle_a, &handle_b, &handle_c] {
+            assert_eq!(session_tuple(h, &a, &io_a), HELD_CONFIRMED);
+        }
+
+        // Foreign transport, crossed halves, and a pointer-ignoring provider returning the same
+        // `PmuFanIdentity` on distinct transport `b` (caught by `transport_id`) all fail closed.
+        let mut lax_io_b = bound_model(&b, 1, 1);
+        lax_io_b.fan_binding = Some((
+            None,
+            PmuFanIdentity {
+                gpu_id: 1,
+                generation: 1,
+            },
+        ));
+        assert_unbound_and_rejected(&mut handle_a, &mut b, &mut io_b);
+        assert_unbound_and_rejected(&mut handle_a, &mut b, &mut io_a);
+        assert_unbound_and_rejected(&mut handle_a, &mut a, &mut io_b);
+        assert_unbound_and_rejected(&mut handle_a, &mut b, &mut lax_io_b);
+        assert_eq!(session_tuple(&handle_a, &a, &io_a), HELD_CONFIRMED);
+
+        // Live queue refuses conflicting newer same-GPU `(1, 2)` AND newer foreign-GPU `(2, 2)`
+        // without discarding `handle_a`'s held `Loaded` record or making it appear free.
+        for (gpu_id, generation) in [(1u32, 2u64), (2, 2)] {
+            let conflict_io = bound_model(&a, gpu_id, generation);
+            assert!(Gv100CoolingSession::new(&mut a, &conflict_io).is_none());
+            assert_eq!(
+                session_tuple(&handle_a, &a, &conflict_io),
+                UNBOUND_FAIL_CLOSED
+            );
+            assert_eq!(session_tuple(&handle_a, &a, &io_a), HELD_CONFIRMED);
+        }
+
+        // `mark_failed()` revokes active confirmation while keeping held debt & blocking rollover
+        // even after `shut_down()`, while same-identity peers still observe `HELD_UNCONFIRMED`.
+        a.mark_failed();
+        let failed_peer = Gv100CoolingSession::new(&mut a, &io_a).unwrap();
+        assert_eq!(session_tuple(&failed_peer, &a, &io_a), HELD_UNCONFIRMED);
+        assert_eq!(
+            handle_a.unload_pmu_fan(&mut a, &mut io_a),
+            Err(INVALID_STATE.0)
+        );
+        a.shut_down();
+        let newer_after_fail = bound_model(&a, 1, 2);
+        assert!(Gv100CoolingSession::new(&mut a, &newer_after_fail).is_none());
+        assert_eq!(session_tuple(&handle_a, &a, &io_a), HELD_UNCONFIRMED);
+
+        // Same-storage `*transport = Transport::default()` replacement at identical address even
+        // with unchanged `(gpu_id, generation)` invalidates old handles via fresh `transport_id`.
+        *a = Transport::default();
+        assert_unbound_and_rejected(&mut handle_a, &mut a, &mut io_a);
+        let fresh_after_replace = Gv100CoolingSession::new(&mut a, &io_a).unwrap();
+        assert_eq!(
+            session_tuple(&fresh_after_replace, &a, &io_a),
+            FREE_UNCONFIRMED
+        );
+
+        // `shut_down()` -> `receive_init()` with BOTH `Ok(())` and `Err(INVALID_STATE)` `init_done`:
+        // - consumes rollover permission BEFORE any fan op so `new(G2)` as the literal first call
+        //   returns `None`,
+        // - downgrades `Loaded` -> `LoadUncertain` BEFORE `ready = true` becomes visible.
+        for fail_cb in [None, Some(INVALID_STATE)] {
+            let (mut io, mut t, mut s) = new_configured_session(ACTIVE_SCI_SUMMARY);
+            ack_load(&mut s, &mut t, &mut io);
+            t.shut_down();
+            assert!(!t.is_ready() && !t.has_failed());
+            assert_eq!(session_tuple(&s, &t, &io), HELD_UNCONFIRMED);
+            assert_eq!(s.unload_pmu_fan(&mut t, &mut io), Err(NOT_READY.0));
+
+            io.fail_init_done = fail_cb;
+            let expected = fail_cb.map_or(Ok(NvStatus::OK), Err);
+            assert_eq!(reinit_model(&mut io, &mut t), expected);
+            assert!(t.is_ready());
+
+            // Very first fan op after reactivation: conflicting `new(G2)` must fail for both GPUs.
+            for gpu_id in [1u32, 2] {
+                let g2_io = bound_model(&t, gpu_id, 2);
+                assert!(Gv100CoolingSession::new(&mut t, &g2_io).is_none());
+            }
+            assert_eq!(session_tuple(&s, &t, &io), HELD_UNCERTAIN);
+
+            // Fresh `AckOk` load re-confirms on the reactivated queue.
+            ack_load(&mut s, &mut t, &mut io);
+            assert_eq!(session_tuple(&s, &t, &io), HELD_CONFIRMED);
+        }
+
+        // Valid shutdown-interval rollover (`shut_down()` -> `new(G2)` before `receive_init()`)
+        // for both same-GPU `(1, 2)` and foreign-GPU `(2, 2)`, immediate commit on `new` before
+        // any G2 write, and stale G1 provider refusal before and after G2 writes.
+        for next_gpu in [1u32, 2] {
+            let (mut io_g1, mut t, mut g1) = new_configured_session(ACTIVE_SCI_SUMMARY);
+            ack_load(&mut g1, &mut t, &mut io_g1);
+            t.shut_down();
+
+            // Lower or equal generation stays refused even in the shutdown interval.
+            for (gpu_id, generation) in [(1u32, 0u64), (2, 1)] {
+                let bad_io = bound_model(&t, gpu_id, generation);
+                assert!(Gv100CoolingSession::new(&mut t, &bad_io).is_none());
+            }
+
+            let mut io_g2 = bound_model(&t, next_gpu, 2);
+            let mut g2 = Gv100CoolingSession::new(&mut t, &io_g2).unwrap();
+            assert_eq!(session_tuple(&g2, &t, &io_g2), FREE_UNCONFIRMED);
+
+            // Rollover permission consumed immediately on bind: G3 refused until next shutdown.
+            let io_g3 = bound_model(&t, next_gpu, 3);
+            assert!(Gv100CoolingSession::new(&mut t, &io_g3).is_none());
+
+            // BEFORE any G2 write: stale G1 provider cannot construct, query, mutate, or publish.
+            assert!(Gv100CoolingSession::new(&mut t, &io_g1).is_none());
+            assert_unbound_and_rejected(&mut g1, &mut t, &mut io_g1);
+
+            // Pre-init `set_vbios` + `receive_init` preserves G2's `Active` + `NotLoaded`.
+            assert_eq!(g2.set_vbios(&mut t, &io_g2, ACTIVE_SCI_SUMMARY), Ok(()));
+            assert_eq!(reinit_model(&mut io_g2, &mut t), Ok(NvStatus::OK));
+            assert_eq!(session_tuple(&g2, &t, &io_g2), FREE_UNCONFIRMED);
+            ack_load(&mut g2, &mut t, &mut io_g2);
+            assert_eq!(session_tuple(&g2, &t, &io_g2), HELD_CONFIRMED);
+
+            // Stale G1 provider still cannot erase G2's live `Loaded` state.
+            assert_unbound_and_rejected(&mut g1, &mut t, &mut io_g1);
+            assert_eq!(session_tuple(&g2, &t, &io_g2), HELD_CONFIRMED);
+        }
+
+        // Confirmed passive (`NotLoaded`) stays authorized across `mark_failed()` and `shut_down()`,
+        // while `set_vbios` to `Active` on an unready transport refuses load with `NOT_READY`.
+        let (io, mut t, passive) = new_configured_session(PASSIVE_SUMMARY);
+        assert_eq!(session_tuple(&passive, &t, &io), FREE_PASSIVE);
+        t.mark_failed();
+        assert_eq!(session_tuple(&passive, &t, &io), FREE_PASSIVE);
+        t.shut_down();
+        assert_eq!(session_tuple(&passive, &t, &io), FREE_PASSIVE);
+
+        let (mut io_u, mut u, mut p_u) = new_configured_session(PASSIVE_SUMMARY);
+        u.shut_down();
+        assert_eq!(p_u.set_vbios(&mut u, &io_u, ACTIVE_SCI_SUMMARY), Ok(()));
+        assert_eq!(
+            p_u.load_pmu_fan(&mut u, &mut io_u),
+            PmuFanLoadReply::Rejected(NOT_READY.0)
+        );
+        assert_eq!(session_tuple(&p_u, &u, &io_u), FREE_UNCONFIRMED);
+    }
+
+    /// Same-class SCI cooler retarget, unchanged-SCI policy/target mask changes,
+    /// non-resurrection on switch-back, cross-class reclassifications, and reload
+    /// behavior from held states.
+    #[test]
+    fn fan_session_same_class_retarget_and_reclassification_invalidation() {
+        for (start, changed) in [
+            (ACTIVE_SCI_SUMMARY, ACTIVE_SCI_SLOT1_SUMMARY),
+            (verified_summary(3, 1, 1, 1), verified_summary(3, 2, 1, 1)),
+            (verified_summary(7, 3, 3, 1), verified_summary(7, 3, 5, 1)),
+        ] {
+            assert_eq!(
+                VbiosCoolingConfig::from_summary(start),
+                VbiosCoolingConfig::Active { sci_fan: true }
+            );
+            assert_eq!(
+                VbiosCoolingConfig::from_summary(changed),
+                VbiosCoolingConfig::Active { sci_fan: true }
+            );
+            let (mut io, mut t, mut s) = new_configured_session(start);
+            let mut peer = Gv100CoolingSession::new(&mut t, &io).unwrap();
+            ack_load(&mut s, &mut t, &mut io);
+            assert_eq!(session_tuple(&peer, &t, &io), HELD_CONFIRMED);
+
+            // Identical summary repeat keeps `Loaded` and confirmation intact.
+            assert_eq!(peer.set_vbios(&mut t, &io, start), Ok(()));
+            assert_eq!(session_tuple(&s, &t, &io), HELD_CONFIRMED);
+
+            // Changed summary downgrades `Loaded` -> `LoadUncertain` while retaining teardown debt.
+            assert_eq!(s.set_vbios(&mut t, &io, changed), Ok(()));
+            assert_eq!(session_tuple(&s, &t, &io), HELD_UNCERTAIN);
+            assert_eq!(session_tuple(&peer, &t, &io), HELD_UNCERTAIN);
+
+            // Switching back to `start` never resurrects the invalidated ACK.
+            assert_eq!(s.set_vbios(&mut t, &io, start), Ok(()));
+            assert_eq!(session_tuple(&s, &t, &io), HELD_UNCERTAIN);
+
+            // Rejected reload preserves `LoadUncertain`; fresh `AckOk` re-confirms.
+            rejected_load(&mut s, &mut t, &mut io);
+            assert_eq!(session_tuple(&s, &t, &io), HELD_UNCERTAIN);
+            ack_load(&mut s, &mut t, &mut io);
+            assert_eq!(session_tuple(&peer, &t, &io), HELD_CONFIRMED);
+        }
+
+        // Cross-class transitions and held reload outcomes.
+        let (mut io, mut t, mut s) = new_configured_session(ACTIVE_NON_SCI_SUMMARY);
+        ack_load(&mut s, &mut t, &mut io);
+        assert_eq!(session_tuple(&s, &t, &io), HELD_UNCONFIRMED);
+        assert_eq!(s.set_vbios(&mut t, &io, ACTIVE_SCI_SUMMARY), Ok(()));
+        assert_eq!(session_tuple(&s, &t, &io), HELD_UNCERTAIN);
+        ack_load(&mut s, &mut t, &mut io);
+        assert_eq!(session_tuple(&s, &t, &io), HELD_CONFIRMED);
+
+        let mut peer = Gv100CoolingSession::new(&mut t, &io).unwrap();
+        for next in [VbiosFanTableSummary::default(), ACTIVE_SCI_SUMMARY] {
+            assert_eq!(peer.set_vbios(&mut t, &io, next), Ok(()));
+            assert_eq!(session_tuple(&s, &t, &io), HELD_UNCERTAIN);
+        }
+        ack_load(&mut s, &mut t, &mut io);
+        assert_eq!(session_tuple(&s, &t, &io), HELD_CONFIRMED);
+
+        rejected_load(&mut s, &mut t, &mut io);
+        assert_eq!(session_tuple(&s, &t, &io), HELD_CONFIRMED);
+        schedule_reply(&mut io, &t, 2, 0, 0, 0);
+        assert_eq!(
+            s.load_pmu_fan(&mut t, &mut io),
+            PmuFanLoadReply::Uncertain(0x8000_0000)
+        );
+        assert_eq!(session_tuple(&s, &t, &io), HELD_UNCERTAIN);
+        ack_load(&mut s, &mut t, &mut io);
+
+        assert_eq!(s.set_vbios(&mut t, &io, PASSIVE_SUMMARY), Ok(()));
+        assert_eq!(session_tuple(&s, &t, &io), HELD_UNCERTAIN);
+        ack_unload(&mut s, &mut t, &mut io);
+        assert_eq!(session_tuple(&s, &t, &io), FREE_PASSIVE);
     }
 }

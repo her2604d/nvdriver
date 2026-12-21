@@ -398,6 +398,240 @@ impl VbiosCoolingConfig {
     }
 }
 
+/// Stable identity of one GPU and one lifetime of its PMU queues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PmuFanIdentity {
+    pub gpu_id: u32,
+    /// Must strictly increase on PMU reinitialization or device replacement when
+    /// [`crate::gpu::pmu_fbq::Transport`] storage is reused across a
+    /// [`crate::gpu::pmu_fbq::Transport::shut_down`] boundary.
+    pub generation: u64,
+}
+
+/// Trusted device-binding provider for `RM_PMU_RPC_ID_FAN_LOAD`.
+///
+/// Callers supply a trusted provider that verifies `transport` belongs to its own live PMU
+/// instance before returning `Some(identity)`, returning `None` for foreign or unverifiable
+/// transports. Lookup must be side-effect free and remain stable throughout any call. Reusing the
+/// same [`crate::gpu::pmu_fbq::Transport`] storage for a newer PMU lifetime or replacement GPU
+/// requires both a [`crate::gpu::pmu_fbq::Transport::shut_down`] boundary (before
+/// [`crate::gpu::pmu_fbq::Transport::receive_init`] reactivates the queue) and a strictly greater
+/// [`PmuFanIdentity::generation`]; replacing the storage with [`crate::gpu::pmu_fbq::Transport::default`]
+/// always mints a distinct transport instance ID.
+pub trait PmuFanIo: crate::gpu::pmu_fbq::Io {
+    fn pmu_fan_identity(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+    ) -> Option<PmuFanIdentity>;
+}
+
+/// GV100 cooling eligibility and autonomous PMU fan ownership handle (stock divergence SD-29).
+///
+/// Expresses host policy only: [`Self::cooling_confirmed`] passes only for
+/// [`VbiosCoolingConfig::ConfirmedPassive`] (with no held PMU fan ownership) or
+/// [`VbiosCoolingConfig::Active`] (`sci_fan: true`) with acknowledged autonomous
+/// [`PmuFanOwnership::Loaded`] on a ready, non-failed [`crate::gpu::pmu_fbq::Transport`]. Missing
+/// or unparsed fan tables stay fail-closed (`Unknown`), and teardown must issue `FAN_LOAD(false)`
+/// whenever [`Self::requires_unload`] holds.
+///
+/// The handle stores only the verified transport instance ID and [`PmuFanIdentity`] and retains no
+/// borrow of the transport or I/O provider, so other PMU clients (such as VOLT, scratch, and fixed
+/// super-surface RPCs) share the transport freely between fan calls while peer handles for the
+/// same GPU and generation share one authoritative private cooling record on
+/// [`crate::gpu::pmu_fbq::Transport`]. Dropping the handle does not unload PMU fan ownership.
+///
+/// Limits:
+/// - Aggregate [`VbiosFanTableSummary`] bitmasks cannot distinguish per-row swaps that preserve
+///   all four masks; real topology replacement outside the summary requires independent
+///   invalidation or a fresh PMU generation.
+/// - [`Self::cooling_confirmed`], [`Self::requires_unload`], and [`Self::bars_direct_override`]
+///   express host policy only. A later [`crate::gpu::pmu_fbq::PmuFanLoadReply::AckOk`] in either
+///   direction does not retire an earlier timed-out/cancelled command and cannot establish
+///   firmware execution order or physical cooling while an earlier opposite-direction request
+///   remains unresolved; sequence cancellation evidence stays separate on
+///   [`crate::gpu::pmu_fbq::Transport`].
+///
+/// ```compile_fail,E0599
+/// use nv_rs_core::gpu::fan_cooler::Gv100CoolingSession;
+/// use nv_rs_core::gpu::pmu_fbq::PmuFanLoadReply;
+/// fn replay(session: &mut Gv100CoolingSession) {
+///     session.record_load(PmuFanLoadReply::AckOk);
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use nv_rs_core::gpu::fan_cooler::{Gv100CoolingSession, PmuFanIo, VbiosCoolingConfig};
+/// use nv_rs_core::gpu::pmu_fbq::Transport;
+/// fn inject(session: &mut Gv100CoolingSession, transport: &mut Transport, io: &impl PmuFanIo) {
+///     let _ = session.set_vbios(transport, io, VbiosCoolingConfig::Active { sci_fan: true });
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use nv_rs_core::gpu::pmu_fbq;
+/// fn raw_builder() {
+///     let _ = pmu_fbq::build_pmu_fan_load_rpc(true);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use nv_rs_core::gpu::fan_cooler::{PmuFanIdentity, PmuFanIo};
+/// use nv_rs_core::gpu::pmu_fbq::Transport;
+/// fn bypass(transport: &mut Transport, io: &mut impl PmuFanIo) {
+///     let id = PmuFanIdentity { gpu_id: 1, generation: 1 };
+///     let _ = transport.execute_bound_fan_load(1, id, io, true);
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct Gv100CoolingSession {
+    transport_id: u64,
+    device: PmuFanIdentity,
+}
+
+impl Gv100CoolingSession {
+    /// Bind a handle to a verified GPU, PMU generation, and transport instance without retaining
+    /// either borrow. Commits the identity on `transport` immediately so stale providers cannot
+    /// act before the first setter or RPC.
+    pub fn new(transport: &mut crate::gpu::pmu_fbq::Transport, io: &impl PmuFanIo) -> Option<Self> {
+        transport
+            .bind_fan_session(io)
+            .map(|(transport_id, device)| Self {
+                transport_id,
+                device,
+            })
+    }
+
+    fn bound_state(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> Option<(VbiosCoolingConfig, PmuFanOwnership)> {
+        transport.fan_cooling_snapshot(self.transport_id, self.device, io)
+    }
+
+    fn ownership_held_or_unbound(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        self.ownership(transport, io)
+            .is_none_or(PmuFanOwnership::is_held)
+    }
+
+    /// Executes `RM_PMU_RPC_ID_FAN_LOAD(true)` on the bound transport, atomically recording the
+    /// ownership transition before returning the full diagnostic reply.
+    pub fn load_pmu_fan(
+        &mut self,
+        transport: &mut crate::gpu::pmu_fbq::Transport,
+        io: &mut impl PmuFanIo,
+    ) -> crate::gpu::pmu_fbq::PmuFanLoadReply {
+        transport.execute_bound_fan_load(self.transport_id, self.device, io, true)
+    }
+
+    /// Executes `RM_PMU_RPC_ID_FAN_LOAD(false)` on the bound transport and atomically records the
+    /// ownership transition before returning. Only a confirmed `AckOk` releases ownership; any
+    /// ambiguous published unload retains held ownership until acknowledged.
+    pub fn unload_pmu_fan(
+        &mut self,
+        transport: &mut crate::gpu::pmu_fbq::Transport,
+        io: &mut impl PmuFanIo,
+    ) -> Result<(), u32> {
+        match transport.execute_bound_fan_load(self.transport_id, self.device, io, false) {
+            crate::gpu::pmu_fbq::PmuFanLoadReply::AckOk => Ok(()),
+            crate::gpu::pmu_fbq::PmuFanLoadReply::Rejected(st)
+            | crate::gpu::pmu_fbq::PmuFanLoadReply::Uncertain(st) => Err(st),
+        }
+    }
+
+    pub fn vbios(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> VbiosCoolingConfig {
+        self.bound_state(transport, io)
+            .map_or(VbiosCoolingConfig::Unknown, |(vbios, _)| vbios)
+    }
+
+    pub fn ownership(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> Option<PmuFanOwnership> {
+        self.bound_state(transport, io)
+            .map(|(_, ownership)| ownership)
+    }
+
+    /// Updates the bound VBIOS fan summary and derives its classification through
+    /// [`VbiosCoolingConfig::from_summary`] without clearing held PMU fan ownership.
+    ///
+    /// Any change in the represented [`VbiosFanTableSummary`] (including same-class SCI cooler
+    /// retargets or policy/target mask changes) downgrades [`PmuFanOwnership::Loaded`] to
+    /// [`PmuFanOwnership::LoadUncertain`] while preserving [`Self::requires_unload`] and
+    /// [`Self::bars_direct_override`]. Repeating an identical summary on the same bound transport
+    /// and generation is a no-op; switching back never resurrects an invalidated acknowledgement.
+    ///
+    /// Returns `Err(pmu_fbq::INVALID_STATE.0)` without mutating state if this handle is not
+    /// currently bound to `(transport, io)`.
+    pub fn set_vbios(
+        &mut self,
+        transport: &mut crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+        summary: VbiosFanTableSummary,
+    ) -> Result<(), u32> {
+        transport.set_bound_fan_vbios(self.transport_id, self.device, io, summary)
+    }
+
+    /// Host policy gate for GV100 cooling eligibility; does not establish firmware execution order
+    /// or physical cooling while an earlier opposite-direction request remains unresolved.
+    ///
+    /// Confirmed passive boards pass whenever no PMU fan ownership is held, regardless of
+    /// transport readiness or failure. Active SCI boards require `Loaded` ownership on a ready,
+    /// non-failed transport (`transport.is_ready() && !transport.has_failed()`).
+    pub fn cooling_confirmed(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        let Some((vbios, ownership)) = self.bound_state(transport, io) else {
+            return false;
+        };
+        match vbios {
+            VbiosCoolingConfig::ConfirmedPassive => !ownership.is_held(),
+            VbiosCoolingConfig::Active { sci_fan: true } => {
+                matches!(ownership, PmuFanOwnership::Loaded)
+                    && transport.is_ready()
+                    && !transport.has_failed()
+            }
+            VbiosCoolingConfig::Unknown | VbiosCoolingConfig::Active { sci_fan: false } => false,
+        }
+    }
+
+    /// Whether teardown must issue `RM_PMU_RPC_ID_FAN_LOAD(false)` (`_nv027074rm`).
+    ///
+    /// Fails closed (`true`) when this handle is not currently bound to `(transport, io)`.
+    pub fn requires_unload(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        self.ownership_held_or_unbound(transport, io)
+    }
+
+    /// Host policy gate for barring direct CPU BAR0 fan overrides while PMU fan ownership is
+    /// active or uncertain (until `FAN_LOAD(false)` returns confirmed `AckOk`).
+    ///
+    /// Fails closed (`true`) when this handle is not currently bound to `(transport, io)`. Does
+    /// not establish firmware execution order while an earlier cancelled request remains
+    /// unresolved.
+    pub fn bars_direct_override(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        self.ownership_held_or_unbound(transport, io)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,26 +992,27 @@ mod gv100_pwm_source_tests {
 }
 
 #[cfg(test)]
+pub(super) const fn verified_summary(
+    active_cooler_mask: u32,
+    active_policy_mask: u32,
+    policy_target_cooler_mask: u32,
+    active_sci_fan_cooler_mask: u32,
+) -> VbiosFanTableSummary {
+    VbiosFanTableSummary {
+        evidence: VbiosFanTableEvidence::Verified,
+        active_cooler_mask,
+        unrecognized_cooler_present: false,
+        active_policy_mask,
+        policy_target_cooler_mask,
+        unrecognized_policy_present: false,
+        active_sci_fan_cooler_mask,
+    }
+}
+
+#[cfg(test)]
 mod gv100_vbios_cooling_tests {
     use super::gv100_pwm_source_tests::RoSciBar0Io;
     use super::*;
-
-    const fn verified_summary(
-        active_cooler_mask: u32,
-        active_policy_mask: u32,
-        policy_target_cooler_mask: u32,
-        active_sci_fan_cooler_mask: u32,
-    ) -> VbiosFanTableSummary {
-        VbiosFanTableSummary {
-            evidence: VbiosFanTableEvidence::Verified,
-            active_cooler_mask,
-            unrecognized_cooler_present: false,
-            active_policy_mask,
-            policy_target_cooler_mask,
-            unrecognized_policy_present: false,
-            active_sci_fan_cooler_mask,
-        }
-    }
 
     #[test]
     fn vbios_cooling_defaults_resolved_sci_and_boundaries() {

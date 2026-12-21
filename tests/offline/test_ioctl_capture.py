@@ -158,6 +158,59 @@ class IoctlCaptureTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(baseline.read_text()), [])
 
+    def test_capture_uvm_status_uses_selected_abi(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe = root / "probe"
+            source = root / "probe.c"
+            source.write_text("""
+#include "nv_ioctl_capture.c"
+
+ssize_t readlink(const char *path, char *buf, size_t n) {
+    (void)path;
+    return snprintf(buf, n, "/dev/nvidia-uvm");
+}
+static int reply(int fd, unsigned long req, ...) {
+    (void)fd;
+    va_list ap;
+    va_start(ap, req);
+    unsigned char *block = va_arg(ap, void *);
+    va_end(ap);
+    if (req == 0x17) block[8] = 7;
+    if (req == 0x21) block[9260] = 6;
+    return req == 0x25 || req == 0x44 ? -1 : 0;
+}
+int main(void) {
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = reply;
+    unsigned long requests[] = {0x17, 0x18, 0x1c, 0x22, 0x21, 0x25, 0x26, 0x44, 0xffff};
+    for (size_t i = 0; i < sizeof requests / sizeof *requests; i++) {
+        unsigned char block[9264] = {[8] = 3, [16] = 4, [24] = 5};
+        ioctl(7, requests[i], (void *)block);
+    }
+}
+""")
+            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools/ioctl_capture"),
+                            "-o", str(probe), str(source), "-ldl", "-pthread"], check=True)
+            for abi, expected in (
+                ("580", [(16, 7), (16, 3), (512, None), (512, None)]),
+                ("620", [(512, None)] * 4),
+                ("unknown", [(512, None)] * 4),
+            ):
+                trace = root / abi
+                env = dict(os.environ, NV_CAPTURE_UVM_ABI=abi, NV_CAPTURE_OUT=str(trace))
+                subprocess.run([str(probe)], env=env, check=True)
+                rows = [json.loads(line) for line in trace.read_text().splitlines()]
+                self.assertLessEqual(max(len(r["in"]) for r in rows), 512 * 2)
+                if abi == "580":
+                    self.assertEqual(bytes.fromhex(rows[0]["in"])[8], 3)
+                    self.assertEqual(bytes.fromhex(rows[0]["out"])[8], 7)
+                rest = [(512, None)] * 5 if abi == "unknown" else [
+                    (512, 6), (40, None), (20, 4), (512, None), (512, None),
+                ]
+                self.assertEqual([(len(r["out"]) // 2, r.get("rm_status")) for r in rows],
+                                 expected + rest)
+
     def test_cli_rates_require_comparable_steps_and_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             gold, raw, report = (Path(td) / name for name in ("gold.json", "ours.jsonl", "report.json"))
@@ -289,6 +342,12 @@ class IoctlCaptureTests(unittest.TestCase):
             "smi: extra in ours: control cmd=0x2080014b inforom_object=454343 status=0 size=5",
         ])
         self.assertEqual(metrics["status_matches"], 2)
+        oversized = _make_rm_control_record("/dev/nvidiactl", replay_diff.INFOROM_OBJECT_VERSION, 6, 0x57)
+        oversized["pin"] = "505752000000"
+        step = replay_diff.step_of(oversized)
+        self.assertNotIn("inforom_object", step)
+        issues, _ = replay_diff.analyze_workload("smi", [pwr], [step])
+        self.assertEqual(len(issues), 2)
         changed = dict(pwr, status=0)
         issues, _ = replay_diff.analyze_workload("smi", gold, [obd, changed])
         self.assertEqual(issues, [

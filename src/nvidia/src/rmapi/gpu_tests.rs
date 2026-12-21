@@ -7104,6 +7104,19 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
 }
 
 #[test]
+fn info_v2_short_buffers_are_rejected_without_panic() {
+    // A one-entry request needs the count word and a complete index/value pair.
+    let mut storage = [0xa5; 12];
+    storage[..4].copy_from_slice(&1u32.to_le_bytes());
+    for len in 0..storage.len() {
+        let mut params = storage;
+        assert_eq!(gpu_info_v2(&mut params[..len]), status::INVALID_ARGUMENT);
+        assert_eq!(bus_info_v2(0, &mut params[..len]), status::INVALID_ARGUMENT);
+        assert_eq!(params, storage);
+    }
+}
+
+#[test]
 fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
     use crate::mmu::vram::clamp_vram_bytes;
     use crate::rmapi::memory::VideoRegion;
@@ -7832,7 +7845,25 @@ fn turing_gsp_objects_get_placeholders_and_other_gpus_keep_their_constructors() 
         .is_some_and(|f| f.is_gsp_rm() && !f.is_ga10x()));
     let (st, group) = alloc(&mut node, &who, device, 0xa06c, &zeros);
     assert_eq!(st, 0, "KEPLER_CHANNEL_GROUP_A on a TU116");
-    let (st, _share) = alloc(&mut node, &who, group, 0x9067, &zeros);
+    use super::channel;
+
+    // MULTIPLE_VASPACES has no implicit space. An unknown space and an
+    // impossible SPECIFIED id must report the space failure first.
+    let mut params = [0u8; channel::SHARE_PARAMS];
+    params[..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    params[4..8].copy_from_slice(&channel::SHARE_SPECIFIED.to_le_bytes());
+    params[8..].copy_from_slice(&channel::MAX_SUBCONTEXTS.to_le_bytes());
+    assert_eq!(
+        alloc(&mut node, &who, group, 0x9067, &params).0,
+        status::OBJECT_NOT_FOUND.0
+    );
+    let mut vas = [0u8; super::vaspace::PARAMS_BYTES];
+    vas[40..48].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    let (st, space) = alloc(&mut node, &who, device, super::vaspace::CLASS_VASPACE, &vas);
+    assert_eq!(st, 0);
+    params[..4].copy_from_slice(&space.to_le_bytes());
+    params[8..].copy_from_slice(&2u32.to_le_bytes());
+    let (st, _share) = alloc(&mut node, &who, group, 0x9067, &params);
     assert_eq!(st, 0, "FERMI_CONTEXT_SHARE_A");
     let (st, channel) = alloc(&mut node, &who, group, 0xc46f, &zeros);
     assert_eq!(st, 0, "TURING_CHANNEL_GPFIFO_A");

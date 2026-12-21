@@ -374,18 +374,43 @@ pub const fn effective_vram_limit_bytes(physical_fb_bytes: u64, limit_mb: u32) -
     }
 }
 
-/// Default size of the GV100 top-of-VRAM region (internal allocator window plus the top 48 MiB
-/// placement/PMU/WPR guard), in MiB.
-pub const GV100_INTERNAL_RESERVE_MB_DEFAULT: u32 = 512;
+/// Fixed RM-internal reserve baseline for GV100 (MiB), matching stock 580.178.04
+/// `_nv043851rm`/`_nv043815rm`/`_nv043944rm` fixed terms (~210 MiB rounded to a 2 MiB boundary)
+/// before adding the FB-proportional page-table array (`FB / 512`) (stock divergence SD-31).
+pub const GV100_INTERNAL_RESERVE_MB_BASE: u32 = 212;
+/// Default size of the GV100 top-of-VRAM region on a 32 GiB board (`212 + 32 GiB / 512 = 276` MiB,
+/// within 2.125 MiB of stock 580.178.04's 273.875 MiB reserve on Tesla V100-SXM2-32GB), in MiB
+/// (stock divergence SD-31).
+pub const GV100_INTERNAL_RESERVE_MB_DEFAULT: u32 = 276;
 /// Lower bound for `v100_internal_vram_mb`: 48 MiB top guard + 16 MiB PT reserve + bring-up/runtime headroom.
 pub const GV100_INTERNAL_RESERVE_MB_MIN: u32 = 192;
 /// Upper bound for `v100_internal_vram_mb`.
 pub const GV100_INTERNAL_RESERVE_MB_MAX: u32 = 1024;
 
+/// Computes the stock-aligned automatic GV100 internal reserve in MiB for `vram_usable`:
+/// `212 MiB + ceil(FB / 512)` (rounded up to an even MiB and clamped to `[MIN, MAX]`), yielding
+/// `276 MiB` on 32 GiB (or unprobed `0` fallback) and `244 MiB` on 16 GiB (stock divergence SD-31).
+#[inline]
+pub const fn default_gv100_internal_reserve_mb(vram_usable: u64) -> u32 {
+    if vram_usable == 0 {
+        return GV100_INTERNAL_RESERVE_MB_DEFAULT;
+    }
+    // Round FB / 512 upward to whole MiB before the even-MiB clamp so fractional MiB terms
+    // (for example `vram_limit_mb=1026`, where `212 + 1026/512 = 214.0039 MiB`) round up to
+    // the next even MiB (`216 MiB`) instead of truncating downward.
+    let pt_mb_u64 = vram_usable.saturating_add((1u64 << 29) - 1) >> 29;
+    let pt_mb = if pt_mb_u64 > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        pt_mb_u64 as u32
+    };
+    clamp_gv100_internal_reserve_mb(GV100_INTERNAL_RESERVE_MB_BASE.saturating_add(pt_mb))
+}
+
 /// Maps the `v100_internal_vram_mb` module parameter to the effective reserve in MiB:
-/// `0` selects the default, anything else is clamped to `[MIN, MAX]` and rounded up to an
-/// even MiB so the user heap ends on a 2 MiB boundary whenever `vram_usable` is 2 MiB-aligned
-/// (BAR1 identity map uses 2 MiB pages).
+/// `0` selects the 32 GiB default (`276` MiB), anything else is clamped to `[MIN, MAX]` and
+/// rounded up to an even MiB so the user heap ends on a 2 MiB boundary whenever `vram_usable`
+/// is 2 MiB-aligned (BAR1 identity map uses 2 MiB pages).
 #[inline]
 pub const fn clamp_gv100_internal_reserve_mb(mb: u32) -> u32 {
     if mb == 0 {
@@ -402,25 +427,32 @@ pub const fn clamp_gv100_internal_reserve_mb(mb: u32) -> u32 {
 }
 
 /// Computes `(vram_cursor, vram_floor, video_last)` for a GV100-class VRAM ceiling:
-/// - `vram_usable == 0` (unprobed fallback): assumes 32 GiB (`0x8_0000_0000`).
+/// - `vram_usable == 0` (unprobed fallback): assumes 32 GiB (`0x8_0000_0000`) with a 276 MiB reserve.
 /// - `vram_usable >= 1 GiB`: reserves top 48 MiB (`0x0300_0000`) for placement/PMU/WPR,
 ///   places the internal downward allocator in `[top - reserve .. top - 48 MiB)`, and
-///   exposes `[0 .. top - reserve)` as the RM user video heap (`reserve` = 512 MiB here).
+///   exposes `[0 .. top - reserve)` as the RM user video heap (`reserve` =
+///   [`default_gv100_internal_reserve_mb`]: 276 MiB at 32 GiB, 244 MiB at 16 GiB).
 /// - `0 < vram_usable < 1 GiB` (e.g. a small `vram_limit_mb` clamp): scales the reserved
 ///   headroom and internal window proportionally inside `[0, vram_usable)` so neither the
 ///   allocator window nor `video_last` ever exceeds the clamped limit.
 #[inline]
 pub const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
-    gv100_vram_window_with_reserve(vram_usable, GV100_INTERNAL_RESERVE_MB_DEFAULT)
+    gv100_vram_window_with_reserve(vram_usable, 0)
 }
 
-/// Same as [`gv100_vram_window`] with a configurable reserve (`v100_internal_vram_mb`, passed
-/// through [`clamp_gv100_internal_reserve_mb`]). Sub-1 GiB ceilings ignore the parameter. The
-/// reserve is additionally capped at `vram_usable / 2` (aligned down to 2 MiB) so `floor > 0`
-/// and `floor < cursor`.
+/// Same as [`gv100_vram_window`] with a configurable reserve (`v100_internal_vram_mb`):
+/// `0` selects the FB-scaled default ([`default_gv100_internal_reserve_mb`]); non-zero values
+/// pass through [`clamp_gv100_internal_reserve_mb`]. Sub-1 GiB ceilings ignore the parameter.
+/// The reserve is additionally capped at `vram_usable / 2` (aligned down to 2 MiB) so
+/// `floor > 0` and `floor < cursor`.
 #[inline]
 pub const fn gv100_vram_window_with_reserve(vram_usable: u64, reserve_mb: u32) -> (u64, u64, u64) {
-    let reserve = (clamp_gv100_internal_reserve_mb(reserve_mb) as u64) << 20;
+    let eff_mb = if reserve_mb == 0 {
+        default_gv100_internal_reserve_mb(vram_usable)
+    } else {
+        clamp_gv100_internal_reserve_mb(reserve_mb)
+    };
+    let reserve = (eff_mb as u64) << 20;
     if vram_usable == 0 {
         let top = 0x8_0000_0000u64;
         let cursor = top - 0x0300_0000;
@@ -981,11 +1013,12 @@ mod tests {
                 );
             }
         }
-        // 32 GiB V100: RM [0, 15.75 GiB), PMA [15.75 GiB, 31.5 GiB), pool [31.5 GiB, 32 GiB)
+        // 32 GiB V100 (276 MiB default reserve): floor = 0x7_eec0_0000 (32,492 MiB),
+        // split evenly on 2 MiB boundary at 0x3_f760_0000.
         let (_, floor, last) = gv100_vram_window(32 << 30);
         assert_eq!(
             uvm_pma_split(floor, last),
-            (0x3_efff_ffff, 0x3_f000_0000, 0x7_e000_0000)
+            (0x3_f75f_ffff, 0x3_f760_0000, 0x7_eec0_0000)
         );
     }
     #[test]
@@ -1272,20 +1305,32 @@ mod tests {
         assert_eq!(clamped.protected(), disc.protected());
         assert_eq!(disc.with_vram_limit_mb(256).bytes(), disc.bytes());
 
-        // gv100_vram_window keeps cursor/floor/video_last within [0, clamped_vram) even for
-        // sub-1 GiB limits instead of falling back to 32 GiB.
+        // gv100_vram_window uses the FB-scaled stock-aligned default (`212 MiB + FB/512`):
+        // 276 MiB on 32 GiB / fallback `0`, 244 MiB on 16 GiB.
         assert_eq!(
             gv100_vram_window(0),
-            (0x7_fd00_0000, 0x7_e000_0000, 0x7_dfff_ffff)
+            (0x7_fd00_0000, 0x7_eec0_0000, 0x7_eebf_ffff)
+        );
+        assert_eq!(
+            gv100_vram_window(32u64 << 30),
+            (0x7_fd00_0000, 0x7_eec0_0000, 0x7_eebf_ffff)
         );
         assert_eq!(
             gv100_vram_window(16u64 << 30),
-            (0x3_fd00_0000, 0x3_e000_0000, 0x3_dfff_ffff)
+            (0x3_fd00_0000, 0x3_f0c0_0000, 0x3_f0bf_ffff)
         );
-        // Default reserve is bit-identical to the historical window; other values move only floor.
+        // Reserve 0 selects the FB-scaled default; explicit values override it (including 512 MiB).
         assert_eq!(
             gv100_vram_window_with_reserve(32u64 << 30, 0),
             gv100_vram_window(32u64 << 30)
+        );
+        assert_eq!(
+            gv100_vram_window_with_reserve(16u64 << 30, 0),
+            gv100_vram_window(16u64 << 30)
+        );
+        assert_eq!(
+            gv100_vram_window_with_reserve(32u64 << 30, 512),
+            (0x7_fd00_0000, 0x7_e000_0000, 0x7_dfff_ffff)
         );
         assert_eq!(
             gv100_vram_window_with_reserve(32u64 << 30, 256),
@@ -1295,8 +1340,14 @@ mod tests {
             gv100_vram_window_with_reserve(0, 256),
             (0x7_fd00_0000, 0x7_f000_0000, 0x7_efff_ffff)
         );
-        // Clamp: below MIN -> 192, above MAX -> 1024, odd -> next even, 0 -> 512.
-        assert_eq!(clamp_gv100_internal_reserve_mb(0), 512);
+        // Default FB-scaled formula and explicit clamp boundaries.
+        assert_eq!(default_gv100_internal_reserve_mb(0), 276);
+        assert_eq!(default_gv100_internal_reserve_mb(32u64 << 30), 276);
+        assert_eq!(default_gv100_internal_reserve_mb(16u64 << 30), 244);
+        assert_eq!(default_gv100_internal_reserve_mb(1u64 << 30), 214);
+        assert_eq!(default_gv100_internal_reserve_mb(1026u64 << 20), 216);
+        assert_eq!(default_gv100_internal_reserve_mb(u64::MAX), 1024);
+        assert_eq!(clamp_gv100_internal_reserve_mb(0), 276);
         assert_eq!(clamp_gv100_internal_reserve_mb(1), 192);
         assert_eq!(clamp_gv100_internal_reserve_mb(257), 258);
         assert_eq!(clamp_gv100_internal_reserve_mb(u32::MAX), 1024);

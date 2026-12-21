@@ -160,6 +160,8 @@ pub(crate) struct FatalFaultBatch {
     gpu_id: u32,
     count: u8,
     reserved: u8,
+    detail_valid_mask: u8,
+    detail_fatal_mask: u8,
 }
 
 impl FatalFaultBatch {
@@ -170,6 +172,8 @@ impl FatalFaultBatch {
             gpu_id,
             count: 0,
             reserved: 0,
+            detail_valid_mask: 0,
+            detail_fatal_mask: 0,
         }
     }
 
@@ -222,14 +226,23 @@ impl FatalFaultBatch {
                     slot.warp_esr |= summary.warp_esr;
                     return;
                 }
-                if slot.detail == 0 {
-                    slot.detail = summary.gpc_detail;
+                let bit = 1u8 << i;
+                let mut valid = (self.detail_valid_mask & bit) != 0;
+                let mut fatal = (self.detail_fatal_mask & bit) != 0;
+                nv_rs_core::gpu::gv100_irq_service::merge_gpc_detail(
+                    &mut slot.detail,
+                    &mut valid,
+                    &mut fatal,
+                    &summary,
+                );
+                if valid {
+                    self.detail_valid_mask |= bit;
+                }
+                if fatal {
+                    self.detail_fatal_mask |= bit;
                 }
                 if slot.warp_esr == 0 && summary.warp_esr != 0 {
                     slot.warp_esr = summary.warp_esr;
-                    if summary.gpc_detail != 0 {
-                        slot.detail = summary.gpc_detail;
-                    }
                 }
                 return;
             }
@@ -242,6 +255,17 @@ impl FatalFaultBatch {
                 detail: summary.gpc_detail,
                 warp_esr: summary.warp_esr,
             });
+            let bit = 1u8 << count;
+            if summary.gpc_detail_valid {
+                self.detail_valid_mask |= bit;
+            } else {
+                self.detail_valid_mask &= !bit;
+            }
+            if summary.gpc_detail_fatal {
+                self.detail_fatal_mask |= bit;
+            } else {
+                self.detail_fatal_mask &= !bit;
+            }
             self.count = (count + 1) as u8;
         }
     }
@@ -545,9 +569,10 @@ impl LiveIrqContext {
             unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_SERVICED, outcome.pgraph_serviced) };
         }
         if outcome.pgraph_exception != 0 {
+            // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_PGRAPH_EXCEPTION, outcome.pgraph_exception);
-                if outcome.pgraph_exception_detail != 0 {
+                if outcome.pgraph_exception_detail_valid {
                     nv_rs_bringup_note(
                         pci,
                         NOTE_PGRAPH_EXCEPTION_DETAIL,
@@ -1366,17 +1391,19 @@ impl EngineArchMode {
 /// Computes `(vram_cursor, vram_floor, video_last)` from the GPU's real hardware usable VRAM
 /// (`placement::Placement::usable`, read from `0x100ce0`):
 /// - Top 48 MiB (`0x0300_0000`) holds first-open reserved/placement/WPR/PMU surfaces + NVENC ucode.
-/// - `[usable - 512 MiB .. usable - 48 MiB)` is the downward `LiveEngine` allocator window.
-/// - `[0 .. usable - 512 MiB)` is the RM user video heap.
+/// - `[usable - reserve .. usable - 48 MiB)` is the downward `LiveEngine` allocator window
+///   (`reserve` defaults to `212 MiB + usable/512`: 276 MiB on 32 GiB, 244 MiB on 16 GiB).
+/// - `[0 .. usable - reserve)` is the RM user video heap.
 ///
-/// On 32 GiB V100 (`0x8_0000_0000`) this yields `(0x7_fd00_0000, 0x7_e000_0000, 0x7_dfff_ffff)`.
-/// On 16 GiB V100 (`0x4_0000_0000`) this yields `(0x3_fd00_0000, 0x3_e000_0000, 0x3_dfff_ffff)`.
+/// On 32 GiB V100 (`0x8_0000_0000`) this yields `(0x7_fd00_0000, 0x7_eec0_0000, 0x7_eebf_ffff)`.
+/// On 16 GiB V100 (`0x4_0000_0000`) this yields `(0x3_fd00_0000, 0x3_f0c0_0000, 0x3_f0bf_ffff)`.
 #[cfg(test)]
 pub(crate) const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
     nv_rs_core::mmu::vram::gv100_vram_window(vram_usable)
 }
 
-/// Window for the module parameter `v100_internal_vram_mb` (default 512 = [`gv100_vram_window`]).
+/// Window for the module parameter `v100_internal_vram_mb` (default 0 = auto FB-scaled
+/// [`gv100_vram_window`]: 276 MiB on 32 GiB, 244 MiB on 16 GiB).
 /// The parameter is read-only after load, so every caller sees the same value.
 pub(crate) fn gv100_vram_window_live(vram_usable: u64) -> (u64, u64, u64) {
     nv_rs_core::mmu::vram::gv100_vram_window_with_reserve(vram_usable, unsafe {
@@ -1864,7 +1891,7 @@ impl LiveEngine {
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_cursor_init: 0x7_fd00_0000,
-            vram_floor: 0x7_e000_0000,
+            vram_floor: 0x7_eec0_0000,
             dummy_page: 0,
             rm_default_pdb: 0,
             last_map_unconfirmed: false,
@@ -13479,7 +13506,7 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_v100_internal_vram_mb() -> u32 {
-        nv_rs_core::mmu::vram::GV100_INTERNAL_RESERVE_MB_DEFAULT
+        0
     }
 
     #[unsafe(no_mangle)]
@@ -24130,5 +24157,72 @@ mod tests {
         eng.vram_floor = leg_floor;
         assert_eq!(eng.vram_cursor_init - eng.vram_floor, 464 << 20);
         assert_eq!(eng.internal_window_used_bytes(), 0);
+    }
+
+    #[test]
+    fn fatal_fault_batch_preserves_zero_gpc0_tpc0_detail_on_merge() {
+        const PGRAPH_EX_GPC: u32 = 1 << 24;
+        let xid = nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
+        let ctx = 0x8000_0100;
+
+        // Fatal GPC0/TPC0 (detail=0) followed by benign-detail pass on same (inst, xid) keeps 0.
+        let mut batch = FatalFaultBatch::new(1);
+        batch.record(
+            PgraphExceptionSummary {
+                exception: PGRAPH_EX_GPC,
+                gpc_detail: 0,
+                gpc_detail_valid: true,
+                gpc_detail_fatal: true,
+                warp_esr: 0,
+                sm_global_esr_fatal: 0x4,
+                current_ctx: ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            xid,
+        );
+        batch.record(
+            PgraphExceptionSummary {
+                exception: PGRAPH_EX_GPC,
+                gpc_detail: 0x0100_0020,
+                gpc_detail_valid: true,
+                gpc_detail_fatal: false,
+                warp_esr: 0x000f,
+                current_ctx: ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            xid,
+        );
+        let slot = batch.get(0).expect("merged slot");
+        assert_eq!(slot.detail, 0);
+        assert_eq!(slot.warp_esr, 0x000f);
+
+        // Non-fatal GPC1 detail followed by fatal GPC0/TPC0 (detail=0) upgrades to 0.
+        let mut batch2 = FatalFaultBatch::new(1);
+        batch2.record(
+            PgraphExceptionSummary {
+                exception: PGRAPH_EX_GPC,
+                gpc_detail: 0x1000_0020,
+                gpc_detail_valid: true,
+                gpc_detail_fatal: false,
+                current_ctx: ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            xid,
+        );
+        batch2.record(
+            PgraphExceptionSummary {
+                exception: PGRAPH_EX_GPC,
+                gpc_detail: 0,
+                gpc_detail_valid: true,
+                gpc_detail_fatal: true,
+                warp_esr: 0x000d,
+                current_ctx: ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            xid,
+        );
+        let slot2 = batch2.get(0).expect("upgraded slot");
+        assert_eq!(slot2.detail, 0);
+        assert_eq!(slot2.warp_esr, 0x000d);
     }
 }
