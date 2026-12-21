@@ -53,4 +53,6 @@ int nv_rs_irq_close_lost(struct nv_rs_irq *irq);
 int nv_rs_irq_close_notify(struct nv_rs_irq *irq, void (*retire)(void *));
 unsigned int nv_rs_irq_vectors(const struct nv_rs_irq *irq);
 unsigned int nv_rs_irq_mode(const struct nv_rs_irq *irq);
+unsigned long nv_rs_irq_top_lock(struct nv_rs_irq *irq);
+void nv_rs_irq_top_unlock(struct nv_rs_irq *irq, unsigned long flags);
 #endif

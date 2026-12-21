@@ -506,6 +506,10 @@ impl<S: PmaStorage> PmaRanges<S> {
         self.live_pages -= 1;
     }
 
+    fn is_gpu_empty(&self, gpu: usize) -> bool {
+        self.heads[gpu] == 0
+    }
+
     fn clear(&mut self) {
         self.storage.clear();
         for head in &mut self.heads {
@@ -519,6 +523,8 @@ impl<S: PmaStorage> PmaRanges<S> {
 #[derive(Clone, Copy)]
 struct RegisteredGpu {
     desc: UvmGpuDescriptor,
+    rm_live: bool,
+    rm_retained: bool,
     refcount: u32,
     pma_floor: u64,
     pma_next_phys: u64,
@@ -1113,17 +1119,24 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     }
 
     /// Registers a probed GPU in the RM table so UVM can discover it by UUID.
+    /// Reclaims any retired RM descriptor slot that has zero remaining UVM references
+    /// before allocating a slot for a new UUID.
     pub fn add_probed_gpu(&mut self, desc: UvmGpuDescriptor) -> Result<usize, NvStatus> {
         if let Some(idx) = self.find_gpu_index(&desc.uuid) {
             if let Some(slot) = self.gpus[idx].as_mut() {
                 slot.desc = desc;
+                slot.rm_live = true;
+                slot.rm_retained = false;
                 return Ok(idx);
             }
         }
+        self.reclaim_retired_gpu_slots();
         for (idx, slot) in self.gpus.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(RegisteredGpu {
                     desc,
+                    rm_live: true,
+                    rm_retained: false,
                     refcount: 0,
                     pma_floor: self.pma_floor,
                     pma_next_phys: self.pma_floor,
@@ -1133,6 +1146,111 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             }
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    fn can_reclaim_gpu_slot(&self, idx: usize) -> bool {
+        let Some(g) = self.gpus[idx].as_ref() else {
+            return false;
+        };
+        if g.rm_live || g.rm_retained || g.refcount != 0 || !self.pma.is_gpu_empty(idx) {
+            return false;
+        }
+        if self.devices.iter().flatten().any(|d| d.gpu_index == idx) {
+            return false;
+        }
+        let gpu_id = g.desc.gpu_id;
+        if gpu_id != 0 {
+            if self
+                .channels
+                .iter()
+                .flatten()
+                .any(|c| c.hw_gpu_id == gpu_id)
+            {
+                return false;
+            }
+            if self.allocs.iter().flatten().any(|a| {
+                a.fb_backing.is_some_and(|(id, _)| id == gpu_id)
+                    || a.sysmem.is_some_and(|b| b.gpu_id == gpu_id)
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn reclaim_retired_gpu_slots(&mut self) {
+        for idx in 0..MAX_UVM_GPUS {
+            if self.can_reclaim_gpu_slot(idx) {
+                self.gpus[idx] = None;
+            }
+        }
+    }
+
+    /// Marks the descriptor for `uuid` as retired on the RM side, reclaiming its slot
+    /// immediately once no UVM registrations, devices, PMA pages, channels, or backings remain.
+    pub fn retire_probed_gpu(&mut self, uuid: &[u8; 16]) {
+        if let Some(idx) = self.find_gpu_index(uuid) {
+            if let Some(gpu) = self.gpus[idx].as_mut() {
+                gpu.rm_live = false;
+                gpu.rm_retained = false;
+            }
+            if self.can_reclaim_gpu_slot(idx) {
+                self.gpus[idx] = None;
+            }
+        }
+    }
+
+    /// Marks any descriptor with `desc.gpu_id == gpu_id` (`gpu_id != 0`) as stopping/inactive
+    /// on the RM side (`rm_live = false`, `rm_retained = retained`), blocking new `register_gpu`
+    /// and `device_create` attachments while keeping existing UVM handles valid.
+    pub fn mark_gpu_stopping_by_id(&mut self, gpu_id: u32, retained: bool) {
+        if gpu_id == 0 {
+            return;
+        }
+        for gpu in self.gpus.iter_mut().flatten() {
+            if gpu.desc.gpu_id == gpu_id {
+                gpu.rm_live = false;
+                gpu.rm_retained = retained;
+            }
+        }
+        if !retained {
+            self.reclaim_retired_gpu_slots();
+        }
+    }
+
+    /// Marks any descriptor with `desc.gpu_id == gpu_id` (`gpu_id != 0`) as retired on the RM
+    /// side and reclaims unreferenced retired slots.
+    pub fn retire_probed_gpu_by_id(&mut self, gpu_id: u32) {
+        if gpu_id != 0 {
+            self.sync_rm_live_gpus(|id| id != gpu_id);
+        }
+    }
+
+    /// Synchronizes `rm_live` across all descriptors with `desc.gpu_id != 0` against the live
+    /// RM engine table and reclaims any retired slots that have no remaining UVM references.
+    pub fn sync_rm_live_gpus(&mut self, is_rm_live: impl FnMut(u32) -> bool) {
+        self.sync_rm_live_gpus_with_retention(is_rm_live, |_| false);
+    }
+
+    /// Synchronizes `rm_live` (attachment eligibility) separately from RM slot retention so an
+    /// inactive GPU retained for deferred IRQ/MMU teardown immediately rejects new UVM
+    /// attachments (`!is_rm_live(id)`) while keeping its descriptor slot reserved until both RM
+    /// retention (`!is_rm_retaining(id)`) and all existing UVM references have finished.
+    pub fn sync_rm_live_gpus_with_retention(
+        &mut self,
+        mut is_rm_live: impl FnMut(u32) -> bool,
+        mut is_rm_retaining: impl FnMut(u32) -> bool,
+    ) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if gpu.desc.gpu_id != 0 {
+                let id = gpu.desc.gpu_id;
+                if !is_rm_live(id) {
+                    gpu.rm_live = false;
+                }
+                gpu.rm_retained = !gpu.rm_live && is_rm_retaining(id);
+            }
+        }
+        self.reclaim_retired_gpu_slots();
     }
 
     fn find_gpu_index(&self, uuid: &[u8; 16]) -> Option<usize> {
@@ -1171,6 +1289,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     pub fn register_gpu(&mut self, uuid: &[u8; 16]) -> Result<UvmGpuPlatformInfo, NvStatus> {
         let idx = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
         let gpu = self.gpus[idx].as_mut().ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
+        if !gpu.rm_live {
+            return Err(NV_ERR_GPU_UUID_NOT_FOUND);
+        }
         gpu.refcount = gpu.refcount.saturating_add(1);
         Ok(UvmGpuPlatformInfo {
             pci_dev_cookie: gpu.desc.pci_dev_cookie,
@@ -1184,6 +1305,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if let Some(idx) = self.find_gpu_index(uuid) {
             if let Some(gpu) = self.gpus[idx].as_mut() {
                 gpu.refcount = gpu.refcount.saturating_sub(1);
+            }
+            if self.can_reclaim_gpu_slot(idx) {
+                self.gpus[idx] = None;
             }
         }
     }
@@ -1296,6 +1420,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             return Err(status::INVALID_STATE);
         }
         let gpu_index = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
+        if !self.gpus[gpu_index].as_ref().is_some_and(|g| g.rm_live) {
+            return Err(NV_ERR_GPU_UUID_NOT_FOUND);
+        }
         let handle = self.alloc_handle();
         for slot in &mut self.devices {
             if slot.is_none() {
@@ -1369,6 +1496,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 *slot = None;
             }
         }
+        self.reclaim_retired_gpu_slots();
     }
 
     fn device_slot(&self, device: u64) -> Result<&DeviceSlot, NvStatus> {
@@ -2049,6 +2177,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 *slot = None;
             }
         }
+        self.reclaim_retired_gpu_slots();
     }
 
     pub fn channel_slot_index(&self, channel: u64) -> Option<usize> {
@@ -2066,6 +2195,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             return NvStatus::STATE_IN_USE;
         }
         *slot = None;
+        self.reclaim_retired_gpu_slots();
         NvStatus::OK
     }
 
@@ -2453,6 +2583,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         let unmap_pde3 = alloc.sysmem_unmap_root(&self.address_spaces);
         if retire(alloc.sysmem.unwrap(), alloc.length, unmap_pde3) {
             *slot = None;
+            self.reclaim_retired_gpu_slots();
         } else {
             alloc.pending_free = true;
             alloc.sysmem_unmap_pde3 = unmap_pde3;
@@ -2493,6 +2624,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             }
         }
         self.sysmem_reclaim_cursor = resume.unwrap_or(start);
+        self.reclaim_retired_gpu_slots();
         needs_retry || resume.is_some()
     }
 
@@ -2519,6 +2651,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             alloc.pending_free = true;
         } else {
             *slot = None;
+            self.reclaim_retired_gpu_slots();
         }
         NvStatus::OK
     }
@@ -2540,6 +2673,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 }
             }
         }
+        self.reclaim_retired_gpu_slots();
         pending
     }
 
@@ -2779,6 +2913,21 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .flatten()
             .find(|g| g.desc.gpu_id == gpu_id)
             .map(|g| g.desc.uuid)
+    }
+
+    /// Returns the live RM `gpu_id` for `uuid` when `rm_live` is true and its
+    /// published descriptor `bar0_vaddr` matches `bar0_vaddr`.
+    pub fn live_gpu_id_for_uuid_and_bar0(&self, uuid: &[u8; 16], bar0_vaddr: u64) -> Option<u32> {
+        if bar0_vaddr == 0 {
+            return None;
+        }
+        let idx = self.find_gpu_index(uuid)?;
+        let gpu = self.gpus[idx].as_ref()?;
+        if gpu.rm_live && gpu.desc.gpu_id != 0 && (gpu.desc.bar0_vaddr as u64) == bar0_vaddr {
+            Some(gpu.desc.gpu_id)
+        } else {
+            None
+        }
     }
 
     /// `nvUvmInterfaceDupAllocation` (`nv_uvm_interface.c:726-750`).
@@ -3727,6 +3876,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             return NvStatus::INVALID_ARGUMENT;
         }
         self.pma.free_pages(gpu_index, pages, page_size);
+        self.reclaim_retired_gpu_slots();
         NvStatus::OK
     }
 
@@ -6511,5 +6661,83 @@ mod tests {
         assert_eq!(lower, [8 * GIB]);
         assert_eq!(reg.pma_free_pages(device, &lower, GIB), NvStatus::OK);
         assert_eq!(reg.pma_free_pages(device, &upper, PAGE_2M), NvStatus::OK);
+    }
+
+    #[test]
+    fn retired_gpu_descriptor_rejects_new_register_gpu_and_device_create_until_reprobed() {
+        const GIB: u64 = 1 << 30;
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x91; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 * GIB))
+            .unwrap();
+        let _info = reg.register_gpu(&uuid).unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let existing_dev = reg.device_create(session, &uuid).unwrap();
+        assert_eq!(reg.gpu_refcount(&uuid), 1);
+
+        // Retire while UVM still holds 1 registration and 1 device handle.
+        reg.retire_probed_gpu(&uuid);
+        assert_eq!(reg.register_gpu(&uuid), Err(NV_ERR_GPU_UUID_NOT_FOUND));
+        assert_eq!(
+            reg.device_create(session, &uuid),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+        assert_eq!(reg.gpu_refcount(&uuid), 1);
+
+        // Existing handles and unregister still work cleanly.
+        reg.device_destroy(existing_dev, |_| {});
+        reg.unregister_gpu(&uuid);
+        assert_eq!(reg.gpu_refcount(&uuid), 0);
+
+        // Re-probing marks the descriptor live again so new UVM attachments succeed.
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 * GIB))
+            .unwrap();
+        assert!(reg.register_gpu(&uuid).is_ok());
+        assert!(reg.device_create(session, &uuid).is_ok());
+    }
+
+    #[test]
+    fn stopped_retained_gpu_rejects_new_attachments_while_preserving_cleanup_and_slot_retention() {
+        const GIB: u64 = 1 << 30;
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let retained_id = 0x5100u32;
+        let retained_uuid = [0x51; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100(retained_uuid, 0x1db1 << 16, 16 * GIB);
+        desc.gpu_id = retained_id;
+        reg.add_probed_gpu(desc).unwrap();
+        for i in 1..MAX_UVM_GPUS {
+            let mut extra = UvmGpuDescriptor::tesla_v100([i as u8; 16], 0x1db1 << 16, 16 * GIB);
+            extra.gpu_id = 0x6000 + i as u32;
+            reg.add_probed_gpu(extra).unwrap();
+        }
+
+        let _info = reg.register_gpu(&retained_uuid).unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let existing_dev = reg.device_create(session, &retained_uuid).unwrap();
+
+        // Simulate failed IRQ-disarm teardown: GPU engine is inactive (`!is_rm_live`)
+        // while RM still retains the engine slot (`is_rm_retaining`).
+        reg.sync_rm_live_gpus_with_retention(|id| id != retained_id, |_| true);
+        assert_eq!(
+            reg.register_gpu(&retained_uuid),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+        assert_eq!(
+            reg.device_create(session, &retained_uuid),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+
+        // Existing UVM handles clean up cleanly while RM still retains the slot.
+        reg.device_destroy(existing_dev, |_| {});
+        reg.unregister_gpu(&retained_uuid);
+        assert_eq!(reg.gpu_refcount(&retained_uuid), 0);
+        reg.sync_rm_live_gpus_with_retention(|id| id != retained_id, |_| true);
+        let mut overflow = UvmGpuDescriptor::tesla_v100([0xfe; 16], 0x1db1 << 16, 16 * GIB);
+        overflow.gpu_id = 0x7777;
+        assert!(reg.add_probed_gpu(overflow).is_err());
+
+        // Once RM retention also clears, the unreferenced slot is reclaimed.
+        reg.sync_rm_live_gpus_with_retention(|id| id != retained_id, |id| id != retained_id);
+        assert!(reg.add_probed_gpu(overflow).is_ok());
     }
 }
