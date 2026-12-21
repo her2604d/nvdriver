@@ -99,6 +99,8 @@ void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_s
                            u32 active_ndiv);
 void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_khz,
                                  u32 fault_kind, u32 fault_fbpa, u32 fault_value);
+void nv_rs_hbm_clock_quiesce_abort_log(u32 gpu_id, u32 reason, u32 active_ndiv,
+                                       u32 detail, u32 dbe_urgent, u32 streak);
 u32 nv_rs_v100_hbm_ndiv_gen(void);
 u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);

@@ -7,8 +7,8 @@
 
 use super::*;
 use crate::gpu::gsp_rpc::{
-    event, func, unpack_message, ContinuationSplitter, Error, MSG_ELEM_HEADER_BYTES,
-    RPC_HEADER_BYTES,
+    event, func, message_checksum, unpack_message, ContinuationSplitter, Error,
+    MSG_ELEM_HEADER_BYTES, RPC_HEADER_BYTES,
 };
 use crate::gpu::gsp_transport::{
     recv_rpc, recv_rpc_reassembled, send_rpc, send_rpc_fragmented, wait_for_rm_init_done,
@@ -51,10 +51,14 @@ fn legacy_ring_send_recv_wraps_and_validates_checksum_and_sequence() {
             &legacy_rpc(func::GSP_RM_CONTROL, seq, &payload),
             &payload,
         );
-        let (rseq, rpc, len) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+        let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
             .unwrap()
             .unwrap();
+        let rseq = received.seq;
+        let rpc = received.rpc;
+        let len = received.declared_payload_len;
         assert_eq!((rseq, rpc.sequence, len), (seq, seq, payload.len()));
+        assert_eq!(received.payload.len(), payload.len());
         assert!(recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
             .unwrap()
             .is_none());
@@ -96,9 +100,11 @@ fn legacy_ring_bad_checksum_is_read_three_times_then_consumed() {
         .is_none());
     // The next element is numbered after the bad one and is received.
     gsp.reply(&mut msgq, &rpc, &[1; 16]);
-    let (seq, _, len) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
         .unwrap()
         .unwrap();
+    let seq = received.seq;
+    let len = received.declared_payload_len;
     assert_eq!((seq, len, idx.rx_seq), (1, 16, 2));
 
     // A bad read that the next read no longer sees (the data was still in flight) succeeds on the
@@ -108,9 +114,11 @@ fn legacy_ring_bad_checksum_is_read_three_times_then_consumed() {
     let good = frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES] ^ 0x10;
     gsp.write_raw(&mut msgq, &frame[..total]);
     gsp.repair_on_refresh = Some((2, MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES, good));
-    let (seq, _, len) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
         .unwrap()
         .unwrap();
+    let seq = received.seq;
+    let len = received.declared_payload_len;
     assert_eq!((seq, len, gsp.refreshes), (0, 16, 2));
     assert_eq!((gsp.msg_tail, idx.rx_seq), (1, 1));
 }
@@ -146,9 +154,10 @@ fn legacy_ring_recv_checks_element_sequence() {
         .unwrap();
     gsp.reply_numbered(&mut msgq, 0, &rpc, &[2; 8]);
     gsp.reply(&mut msgq, &rpc, &[2; 8]);
-    let (seq, _, _) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
         .unwrap()
         .unwrap();
+    let seq = received.seq;
     assert_eq!((seq, idx.rx_seq), (1, 2));
     assert_eq!(gsp.msg_tail, gsp.msg_head);
 
@@ -178,6 +187,387 @@ fn legacy_ring_recv_checks_element_sequence() {
     );
     assert_eq!(gsp.refreshes, 1 + GSP_MSGQ_READ_ATTEMPTS);
     assert_eq!((gsp.msg_tail, idx.rx_seq), (2, 5));
+}
+
+/// Rewrites the element's checksum so the XOR over its first `covered` bytes (whole 8-byte words) is
+/// zero again after a header field was changed.
+fn reseal(frame: &mut [u8], covered: usize) {
+    crate::le::idx::zero(&mut frame[0x20..0x24]);
+    let sum = message_checksum(&frame[..covered.div_ceil(8) * 8]);
+    crate::le::idx::put_u32(frame, 0x20, sum);
+}
+
+#[test]
+fn legacy_reply_assembly_does_not_complete_from_residual_staging_bytes() {
+    use crate::le::idx;
+    const PAGES: u32 = 8;
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    let mut msgq = vec![0u8; PAGES as usize * MSG_PAGE_BYTES];
+    let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+
+    // The previous two-page element leaves a known suffix in scratch's second page.
+    let mut previous = vec![0x11; 0x1000 - RPC_HEADER_BYTES];
+    let residual = [0xA7; 48];
+    idx::copy(&mut previous[0x1000 - RPC_HEADER_BYTES - 48..], &residual);
+    let prev_rpc = legacy_rpc(0x1003, 10, &previous);
+    gsp.reply_numbered(&mut msgq, 0, &prev_rpc, &previous);
+
+    // This one-page element declares 4064 payload bytes; only 4016 came from this element.
+    let mut payload = vec![0x55; 0x1000 - RPC_HEADER_BYTES];
+    idx::copy(&mut payload[0x1000 - RPC_HEADER_BYTES - 48..], &residual);
+    let rpc = legacy_rpc(func::GSP_RM_CONTROL, 10, &payload);
+    let mut frame = vec![0u8; 2 * MSG_PAGE_BYTES];
+    let (total, _) = pack_message(&mut frame, 1, &rpc, &payload).unwrap();
+    idx::put_u32(&mut frame, 0x28, 1);
+    reseal(&mut frame, total);
+    gsp.write_raw(&mut msgq, &frame[..MSG_PAGE_BYTES]);
+    // A later continuation has exactly the 48 bytes needed to make the bounded slice appear complete
+    // if the assembler forgets that those bytes belong after the primary's declared span.
+    let continuation = RpcHeader::continuation(48, 11);
+    gsp.reply_numbered(&mut msgq, 2, &continuation, &[0xCC; 48]);
+
+    let mut out = vec![0xEE; payload.len()];
+    assert_eq!(
+        recv_rpc_reassembled(
+            &mut gsp,
+            &mut idx,
+            0,
+            &mut msgq,
+            &mut scratch,
+            func::GSP_RM_CONTROL,
+            10,
+            &mut out,
+        ),
+        Err(NvStatus(0x65))
+    );
+    assert!(out[..0x1000 - 0x50].iter().all(|&byte| byte == 0x55));
+    assert!(out[0x1000 - 0x50..].iter().all(|&byte| byte == 0xEE));
+    assert_eq!((gsp.msg_tail, idx.rx_seq), (4, 3));
+}
+
+#[test]
+fn legacy_reassembled_reply_completes_on_receive_64() {
+    const PAGES: u32 = 128;
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    let mut msgq = vec![0u8; PAGES as usize * MSG_PAGE_BYTES];
+    let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+    let first = RpcHeader {
+        rpc_result: 0,
+        rpc_result_private: 0,
+        ..RpcHeader::request(func::GSP_RM_CONTROL, 1, 50, 0)
+    };
+    gsp.reply(&mut msgq, &first, b"A");
+    for i in 1..64u32 {
+        let cont = RpcHeader::continuation(1, 50 + i);
+        gsp.reply(&mut msgq, &cont, b"x");
+    }
+    let mut out = [0u8; 64];
+    let result = recv_rpc_reassembled(
+        &mut gsp,
+        &mut idx,
+        0,
+        &mut msgq,
+        &mut scratch,
+        func::GSP_RM_CONTROL,
+        50,
+        &mut out,
+    );
+    assert_eq!(result, Ok((NvStatus(0), 64)));
+    assert_eq!(out[0], b'A');
+    assert!(out[1..].iter().all(|&byte| byte == b'x'));
+}
+
+#[test]
+fn legacy_reassembled_incomplete_reply_times_out_after_64_receives() {
+    const PAGES: u32 = 128;
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    let mut msgq = vec![0u8; PAGES as usize * MSG_PAGE_BYTES];
+    let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+    let first = RpcHeader::request(func::GSP_RM_CONTROL, 1, 70, 0);
+    gsp.reply(&mut msgq, &first, b"A");
+    for i in 1..64u32 {
+        let cont = RpcHeader::continuation(1, 70 + i);
+        gsp.reply(&mut msgq, &cont, b"x");
+    }
+    let mut out = [0u8; 65];
+    assert_eq!(
+        recv_rpc_reassembled(
+            &mut gsp,
+            &mut idx,
+            0,
+            &mut msgq,
+            &mut scratch,
+            func::GSP_RM_CONTROL,
+            70,
+            &mut out,
+        ),
+        Err(NvStatus(0x65))
+    );
+    assert_eq!(gsp.msg_tail, gsp.msg_head);
+}
+
+/// A failed consumer-index write is not returned as itself. Stock logs a failed `msgqRxMarkConsumed`
+/// of a skipped older element and reads on (`0x619a283` -> `0x619a33d` -> `0x619a289`), and returns
+/// `0xffff` without advancing the receive sequence when the final one fails (`0x619a140` ->
+/// `0x619a320`).
+#[test]
+fn legacy_ring_consume_failure_is_generic_and_keeps_the_sequence() {
+    const PAGES: u32 = 8;
+    const IO_FAILURE: NvStatus = NvStatus(0x62);
+    let mut msgq = vec![0u8; PAGES as usize * MSG_PAGE_BYTES];
+    let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+    let rpc = legacy_rpc(func::GSP_RM_CONTROL, 0, &[2; 8]);
+
+    // The element is the expected one; only the final consume fails.
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    gsp.reply(&mut msgq, &rpc, &[2; 8]);
+    gsp.fail_msgq_tail_write = Some(IO_FAILURE);
+    assert_eq!(
+        recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch).unwrap_err(),
+        NvStatus(0xffff)
+    );
+    assert_eq!((gsp.msg_tail, idx.rx_seq), (0, 0));
+
+    // An older element whose skip cannot be recorded: the reads go on, and the receive ends at the
+    // final consume, not at the failed skip.
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    idx.rx_seq = 1;
+    gsp.reply_numbered(&mut msgq, 0, &rpc, &[2; 8]);
+    gsp.fail_msgq_tail_write = Some(IO_FAILURE);
+    assert_eq!(
+        recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch).unwrap_err(),
+        NvStatus(0xffff)
+    );
+    assert_eq!((gsp.msg_tail, idx.rx_seq), (0, 1));
+    assert_eq!(gsp.refreshes, GSP_MSGQ_READ_ATTEMPTS + 1);
+}
+
+/// An element whose `elemCount` (+0x28) is past the pages queued: each of stock's three reads stops at
+/// the first missing page with `NV_ERR_NOT_READY` (`0x55`, message_queue_cpu.c:636-645), and
+/// `msgqRxMarkConsumed` (`_nv046460rm`) then looks at the producer index once more. If the pages are
+/// still missing it consumes nothing, the receive counter stays and the receive fails with
+/// `NV_ERR_GENERIC` (`0xffff`, :772-778); if they arrived it consumes them unchecked, advances the counter
+/// and returns the `0x55` (:779-782). Pages that arrive during the reads are read normally.
+#[test]
+fn legacy_ring_element_count_past_queued_pages() {
+    const PAGES: u32 = 8;
+    let mut msgq = vec![0u8; PAGES as usize * MSG_PAGE_BYTES];
+    let mut scratch = vec![0u8; 4 * MSG_PAGE_BYTES];
+    let mut frame = vec![0u8; 4 * MSG_PAGE_BYTES];
+    let rpc = legacy_rpc(func::GSP_RM_CONTROL, 0, &[3; 16]);
+    let (total, _) = pack_message(&mut frame, 0, &rpc, &[3; 16]).unwrap();
+    crate::le::idx::put_u32(&mut frame, 0x28, 3);
+
+    // The pages never come: 0xffff, nothing consumed, and the next receive sees the same element.
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    gsp.write_raw(&mut msgq, &frame[..total]);
+    for _ in 0..2 {
+        assert_eq!(
+            recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch).unwrap_err(),
+            NvStatus(0xffff)
+        );
+        assert_eq!((gsp.msg_tail, idx.rx_seq), (0, 0));
+    }
+    // One look at the start, one per read, one more before marking it consumed.
+    assert_eq!(gsp.head_reads, 2 * (1 + GSP_MSGQ_READ_ATTEMPTS + 1));
+    assert_eq!(gsp.refreshes, 2 * GSP_MSGQ_READ_ATTEMPTS);
+
+    // The pages arrive after the third read: consumed unchecked, the counter advances, 0x55.
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    gsp.write_raw(&mut msgq, &frame[..3 * MSG_PAGE_BYTES]);
+    gsp.msg_head = 1;
+    gsp.late_head = Some((1 + GSP_MSGQ_READ_ATTEMPTS + 1, 3));
+    assert_eq!(
+        recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch).unwrap_err(),
+        NvStatus(0x55)
+    );
+    assert_eq!((gsp.msg_tail, idx.rx_seq), (3, 1));
+
+    // Once the delayed head publishes page 3, a later reply advances beyond it and remains visible.
+    let later = legacy_rpc(func::GSP_RM_CONTROL, 1, &[9; 8]);
+    gsp.reply_numbered(&mut msgq, 1, &later, &[9; 8]);
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (received.seq, gsp.msg_head, gsp.msg_tail, idx.rx_seq),
+        (1, 4, 4, 2)
+    );
+
+    // A three-page reply whose last two pages arrive during the second read is received.
+    let payload: Vec<u8> = (0..9000u32).map(|i| i as u8).collect();
+    let rpc = legacy_rpc(func::GSP_RM_CONTROL, 0, &payload);
+    let (total, pages) = pack_message(&mut frame, 0, &rpc, &payload).unwrap();
+    assert_eq!(pages, 3);
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    gsp.write_raw(&mut msgq, &frame[..total]);
+    gsp.msg_head = 1;
+    gsp.late_head = Some((3, 3));
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+        .unwrap()
+        .unwrap();
+    let seq = received.seq;
+    let len = received.declared_payload_len;
+    assert_eq!((seq, len, gsp.msg_tail, idx.rx_seq), (0, 9000, 3, 1));
+    // Two reads, the second pulling the ring in again once the new pages are queued.
+    assert_eq!(gsp.refreshes, 3);
+}
+
+/// An element whose `elemCount` is 0: stock copies the first page only, checks it as usual, and marks
+/// zero pages consumed (`_nv046460rm` rewrites the same read pointer) while still advancing its receive
+/// counter (message_queue_cpu.c:772-782). The element stays at the head of the queue: the next receive
+/// reads it again as an older element, skips it once without moving (`nMaxRetries++`, :702-714), and
+/// fails after four reads with `NV_ERR_INVALID_DATA`, the counter advancing each time.
+#[test]
+fn legacy_ring_element_count_zero_is_never_consumed() {
+    const PAGES: u32 = 4;
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    let mut msgq = vec![0u8; PAGES as usize * MSG_PAGE_BYTES];
+    let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+    let mut frame = vec![0u8; MSG_PAGE_BYTES];
+    let rpc = legacy_rpc(func::GSP_RM_CONTROL, 0, &[4; 16]);
+    let (total, _) = pack_message(&mut frame, 0, &rpc, &[4; 16]).unwrap();
+    crate::le::idx::put_u32(&mut frame, 0x28, 0);
+    reseal(&mut frame, total);
+    gsp.write_raw(&mut msgq, &frame[..total]);
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+        .unwrap()
+        .unwrap();
+    let seq = received.seq;
+    let got = received.rpc;
+    let len = received.declared_payload_len;
+    assert_eq!((seq, got.function, len), (0, func::GSP_RM_CONTROL, 16));
+    assert_eq!((gsp.msg_tail, idx.rx_seq), (0, 1));
+    for rx_seq in 2..4 {
+        let refreshes = gsp.refreshes;
+        assert_eq!(
+            recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch).unwrap_err(),
+            NvStatus(0x25)
+        );
+        assert_eq!(gsp.refreshes - refreshes, GSP_MSGQ_READ_ATTEMPTS + 1);
+        assert_eq!((gsp.msg_tail, idx.rx_seq), (0, rx_seq));
+    }
+}
+
+/// Stock's status queue does not look at the RPC header's version or signature (message_queue_cpu.c:608-785,
+/// `_kgspRpcDrainOneEvent` kernel_gsp.c:1808-1820): a reply carrying other values is received like any other.
+#[test]
+fn legacy_ring_recv_ignores_rpc_version_and_signature() {
+    const PAGES: u32 = 4;
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    let mut msgq = vec![0u8; PAGES as usize * MSG_PAGE_BYTES];
+    let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+    let rpc = RpcHeader {
+        header_version: 0x0200_0000,
+        signature: 0x1234_5678,
+        ..legacy_rpc(func::GSP_RM_CONTROL, 0, &[5; 8])
+    };
+    gsp.reply(&mut msgq, &rpc, &[5; 8]);
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+        .unwrap()
+        .unwrap();
+    let seq = received.seq;
+    let got = received.rpc;
+    let len = received.declared_payload_len;
+    assert_eq!((seq, got, len), (0, rpc, 8));
+    assert_eq!((gsp.msg_tail, idx.rx_seq), (1, 1));
+}
+
+/// `rpc.length` outside `0x20..=0xffd0`: stock's checksum covers `0x30 + rpc.length` bytes taken modulo
+/// 2^32 (`_nv000342rm` `0x619a18b`), then the sequence is checked, and only then the length
+/// (`0x619a127`-`0x619a132`), which fails with `NV_ERR_INVALID_PARAM_STRUCT` (`0x3a`, message_queue_cpu.c:761-770)
+/// after one read; the element is consumed and the counter advances (:772-782). The checksum reads the
+/// staging area, not the element's pages, so a length past the element covers what an earlier message left
+/// there. A checksum that would cover bytes past `scratch` (or past stock's 64 KiB staging area) cannot be
+/// reproduced; master refuses it with `0x2f` and leaves the element queued.
+#[test]
+fn legacy_ring_rpc_length_out_of_range() {
+    const PAGES: u32 = 4;
+    let mut msgq = vec![0u8; PAGES as usize * MSG_PAGE_BYTES];
+    let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+    let mut frame = vec![0u8; 2 * MSG_PAGE_BYTES];
+    let rpc = legacy_rpc(func::GSP_RM_CONTROL, 0, &[6; 16]);
+    let (total, _) = pack_message(&mut frame, 0, &rpc, &[6; 16]).unwrap();
+    let with_length = |length: u32| {
+        let mut f = frame.clone();
+        crate::le::idx::put_u32(&mut f, MSG_ELEM_HEADER_BYTES + 8, length);
+        f
+    };
+
+    // Too short, checksum and sequence good: one read, 0x3a, consumed.
+    let mut short = with_length(0x10);
+    reseal(&mut short, MSG_ELEM_HEADER_BYTES + 0x10);
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    gsp.write_raw(&mut msgq, &short[..total]);
+    assert_eq!(
+        recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch).unwrap_err(),
+        NvStatus(0x3a)
+    );
+    assert_eq!((gsp.refreshes, gsp.msg_tail, idx.rx_seq), (1, 1, 1));
+
+    // 0xfffffff0: the checksum covers (0x30 + length) mod 2^32 = 0x20 bytes, all zero in the element
+    // header, so it passes whatever the stored checksum is; then 0x3a.
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    gsp.write_raw(&mut msgq, &with_length(0xffff_fff0)[..total]);
+    assert_eq!(
+        recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch).unwrap_err(),
+        NvStatus(0x3a)
+    );
+    assert_eq!((gsp.msg_tail, idx.rx_seq), (1, 1));
+
+    // Too short with a bad checksum fails the checksum first: three reads, 0x25.
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    gsp.write_raw(&mut msgq, &with_length(0x10)[..total]);
+    assert_eq!(
+        recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch).unwrap_err(),
+        NvStatus(0x25)
+    );
+    assert_eq!((gsp.refreshes, gsp.msg_tail, idx.rx_seq), (3, 1, 1));
+
+    // In range but past the one-page element: the checksum and payload take the second staging page
+    // as it is (here zero), and the element is received.
+    let mut long = with_length(0x1800);
+    reseal(&mut long, MSG_ELEM_HEADER_BYTES + 0x1800);
+    let mut gsp = LegacyGsp::new(PAGES);
+    let mut idx = RingIndices::new(PAGES);
+    crate::le::idx::zero(&mut scratch);
+    gsp.write_raw(&mut msgq, &long[..total]);
+    let received = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
+        .unwrap()
+        .unwrap();
+    let got = received.rpc;
+    let len = received.declared_payload_len;
+    assert_eq!((got.length, len), (0x1800, 0x1800 - RPC_HEADER_BYTES));
+    assert_eq!(
+        received.payload.len(),
+        MSG_PAGE_BYTES - MSG_ELEM_HEADER_BYTES - RPC_HEADER_BYTES
+    );
+    assert_eq!((gsp.msg_tail, idx.rx_seq), (1, 1));
+
+    // Past the scratch buffer (and past stock's staging area): refused with 0x2f, left queued.
+    for length in [0x3000, 0xffe0] {
+        let mut gsp = LegacyGsp::new(PAGES);
+        let mut idx = RingIndices::new(PAGES);
+        gsp.write_raw(&mut msgq, &with_length(length)[..total]);
+        assert_eq!(
+            recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch).unwrap_err(),
+            NvStatus(0x2f)
+        );
+        assert_eq!((gsp.msg_tail, idx.rx_seq), (0, 0));
+    }
 }
 
 /// A full command ring: stock `GspMsgQueueSendCommand` waits up to 1 s for each element's space

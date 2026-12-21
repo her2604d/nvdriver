@@ -351,18 +351,7 @@ impl RpcHeader {
         if bytes.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let hdr = Self {
-            header_version: rd(0),
-            signature: rd(4),
-            length: rd(8),
-            function: rd(12),
-            rpc_result: rd(16),
-            rpc_result_private: rd(20),
-            sequence: rd(24),
-            cpu_rm_gfid: rd(28),
-        };
+        let hdr = Self::read(bytes);
         if hdr.header_version != RPC_HEADER_VERSION {
             return Err(Error::BadVersion);
         }
@@ -373,6 +362,22 @@ impl RpcHeader {
             return Err(Error::BadLength);
         }
         Ok(hdr)
+    }
+
+    /// The header's fields as stored, without [`Self::decode`]'s checks; panics when `bytes` is shorter
+    /// than [`RPC_HEADER_BYTES`]. Stock's status queue (`GspMsgQueueReceiveStatus`, `_nv000342rm`) and
+    /// `_kgspRpcDrainOneEvent` never look at `header_version` or `signature` of a received message.
+    pub fn read(bytes: &[u8]) -> Self {
+        Self {
+            header_version: idx::u32(bytes, 0),
+            signature: idx::u32(bytes, 4),
+            length: idx::u32(bytes, 8),
+            function: idx::u32(bytes, 12),
+            rpc_result: idx::u32(bytes, 16),
+            rpc_result_private: idx::u32(bytes, 20),
+            sequence: idx::u32(bytes, 24),
+            cpu_rm_gfid: idx::u32(bytes, 28),
+        }
     }
 
     pub const fn status(&self) -> NvStatus {
@@ -1551,6 +1556,7 @@ pub struct ContinuationAssembler {
     received_bytes: usize,
     received_primary: bool,
     primary_status: u32,
+    has_gap: bool,
 }
 
 impl ContinuationAssembler {
@@ -1562,11 +1568,12 @@ impl ContinuationAssembler {
             received_bytes: 0,
             received_primary: false,
             primary_status: RPC_RESULT_SENTINEL,
+            has_gap: false,
         }
     }
 
     pub const fn is_complete(&self) -> bool {
-        self.received_primary && self.received_bytes >= self.expected_payload_len
+        self.received_primary && !self.has_gap && self.received_bytes >= self.expected_payload_len
     }
 
     pub const fn received_bytes(&self) -> usize {
@@ -1598,11 +1605,13 @@ impl ContinuationAssembler {
     }
 
     /// Feeds one decoded `(RpcHeader, payload)` packet into `out`, validating function/sequence
-    /// progression ([`Self::expects`]).
+    /// progression ([`Self::expects`]) and preserving the payload span declared by `hdr.length`.
     pub fn push(&mut self, hdr: &RpcHeader, payload: &[u8], out: &mut [u8]) -> Result<bool, Error> {
+        let declared_span = hdr.length.saturating_sub(RPC_HEADER_BYTES as u32) as usize;
         if !self.expects(hdr) {
             return Err(Error::BadSignature);
         }
+        let had_gap = self.has_gap;
         if !self.received_primary {
             self.received_primary = true;
             self.primary_status = hdr.rpc_result;
@@ -1610,7 +1619,7 @@ impl ContinuationAssembler {
         let rem = self
             .expected_payload_len
             .saturating_sub(self.received_bytes);
-        let take = payload.len().min(rem);
+        let take = if had_gap { 0 } else { payload.len().min(rem) };
         if self.received_bytes + take > out.len() {
             return Err(Error::BufferTooSmall);
         }
@@ -1619,6 +1628,7 @@ impl ContinuationAssembler {
             &payload[..take],
         );
         self.received_bytes += take;
+        self.has_gap = had_gap || payload.len() < declared_span;
         self.expected_seq = self.expected_seq.wrapping_add(1);
         Ok(self.is_complete())
     }
@@ -1935,6 +1945,56 @@ mod tests {
         assert!(asm.is_complete());
         assert_eq!(asm.primary_status(), NvStatus::OK);
         assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn continuation_assembler_never_fills_a_short_declared_span_from_later_bytes() {
+        let mut asm = ContinuationAssembler::new(0x1234, 7, 4);
+        let mut out = [0u8; 4];
+        let primary = RpcHeader::request(0x1234, 4, 7, 0);
+        assert!(!asm.push(&primary, b"AB", &mut out).unwrap());
+        let continuation = RpcHeader::continuation(2, 8);
+        assert!(
+            !asm.push(&continuation, b"CD", &mut out).unwrap(),
+            "assembler completed with shifted bytes {:?}",
+            out
+        );
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 2);
+        assert_eq!(&out[..2], b"AB");
+    }
+
+    #[test]
+    fn continuation_assembler_keeps_a_short_continuation_gap() {
+        let mut asm = ContinuationAssembler::new(0x1234, 20, 6);
+        let mut out = [0xEE; 6];
+        let primary = RpcHeader::request(0x1234, 2, 20, 0);
+        assert!(!asm.push(&primary, b"AB", &mut out).unwrap());
+        let short_cont = RpcHeader::continuation(4, 21);
+        assert!(!asm.push(&short_cont, b"CD", &mut out).unwrap());
+        let later_cont = RpcHeader::continuation(2, 22);
+        assert!(!asm.push(&later_cont, b"EF", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        assert_eq!(&out, b"ABCD\xee\xee");
+    }
+
+    #[test]
+    fn continuation_assembler_keeps_over_declared_bytes_incomplete() {
+        let mut asm = ContinuationAssembler::new(0x1234, 30, 4);
+        let mut out = [0u8; 4];
+        let primary = RpcHeader::request(0x1234, 6, 30, 0);
+        assert!(!asm.push(&primary, b"ABCD", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        let continuation = RpcHeader::continuation(2, 31);
+        assert!(
+            !asm.push(&continuation, b"EF", &mut out).unwrap(),
+            "a later continuation must not clear the over-declaration gap"
+        );
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        assert_eq!(&out, b"ABCD");
     }
 
     #[test]

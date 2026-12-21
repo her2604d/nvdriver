@@ -485,6 +485,46 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
         break;
     }
 }
+void nv_rs_hbm_clock_quiesce_abort_log(u32 gpu_id, u32 reason, u32 active_ndiv,
+                                       u32 detail, u32 dbe_urgent, u32 streak)
+{
+    const char *why;
+
+    switch (reason) {
+    case 1:
+        why = "previous PFIFO scheduler hold still pending";
+        break;
+    case 2:
+        why = "instability tracking slot busy";
+        break;
+    case 3:
+        why = "RMAPI lock contended";
+        break;
+    case 4:
+        why = "NV_PFIFO_SCHED_DISABLE pause failed";
+        break;
+    case 5:
+        why = dbe_urgent ? "NV_PGRAPH_STATUS did not drain within 250 ms"
+                         : "NV_PGRAPH_STATUS did not drain within 50 ms";
+        break;
+    case 6:
+        why = "pre-write quiescence check busy (counters/activity/epoch changed)";
+        break;
+    case 7:
+        why = "NV_PGRAPH_STATUS read failed (MMIO error, PRI fault, or bus loss)";
+        break;
+    default:
+        why = "unknown abort reason";
+        break;
+    }
+
+    /* Per-GPU rate limiting (first abort, reason change, every 10th repeat) is enforced by
+     * HbmDeferredStep::record_quiesce_abort; avoid a shared call-site ratelimit that could
+     * suppress first-abort or reason-change warnings across multi-GPU nodes. */
+    pr_warn(
+        "nvidia_rs: GV100 HBM2 active-quiesce backoff deferred (gpu=0x%08x active_ndiv=%u dbe=%u attempt=%u detail=0x%08x: %s)\n",
+        gpu_id, active_ndiv, dbe_urgent ? 1u : 0u, streak, detail, why);
+}
 static unsigned int v100_p0_gpc_ndiv = 511;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
 MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 172=1290MHz while NAFLL runs rigid open-loop SW_OVERRIDE_NDIV; explicit override e.g. 190=1425MHz or 204=1530MHz w/ PMU VOLT V/F scaling; 0=boot 555MHz)");

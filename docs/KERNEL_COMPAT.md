@@ -2,6 +2,26 @@
 
 Conditional compile guards and version-independent stock-parity patterns in the `kernel-open` C shims for Linux 5.15 through 7.4+.
 
+## ARM64 shadow call stack builds
+
+When the kernel enables `CONFIG_SHADOW_CALL_STACK`, the Rust core library must reserve x18 too. Install the pinned compiler's sources and populate Cargo's build-std cache once from the repository root.
+
+```sh
+rustup component add rust-src
+RUSTC_BOOTSTRAP=1 cargo -Zbuild-std=core build --locked --release --target aarch64-unknown-none -p nv-rs-abi
+```
+
+The normal `make modules` build and standalone codegen audits use that cache offline. Each configuration gets a private sysroot. Make prepares its `core` and `compiler_builtins` before the first Rust compilation, even when an audit runs before `make modules`. A missing Cargo cache entry stops the build.
+
+To exercise both direct compilation paths on an ARM64 SCS host, run these commands in a fresh checkout after populating the Cargo cache. The nonempty flag selects the architecture audit's direct compilation path.
+
+```sh
+make -f tests/software-manager/codegen.mk
+RUST_KERNEL_EXTRA_FLAGS=-Cdebuginfo=0 sh tools/test_gpu_arch_codegen.sh
+```
+
+With SCS enabled, the module checker reserves x18 and permits only the standard link-register push and pop through it. The checker also rejects NEON/FP use, memory helper calls and excessive stack frames. A successful build establishes no hardware result.
+
 ## Stock-parity version-independent patterns
 
 Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogether, we mirror stock directly:

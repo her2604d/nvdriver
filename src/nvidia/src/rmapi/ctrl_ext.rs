@@ -520,18 +520,36 @@ pub fn dev_gpu_get_sparse_texture_compute_mode(
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let is_maxwell = matches!(
-        (architecture, implementation),
-        (0x110, 7 | 8) | (0x120, 0 | 4 | 6)
-    );
-    let fb_mib = (fb_size_bytes.saturating_add(0xfffff) >> 20).max(0x80);
-    if !is_maxwell || fb_mib.saturating_mul(0x400) <= 0x3e87f {
+    if !sparse_texture_compute_default(architecture, implementation, fb_size_bytes) {
         return status::NOT_SUPPORTED;
     }
     put_u32(params, 0, 1);
     put_u32(params, 4, 1);
     put_u32(params, 8, 1);
     status::OK
+}
+
+/// Whether stock's default sparse-texture/compute mode is enabled for this Maxwell GPU.
+/// `_nv005825rm` establishes the Maxwell chip property and `_nv040636rm` applies the
+/// framebuffer threshold (more than 250 MiB). The page-size control reuses this predicate only
+/// for GM107/GM108: it stands in for stock KernelGmmu `+0x498`, which `_nv040636rm` sets from the
+/// same threshold when `+0x4e8` is clear. GM200/GM204/GM206 do not use this predicate.
+pub fn sparse_texture_compute_default(
+    architecture: u32,
+    implementation: u32,
+    fb_size_bytes: u64,
+) -> bool {
+    let is_maxwell = matches!(
+        (architecture, implementation),
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6)
+    );
+    let rounded_fb_mib = fb_size_bytes.saturating_add(0xfffff) >> 20;
+    let fb_mib = if rounded_fb_mib < 0x80 {
+        0x80
+    } else {
+        rounded_fb_mib
+    };
+    is_maxwell && fb_mib.saturating_mul(0x400) > 0x3e87f
 }
 
 /// `0x2080a709` (`_nv058610rm`): `u64::from(*(u32*)(gpu+0x6b40))`, then `OK`.

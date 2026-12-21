@@ -4,10 +4,12 @@
 full release (`620.73.04`).  580.178.04 stays the parity reference (`version.mk`); 620 is
 supported alongside it.  Setting a target makes the exact stock symbol/CRC gate mandatory
 (it is never skipped for a release mismatch) and refuses a stock tree of another release.
+The modeset check also accepts the majors of the compiled-in driver profiles (`modeset_majors`,
+e.g. `615.71.09`); the UVM check keeps `UVM_SYMBOL_COUNT`'s.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 import os
 from pathlib import Path
 import subprocess
@@ -17,23 +19,40 @@ ENV = "NV_RS_TARGET_STOCK_ABI"
 UVM_SYMBOL_COUNT = {"580": 76, "620": 79}
 
 
-def target_abi(arg: str | None) -> str | None:
-    """The requested target ('580', '620', '620.73.04', ...), argument first, then environment."""
+def target_abi(arg: str | None, majors: Iterable[str] | None = None) -> str | None:
+    """The requested target ('580', '620', '620.73.04', ...), argument first, then environment.
+
+    `majors` is the set of release majors the calling check supports; the default is the UVM bridge's
+    (`UVM_SYMBOL_COUNT`), and the modeset check passes its own (`modeset_majors`).
+    """
+    supported = frozenset(UVM_SYMBOL_COUNT if majors is None else majors)
     value = (arg or os.environ.get(ENV) or "").strip()
     if not value:
         return None
     parts = value.split(".")
     major = parts[0]
     if (
-        major not in UVM_SYMBOL_COUNT
+        major not in supported
         or len(parts) not in (1, 3)
         or not all(p.isdigit() for p in parts)
     ):
         raise SystemExit(
             f"ERROR: unsupported target stock ABI {value!r}; expected one of "
-            f"{', '.join(sorted(UVM_SYMBOL_COUNT))} or a full release such as 620.73.04"
+            f"{', '.join(sorted(supported))} or a full release such as 620.73.04"
         )
     return value
+
+
+def modeset_majors(profile_dir: Path) -> frozenset[str]:
+    """Release majors the modeset bridge can target: the UVM bridge's, and those of the compiled-in driver profiles
+    (`src/nvidia/src/profile/v<major>_<minor>_<patch>.rs`), the releases `kernel-open/modeset_bridge/Kbuild` accepts
+    for `NV_RS_MODESET_RELEASE`. The UVM bridge's symbol-count policy (`UVM_SYMBOL_COUNT`) is not widened."""
+    majors = set(UVM_SYMBOL_COUNT)
+    for profile in profile_dir.glob("v*.rs"):
+        major = profile.stem[1:].split("_")[0]
+        if major.isdigit():
+            majors.add(major)
+    return frozenset(majors)
 
 
 def matches(target: str, stock_version: str) -> bool:

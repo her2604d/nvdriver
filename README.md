@@ -276,6 +276,8 @@ ARCH=arm64 make modules
 python3 tools/mock_gv100_diff.py
 make uvm-bridge && python3 tools/check_uvm_symbol_conformance.py
 make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
+# bridge for the stock nvidia-modeset.ko of a driver profile (ga10x_gsp_rm=615.71.09; 615 interface form)
+make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09
 ```
 
 ### Install & Module Options

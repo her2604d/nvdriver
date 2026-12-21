@@ -110,7 +110,7 @@ case "$GSP_RM" in
     580) INSMOD_ARGS="$INSMOD_ARGS $(nv_rs_release_args 580 "$NV_VER")" ;;
     # the exact release, not the major: the firmware and userspace checks are for 615.71.09, and `615` would pick
     # the newest compiled-in 615 profile
-    615) INSMOD_ARGS="$INSMOD_ARGS $(nv_rs_release_args 615 "$NV_RS_RELEASE_615")" ;;
+    615) INSMOD_ARGS="$INSMOD_ARGS $(nv_rs_release_args 615 615.71.09)" ;;
     *) echo "ABORT: GSP_RM must be 580 (580.178.04) or 615 (615.71.09)" >&2; exit 1 ;;
 esac
 # EXTRA_INSMOD: further module parameters for a diagnostic run, e.g. EXTRA_INSMOD="gsp_route_trace=1". The ones
@@ -381,7 +381,7 @@ check_userspace615() {
     esac
 }
 
-# AGENTS.md section 1.4: tools/validate_all.sh passes on this tree before anything runs on hardware (prepare's
+# AGENTS.md section 1.5: tools/validate_all.sh passes on this tree before anything runs on hardware (prepare's
 # reference run included). --offline: its live step would insmod nvidia_rs here, which the trial does itself.
 # A pass is reused for the same clean commit and kernel (the gate takes long); a tree with uncommitted or untracked
 # files is validated every time. There is no way to skip it: `run` refuses unless the config records a pass for the
@@ -391,7 +391,7 @@ offline_gate() {
     rev=$(gate_key) || die "cannot identify the offline gate source tree"
     status=$(git -C "$REPO" status --porcelain --untracked-files=normal) \
         || die "cannot inspect the offline gate source tree"
-    [ "${SKIP_OFFLINE_GATE:-0}" = 0 ] || die "SKIP_OFFLINE_GATE is not supported: the offline gate has to pass before any hardware run (AGENTS.md 1.4)"
+    [ "${SKIP_OFFLINE_GATE:-0}" = 0 ] || die "SKIP_OFFLINE_GATE is not supported: the offline gate has to pass before any hardware run (AGENTS.md 1.5)"
     # reused only for a tree with nothing uncommitted or untracked (the build below uses the same tree) and the
     # same target kernel
     if [ -z "$status" ] && [ "$(cat "$PREP/validate.ok" 2>/dev/null)" = "passed $rev" ]; then
@@ -966,7 +966,7 @@ run() {
     krel=$(cfg KREL); BDF=$(cfg BDF); ko_sha=$(cfg KO_SHA256)
     [ "$(uname -r)" = "$krel" ] || die "running kernel $(uname -r), prepared for $krel"
     sha_ok "$KO" "$ko_sha" || die "$PREP/nvidia_rs.ko does not match the prepared config (changed since prepare?)"
-    # AGENTS.md 1.4: no hardware work without a passed offline gate for the revision the module was built from
+    # AGENTS.md 1.5: no hardware work without a passed offline gate for the revision the module was built from
     case "$(cfg OFFLINE_GATE)" in
         "passed $(cfg GATE_KEY)") ;;
         *) die "offline gate for this build is '$(cfg OFFLINE_GATE)', not 'passed $(cfg GATE_KEY)' (the tree or kernel changed during prepare?): rerun prepare (it runs tools/validate_all.sh --offline)" ;;

@@ -93,6 +93,10 @@ struct list_head {
     struct list_head *next, *prev;
 };
 static inline void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }
+struct completion { bool done; };
+static inline void init_completion(struct completion *c) { c->done = false; }
+typedef struct { bool inited; } wait_queue_head_t;
+static inline void init_waitqueue_head(wait_queue_head_t *wq) { wq->inited = true; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     struct list_head *p = h->prev;
     n->next = h;
@@ -191,6 +195,11 @@ struct nv_rs_drm_device {
     bool is_placeholder;
     bool removing;
     bool mode_config_inited;
+    struct mutex gem_lock;
+    struct list_head gem_list;
+    struct completion kms_detached;
+    unsigned int semsurf_cancels;
+    wait_queue_head_t semsurf_cancels_wq;
     struct mutex master_lock;
     struct drm_file *active_master_file;
     struct file *active_master_filp;
@@ -255,6 +264,17 @@ static struct nv_kms_ops nv_kms = {
     .set_drm_master = record_set_master,
     .release_issuer_permissions = NULL,
 };
+
+/* The removal's KMS detach (nv_rs_drm_detach_kms) without GEM objects: the device goes at the unplug. */
+static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev) {
+    void *kms = nv_dev->kms_dev;
+
+    if (!kms)
+        return;
+    nv_dev->kms_dev = NULL;
+    nv_dev->kms_detached.done = true;
+    nv_kms.close_device(kms);
+}
 
 static bool modeset = false;
 static bool fbdev = false;

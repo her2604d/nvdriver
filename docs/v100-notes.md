@@ -4,6 +4,8 @@ This page summarizes what works today on **Tesla V100** (`SXM2`, `SXM3`, `PCIe 1
 
 For raw parity tables and disassembly notes, see [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md#verified-workloads--subsystem-parity-gv100-tesla-v100). Power management, VBIOS V/F (`1530 MHz` explicit + P8 idle), 4-GPU NVLink CE topology, multi-replica TSG preemption, SM ECC / PBDMA RC recovery, and automatic per-GPU calibration (`nvdriver-tune`) are merged on `master` ([#1196](https://github.com/nvdriver/nvdriver/pull/1196), [#1216](https://github.com/nvdriver/nvdriver/pull/1216), [#1676](https://github.com/nvdriver/nvdriver/pull/1676), [#1697](https://github.com/nvdriver/nvdriver/pull/1697), [#1703](https://github.com/nvdriver/nvdriver/pull/1703), [#1862](https://github.com/nvdriver/nvdriver/pull/1862), [#1871](https://github.com/nvdriver/nvdriver/pull/1871)).
 
+For the 7.5 MHz clock grid and worked examples, see [GV100 fabric clock rounding](gv100-fabric-clocks.md).
+
 ---
 
 ## Performance vs. NVIDIA's Official Driver (Tesla V100-SXM2-32GB)
@@ -58,7 +60,7 @@ All paired single-GPU and 2-GPU comparisons below ran on the **exact same physic
 
 ## Built-in Unlocks & Useful V100 Module Parameters
 
-- **Opt-in HBM2 Clock Unlock (`v100_hbm_ndiv=82`):** Unlocks `1107 MHz` HBM2 (V100S factory spec, **+26.2% memory bandwidth**, `>1 TB/s` per card), runtime-writable (`0644`), with automatic rollback on error and clean restore on unload. Defaults to stock `877.5 MHz` (`v100_hbm_ndiv=0`) for safety across all silicon bins; intermediate steps `78` (`1053 MHz`) and `80` (`1080 MHz`) are also available.
+- **Opt-in HBM2 Clock Unlock (`v100_hbm_ndiv=82`):** Unlocks `1107 MHz` HBM2 (V100S factory spec, **+26.2% memory bandwidth**, `>1 TB/s` per card), runtime-writable (`0644`), with automatic rollback on error and clean restore on unload. Defaults to stock `877.5 MHz` (`v100_hbm_ndiv=0`) for safety across all silicon bins; intermediate steps `78` (`1053 MHz`) and `80` (`1080 MHz`) are also available. Note: live sysfs writes apply on the next organically idle 1 Hz tick (zero GR/FB activity and no concurrent RMAPI/NVML allocations), so under sustained load or frequent NVML polling set `v100_hbm_ndiv` at module load in `/etc/modprobe.d/` for deterministic clock changes; active ECC backoffs preserve their bounded active-quiesce deadline across a live downward write only when the written target reaches or beats the required safety rung (weaker overrides supersede the pending backoff).
 - **Live PMU V/F, Power-Cap & P8 Idle (`v100_pmu_volt=1`, `idle_pstate=1`, default-on on `master`):** Automatic VBIOS-driven V/F scaling (auto open-loop GPC capped at `1290 MHz` per [#1676](https://github.com/nvdriver/nvdriver/pull/1676); explicit `v100_p0_gpc_ndiv=190/204` or [`nvdriver-tune`](AUTO_TUNE.md) unlocks `1425–1530 MHz`), 5 Hz power-cap governor, `nvidia-smi -pl` runtime power-limit control, and P8 `300 MHz / 650 mV` idle downclocking.
 - **Automatic Per-GPU Calibration & Fault Ratchet ([`nvdriver-tune`](AUTO_TUNE.md)):** Installed alongside `nvidia_rs` by `./install.sh`, calibrates unprofiled idle V100s across the HBM2 and GPC ladders, stores hardware-ID-bound ceilings, and steps a card down live on attributed Xid/HBM backoff events.
 - **CUDA 13 Compatibility (`volta-forever`):** `./install.sh` automatically installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) on Volta `GV100` GPUs so modern CUDA 13 toolkits continue working seamlessly on `sm_70` (opt out with `SKIP_VOLTA_FOREVER=1`).

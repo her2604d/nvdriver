@@ -51,7 +51,7 @@
 use super::{
     pmu_command_memory::{Allocation, CommandMemory},
     pmu_events, pmu_irq_service,
-    pmu_reply::firmware_status,
+    pmu_reply::{self, firmware_status},
 };
 use nv_rs_abi::NvStatus;
 
@@ -90,6 +90,7 @@ pub const MEMORY_CHECK_LINE: u32 = 0xc3;
 pub const STATUS_PRESET: u8 = 0x1b;
 
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
+pub const STATE_IN_USE: NvStatus = NvStatus::STATE_IN_USE;
 pub const NOT_READY: NvStatus = NvStatus(0x55);
 pub const INVALID_STATE: NvStatus = NvStatus(0x40);
 pub const NO_MEMORY: NvStatus = NvStatus(0x1a);
@@ -127,6 +128,91 @@ impl Queue {
             Self::High => HPQ_OFFSET,
             Self::Low => LPQ_OFFSET,
         }
+    }
+}
+
+/// Fixed super-surface regions shared across requests whose host staging
+/// storage cannot be overwritten until a cancelled command referencing the
+/// region retires via its late reply (or `Transport::shut_down`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FixedSurface {
+    /// `VOLT_RAIL` `CMD_GET_STATUS` (`0x1e6da0`, `0xc10` bytes).
+    VoltRailStatus,
+}
+
+/// How [`Transport::receive`] copied a matched PMU reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplyCopy {
+    /// No matched reply was successfully copied (unpublished, timeout, refusal,
+    /// or `surface_read` error).
+    None,
+    /// `flags & 2 != 0`: 16 bytes copied into private scratch (`_nv052433rm`
+    /// `0xa07828`); caller buffer untouched.
+    PrivateShort,
+    /// `flags & 2 == 0`: full pending request slice copied into caller buffer
+    /// (`_nv052433rm` `0xa07b60`).
+    CallerFull,
+}
+
+impl ReplyCopy {
+    #[must_use]
+    pub const fn is_caller_full(self) -> bool {
+        matches!(self, Self::CallerFull)
+    }
+}
+
+/// Per-execution outcome and evidence captured from one [`Transport`] command
+/// without sticky transport-wide copy state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExecuteOutcome {
+    pub status: Result<NvStatus, NvStatus>,
+    /// Matches [`Transport::last_execute_published`].
+    pub published: bool,
+    pub reply_copy: ReplyCopy,
+    /// True if any newly irregular (number mismatch or bad checksum) or
+    /// queue-rejected MSGQ frame (`length + 4 >= MESSAGE_ELEMENT`,
+    /// `unit >= UNIT_LIMIT`, or `unit != 0 && bytes > MESSAGE_BYTES_LIMIT`)
+    /// was observed during this execution call, including pre-publication waits.
+    pub irregular: bool,
+}
+
+/// Fail-closed replacement classification of a `RM_PMU_RPC_ID_FAN_LOAD` result
+/// (stock divergence SD-28: stricter than stock `_nv052461rm`, which maps
+/// untouched caller `+5` without requiring full copy or clean MSGQ framing).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PmuFanLoadReply {
+    /// Published on a healthy transport with `ReplyCopy::CallerFull`, no newly
+    /// irregular or queue-rejected MSGQ frame, and `Ok(NvStatus::OK)`.
+    AckOk,
+    /// Unpublished exit or clean full-copy non-`OK`, non-`TIMEOUT` rejection.
+    Rejected(u32),
+    /// Published timeout (host or firmware `0x04`/`0x13`), non-full copy, newly
+    /// irregular or queue-rejected frame, failed transport, or
+    /// post-publication error (`0x8000_0000 | st`).
+    Uncertain(u32),
+}
+
+/// Classifies one `RM_PMU_RPC_ID_FAN_LOAD` [`ExecuteOutcome`] under fail-closed
+/// replacement policy (stock divergence SD-28).
+#[must_use]
+pub const fn classify_pmu_fan_load_reply(
+    outcome: ExecuteOutcome,
+    transport_failed: bool,
+) -> PmuFanLoadReply {
+    let code = match outcome.status {
+        Ok(st) | Err(st) => st.0,
+    };
+    if !outcome.published {
+        return PmuFanLoadReply::Rejected(code);
+    }
+    // stock divergence SD-28: require full caller copy, healthy transport, and
+    // zero newly irregular or queue-rejected MSGQ frames during the call before
+    // trusting an ACK or explicit firmware rejection.
+    let trusted = !transport_failed && outcome.reply_copy.is_caller_full() && !outcome.irregular;
+    match outcome.status {
+        Ok(st) if trusted && st.0 == NvStatus::OK.0 => PmuFanLoadReply::AckOk,
+        Ok(st) if trusted && st.0 != TIMEOUT.0 => PmuFanLoadReply::Rejected(st.0),
+        Ok(_) | Err(_) => PmuFanLoadReply::Uncertain(0x8000_0000 | code),
     }
 }
 
@@ -378,6 +464,8 @@ struct Pending {
     sequence: u8,
     bytes: usize,
     done: bool,
+    reply_copy: ReplyCopy,
+    fixed_surface: Option<FixedSurface>,
 }
 
 /// The driver's side of one command queue: which elements hold a command
@@ -432,6 +520,12 @@ pub struct Transport {
     /// The queue element of the same sequence (`Slot::element_byte`). Not a
     /// `[Slot; 64]`: initialising that in place becomes a memcpy call.
     cancelled_element: [u8; SEQUENCES as usize],
+    /// Cancelled sequence that still owns the fixed `VOLT_RAIL` `GET_STATUS`
+    /// super-surface region (`0x1e6da0`), if any. Set only in
+    /// `cancel_published` for a command explicitly scoped to that region, and
+    /// cleared only when that exact sequence retires in `take_cancelled` or in
+    /// `shut_down`.
+    volt_rail_status_owner: Option<u8>,
     /// The elements of each command queue, indexed by `Queue`.
     elements: [Elements; 2],
     /// The region command was accepted (OBJACR+37d).
@@ -452,6 +546,11 @@ pub struct Transport {
     /// True when the most recent `execute*` call completed the queue-head
     /// doorbell store (`queue.head()`), false when it returned before the store.
     last_execute_published: bool,
+    /// Per-call scratch flag reset on entry and cleared on exit of
+    /// `execute_with_scratch_scoped`, tracking newly irregular or
+    /// queue-rejected MSGQ frames throughout that call independently of the
+    /// saturating diagnostic counters.
+    execute_irregular: bool,
 }
 
 impl Default for Transport {
@@ -471,6 +570,7 @@ impl Default for Transport {
             // a memset call, which check_kernel_module.py refuses.
             cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
             cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
+            volt_rail_status_owner: None,
             elements: [Elements::default(); 2],
             region_sent: false,
             build: [[0; BUILD_FIELD_BYTES]; 2],
@@ -480,6 +580,7 @@ impl Default for Transport {
             detach_pending: false,
             interrupt_entry: None,
             last_execute_published: false,
+            execute_irregular: false,
         }
     }
 }
@@ -514,6 +615,56 @@ impl Transport {
         self.last_execute_published
     }
 
+    fn fixed_surface_owner(&self, surface: FixedSurface) -> Option<u8> {
+        match surface {
+            FixedSurface::VoltRailStatus => self.volt_rail_status_owner,
+        }
+    }
+
+    fn fixed_surface_owner_mut(&mut self, surface: FixedSurface) -> &mut Option<u8> {
+        match surface {
+            FixedSurface::VoltRailStatus => &mut self.volt_rail_status_owner,
+        }
+    }
+
+    /// Returns whether `surface` is still held by an unretired cancelled
+    /// command and therefore cannot be overwritten yet.
+    pub fn is_fixed_surface_held(&self, surface: FixedSurface) -> bool {
+        self.fixed_surface_owner(surface).is_some()
+    }
+
+    /// Ensures `surface` is not still held by an unretired cancelled command
+    /// before the caller writes into that fixed super-surface region.
+    ///
+    /// When `surface` is held, runs at most one non-blocking interrupt service
+    /// pass (if `Io::interrupt_pass()` reports a pending PMU interrupt) so an
+    /// already-queued late reply can retire the cancelled owner, then rechecks
+    /// ownership. Does not start a timeout wait or publish any command.
+    pub fn try_acquire_fixed_surface<S: Io>(
+        &mut self,
+        io: &mut S,
+        surface: FixedSurface,
+    ) -> Result<NvStatus, NvStatus> {
+        if self.failed || self.pending.is_some() {
+            return Err(INVALID_STATE);
+        }
+        if !self.ready {
+            return Ok(NOT_READY);
+        }
+        if !self.is_fixed_surface_held(surface) {
+            return Ok(NvStatus::OK);
+        }
+        if io.interrupt_pass()? {
+            let mut scratch = [0u8; 0x18];
+            self.pass(io, &mut scratch)?;
+        }
+        Ok(if self.is_fixed_surface_held(surface) {
+            STATE_IN_USE
+        } else {
+            NvStatus::OK
+        })
+    }
+
     /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
     /// shift only runs once the range check has passed, so it can't overflow.
     fn cancelled_bit(sequence: u8) -> Option<u64> {
@@ -540,8 +691,10 @@ impl Transport {
         self.ready = false;
         self.pending = None;
         self.cancelled_mask = 0;
+        self.volt_rail_status_owner = None;
         self.memory = None;
         self.elements = [Elements::default(); 2];
+        self.execute_irregular = false;
     }
 
     /// The first message: _nv052433rm with the PMU not yet initialised.
@@ -601,11 +754,21 @@ impl Transport {
     /// the next element.  These three are refused here, after accesses the
     /// original also makes.
     ///
-    /// Replacement-only bound: the original's loop has none. One call takes at
-    /// most `RECEIVE_LIMIT` messages (twice the queue) and then refuses with
-    /// `INVALID_STATE`, after the same accesses the original made for them, so
-    /// a PMU that posts as fast as the reader consumes cannot hold the caller
-    /// here; every caller checks its own deadline between calls.
+    /// Replacement-only bounds:
+    /// * the original's loop has no message cap; one call takes at most
+    ///   `RECEIVE_LIMIT` messages (twice the queue) and then refuses with
+    ///   `INVALID_STATE`, after the same accesses the original made for them,
+    ///   so a PMU that posts as fast as the reader consumes cannot hold the
+    ///   caller here (every caller checks its own deadline between calls);
+    /// * the original (`_nv028644rm`/`_nv052433rm`) retains its message buffer
+    ///   across reads and reads reply `sequence` (+0x14) and `flags` (+0x15)
+    ///   without checking that the current element covers them; here the
+    ///   retained reply classification (`pmu_events::is_reply`) is preserved,
+    ///   and a classified reply must cover bytes +0x14..=0x15 within its
+    ///   declared length (`length + 4 <= taken`, checked via
+    ///   `pmu_reply::classify`), or it is refused with `NOT_SUPPORTED` after
+    ///   advancing `MSGQ_TAIL` without emitting a synthetic event, completing
+    ///   an active request, or retiring a cancelled slot.
     pub fn receive<S: Io>(&mut self, io: &mut S, reply: &mut [u8]) -> Result<(), NvStatus> {
         let mut taken_messages = 0u32;
         loop {
@@ -626,15 +789,17 @@ impl Transport {
             io.surface_read(MSGQ_OFFSET + position * MESSAGE_ELEMENT, &mut element)?;
             let message = MessageElement::parse(&element);
             if message.number != self.next_number || !message.checksum_ok {
-                self.irregular_messages += 1;
+                self.irregular_messages = self.irregular_messages.saturating_add(1);
+                self.execute_irregular = true;
             }
             self.next_number = message.number.wrapping_add(1);
             let rejected = u32::from(message.length) + 4 >= MESSAGE_ELEMENT
                 || message.unit >= UNIT_LIMIT
                 || (message.unit != 0 && message.bytes > MESSAGE_BYTES_LIMIT);
             if rejected {
+                self.execute_irregular = true;
                 io.write32(MSGQ_TAIL, position)?;
-                self.rejected_messages += 1;
+                self.rejected_messages = self.rejected_messages.saturating_add(1);
                 return Ok(());
             }
             if message.unit == 0 {
@@ -654,7 +819,8 @@ impl Transport {
             for (kept, byte) in self.message[..taken].iter_mut().zip(&element[..taken]) {
                 *kept = core::hint::black_box(*byte);
             }
-            if usize::from(message.length) + 4 > taken {
+            let declared = usize::from(message.length) + 4;
+            if declared > taken {
                 io.write32(MSGQ_TAIL, position)?;
                 return Err(NOT_SUPPORTED);
             }
@@ -669,7 +835,11 @@ impl Transport {
                 io.event(pmu_events::handler(key.0, key.1), &self.message)?;
                 continue;
             }
-            let (sequence, flags) = (self.message[0x14], self.message[0x15]);
+            let Ok(pmu_reply::Message::Command { sequence, flags }) =
+                pmu_reply::classify(&self.message[..declared])
+            else {
+                return Err(NOT_SUPPORTED);
+            };
             let pending = match self.pending {
                 Some(pending) if sequence == pending.sequence && !pending.done => pending,
                 _ => {
@@ -688,12 +858,16 @@ impl Transport {
             // and retires the sequence.
             self.pending = Some(Pending {
                 done: true,
+                reply_copy: ReplyCopy::None,
                 ..pending
             });
             let copied = Self::copy_reply(io, &pending, flags, reply);
+            if let (Ok(reply_copy), Some(active)) = (copied, self.pending.as_mut()) {
+                active.reply_copy = reply_copy;
+            }
             let retired = self.retire(io, pending.slot);
             // The copy failed first, so its status is the one to report.
-            copied.and(retired)?;
+            copied.map(|_| ()).and(retired)?;
         }
     }
 
@@ -704,19 +878,21 @@ impl Transport {
         pending: &Pending,
         flags: u8,
         reply: &mut [u8],
-    ) -> Result<(), NvStatus> {
+    ) -> Result<ReplyCopy, NvStatus> {
         let Slot { queue, index, .. } = pending.slot;
         let source = queue.offset() + index * COMMAND_ELEMENT + REQUEST_OFFSET;
         // With flags bit 1 the original copies 0x10 bytes into a buffer
         // of its own: the caller's request keeps what was posted.
         if flags & 2 != 0 {
             let mut short = [0u8; 0x10];
-            io.surface_read(source, &mut short)
+            io.surface_read(source, &mut short)?;
+            Ok(ReplyCopy::PrivateShort)
         } else {
             // A caller's buffer shorter than the pending request is a
             // refusal, never an index past its end.
             let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
-            io.surface_read(source, target)
+            io.surface_read(source, target)?;
+            Ok(ReplyCopy::CallerFull)
         }
     }
 
@@ -813,6 +989,66 @@ impl Transport {
         request: &mut [u8],
         scratch_bytes: usize,
     ) -> Result<NvStatus, NvStatus> {
+        self.execute_with_scratch_scoped(io, queue, request, scratch_bytes, None)
+            .status
+    }
+
+    /// Like [`Self::execute_with_scratch`], scoped to a shared fixed
+    /// super-surface region.
+    ///
+    /// Returns `Ok(STATE_IN_USE)` without allocating or publishing if `surface`
+    /// is still held by an unretired cancelled command. If the published
+    /// command exits before its reply arrives, `cancel_published` associates
+    /// `surface` with that cancelled sequence until its matching late reply
+    /// retires in `take_cancelled` or `shut_down` runs.
+    pub fn execute_with_scratch_for_fixed_surface<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+        surface: FixedSurface,
+    ) -> Result<NvStatus, NvStatus> {
+        self.execute_with_scratch_scoped(io, queue, request, scratch_bytes, Some(surface))
+            .status
+    }
+
+    fn execute_with_scratch_scoped<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+        fixed_surface: Option<FixedSurface>,
+    ) -> ExecuteOutcome {
+        self.execute_irregular = false;
+        let mut reply_copy = ReplyCopy::None;
+        let status = self.execute_with_scratch_inner(
+            io,
+            queue,
+            request,
+            scratch_bytes,
+            fixed_surface,
+            &mut reply_copy,
+        );
+        let irregular = core::mem::take(&mut self.execute_irregular);
+        ExecuteOutcome {
+            status,
+            published: self.last_execute_published,
+            reply_copy,
+            irregular,
+        }
+    }
+
+    fn execute_with_scratch_inner<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+        fixed_surface: Option<FixedSurface>,
+        reply_copy: &mut ReplyCopy,
+    ) -> Result<NvStatus, NvStatus> {
         self.last_execute_published = false;
         if self.failed {
             return Err(INVALID_STATE);
@@ -822,6 +1058,9 @@ impl Transport {
         }
         if !self.ready {
             return Ok(NOT_READY);
+        }
+        if fixed_surface.is_some_and(|surface| self.is_fixed_surface_held(surface)) {
+            return Ok(STATE_IN_USE);
         }
         if request.len() > REQUEST_BYTES_LIMIT {
             return Ok(TOO_LARGE);
@@ -895,6 +1134,8 @@ impl Transport {
             sequence,
             bytes: request.len(),
             done: false,
+            reply_copy: ReplyCopy::None,
+            fixed_surface,
         });
         // The pending record ends with this call on every exit: a provider
         // failure inside the wait must not leave it for a later caller's
@@ -907,8 +1148,11 @@ impl Transport {
         // An `Err` exit with the reply still outstanding is cancelled the
         // same way: the PMU may still own the command, so its sequence and
         // memory stay reserved until the late reply retires them.
-        if let Some(pending) = self.pending.take().filter(|pending| !pending.done) {
-            self.cancel_published(pending);
+        if let Some(pending) = self.pending.take() {
+            *reply_copy = pending.reply_copy;
+            if !pending.done {
+                self.cancel_published(pending);
+            }
         }
         let status = waited?;
         if status != NvStatus::OK {
@@ -1002,6 +1246,9 @@ impl Transport {
         let offset = self.cancelled_off.get(usize::from(sequence)).copied()?;
         let element = self.cancelled_element.get(usize::from(sequence)).copied()?;
         self.cancelled_mask &= !bit;
+        if self.volt_rail_status_owner == Some(sequence) {
+            self.volt_rail_status_owner = None;
+        }
         Some(Slot::from_element_byte(element, offset))
     }
 
@@ -1020,6 +1267,9 @@ impl Transport {
         *offset = pending.slot.heap_offset;
         *element = pending.slot.element_byte();
         self.cancelled_mask |= bit;
+        if let Some(surface) = pending.fixed_surface {
+            *self.fixed_surface_owner_mut(surface) = Some(pending.sequence);
+        }
     }
 
     /// _nv043191rm -> _nv016743rm for a GPU without SEC2-managed bootstrap:

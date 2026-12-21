@@ -141,7 +141,7 @@ release's own. 621.73.03 against 620.85.02 lists no item of its own, but carries
 Then: `python3 tools/driver_profile.py generate --check` (also run by `make check`; it reports a profile whose
 Rust files do not match its data and report, e.g. after a `report` or `add` that stopped before `generate` ended),
 `cargo test --workspace`, `make modules`, and the full gate `sh tools/validate_all.sh` (every step, the `live` one
-included: AGENTS.md section 1.4). The offline gate `prepare` runs (`validate_all.sh --offline`) does not replace it.
+included: AGENTS.md section 1.5). The offline gate `prepare` runs (`validate_all.sh --offline`) does not replace it.
 The offline gate includes EDU guest boots. Before running `prepare`, install BusyBox
 (the initramfs builder prefers `busybox.static` when available) and ensure
 `qemu-system-x86_64`, `flock` (util-linux or BusyBox), `ldd`, `cpio`, and `gzip` are on PATH.
@@ -167,6 +167,25 @@ the operator restarts with `sudo bash tools/ada_single_gpu_trial.sh reboot`. `NO
 only: a kernel panic still restarts the host after 30 seconds, through the `panic=30` the script requires on the
 kernel command line. The script knows `GSP_RM=580` and `615` (615.71.09) only: its
 firmware and userspace checks are per release, so a new release needs them added first.
+
+The Stage 1 desktop scripts (`tools/install_desktop_boot.sh` and `tools/reload_stage1.sh`, through
+`tools/desktop_release.sh`) need no change for a new profile: they accept the installed release (or
+`NV_RS_DRIVER_VERSION`) when it is 580.x or exactly the release of a profile compiled into the tree, and refuse any
+other, naming the profiles they know. A profile counts as compiled in when its file
+(`src/nvidia/src/profile/v<major>_<minor>_<patch>.rs`) exists and the registry (`src/nvidia/src/profile.rs`, written
+by `tools/driver_profile.py generate`) compiles it in. The scripts take that list from
+`python3 tools/driver_profile.py registry`, which prints the releases of the registry's generated profile block and
+refuses the block unless it is exactly what `generate` writes for them, as code (not inside a comment or string, no
+attribute before it). A hand edit there (a comment, a `#[cfg(...)]`, another layout) makes the scripts accept no
+profile release until `generate` runs again. `make modeset-bridge` and
+`tools/stock_abi.py` look at the file names only, so a profile file added by hand without a registry entry counts for
+them and not for the desktop scripts (rustc does not compile it). The registry says what a build of the checkout
+has; the module that is installed or loaded may come from another build. `generate` therefore also writes
+`kernel-open/nvidia/nv-rs-profiles.h`, which `nvidia_rs.ko` states as `modinfo -F nv_rs_profiles` (the compiled-in
+releases, oldest first), and install and reload refuse a staged `nvidia_rs.ko` that does not list the release before
+they change anything. Build the bridge for the release first
+(`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware
+(`/lib/firmware/nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin`) must be installed by its own driver.
 
 ## Regenerating
 

@@ -690,6 +690,8 @@ pub struct ServiceOutcome {
     pub pbdma_intr1: u32,
     pub pgraph_serviced: u32,
     pub sw_methods_serviced: u32,
+    /// A drain stopped before observing zero or acknowledged an unhandled trap.
+    pub pgraph_incomplete: bool,
     pub pgraph_exception: u32,
     pub pgraph_exception_detail: u32,
     pub pgraph_warp_esr: u32,
@@ -698,6 +700,34 @@ pub struct ServiceOutcome {
     pub fatal_inst_ptr: u64,
     pub stuck_mask: u32,
     pub rearmed_mask: u32,
+}
+
+impl ServiceOutcome {
+    /// Keep the bringup note for abnormal or mixed interrupts. A completed
+    /// software method alone is routine and would log at info level on every IRQ.
+    pub fn should_note_irq_serviced(&self, succeeded: bool) -> bool {
+        if self.pgraph_serviced == 0 && self.sw_methods_serviced == 0 {
+            return false;
+        }
+        !succeeded
+            || self.pgraph_serviced != PGRAPH_INTR_SW_METHOD
+            || self.sw_methods_serviced == 0
+            || self.pgraph_incomplete
+            || self.pfifo_serviced != 0
+            // A retry can retain detail from before the PFIFO acknowledgement
+            // even if the next pass sees only the software method.
+            || self.pfifo_bind_error != 0
+            || self.pfifo_sched_error != 0
+            || self.pfifo_chsw_error != 0
+            || self.pfifo_lb_error != 0
+            || self.pbdma_id_mask != 0
+            || self.pbdma_intr0 != 0
+            || self.pbdma_intr1 != 0
+            || self.pgraph_exception != 0
+            || self.pgraph_sm_global_esr != 0
+            || self.fatal_xid != 0
+            || self.stuck_mask != 0
+    }
 }
 
 /// Resolves the faulting channel's instance-block descriptor (`bit 31 = VALID`,
@@ -821,9 +851,13 @@ impl StormGuardedServicer {
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
     ) -> Result<(bool, bool), NvStatus> {
+        // Only a read of zero proves completion. Keep the flag on deferral,
+        // the iteration cap or I/O error, even if a later drain succeeds.
+        let mut incomplete = core::mem::replace(&mut outcome.pgraph_incomplete, true);
         for _ in 0..64 {
             let gr_intr = io.read32(PGRAPH_INTR)?;
             if gr_intr == 0 {
+                outcome.pgraph_incomplete = incomplete;
                 return Ok((true, false));
             }
             if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 && !sink.can_accept() {
@@ -846,7 +880,7 @@ impl StormGuardedServicer {
                             let v = io.read32(PGRAPH_SW_023C_REG)?;
                             io.write32(PGRAPH_SW_023C_REG, v | 0x0200_0000)?;
                         }
-                        _ => {}
+                        _ => incomplete = true,
                     },
                     0x0238 => {
                         let mut v = io.read32(PGRAPH_SW_0238_0250_REG)?;
@@ -871,7 +905,7 @@ impl StormGuardedServicer {
                         };
                         io.write32(PGRAPH_SW_0238_0250_REG, next)?;
                     }
-                    _ => {}
+                    _ => incomplete = true,
                 }
                 io.write32(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD)?;
                 outcome.sw_methods_serviced = outcome.sw_methods_serviced.saturating_add(1);
@@ -1181,6 +1215,7 @@ mod tests {
     struct FakeGpu {
         regs: BTreeMap<u32, u32>,
         stuck_pmc: u32,
+        after_sw: std::collections::VecDeque<(u32, u32)>,
     }
 
     impl FakeGpu {
@@ -1188,6 +1223,7 @@ mod tests {
             Self {
                 regs: BTreeMap::new(),
                 stuck_pmc: 0,
+                after_sw: Default::default(),
             }
         }
         fn set(&mut self, reg: u32, val: u32) {
@@ -1218,6 +1254,13 @@ mod tests {
                 PFIFO_INTR_0 | PFIFO_INTR_RUNLIST | PGRAPH_INTR => {
                     let cur = self.get(offset);
                     self.regs.insert(offset, cur & !value);
+                    if offset == PGRAPH_INTR
+                        && value == PGRAPH_INTR_SW_METHOD
+                        && let Some((intr, addr)) = self.after_sw.pop_front()
+                    {
+                        self.set(PGRAPH_INTR, intr);
+                        self.set(PGRAPH_TRAPPED_ADDR, addr);
+                    }
                 }
                 PMC_INTR_EN_SET_0 => {
                     let cur = self.get(PMC_INTR_EN_0);
@@ -1249,8 +1292,81 @@ mod tests {
         assert_eq!(out.sw_methods_serviced, 1);
         assert_eq!(out.stuck_mask, 0);
         assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+        assert!(!out.should_note_irq_serviced(true));
+        assert!(out.should_note_irq_serviced(false));
         assert_eq!(gpu.get(PGRAPH_SW_0238_0250_REG), 0x1000_0000);
         assert_eq!(gpu.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn irq_notes_keep_faults_and_mixed_service() {
+        let mut out = ServiceOutcome::default();
+        assert!(!out.should_note_irq_serviced(false));
+        out.pgraph_serviced = PGRAPH_INTR_SW_METHOD;
+        assert!(out.should_note_irq_serviced(true)); // No completed method yet.
+        out.sw_methods_serviced = 1;
+        for abnormal in [
+            ServiceOutcome {
+                stuck_mask: PMC_BIT_PGRAPH,
+                ..out
+            },
+            ServiceOutcome {
+                fatal_xid: XID_PBDMA_ERROR,
+                ..out
+            },
+            ServiceOutcome {
+                pfifo_serviced: PFIFO_INTR_0_PBDMA_INTR,
+                ..out
+            },
+            ServiceOutcome {
+                pfifo_bind_error: 0x1234,
+                ..out
+            },
+            ServiceOutcome {
+                pbdma_id_mask: 1,
+                pbdma_intr0: PPBDMA_INTR_0_DEVICE,
+                ..out
+            },
+            ServiceOutcome {
+                pgraph_serviced: PGRAPH_INTR_SW_METHOD | PGRAPH_INTR_EXCEPTION,
+                ..out
+            },
+        ] {
+            assert!(abnormal.should_note_irq_serviced(true));
+        }
+    }
+
+    #[test]
+    fn unhandled_method_keeps_note_even_when_followed_by_a_handled_method() {
+        // Unknown address, then a known address with an unmatched selector.
+        for addr in [0x03fc, 0x023c] {
+            let mut gpu = FakeGpu::new();
+            gpu.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+            gpu.set(PGRAPH_TRAPPED_ADDR, addr);
+            gpu.after_sw.push_back((PGRAPH_INTR_SW_METHOD, 0x0250));
+            let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+            let out = svc.thread_service(&mut gpu).unwrap();
+            assert_eq!(out.sw_methods_serviced, 2);
+            assert_eq!(gpu.get(PGRAPH_INTR), 0);
+            assert!(out.should_note_irq_serviced(true));
+        }
+    }
+
+    #[test]
+    fn capped_pgraph_drain_keeps_note_and_rearms_pending_method() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        gpu.set(PGRAPH_TRAPPED_ADDR, 0x0250);
+        gpu.after_sw.extend([(PGRAPH_INTR_SW_METHOD, 0x0250); 64]);
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.sw_methods_serviced, 64);
+        assert_eq!(gpu.get(PGRAPH_INTR), PGRAPH_INTR_SW_METHOD);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+        assert!(out.should_note_irq_serviced(true));
+        svc.thread_service_into(&mut gpu, &mut out).unwrap();
+        assert_eq!(out.sw_methods_serviced, 65);
+        assert!(out.should_note_irq_serviced(true));
     }
 
     #[test]
@@ -2088,7 +2204,9 @@ mod tests {
         // When batch is full before clearing, stop without clearing and do not quarantine PGRAPH.
         let mut full_gpu = FakeGpu::new();
         full_gpu.set(PMC_INTR_0, PMC_BIT_PGRAPH);
-        full_gpu.set(PGRAPH_INTR, PGRAPH_INTR_EXCEPTION);
+        full_gpu.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        full_gpu.set(PGRAPH_TRAPPED_ADDR, 0x0250);
+        full_gpu.after_sw.push_back((PGRAPH_INTR_EXCEPTION, 0));
         full_gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE);
         full_gpu.set(FECS_CURRENT_CTX, 0x8000_0400);
         let mut svc2 = StormGuardedServicer::new(PMC_BIT_PGRAPH);
@@ -2103,6 +2221,8 @@ mod tests {
         assert_eq!(svc2.stuck_mask, 0);
         assert_eq!(svc2.active_mask, PMC_BIT_PGRAPH);
         assert_eq!(full_gpu.get(PGRAPH_INTR), PGRAPH_INTR_EXCEPTION);
+        assert_eq!(out2.sw_methods_serviced, 1);
+        assert!(out2.should_note_irq_serviced(true));
     }
 
     #[test]

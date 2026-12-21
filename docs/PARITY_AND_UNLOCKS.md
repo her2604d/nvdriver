@@ -30,7 +30,8 @@ Comparison of all **43 discrete GPU chip tuples** in NVIDIA **580.178.04** (`src
 615-2 to 615-8): GSP-RM 615 boot and unload, `nvidia-smi` / `-L` / `-q`, a CUDA round trip with the 615 `libcuda`, and
 the CUDA parity suite with every digest equal to the stock 615 reference (differences: `pageable_memory_access`,
 `total_mem` 414 MiB smaller). Known gaps: display class `0x73`, `MEMACCT_GET_IMPL`, the hwmon mirror (off in 615
-mode). RUSD (`0xde`: one per-GPU buffer GSP-RM writes, poll mask union, `rmapi::rusd`; in 615 mode, 580 mode keeps
+mode; the live hwmon poll now reads temperature, power, power limit, clocks and P-state from the RUSD buffer,
+offline only, not yet run on hardware). RUSD (`0xde`: one per-GPU buffer GSP-RM writes, poll mask union, `rmapi::rusd`; in 615 mode, 580 mode keeps
 the zeroed per-object `0xde` buffer) and HOST_GET_CAPS_V2 from the CPU-RM side were added after trial 615-9 and ran
 in trial 615-12 below: the RUSD buffer linked to GSP-RM and its objects and `0xde0001` control answered with status
 0 (`nvidia-smi -q` reports the power draw from it), and HOST_GET_CAPS_V2 (`0x00801402`) returned stock's reply
@@ -184,3 +185,17 @@ Measured live on an 8× Tesla V100-SXM2-32GB (256 GiB total HBM2) server running
 - **Remaining 8/48 NVLink endpoints on `geodd03`:** 40/48 links train cleanly to `ACTIVE (3)` with zero CRC drops; the remaining 8 endpoints (`1a:L0, 1b:L0, 3e:L1, 89:L0/L1/L4, b2:L0/L4`) pass `RXCAL = 0x1f` (`5` in `HWCFG 0x59040001` with `intr=0`, `3` in `INIT 0x49000000` with `intr=0x10010000`).
 - **Multi-architecture GSP-RM offline verification:** `oracle_gsp_620.py` passes **19/19** `620.70.06` GSP-RM struct/ABI parity checks (`diffs: []`), alongside **869/869** workspace unit/oracle tests and `10/10` kernel ABI hygiene checks (`largest_stack: 1000`).
 
+
+## Deliberate Divergences from Stock (native `nvidia_rs_modeset` + `nvidia_rs_drm`)
+
+These apply to the native modeset/DRM stack only, not to stock `nvidia-modeset.ko`/`nvidia-drm.ko` loaded through the bridge.
+
+- **No kernel mapping of video memory for PRIME importers.**
+  - A GEM object of video memory with a BAR1 address refuses a kernel mapping with `-EOPNOTSUPP` (`nv_rs_gem_vmap`), so `dma_buf_vmap()` of its PRIME export fails. The export gives importers no scatterlist either (`nv_rs_gem_get_sg_table`). An importer that needs a CPU kernel mapping of it, such as a DRM driver that reads an imported buffer through `vmap` (USB display drivers), therefore cannot use it.
+  - Stock nvidia-drm hands such an importer its write-combined BAR1 mapping (615.71.09 `nvidia-drm-gem-nvkms-memory.c:289-339`).
+  - Why: dma-buf has no way to withdraw a kernel mapping an importer holds (`move_notify` covers attachments, not `vmap`), so an importer's BAR1 address could outlive the GPU's removal for as long as the importer's userspace keeps the buffer.
+  - Exports of system memory are unaffected, and userspace `mmap` of video memory stays available (`nv_rs_gem_bar1_vm_ops`).
+- **A GPU's removal frees the devices that open `/dev/nvidia-modeset` files hold.**
+  - Stock NVKMS leaves its clients to userspace, and stock `nv_pci_remove` waits for them (615.71.09 `nvidia-modeset-linux.c:889-896`).
+  - The native stack refuses new device references to a GPU being removed. It frees each file's device on that GPU as `FREE_DEVICE` would, so no open `/dev/nvidia-modeset` file holds the removal (`nv_rs_modeset_revoke_gpu_devices`). The file's device handle afterwards behaves like any unknown handle.
+  - The native DRM device gives its KMS device back when it is unplugged, as stock nvidia-drm frees it at the removal (615.71.09 `nvidia-drm-drv.c:2276-2285`, `nv_drm_dev_unload` `:926-982`), so a DRM client that keeps the unplugged device open no longer delays the removal (`nv_rs_drm_detach_kms`). Each GEM object's KMS memory is freed then, except system memory with pages, which an exported DMA-BUF's importer or a kernel vmap may still use: it stays with the object until the object's final release, as stock keeps a GEM object's pages until then (`nvidia-drm-gem-nvkms-memory.c:39-76`).

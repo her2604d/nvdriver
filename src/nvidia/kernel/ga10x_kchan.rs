@@ -24,20 +24,20 @@ use nv_rs_core::gpu::gsp_gmc::rm_layout::ChannelAlloc;
 use nv_rs_core::gpu::kchan::{self, Build, ChannelMemory, Classes, PageRuns, Rpc, Spec, Step};
 
 unsafe extern "C" {
-    fn nv_rs_rmapi_os_alloc_pages(
+    pub(crate) fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,
         contiguous: bool,
         cache: u32,
         token: *mut u64,
     ) -> u32;
-    fn nv_rs_rmapi_os_free_pages(token: u64);
-    fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
-    fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
-    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
-    fn nv_rs_rmapi_os_mem_pin_atomic(gpu_id: u32, token: u64, offset: u64, length: u64) -> u32;
-    fn nv_rs_rmapi_os_mem_unpin_atomic(token: u64);
-    fn nv_rs_rmapi_os_abandon_pages(token: u64);
+    pub(crate) fn nv_rs_rmapi_os_free_pages(token: u64);
+    pub(crate) fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
+    pub(crate) fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_mem_pin_atomic(gpu_id: u32, token: u64, offset: u64, length: u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_mem_unpin_atomic(token: u64);
+    pub(crate) fn nv_rs_rmapi_os_abandon_pages(token: u64);
     fn nv_rs_os_tgid() -> u32;
 }
 
@@ -492,7 +492,7 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     }
     if !g.sys.is_open() {
         g.sys
-            .open(g.pci)
+            .open(g.pci, g.host_page_size)
             .map_err(|e| Fail::errno(Step::MethodBuffer, e))?;
     }
     let mut size = [0u8; 4];

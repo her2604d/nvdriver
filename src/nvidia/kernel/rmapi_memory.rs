@@ -2273,6 +2273,29 @@ pub unsafe extern "C" fn nv_rs_pinned_sources_add(
 static mut UVM_CPU_DMA_LEDGER: UvmCpuDmaLedger = UvmCpuDmaLedger::new();
 static mut UVM_CPU_DMA_SLOTS: KernelVec<UvmCpuDmaSlot> = KernelVec::new();
 
+#[inline]
+fn maybe_shrink_uvm_dma_storage(
+    ledger: &mut UvmCpuDmaLedger,
+    slots: &mut KernelVec<UvmCpuDmaSlot>,
+) {
+    let Some(target_cap) = ledger.shrink_target(slots.cap()) else {
+        return;
+    };
+    if target_cap == 0 {
+        ledger.reset();
+        slots.clear_and_free();
+    } else {
+        // SAFETY: `UvmCpuDmaSlot` is a POD struct where all-zero bytes represent an empty slot
+        // (`occupied == false`, `next == 0`, zero record) and requires no `Drop`.
+        let shrunk = unsafe {
+            slots.reallocate_zeroed_with(target_cap, |old, new| ledger.compact_into(old, new))
+        };
+        if !shrunk {
+            ledger.note_shrink_failed();
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_dma_find(
     cpu_ptr: *mut c_void,
@@ -2361,9 +2384,13 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_insert(
             if slots.len() >= (u32::MAX as usize) {
                 return -12;
             }
+            let old_cap = slots.cap();
             let Some(idx) = slots.push(UvmCpuDmaSlot::new_pending(rec)) else {
                 return -12;
             };
+            if slots.cap() > old_cap {
+                ledger.clear_shrink_backoff();
+            }
             if ledger.link_appended(slots.as_mut_slice(), idx) {
                 0
             } else {
@@ -2385,6 +2412,7 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_cpu(
             if !out.is_null() {
                 unsafe { *out = rec };
             }
+            maybe_shrink_uvm_dma_storage(ledger, slots);
             true
         }
         None => false,
@@ -2415,11 +2443,20 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_detached_batch(
     let out = unsafe { core::slice::from_raw_parts_mut(out, capacity as usize) };
     let count = ledger.pop_detached_batch(slots.as_mut_slice(), &mut cur, out);
     unsafe { *head = cur };
+    if cur == 0 {
+        maybe_shrink_uvm_dma_storage(ledger, slots);
+    }
     count as u32
 }
 
 /// Drain a bounded batch of initialized output records under the existing
 /// UVM DMA mutex. No allocation or DMA unmapping occurs in this function.
+///
+/// Exclusively invoked from `nv_rs_uvm_drain_cpu_dma_ht()`'s unconditional
+/// full-drain loop during module teardown, so mid-drain compactions are
+/// deliberately skipped (avoiding allocations during teardown) and
+/// `maybe_shrink_uvm_dma_storage()` is only called once `live_count == 0`,
+/// where `shrink_target()` returns either `None` or `Some(0)` (pure free).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(
     out: *mut UvmCpuDmaRecord,
@@ -2432,7 +2469,11 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
     // SAFETY: the C caller supplies capacity initialized, exclusive records.
     let out = unsafe { core::slice::from_raw_parts_mut(out, capacity as usize) };
-    ledger.pop_batch(slots.as_mut_slice(), out) as u32
+    let count = ledger.pop_batch(slots.as_mut_slice(), out);
+    if count > 0 && ledger.live_count() == 0 {
+        maybe_shrink_uvm_dma_storage(ledger, slots);
+    }
+    count as u32
 }
 
 #[unsafe(no_mangle)]
@@ -2594,6 +2635,288 @@ mod tests {
             assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), 0);
             assert!(!nv_rs_sysmem_may_release(dummy, 32, true));
             assert_eq!(counts(), (0, 1, 1));
+        }
+    }
+
+    #[test]
+    fn ffi_uvm_cpu_dma_shrinks_after_peak_and_frees_when_idle() {
+        use nv_rs_core::rmapi::alloc_registry::{
+            UVM_DMA_EMPTY_KEEP_CAP, UVM_DMA_SHRINK_FLOOR_CAP, UVM_DMA_SHRINK_RETRY_BASE_INSERTS,
+        };
+        static UVM_DMA_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct UvmDmaTestCleanup(std::sync::MutexGuard<'static, ()>);
+        impl Drop for UvmDmaTestCleanup {
+            fn drop(&mut self) {
+                // SAFETY: `UVM_DMA_TEST_SERIAL` exclusively serializes test access to the
+                // global `UVM_CPU_DMA_LEDGER` and `UVM_CPU_DMA_SLOTS` statics.
+                unsafe { nv_rs_uvm_dma_release_storage() };
+            }
+        }
+        let _cleanup = UvmDmaTestCleanup(
+            UVM_DMA_TEST_SERIAL
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        // SAFETY: `_cleanup` holds `UVM_DMA_TEST_SERIAL`, providing exclusive access to
+        // `UVM_CPU_DMA_LEDGER` and `UVM_CPU_DMA_SLOTS` (the only test touching them), and
+        // every output pointer passed to the `nv_rs_uvm_dma_*` FFI functions points to
+        // initialized stack storage while opaque `cpu`/`page`/`dev` pointers are never
+        // dereferenced by the ledger.
+        unsafe {
+            nv_rs_uvm_dma_release_storage();
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 0);
+
+            // 1. Grow slab to 4,096 slots (well into vmalloc territory).
+            let dev_a = 0xdead_0001usize as *mut c_void;
+            let dev_b = 0xdead_0002usize as *mut c_void;
+            for i in 1..=4096usize {
+                let cpu = (i * 0x1000) as *mut c_void;
+                let page = (0x8000_0000 + i * 0x40) as *mut c_void;
+                let dev = if i <= 2 { dev_b } else { dev_a };
+                let mut existing = 0u64;
+                assert_eq!(
+                    nv_rs_uvm_dma_insert(cpu, page, 1, dev, (i as u64) * 0x1000, &mut existing),
+                    0
+                );
+            }
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 4096);
+
+            // 2. Pop all transient dev_a entries leaving 2 persistent dev_b entries (e.g. uvmch staging).
+            //    Slab must compact down to UVM_DMA_SHRINK_FLOOR_CAP (256) with both entries intact!
+            let mut rec = UvmCpuDmaRecord::default();
+            for i in 3..=4096usize {
+                let cpu = (i * 0x1000) as *mut c_void;
+                assert!(nv_rs_uvm_dma_pop_cpu(cpu, &mut rec));
+                assert_eq!(rec.dma, (i as u64) * 0x1000);
+            }
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 2);
+            assert_eq!(
+                (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                UVM_DMA_SHRINK_FLOOR_CAP
+            );
+            for i in 1..=2usize {
+                let mut dma = 0u64;
+                assert!(nv_rs_uvm_dma_find((i * 0x1000) as *mut c_void, 1, &mut dma));
+                assert_eq!(dma, (i as u64) * 0x1000);
+            }
+
+            // 3. Detach remaining dev_b entries: slab MUST NOT free while dead_head is in flight,
+            //    and MUST free completely to 0 once the final detached batch completes.
+            let mut dead_head = nv_rs_uvm_dma_detach_dev(dev_b);
+            assert_ne!(dead_head, 0);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 0);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).detached_count(), 2);
+            assert_eq!(
+                (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                UVM_DMA_SHRINK_FLOOR_CAP
+            );
+            let mut batch = [UvmCpuDmaRecord::default(); 1];
+            assert_eq!(
+                nv_rs_uvm_dma_pop_detached_batch(&mut dead_head, batch.as_mut_ptr(), 1),
+                1
+            );
+            assert_ne!(dead_head, 0);
+            assert_eq!(
+                (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                UVM_DMA_SHRINK_FLOOR_CAP
+            );
+            assert_eq!(
+                nv_rs_uvm_dma_pop_detached_batch(&mut dead_head, batch.as_mut_ptr(), 1),
+                1
+            );
+            assert_eq!(dead_head, 0);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).detached_count(), 0);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 0);
+
+            // 4. Tiny burst (<= UVM_DMA_EMPTY_KEEP_CAP) stays warm without churning allocator.
+            for i in 1..=8usize {
+                let cpu = (i * 0x1000) as *mut c_void;
+                let page = (0x9000_0000 + i * 0x40) as *mut c_void;
+                let mut existing = 0u64;
+                assert_eq!(
+                    nv_rs_uvm_dma_insert(cpu, page, 1, dev_a, (i as u64) * 0x1000, &mut existing),
+                    0
+                );
+            }
+            let small_cap = (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap();
+            assert!(small_cap > 0 && small_cap <= UVM_DMA_EMPTY_KEEP_CAP);
+            for i in 1..=8usize {
+                assert!(nv_rs_uvm_dma_pop_cpu((i * 0x1000) as *mut c_void, &mut rec));
+            }
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), small_cap);
+
+            // 5. Sustained OOM during shrink bounds retries logarithmically via occupancy
+            //    watermark instead of retrying on every subsequent pop, while still allowing
+            //    allocation-free full release (`target_cap == 0`) once `live_count` hits 0.
+            for i in 1..=4096usize {
+                let cpu = (i * 0x1000) as *mut c_void;
+                let page = (0xa000_0000 + i * 0x40) as *mut c_void;
+                let mut existing = 0u64;
+                assert_eq!(
+                    nv_rs_uvm_dma_insert(cpu, page, 1, dev_a, (i as u64) * 0x1000, &mut existing),
+                    0
+                );
+            }
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                crate::kernel_vec::test_oom::reset_attempts();
+                // Drain 4096 -> 1 under persistent OOM: first eligible at 512, then 256, 128,
+                // 64, 32, 16, 8, 4, 2, 1 => exactly 10 allocation attempts instead of 512.
+                for i in 2..=4096usize {
+                    assert!(nv_rs_uvm_dma_pop_cpu((i * 0x1000) as *mut c_void, &mut rec));
+                }
+                assert_eq!(crate::kernel_vec::test_oom::attempts(), 10);
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 1);
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+                let mut dma = 0u64;
+                assert!(nv_rs_uvm_dma_find(0x1000usize as *mut c_void, 1, &mut dma));
+                assert_eq!(dma, 0x1000);
+                // Popping the final entry reaches live_count == 0 and releases the slab with
+                // zero allocations even while OOM remains active.
+                assert!(nv_rs_uvm_dma_pop_cpu(0x1000usize as *mut c_void, &mut rec));
+                assert_eq!(crate::kernel_vec::test_oom::attempts(), 10);
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 0);
+            }
+
+            // 5b. Transient OOM on the final detached batch leaving one persistent mapping
+            //     recovers after a subsequent bounded insert/pop burst within existing
+            //     capacity (no slab growth, no full drainage to 0) while preserving the
+            //     persistent mapping.
+            for i in 1..=4096usize {
+                let cpu = (i * 0x1000) as *mut c_void;
+                let page = (0xc000_0000 + i * 0x40) as *mut c_void;
+                let dev = if i == 1 { dev_b } else { dev_a };
+                let mut existing = 0u64;
+                assert_eq!(
+                    nv_rs_uvm_dma_insert(cpu, page, 1, dev, (i as u64) * 0x1000, &mut existing),
+                    0
+                );
+            }
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+            let mut dead_transient = nv_rs_uvm_dma_detach_dev(dev_a);
+            assert_ne!(dead_transient, 0);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 1);
+            let mut batch_buf = [UvmCpuDmaRecord::default(); 16];
+            // Drain all but the final batch with allocation healthy (detached_count > 0 blocks
+            // shrink anyway), then fail ONLY the shrink triggered when the last detached batch
+            // completes at `live_count == 1`.
+            while (*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).detached_count() > 16 {
+                let n = nv_rs_uvm_dma_pop_detached_batch(
+                    &mut dead_transient,
+                    batch_buf.as_mut_ptr(),
+                    16,
+                );
+                assert_eq!(n, 16);
+                assert_ne!(dead_transient, 0);
+            }
+            {
+                let _transient_oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                crate::kernel_vec::test_oom::reset_attempts();
+                let n = nv_rs_uvm_dma_pop_detached_batch(
+                    &mut dead_transient,
+                    batch_buf.as_mut_ptr(),
+                    16,
+                );
+                assert!(n > 0);
+                assert_eq!(dead_transient, 0);
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).detached_count(), 0);
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 1);
+                assert_eq!(crate::kernel_vec::test_oom::attempts(), 1);
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+            }
+            // Allocation is now healthy again; run a bounded insert/pop burst strictly within
+            // the existing 4096-slot slab (never growing capacity) while keeping persistent
+            // entry #1 live the entire time.
+            let burst_len = UVM_DMA_SHRINK_RETRY_BASE_INSERTS;
+            for i in 2..(2 + burst_len) {
+                let cpu = (i * 0x1000) as *mut c_void;
+                let page = (0xd000_0000 + i * 0x40) as *mut c_void;
+                let mut existing = 0u64;
+                assert_eq!(
+                    nv_rs_uvm_dma_insert(cpu, page, 1, dev_a, (i as u64) * 0x1000, &mut existing),
+                    0
+                );
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+            }
+            for i in 2..(2 + burst_len) {
+                assert!(nv_rs_uvm_dma_pop_cpu((i * 0x1000) as *mut c_void, &mut rec));
+            }
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 1);
+            assert_eq!(
+                (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                UVM_DMA_SHRINK_FLOOR_CAP,
+                "compaction must recover after transient OOM once bounded workload cycle completes"
+            );
+            let mut persistent_dma = 0u64;
+            assert!(nv_rs_uvm_dma_find(
+                0x1000usize as *mut c_void,
+                1,
+                &mut persistent_dma
+            ));
+            assert_eq!(persistent_dma, 0x1000);
+            assert!(nv_rs_uvm_dma_pop_cpu(0x1000usize as *mut c_void, &mut rec));
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 0);
+
+            // 6. Bounded multi-batch `nv_rs_uvm_dma_pop_batch()` teardown retains slab capacity
+            //    without allocating on intermediate batches, frees to 0 on the final batch, and
+            //    returns every record exactly once.
+            const BATCH_TOTAL: usize = 600;
+            for i in 1..=BATCH_TOTAL {
+                let cpu = (i * 0x1000) as *mut c_void;
+                let page = (0xb000_0000 + i * 0x40) as *mut c_void;
+                let mut existing = 0u64;
+                assert_eq!(
+                    nv_rs_uvm_dma_insert(cpu, page, 1, dev_a, (i as u64) * 0x1000, &mut existing),
+                    0
+                );
+            }
+            let peak_cap = (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap();
+            assert!(peak_cap > UVM_DMA_EMPTY_KEEP_CAP);
+            crate::kernel_vec::test_oom::reset_attempts();
+            let mut seen = [false; BATCH_TOTAL + 1];
+            let mut total_drained = 0usize;
+            let mut batches = 0usize;
+            let mut drain_buf = [UvmCpuDmaRecord::default(); 16];
+            loop {
+                let n = nv_rs_uvm_dma_pop_batch(drain_buf.as_mut_ptr(), 16) as usize;
+                if n == 0 {
+                    break;
+                }
+                batches += 1;
+                for item in &drain_buf[..n] {
+                    let idx = item.cpu_ptr / 0x1000;
+                    assert!((1..=BATCH_TOTAL).contains(&idx));
+                    assert!(!seen[idx], "duplicate record drained for idx {idx}");
+                    assert_eq!(item.dma, (idx as u64) * 0x1000);
+                    seen[idx] = true;
+                }
+                total_drained += n;
+                assert_eq!(
+                    crate::kernel_vec::test_oom::attempts(),
+                    0,
+                    "nv_rs_uvm_dma_pop_batch must never allocate during teardown"
+                );
+                if (*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count() > 0 {
+                    assert_eq!(
+                        (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                        peak_cap,
+                        "intermediate pop_batch calls must retain slab without shrinking"
+                    );
+                } else {
+                    assert_eq!(
+                        (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                        0,
+                        "final pop_batch call must release slab once live_count reaches 0"
+                    );
+                }
+            }
+            assert!(batches > 1);
+            assert_eq!(total_drained, BATCH_TOTAL);
+            assert!(seen[1..=BATCH_TOTAL].iter().all(|&v| v));
+
+            nv_rs_uvm_dma_release_storage();
         }
     }
 }

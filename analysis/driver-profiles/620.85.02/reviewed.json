@@ -125,7 +125,7 @@
  },
  "rpc:dispatch:RC_TRIGGERED": {
   "evidence": "c28377eb00f237b2",
-  "note": "[OGKM 615.71.09 / 620.85.02] kernel/gpu/gsp/kernel_gsp.c and g_rpc-structures.h: rpc_rc_triggered_v17_02 gains bHangDebugDumpStaged after instblkAddrHi, and the handler collects the ctxsw hang-debug journal (_kgspCtxswDumpJournal) when it is set. nvidia_rs reads only nv2080EngineType..mmuFaultAddrHi (gsp_xid::RcTriggered, +0x00..+0x24), which keep their offsets in 580.178.04 to 621.73.03 (rpc.json). The journal is diagnostics only; nvidia_rs keeps no RC journal (rcdbAddRcDiagRecFromGsp is not done for 615.71.09 either). No code change. Layout in rpc.json: bHangDebugDumpStaged at +0x3c, rcJournalBufferSize +0x3c -> +0x40, rcJournalBuffer +0x40 -> +0x44, 64 -> 68 B; +0x00..+0x24 unchanged."
+  "note": "[OGKM 615.71.09 / 620.85.02] kernel/gpu/gsp/kernel_gsp.c and g_rpc-structures.h: rpc_rc_triggered_v17_02 gains bHangDebugDumpStaged after instblkAddrHi, and the handler collects the ctxsw hang-debug journal (_kgspCtxswDumpJournal) when it is set. nvidia_rs decodes the record by field name in each release's layout (gsp_event::decode); the Xid line uses nv2080EngineType..mmuFaultAddrHi (gsp_xid::RcTriggered), which keep their offsets in 580.178.04 to 621.73.03 (rpc.json). The journal is diagnostics only; nvidia_rs keeps no RC journal (rcdbAddRcDiagRecFromGsp is not done for 615.71.09 either). No code change. Layout in rpc.json: bHangDebugDumpStaged at +0x3c, rcJournalBufferSize +0x3c -> +0x40, rcJournalBuffer +0x40 -> +0x44, 64 -> 68 B; +0x00..+0x24 unchanged."
  },
  "rpc:request:rpc_init_gsp_trace_crash_buffer": {
   "evidence": "7be14a67662e7d85",
@@ -138,5 +138,17 @@
  "vectors:sysinfo.rs": {
   "evidence": "3fc6b6b1eebf844a",
   "note": "d3742889: the only change is the DEFAULT_TIMEOUT_US SEQ32_3U after HOST_PAGE_SIZE; encode_system_info ported, and system_info_follows_reference_call_sequence now replays every profile's vectors/sysinfo.rs under that profile"
+ },
+ "function:_gpushareddataGetPollDataUnion": {
+  "evidence": "1056ab018322ac63",
+  "note": "[OGKM 615.71.09 / 620.85.02] kernel/gpu/gpu_user_shared_data.c: 620 walks the GPU's own RUSD object list (pGpu->userSharedData.rusdObjList, under the GPU-group lock) instead of every client's GpuUserSharedData descendants filtered by pGpu. The result is unchanged: the union of the masks and the minimum of the intervals of the RUSD objects on that GPU, starting from the default interval. rusd.rs keeps that rule (objects filtered by GPU, mask union, interval minimum; Rusd::update adds the kernel side's own mask where stock adds its permanent one); no code change."
+ },
+ "function:_issueRpcLarge": {
+  "evidence": "7066a82f278f7f41",
+  "note": "[OGKM 615.71.09 / 620.85.02] kernel/vgpu/rpc.c: 620 adds controlCmd to the timeout prints and, for GSP_RM_CONTROL, returns NV_ERR_NO_MEMORY when the first reply is header-only with rpc_result NV_ERR_NO_MEMORY (GSP-RM could not reassemble the request). gpu/ga10x_gsp.rs rpc_large_for already ends on that short record without waiting for continuation records, hands rpc_result 0x51 to the caller and marks the outstanding continuation replies stale (test gmc_large_rpc_mctp_nvdm_tx_fragmentation_and_rx_reassembly, case 2). Only the log text differs; no code change."
+ },
+ "function:vgpuGspSetupBuffers": {
+  "evidence": "674bfe9780795653",
+  "note": "[OGKM 615.71.09 / 620.85.02] kernel/vgpu/rpc.c: 620 adds the vGPU guest's MCTP RPC setup, GSP RPC path configuration and MCTP event enable. vGPU guest only. vgpu_mediator.rs is a protocol engine with no kernel-side user and cites the function for the buffer layout only; the new steps are not modelled and nvidia_rs runs no vGPU guest. No code change; to be ported with any 6xx vGPU guest support."
  }
 }

@@ -43,6 +43,9 @@ MODULE_PARM_DESC(ga10x_events, "GA10x and GV100: RM events from the engines' non
 static bool uvm_kchan;
 module_param(uvm_kchan, bool, 0444);
 MODULE_PARM_DESC(uvm_kchan, "GA10x/AD10x on GSP-RM: build the UVM kernel channel (replays and cancels of the replayable fault servicer) once GSP-RM is up (default: 0)");
+static uint uvm_r620_faults;
+module_param(uvm_r620_faults, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_faults, "GA10x/AD10x on GSP-RM: 2 registers the replayable fault buffer with GSP-RM and services it cancel-only on the UVM kernel channel (needs uvm_kchan=1); 0 off (default: 0)");
 static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees (default: 0)");
@@ -53,6 +56,12 @@ MODULE_PARM_DESC(ga10x_gsp_rm, "GA10x path: GSP-RM release to boot. 580 (580.178
                  "compiled-in driver profile (e.g. 615.71.09, firmware nvidia/<release>/{gsp,ucodes}_ga10x.bin); "
                  "its major (615: the newest profile of it); or auto (the newest profile whose firmware is "
                  "installed). Also selects that release's userspace interface. See docs/DRIVER_PROFILES.md");
+
+u32 nv_rs_uvm_r620_faults_param(void);
+u32 nv_rs_uvm_r620_faults_param(void)
+{
+    return uvm_r620_faults;
+}
 
 bool nv_rs_uvm_kchan_enabled(void);
 bool nv_rs_uvm_kchan_enabled(void)
@@ -288,6 +297,23 @@ void nv_rs_ga10x_xid(const u8 *line, u32 len)
         pr_err("%.*s\n", (int)min_t(u32, len, 512), (const char *)line);
 }
 
+/*
+ * GSP-RM's TRIGGER_BUGCHECK (615.71.09 and later): osBugCheck -> os_bug_check (os-interface.c) panics the kernel with
+ * the bug code's text (OS_BUG_CHECK_BUGCODE_STR of the release, passed by the caller, at most 64 bytes).
+ */
+void nv_rs_ga10x_bug_check(struct nv_rs_pci *pci, u32 code, const u8 *text, u32 len);
+void nv_rs_ga10x_bug_check(struct nv_rs_pci *pci, u32 code, const u8 *text, u32 len)
+{
+    char why[65];
+    u32 n = text ? min_t(u32, len, sizeof(why) - 1) : 0;
+
+    if (n)
+        memcpy(why, text, n);
+    why[n] = '\0';
+    nv_rs_ga10x_error(pci, "GSP-RM: bugcheck requested (bug code)", code, 0, 0, 0);
+    panic("%s", why);
+}
+
 /* process context only */
 void nv_rs_os_sleep_us(u32 us);
 void nv_rs_os_sleep_us(u32 us)
@@ -382,7 +408,9 @@ struct nv_rs_ga10x_pci_info {
     u16 fhb_subdevice_id;
     u16 fhb_subvendor_id;
     u8 primary_vga;
-    u8 pad2[5];
+    u8 upstream_l1_supported;
+    u8 upstream_ltr_supported;
+    u8 pad2[3];
     u64 console_fb_size;
     u32 pf0_device_control2;
     u32 chipset_l1ss_enable;
@@ -424,6 +452,72 @@ static u32 nv_rs_ga10x_detect_hypervisor(void)
 #endif
 }
 
+/* Linux PCI identities in the GPU's domain. pci_get_device() consumes the
+ * previous reference. Keep the lowest BDF as clStoreBusTopologyCache does. */
+bool nv_rs_ga10x_bridge_subsystem(u32 domain, u16 vendor, u16 device,
+                                  u16 *subvendor, u16 *subdevice);
+bool nv_rs_ga10x_bridge_subsystem(u32 domain, u16 vendor, u16 device,
+                                  u16 *subvendor, u16 *subdevice)
+{
+    struct pci_dev *bridge = NULL;
+    u32 first = ~0U;
+
+    while ((bridge = pci_get_device(vendor, device, bridge))) {
+        if (pci_domain_nr(bridge->bus) != domain ||
+            (bridge->class >> 16) != PCI_BASE_CLASS_BRIDGE ||
+            pci_dev_id(bridge) >= first)
+            continue;
+        first = pci_dev_id(bridge);
+        *subvendor = bridge->subsystem_vendor;
+        *subdevice = bridge->subsystem_device;
+    }
+    return first != ~0U;
+}
+
+/* 580.178.04 chipset_pcie.c:1313-1356 and clCheckUpstreamLtrSupport.
+ * ASPM uses the immediate link. LTR must work on every hop to the root. */
+static void nv_rs_ga10x_upstream_ports(struct pci_dev *pdev, struct pci_dev *rp,
+                                       struct nv_rs_ga10x_pci_info *out)
+{
+    struct pci_dev *port = pci_upstream_bridge(pdev);
+    u32 link;
+
+    if (!port)
+        return;
+
+    out->upstream_address_valid = 1;
+    if (pcie_capability_read_dword(port, PCI_EXP_LNKCAP, &link) || link == ~0U)
+        link = 0;
+    out->upstream_l1_supported = !!(link & PCI_EXP_LNKCAP_ASPM_L1);
+
+    /* A PCIe-to-PCI bridge can leave the root unknown. R580 _nv049075rm
+     * +0x380 needs two valid, distinct port addresses before setting the
+     * GPU bridge and ASPM disable flags. The link's own L1 bit above is
+     * independent (_nv019462rm). See chipset_pcie.c:1218-1236,1312-1356. */
+    if (!rp)
+        return;
+    out->behind_bridge = port != rp;
+    if (out->behind_bridge) {
+        out->upstream_l0s_unsupported = !(link & PCI_EXP_LNKCAP_ASPM_L0S);
+        out->upstream_l1_unsupported = !out->upstream_l1_supported;
+    }
+
+    for (; port; port = pci_upstream_bridge(port)) {
+        u32 caps;
+        u16 control;
+
+        if (pcie_capability_read_dword(port, PCI_EXP_DEVCAP2, &caps) ||
+            caps == ~0U || !(caps & PCI_EXP_DEVCAP2_LTR) ||
+            pcie_capability_read_word(port, PCI_EXP_DEVCTL2, &control) ||
+            control == 0xffff || !(control & PCI_EXP_DEVCTL2_LTR_EN))
+            return;
+        if (port == rp) {
+            out->upstream_ltr_supported = 1;
+            return;
+        }
+    }
+}
+
 int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out);
 int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out)
 {
@@ -456,25 +550,6 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
     if (pcie_capability_read_dword(pdev, PCI_EXP_DEVCAP, &devcap) == 0)
         out->flr_supported = (devcap & PCI_EXP_DEVCAP_FLR) ? 1u : 0u;
     out->bar0_64b = (pci_resource_flags(pdev, 0) & IORESOURCE_MEM_64) ? 1u : 0u;
-    if (pdev->bus && pdev->bus->self) {
-        struct pci_dev *bridge = pdev->bus->self;
-        bool intervening_bridge =
-            !pci_is_pcie(bridge) || (pci_pcie_type(bridge) != PCI_EXP_TYPE_ROOT_PORT);
-        out->behind_bridge = 1u;
-        out->upstream_address_valid = 1u;
-        /* Match chipset_pcie.c:1313-1356: only derive upstream ASPM disable flags
-         * when an intervening bridge/switch separates the root port from the GPU. */
-        if (intervening_bridge) {
-            u32 up_lnkcap = 0;
-            if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &up_lnkcap) == 0) {
-                out->upstream_l0s_unsupported = (up_lnkcap & 0x400u) ? 0u : 1u;
-                out->upstream_l1_unsupported = (up_lnkcap & 0x800u) ? 0u : 1u;
-            } else {
-                out->upstream_l0s_unsupported = 1u;
-                out->upstream_l1_unsupported = 1u;
-            }
-        }
-    }
     fhb = pci_get_domain_bus_and_slot(pci_domain_nr(pdev->bus), 0, PCI_DEVFN(0, 0));
     if (fhb) {
         out->fhb_device_id = fhb->device;
@@ -513,6 +588,7 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
             out->pcie_atomics_cpl_dev_cap_mask = cpl;
         }
         rp = pcie_find_root_port(pdev);
+        nv_rs_ga10x_upstream_ports(pdev, rp, out);
         if (rp) {
 #ifdef PCI_EXT_CAP_ID_L1SS
             int l1ss = pci_find_ext_capability(rp, PCI_EXT_CAP_ID_L1SS);

@@ -133,6 +133,8 @@ static int dev_infos,dev_warns;
 /* Only the ReBAR paths log errors. */
 static int dev_errs;
 #define dev_err(d,...) ((void)(d),++dev_errs)
+static int dev_debugs;
+#define dev_dbg(d,...) ((void)(d),++dev_debugs)
 #endif
 static void *kzalloc(size_t n,int flags){(void)flags;if(fail_at==1)return NULL;
 #ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
@@ -175,6 +177,13 @@ static bool rebar_assign_leaves_bar1_unset;
 static bool rebar_assign_leaves_bar3_unset;
 static bool rebar_assign_fail_once;
 static bool rebar_assign_zeroes_bar1_flags,rebar_assign_zeroes_bar3_flags;
+static int pf_assign_history[2], pf_assign_count, pf_fail_bar;
+static int pci_assign_resource(struct pci_dev *p, int bar)
+{
+    assert(p == current && pf_assign_count < 2);
+    pf_assign_history[pf_assign_count++] = bar;
+    return bar == pf_fail_bar ? -ENOSPC : 0;
+}
 int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
 static int fls(unsigned long x){int r=0;while(x){x>>=1;r++;}return r;}
 static void clear_bit(int nr,unsigned long *addr){*addr &= ~(1UL<<nr);}

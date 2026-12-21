@@ -150,6 +150,7 @@ pub mod lsf_entry;
 pub mod lsf_image;
 pub mod lsfm_mask;
 pub mod maxwell_clock;
+pub mod maxwell_cstep_boost;
 pub mod mc_init;
 pub mod mc_load;
 pub mod mc_reset;

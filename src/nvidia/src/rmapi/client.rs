@@ -661,6 +661,13 @@ pub struct IdFlags {
 }
 
 impl IdFlags {
+    /// R580 gpumgrGetGpuIdInfoV2: ZERO_FB implies SOC and either IGPU
+    /// or, on SDM with a display engine, DISPLAY_AND_IGPU.
+    pub(super) fn set_zero_fb(&mut self, display: Option<bool>) {
+        self.zero_fb = display.is_some();
+        self.soc_display_igpu = display == Some(true);
+    }
+
     pub fn word(&self) -> u32 {
         let mut flags = 0;
         if self.ats {

@@ -30,9 +30,10 @@ step() {
     if "$@" >"$LOGS/$name.log" 2>&1; then
         echo "PASS $name"
     else
+        local status=$?
         echo "FAIL $name (see $LOGS/$name.log)"
         rc=1
-        return 1
+        return "$status"
     fi
 }
 skip77_step() {
@@ -70,7 +71,9 @@ else
 fi
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
-step test cargo test --workspace
+test_status=0
+step test cargo test --workspace || test_status=$?
+step validate_all_summary python3 tests/offline/test_validate_all_summary.py
 # Stock clock-gating oracle: exit 2 (SKIP) when Unicorn, pyelftools or the 580.178.04 object
 # is unavailable, as tools/gp106/check.sh does; an oracle mismatch still fails (exit 1).
 clock_gating_oracle() {
@@ -120,6 +123,7 @@ step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
 step test_replay_uvm_status python3 tests/offline/test_replay_uvm_status.py
 step test_kernel_archive python3 tests/kernel-module-gate/test_kernel_archive.py
+skip77_step test_rust_kbuild python3 tests/kernel-module-gate/test_rust_kbuild.py
 step test_first_open_verdict python3 tests/first-open-verdict/test_runner.py
 step test_parity_ledger python3 tests/parity-ledger/test_ledger_integrity.py
 step composable_qualification python3 tests/offline/test_qualify_composable_hardware.py
@@ -169,7 +173,15 @@ elif [ ! -x target/compat32-rust-driver ] && ! step compat32_build python3 tools
 else
     step live sudo -n python3 tools/run_live_control.py
 fi
-grep -h "test result" "$LOGS/test.log" | awk '{p+=$4; f+=$6} END{print "tests passed",p,"failed",f}'
+echo "cargo test exit status: $test_status (see $LOGS/test.log)"
+awk -v status="$test_status" '
+    /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed;/ {p+=$4; f+=$6; n++}
+    END {
+        if (n) print "observed tests passed",p+0,"failed",f+0,"(completed suites only)"
+        else print "test counts unavailable (no completed suite summaries)"
+        if (status != 0) print "test results partial; cargo test failed"
+    }
+' "$LOGS/test.log"
 MODINFO=$(command -v modinfo 2>/dev/null || ([ -x /sbin/modinfo ] && echo /sbin/modinfo) || ([ -x /usr/sbin/modinfo ] && echo /usr/sbin/modinfo) || true)
 if [ -n "$MODINFO" ]; then
     "$MODINFO" -F vermagic kernel-open/nvidia_rs.ko

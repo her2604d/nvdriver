@@ -540,7 +540,8 @@ impl LiveIrqContext {
                 }
             }
         }
-        if outcome.pgraph_serviced != 0 || outcome.sw_methods_serviced != 0 {
+        if outcome.should_note_irq_serviced(succeeded) {
+            // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
             unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_SERVICED, outcome.pgraph_serviced) };
         }
         if outcome.pgraph_exception != 0 {

@@ -522,7 +522,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
                     (root / "proc" / pid / "ns").mkdir(parents=True)
                     (root / "proc" / pid / "ns" / "mnt").touch()
             log = root / "commands.log"
-            for name in ("mountpoint", "mount", "umount", "mknod", "chmod", "rm", "rmdir",
+            for name in ("mountpoint", "mount", "umount", "mknod", "chmod", "chown", "rm", "rmdir",
                          "mkdir", "touch", "stat", "grep", "awk", "cat"):
                 command = root / "bin" / name
                 status = {"mountpoint": 1, "rm": 0}.get(name, 97) if unbind_success else 97
@@ -628,7 +628,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             script = root / "bind_dev_nodes.sh"
             script.write_text(source)
             log = root / "commands.log"
-            for name in ("mknod", "chmod", "mountpoint", "mount", "umount", "rm", "mkdir"):
+            for name in ("mknod", "chmod", "chown", "mountpoint", "mount", "umount", "rm", "mkdir"):
                 cmd = root / "bin" / name
                 status = 1 if name == "mountpoint" else 0
                 cmd.write_text(

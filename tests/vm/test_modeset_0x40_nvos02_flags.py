@@ -138,6 +138,7 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {
 static inline void list_del(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev;
 }
+static inline void list_del_init(struct list_head *e) { list_del(e); INIT_LIST_HEAD(e); }
 
 struct ida { u32 used_mask; };
 static int live_ida_slots = 0;
@@ -187,8 +188,12 @@ struct nv_rs_kms_mem_entry {
     u32 unconfirmed_ctxdma_handle;
     struct sg_table *sysmem_dma_sgt;
     struct device *sysmem_dma_dev;
-    bool exported;
+    bool exported;    bool disowned;
+    bool dma_unconfirmed;
+    bool rm_pending;
+    bool consumer_held;
 };
+static spinlock_t nv_rs_kms_disowned_lock;
 struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
