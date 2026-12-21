@@ -2616,6 +2616,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
+        // R610-only parameter sizes are translated onto the 580 layout by the GSP route
+        // (`r620_translate::target_580_size`). A request that reaches a native (pre-GSP) body has
+        // no translation: the 580 handler would answer OK in the 580 layout, which a 610 reader
+        // cannot parse (for example `0x2080_a613` power status at `+0x1558`). Refuse it here
+        // instead, keeping the plan admission that lets the GSP route translate it.
+        if active == abi::Abi::R580
+            && r610_resized_control(request.cmd) == Some(request.params_size)
+            && !control_info(request.cmd).is_some_and(|m| m.param_size == request.params_size)
+        {
+            return status::NOT_SUPPORTED;
+        }
         // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL,
         // privilege flags, and access_right of the exported method. The deprecated v1
         // converters above have no exported method of their own; they keep their synthetic
