@@ -607,6 +607,28 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
                 self.assertEqual(self.scan(_poll_fixture(source)), [guarded])
                 self.assertTrue(exits or not guarded, "a polling loop is certified")
 
+    def test_free_checked_read_polls_require_the_same_guard(self):
+        cases = (
+            ("let v = pci_read32_checked(pci, BUS_FLUSH_REG)?; "
+             "if v == u32::MAX || v >> 20 == 0xbad { return Err(status::INVALID_STATE); }", True),
+            ("let state = pci_read32_checked(pci, 0x10_0c80)?; "
+             "if state == u32::MAX || state >> 20 == 0xbad { return Err(status::INVALID_STATE); }", True),
+            ("let v = pci_read32_checked(pci, REG)?; if v & 1 == 0 { break; }", False),
+            ("let v = pci_read32_checked(pci, REG)?; if other == u32::MAX { break; }", False),
+            ("let v = pci_read32_checked(pci, REG)?; if v == u32::MAX && flag { break; }", False),
+            ("let v = pci_read32_checked(pci, REG)?; if flag { continue; } "
+             "if v == u32::MAX { break; }", False),
+            ("let v = pci_read32_checked(other_pci, REG)?; if v == u32::MAX { break; }", False),
+            ("let v = pci_read32_checked(pci, { REG })?; if v == u32::MAX { break; }", False),
+        )
+        for body, guarded in cases:
+            with self.subTest(body=body):
+                source = ("fn poll(pci: *mut c_void, other_pci: *mut c_void, "
+                          "other: u32, flag: bool) -> Result<(), NvStatus> {\n"
+                          "    for _ in 0..10_000 {\n" + body + "\n    }\n"
+                          "    Err(status::TIMEOUT)\n}\n")
+                self.assertEqual(self.scan(source), [guarded])
+
     def test_inherited_polls_keep_the_inherited_verdict(self):
         for name, guarded, _exits, source in self.INHERITED_POLLS:
             with self.subTest(name):

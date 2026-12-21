@@ -49,6 +49,12 @@ candidate JSONL file. The committed golden contains `nvidia-smi-L`,
 `nvidia-smi`, and `cuda-basic`. This command reads the recordings without
 opening GPU devices or loading modules.
 
+The status match rate counts only aligned steps. If none align, `diff` prints
+`status n/a` and the `diff` and `score` JSON reports give `null` for
+`status_match_rate_pct`. The byte match rate is likewise unavailable when
+there are no comparable payload bytes. Missing and extra steps still count
+as divergences.
+
 Without a baseline, exit status 0 means the normalized comparison found no
 differences; differences return 1. Add
 `--baseline captures/baseline/cuda-basic.json` to compare against an existing

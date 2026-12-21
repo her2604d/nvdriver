@@ -49,6 +49,7 @@ unsafe extern "C" {
         count: u32,
     ) -> i32;
     fn nv_rs_uvm_fault_poll_start();
+    fn nv_rs_uvm_fault_poll_r620(on: bool);
     fn nv_rs_uvm_schedule_deferred_drain();
     fn nv_rs_uvm_write64_for_dev(
         dev_ptr: *mut c_void,
@@ -263,6 +264,24 @@ fn vid_pt_wr64(window: &PtWindow, pa: u64, v: u64) -> bool {
 }
 #[cfg(nv_rs_edu_guest)]
 fn vid_pt_wr64(_window: &PtWindow, _pa: u64, _v: u64) -> bool {
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn vid_pt_wr64_batch(window: &PtWindow, pa: u64, vals: &[u64]) -> bool {
+    vid_mem::uvm_pt_wr64_batch(window, pa, vals)
+}
+#[cfg(nv_rs_edu_guest)]
+fn vid_pt_wr64_batch(_window: &PtWindow, _pa: u64, _vals: &[u64]) -> bool {
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn vid_pt_zero64_batch(window: &PtWindow, pa: u64, count: u32) -> bool {
+    vid_mem::uvm_pt_zero64_batch(window, pa, count)
+}
+#[cfg(nv_rs_edu_guest)]
+fn vid_pt_zero64_batch(_window: &PtWindow, _pa: u64, _count: u32) -> bool {
     false
 }
 
@@ -712,6 +731,19 @@ impl SysmemPageTree {
         self.pages.as_slice().first().is_some_and(PtPage::vid)
     }
 
+    /// The GPU VA space's name in `uvm_r620`'s instance table: the root's address and aperture.
+    fn va_space_key(&self) -> u64 {
+        use nv_rs_core::uvm::r620_service::{va_space_key, Phys, PhysAperture};
+        va_space_key(Phys {
+            address: self.root_phys,
+            aperture: if self.root_vid() {
+                PhysAperture::Vid
+            } else {
+                PhysAperture::Sys
+            },
+        })
+    }
+
     fn init(&mut self, token: u64, gpu_id: u32, rm_space_id: u64) -> bool {
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
@@ -811,6 +843,10 @@ impl SysmemPageTree {
     }
 
     fn destroy(&mut self, pools: &mut SemaphorePoolTable) {
+        if self.active && self.root_phys != 0 {
+            // the GPU VA space's channels leave the fault handler's instance table with its tree
+            r620_table::va_space_gone(self.gpu_id, self.va_space_key());
+        }
         self.release_reserved_pages();
         for &pin in self.deferred_external_pins.iter() {
             unsafe { rmapi_node::uvm_unpin_memory(pin) };
@@ -1287,6 +1323,47 @@ impl SysmemPageTree {
         true
     }
 
+    /// Validates that `count` 8-byte entries starting at `offset` are 8-byte aligned and fit
+    /// within one 4 KiB page-table page (`all-or-nothing`, matching stock `580.178.04`
+    /// `uvm_mmu.c:328-334` and sysmem `nv_rs_uvm_store64_batch_for_dev`).
+    #[inline]
+    fn table_batch_range_valid(offset: u32, count: u32) -> bool {
+        (offset & 7) == 0
+            && count
+                .checked_mul(8)
+                .and_then(|bytes| offset.checked_add(bytes))
+                .is_some_and(|end| end <= 0x1000)
+    }
+
+    /// Validates a 4 KiB VIDMEM table range and live allocator generation once per write/batch.
+    fn vid_write_area(&self, page: &PtPage, offset: u32, count: u32) -> Option<&VidArea> {
+        if !Self::table_batch_range_valid(offset, count) {
+            return None;
+        }
+        self.vid.as_ref().filter(|area| {
+            area.generation == page.vid_gen
+                && (!rmapi_lock_held() || vid_generation(self.gpu_id) == Some(page.vid_gen))
+        })
+    }
+
+    /// Validates a 4 KiB VIDMEM table range and live allocator generation once, executes `op`
+    /// against `(window, phys_addr)`, and logs via [`pt_write_failed`] on failure.
+    fn with_vid_write(
+        &self,
+        page: &PtPage,
+        offset: u32,
+        count: u32,
+        op: impl FnOnce(&PtWindow, u64) -> bool,
+    ) -> bool {
+        let written = self
+            .vid_write_area(page, offset, count)
+            .is_some_and(|area| op(&area.window, page.phys + u64::from(offset)));
+        if !written {
+            pt_write_failed(self.gpu_id, page.phys, offset);
+        }
+        written
+    }
+
     /// One entry of table `page_idx`. False: not written (no such table, an offset past it, or a video memory table
     /// from another allocator than the tree's live [`VidArea`], or one its BAR1 window does not reach); logged,
     /// rate-limited ([`pt_write_failed`]). Under the RM API lock the allocator's generation now is checked too.
@@ -1296,23 +1373,23 @@ impl SysmemPageTree {
             return false;
         };
         if page.vid() {
-            let written = offset <= 0x1000 - 8
-                && self.vid.is_some_and(|area| {
-                    area.generation == page.vid_gen
-                        && (!rmapi_lock_held() || vid_generation(self.gpu_id) == Some(page.vid_gen))
-                        && vid_pt_wr64(&area.window, page.phys + u64::from(offset), val)
-                });
-            if !written {
-                pt_write_failed(self.gpu_id, page.phys, offset);
-            }
-            return written;
+            return self.with_vid_write(page, offset, 1, |w, phys| vid_pt_wr64(w, phys, val));
         }
+        // SAFETY: `self.dev` and `page.cpu`/`page.phys` belong to a live sysmem page-table page
+        // allocated for this tree; `nv_rs_uvm_write64_for_dev` validates bounds within 4 KiB.
         unsafe {
             nv_rs_uvm_write64_for_dev(self.dev, page.cpu, page.phys, page.coherent, offset, val)
         };
         true
     }
 
+    /// Writes `vals` contiguously starting at `first_offset` within table `page_idx`.
+    ///
+    /// Both VIDMEM and sysmem enforce whole-batch, all-or-nothing alignment and 4 KiB page bounds
+    /// before touching hardware page tables — matching stock `580.178.04` `uvm_mmu.c:328-334`
+    /// (`UVM_ASSERT((start_index + num_entries) * 8 <= phys_alloc->size)`) and sysmem
+    /// `nv_rs_uvm_store64_batch_for_dev`, so invalid offsets never leave torn dual-PDE0 or truncated
+    /// PTE writes. Every `SysmemPageTree` caller clamps batches within a single 4 KiB table.
     fn write64_batch(&self, page_idx: usize, first_offset: u32, vals: &[u64]) -> bool {
         if vals.is_empty() {
             return true;
@@ -1320,13 +1397,24 @@ impl SysmemPageTree {
         let Some(page) = self.pages.as_slice().get(page_idx) else {
             return false;
         };
-        if page.vid() {
-            let mut ok = true;
-            for (i, &v) in vals.iter().enumerate() {
-                ok &= self.write64(page_idx, first_offset + (i as u32) * 8, v);
+        let Ok(count) = u32::try_from(vals.len()) else {
+            if page.vid() {
+                pt_write_failed(self.gpu_id, page.phys, first_offset);
             }
-            return ok;
+            return false;
+        };
+        if page.vid() {
+            return self.with_vid_write(page, first_offset, count, |w, phys| {
+                vid_pt_wr64_batch(w, phys, vals)
+            });
         }
+        if !Self::table_batch_range_valid(first_offset, count) {
+            return false;
+        }
+        // SAFETY: `self.dev` and `page.cpu`/`page.phys` belong to a live sysmem page-table page;
+        // `table_batch_range_valid` verified `first_offset` is 8-byte aligned and
+        // `[first_offset, first_offset + count * 8)` fits in 4 KiB; `vals` is valid for `count`
+        // `u64`s across the synchronous C call.
         unsafe {
             nv_rs_uvm_write64_batch_for_dev(
                 self.dev,
@@ -1335,12 +1423,14 @@ impl SysmemPageTree {
                 page.coherent,
                 first_offset,
                 vals.as_ptr(),
-                vals.len() as u32,
+                count,
             )
         };
         true
     }
 
+    /// Clears `count` contiguous 8-byte entries starting at `first_offset` within table `page_idx`,
+    /// using the same all-or-nothing alignment and 4 KiB page-bounds contract as [`Self::write64_batch`].
     fn zero64_batch(&self, page_idx: usize, first_offset: u32, count: u32) -> bool {
         if count == 0 {
             return true;
@@ -1349,12 +1439,16 @@ impl SysmemPageTree {
             return false;
         };
         if page.vid() {
-            let mut ok = true;
-            for i in 0..count {
-                ok &= self.write64(page_idx, first_offset + i * 8, 0);
-            }
-            return ok;
+            return self.with_vid_write(page, first_offset, count, |w, phys| {
+                vid_pt_zero64_batch(w, phys, count)
+            });
         }
+        if !Self::table_batch_range_valid(first_offset, count) {
+            return false;
+        }
+        // SAFETY: `self.dev` and `page.cpu`/`page.phys` belong to a live sysmem page-table page;
+        // `table_batch_range_valid` verified `first_offset` is 8-byte aligned and
+        // `[first_offset, first_offset + count * 8)` fits in 4 KiB.
         unsafe {
             nv_rs_uvm_zero64_batch_for_dev(
                 self.dev,
@@ -2559,6 +2653,14 @@ fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
     trees
         .iter_mut()
         .find(|t| t.active && t.token == token && t.hold.takes_new_mappings())
+}
+
+/// The live page tree named `token`, whatever its hold: also one that no longer takes new mappings.
+fn find_held_tree(token: u64) -> Option<&'static SysmemPageTree> {
+    // SAFETY: as in `find_tree`: the caller is a UVM ioctl holding `nv_rs_uvm_lock`, which every user of `PAGE_TREES`
+    // holds, and it only reads the tree it finds before any tree is changed.
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    trees.iter().find(|t| t.active && t.token == token)
 }
 
 fn find_tree(token: u64) -> Option<&'static SysmemPageTree> {
@@ -4018,7 +4120,7 @@ impl Backend for KernelUvmBackend {
 
     fn retain_channel_into(
         &mut self,
-        _gpu_va_space: u64,
+        gpu_va_space: u64,
         channel: &RmUserObject,
         out: &mut ChannelInfo,
     ) -> Result<NvStatus, Unavailable> {
@@ -4028,10 +4130,18 @@ impl Backend for KernelUvmBackend {
         if st != status::OK {
             return Ok(st);
         }
-        // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
+        // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs), and it
+        // must run in the RM VA space the GPU VA space was registered with (nvGpuOpsVerifyChannel)
         #[cfg(not(nv_rs_edu_guest))]
-        if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
-            return Ok(status::OK);
+        if let Some(st) = crate::gsp_route::ga10x_retain_into(
+            channel.client,
+            channel.object,
+            find_tree(gpu_va_space).map(|tree| (tree.gpu_id, tree.rm_space_id)),
+            out,
+        ) {
+            // the fault handler's instance table learns it only once the registration is admitted
+            // (`add_user_channel`)
+            return Ok(NvStatus(st));
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
             match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
@@ -4077,7 +4187,7 @@ impl Backend for KernelUvmBackend {
         if has_pending_unmap_overlap(tree.owner, va, resource.size) {
             return Ok(status::BUSY_RETRY);
         }
-        // bit 63 of a GA10x resource address marks system memory (the FECS event buffer)
+        // Bit 63 marks system memory (FECS events and all ZERO_FB GR buffers).
         let (descriptor, video) = (
             resource.descriptor & !(1u64 << 63),
             resource.descriptor >> 63 == 0,
@@ -4115,6 +4225,22 @@ impl Backend for KernelUvmBackend {
             }
         }
         Ok(())
+    }
+
+    fn add_user_channel(
+        &mut self,
+        gpu_va_space: u64,
+        rm: &RmUserObject,
+        _channel: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        // the fault handler's instance table, keyed by the GPU VA space's page tree (a GA10x
+        // channel only: `channel_retained` finds no other); a full table refuses the registration
+        if let Some(tree) = find_tree(gpu_va_space)
+            && !r620_table::retained(rm.client, rm.object, tree.gpu_id, tree.va_space_key())
+        {
+            return Ok(status::NO_MEMORY);
+        }
+        Ok(status::OK)
     }
 
     fn bind_channel(
@@ -4164,6 +4290,15 @@ impl Backend for KernelUvmBackend {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
         Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
+    }
+
+    fn remove_user_channel(&mut self, gpu_va_space: u64, channel: u64) -> Result<(), Unavailable> {
+        // the entry `add_user_channel` made under this GPU VA space's name, also while its tree is held; a tree already
+        // gone took its entries (`va_space_gone`)
+        if let Some(tree) = find_held_tree(gpu_va_space) {
+            r620_table::released(tree.gpu_id, tree.va_space_key(), channel);
+        }
+        Ok(())
     }
 
     fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
@@ -5169,13 +5304,23 @@ impl FaultPageMapper for ManagedFaultMapper {
     }
 }
 
-/// Services pending GV100 replayable MMU faults under `nv_rs_uvm_lock`.
+/// One R620 replayable buffer registered with GSP-RM (`on`) or unregistered (`uvm_r620`): the fault poll worker
+/// (`uvm_node.c`) keeps running while any is, whatever the legacy fault rings ask of it.
+pub(crate) fn fault_poll_r620(on: bool) {
+    // SAFETY: a plain `bool`; the C side counts registrations under `nv_rs_uvm_fault_poll_mutex` and only (re)arms or
+    // stops the poll worker. It sleeps on that mutex, so callers are in process context (link and teardown are).
+    unsafe { nv_rs_uvm_fault_poll_r620(on) };
+}
+
+/// Services pending GV100 replayable MMU faults under `nv_rs_uvm_lock`, the legacy fault rings only while they want
+/// the worker (`legacy`), then the R620 buffers.
 /// Returns the raw fault packet count serviced in this pass.
 ///
 /// # Safety
 /// Caller holds `nv_rs_uvm_lock`; `pages_mapped_out` and `replays_out` are optional writable pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
+    legacy: bool,
     pages_mapped_out: *mut u32,
     replays_out: *mut u32,
     cancelled_gpu_id_out: *mut u32,
@@ -5193,7 +5338,15 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
             ptr::write(cancelled_va_out, 0);
         }
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
-        let serviced = with_rmapi_lock(|| rmapi_node::service_replayable_faults(&mut mapper));
+        // the legacy rings are skipped once they gave the worker up (a ring disabled, stock nvidia-uvm.ko taking the
+        // interrupt) while an R620 buffer keeps it running
+        let serviced = if legacy {
+            with_rmapi_lock(|| rmapi_node::service_replayable_faults(&mut mapper))
+        } else {
+            None
+        };
+        // GA10x/AD10x under GSP-RM: the replayable buffers `uvm_r620` registered (none unless uvm_r620_faults=2)
+        let r620 = with_rmapi_lock(r620_poll);
         if let Some((summary, cancelled_gpu_id)) = serviced {
             if !pages_mapped_out.is_null() {
                 ptr::write(pages_mapped_out, summary.pages_mapped);
@@ -5218,11 +5371,46 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
                     ptr::write(cancelled_va_out, fatal.page_va);
                 }
             }
-            summary.raw_fetched
+            summary.raw_fetched.saturating_add(r620)
         } else {
-            0
+            r620
         }
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_poll() -> u32 {
+    crate::uvm_r620::poll_all()
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn r620_poll() -> u32 {
+    0
+}
+
+/// `uvm_r620`'s instance table: a channel UVM retained (in the GPU VA space named `va_space`), released, and a GPU VA
+/// space's page tree gone. None in the EDU guest.
+#[cfg(not(nv_rs_edu_guest))]
+mod r620_table {
+    pub(super) fn retained(client: u32, object: u32, gpu_id: u32, va_space: u64) -> bool {
+        crate::ga10x::get(gpu_id)
+            .is_none_or(|g| crate::uvm_r620::channel_retained(g, client, object, va_space))
+    }
+    pub(super) fn released(gpu_id: u32, va_space: u64, token: u64) {
+        crate::uvm_r620::channel_released(gpu_id, va_space, token);
+    }
+    pub(super) fn va_space_gone(gpu_id: u32, va_space: u64) {
+        crate::uvm_r620::va_space_gone(gpu_id, va_space);
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+mod r620_table {
+    pub(super) fn retained(_: u32, _: u32, _: u32, _: u64) -> bool {
+        true
+    }
+    pub(super) fn released(_: u32, _: u64, _: u64) {}
+    pub(super) fn va_space_gone(_: u32, _: u64) {}
 }
 
 #[unsafe(no_mangle)]
@@ -6728,6 +6916,9 @@ mod tests {
             pub(crate) frees: Vec<u64>,
             pub(crate) fail_writes: bool,
             pub(crate) fail_reads: bool,
+            pub(crate) scalar_writes: usize,
+            pub(crate) batch_writes: usize,
+            pub(crate) batch_zeros: usize,
         }
 
         std::thread_local! {
@@ -6752,6 +6943,9 @@ mod tests {
                 frees: Vec::new(),
                 fail_writes: false,
                 fail_reads: false,
+                scalar_writes: 0,
+                batch_writes: 0,
+                batch_zeros: 0,
             };
             FAKE.with(|slot| *slot.borrow_mut() = Some(fake));
             Installed
@@ -6808,8 +7002,48 @@ mod tests {
 
         pub(crate) fn uvm_pt_wr64(window: &PtWindow, pa: u64, v: u64) -> bool {
             on(window.gpu, |fake| {
-                let word = usize::try_from(pa.checked_sub(BASE)? / 8).ok().filter(|&word| word < fake.words.len())?;
+                fake.scalar_writes += 1;
+                let word = usize::try_from(pa.checked_sub(BASE)? / 8)
+                    .ok()
+                    .filter(|&word| word < fake.words.len())?;
                 (!fake.fail_writes).then(|| fake.words[word] = v)
+            })
+            .is_some()
+        }
+
+        fn batch_slice_mut(fake: &mut Fake, pa: u64, count: usize) -> Option<&mut [u64]> {
+            let off = pa.checked_sub(BASE)?;
+            if (off & 7) != 0 {
+                return None;
+            }
+            let start = usize::try_from(off / 8).ok()?;
+            let end = start.checked_add(count)?;
+            if end > fake.words.len() || fake.fail_writes {
+                return None;
+            }
+            Some(&mut fake.words[start..end])
+        }
+
+        pub(crate) fn uvm_pt_wr64_batch(window: &PtWindow, pa: u64, vals: &[u64]) -> bool {
+            if vals.is_empty() {
+                return true;
+            }
+            on(window.gpu, |fake| {
+                fake.batch_writes += 1;
+                batch_slice_mut(fake, pa, vals.len())?.copy_from_slice(vals);
+                Some(())
+            })
+            .is_some()
+        }
+
+        pub(crate) fn uvm_pt_zero64_batch(window: &PtWindow, pa: u64, count: u32) -> bool {
+            if count == 0 {
+                return true;
+            }
+            on(window.gpu, |fake| {
+                fake.batch_zeros += 1;
+                batch_slice_mut(fake, pa, count as usize)?.fill(0);
+                Some(())
             })
             .is_some()
         }
@@ -6888,6 +7122,141 @@ mod tests {
             assert_eq!(fake.frees, tables);
             assert!(fake.used.iter().all(|&used| !used));
         });
+    }
+
+    #[test]
+    fn vidmem_write64_and_zero64_batch_match_scalar_and_hoist_checks() {
+        fn locked<R>(f: impl FnOnce() -> R) -> R {
+            // SAFETY: This unit test installs and exclusively owns `fake_vid_mem` for `GPU`,
+            // running on a single thread while holding the test RM API lock scope.
+            unsafe { with_rmapi_lock(f) }
+        }
+
+        const GPU: u32 = 17;
+        let _fake = fake_vid_mem::install(GPU, 3, 4);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        let base = tree.pages.as_slice()[0].phys;
+        let vals = [0x1111_0001u64, 0x2222_0002, 0x3333_0003, 0x4444_0004];
+
+        // Empty batch/zero is a no-op with zero window calls.
+        assert!(tree.write64_batch(0, 0, &[]));
+        assert!(tree.zero64_batch(0, 0, 0));
+        fake_vid_mem::with(|f| {
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 0, 0));
+        });
+
+        // Batch write dispatches once, matches scalar results, and never loops per entry.
+        assert!(locked(|| tree.write64_batch(0, 16, &vals)));
+        for (i, &want) in vals.iter().enumerate() {
+            assert_eq!(fake_vid_mem::rd64(base + 16 + i as u64 * 8), want);
+        }
+        fake_vid_mem::with(|f| {
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 1, 0));
+        });
+
+        // Batch zero dispatches once and clears only the targeted slice.
+        assert!(locked(|| tree.zero64_batch(0, 24, 2)));
+        assert_eq!(fake_vid_mem::rd64(base + 16), vals[0]);
+        assert_eq!(fake_vid_mem::rd64(base + 24), 0);
+        assert_eq!(fake_vid_mem::rd64(base + 32), 0);
+        assert_eq!(fake_vid_mem::rd64(base + 40), vals[3]);
+        fake_vid_mem::with(|f| {
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 1, 1));
+        });
+
+        // Exact end-of-page boundary succeeds in one dispatch.
+        assert!(locked(|| tree.write64_batch(0, 0x1000 - 16, &vals[..2])));
+        assert_eq!(fake_vid_mem::rd64(base + 0x1000 - 16), vals[0]);
+        assert_eq!(fake_vid_mem::rd64(base + 0x1000 - 8), vals[1]);
+        fake_vid_mem::with(|f| {
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 2, 1));
+        });
+
+        // Unaligned, partially out-of-bounds, and stale-generation batches are rejected
+        // all-or-nothing without mutating the in-bounds tail entries.
+        assert!(!locked(|| tree.write64_batch(0, 12, &vals)));
+        assert!(!locked(|| tree.write64_batch(0, 0x1000 - 16, &vals)));
+        assert!(!locked(|| tree.zero64_batch(0, 0x1000 - 8, 2)));
+        assert_eq!(fake_vid_mem::rd64(base + 0x1000 - 16), vals[0]);
+        assert_eq!(fake_vid_mem::rd64(base + 0x1000 - 8), vals[1]);
+        fake_vid_mem::with(|f| f.generation = 4);
+        assert!(!locked(|| tree.write64_batch(0, 16, &vals)));
+        assert!(!locked(|| tree.zero64_batch(0, 16, 1)));
+        assert_eq!(fake_vid_mem::rd64(base + 16), vals[0]);
+        assert_eq!(fake_vid_mem::rd64(base + 40), vals[3]);
+        fake_vid_mem::with(|f| {
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 2, 1));
+        });
+
+        // Matching generation with write failure returns false cleanly.
+        fake_vid_mem::with(|f| {
+            f.generation = 3;
+            f.fail_writes = true;
+        });
+        assert!(!locked(|| tree.write64_batch(0, 16, &vals)));
+        assert!(!locked(|| tree.zero64_batch(0, 16, 1)));
+        fake_vid_mem::with(|f| {
+            f.fail_writes = false;
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 3, 2));
+        });
+
+        locked(|| tree.destroy(&mut pools));
+    }
+
+    #[test]
+    fn sysmem_write64_and_zero64_batch_enforce_bounds_without_partial_writes() {
+        const GPU: u32 = 18;
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        assert!(!tree.root_vid(), "expected sysmem page-table page");
+
+        let vals = [0xaaaa_0001u64, 0xbbbb_0002, 0xcccc_0003, 0xdddd_0004];
+        let alt = [0x9999_0001u64, 0x8888_0002, 0x7777_0003, 0x6666_0004];
+
+        // Empty operations succeed and leave entries untouched.
+        assert!(tree.write64_batch(0, 0, &[]));
+        assert!(tree.zero64_batch(0, 0, 0));
+        assert_eq!(tree.read64(0, 0), Some(0));
+
+        // Exact end-of-page write and zero succeed.
+        assert!(tree.write64_batch(0, 0x1000 - 16, &vals[..2]));
+        assert_eq!(tree.read64(0, 0x1000 - 16), Some(vals[0]));
+        assert_eq!(tree.read64(0, 0x1000 - 8), Some(vals[1]));
+        assert!(tree.zero64_batch(0, 0x1000 - 8, 1));
+        assert_eq!(tree.read64(0, 0x1000 - 16), Some(vals[0]));
+        assert_eq!(tree.read64(0, 0x1000 - 8), Some(0));
+
+        // Populate interior + tail sentinels so any partial write is immediately visible.
+        assert!(tree.write64_batch(0, 16, &vals));
+        assert!(tree.write64_batch(0, 0x1000 - 16, &vals[..2]));
+
+        // Unaligned offsets are rejected without touching surrounding entries.
+        assert!(!tree.write64_batch(0, 12, &alt));
+        assert!(!tree.zero64_batch(0, 20, 2));
+        for (i, &want) in vals.iter().enumerate() {
+            assert_eq!(tree.read64(0, 16 + i as u32 * 8), Some(want));
+        }
+
+        // Partially out-of-bounds batches are rejected without mutating in-bounds tail entries.
+        assert!(!tree.write64_batch(0, 0x1000 - 16, &alt));
+        assert!(!tree.zero64_batch(0, 0x1000 - 8, 2));
+        assert_eq!(tree.read64(0, 0x1000 - 16), Some(vals[0]));
+        assert_eq!(tree.read64(0, 0x1000 - 8), Some(vals[1]));
+
+        // Overflowing zero counts (count * 8 or offset + count * 8 overflow) are rejected cleanly.
+        assert!(!tree.zero64_batch(0, 16, u32::MAX));
+        assert!(!tree.zero64_batch(0, 16, (u32::MAX / 8) + 1));
+        assert!(!tree.zero64_batch(0, 0x1000 - 8, 0x2000_0000));
+        assert_eq!(tree.read64(0, 16), Some(vals[0]));
+        assert_eq!(tree.read64(0, 0x1000 - 8), Some(vals[1]));
+
+        // Invalid page index is rejected cleanly.
+        assert!(!tree.write64_batch(99, 0, &vals));
+        assert!(!tree.zero64_batch(99, 0, 1));
+
+        // SAFETY: Single-threaded unit test owning `tree` and `pools` exclusively.
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
 
     const SENTINEL: u64 = 0x5e47_1e1a_5e47_1e1a;

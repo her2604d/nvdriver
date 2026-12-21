@@ -16,6 +16,9 @@ pub const EXPECTED_FW_VERSION_620: &str = "620.70.06";
 pub const EXPECTED_FW_VERSION_620_73: &str = "620.73.04";
 /// Expected `.fwversion` string embedded in NVIDIA 620.85.02 GSP-RM ELF containers.
 pub const EXPECTED_FW_VERSION_620_85: &str = "620.85.02";
+/// Expected `.fwversion` string embedded in NVIDIA 580.173.02 GSP-RM ELF containers
+/// (DGX Spark GB10 / GB20B shipping R580 release).
+pub const EXPECTED_FW_VERSION_580_173: &str = "580.173.02";
 /// Expected `.fwversion` string embedded in NVIDIA 580.196.07 GSP-RM ELF containers. Its RPC structures, static
 /// configuration and message queues match 580.178.04's; only the Booter ucode differs (open-gpu-kernel-modules
 /// `580.178.04..580.196.07`).
@@ -31,6 +34,7 @@ pub enum GspFwRelease {
     V620_70_06 = 2,
     V620_73_04 = 3,
     V620_85_02 = 4,
+    V580_173_02 = 5,
 }
 
 impl GspFwRelease {
@@ -39,6 +43,7 @@ impl GspFwRelease {
         match self {
             Self::V580_178_04 => EXPECTED_FW_VERSION,
             Self::V580_196_07 => EXPECTED_FW_VERSION_580_196,
+            Self::V580_173_02 => EXPECTED_FW_VERSION_580_173,
             Self::V620_70_06 => EXPECTED_FW_VERSION_620,
             Self::V620_73_04 => EXPECTED_FW_VERSION_620_73,
             Self::V620_85_02 => EXPECTED_FW_VERSION_620_85,
@@ -50,6 +55,7 @@ impl GspFwRelease {
         match self {
             Self::V580_178_04 => "580.178.04",
             Self::V580_196_07 => "580.196.07",
+            Self::V580_173_02 => "580.173.02",
             Self::V620_70_06 => "620.70.06",
             Self::V620_73_04 => "620.73.04",
             Self::V620_85_02 => "620.85.02",
@@ -57,10 +63,12 @@ impl GspFwRelease {
     }
 
     /// The 580 release whose GSP-RM matches the userspace driver version reported to NVML and libcuda
-    /// (`driver_version`): 580.196.07 for that version, otherwise 580.178.04.
+    /// (`driver_version`): 580.196.07 or 580.173.02 for those versions, otherwise 580.178.04.
     pub fn for_driver_version(version: &[u8]) -> Self {
         if version == EXPECTED_FW_VERSION_580_196.as_bytes() {
             Self::V580_196_07
+        } else if version == EXPECTED_FW_VERSION_580_173.as_bytes() {
+            Self::V580_173_02
         } else {
             Self::V580_178_04
         }
@@ -75,6 +83,7 @@ impl GspFwRelease {
         match &version[..len] {
             b"580.178.04" => Some(Self::V580_178_04),
             b"580.196.07" => Some(Self::V580_196_07),
+            b"580.173.02" => Some(Self::V580_173_02),
             b"620.70.06" => Some(Self::V620_70_06),
             b"620.73.04" => Some(Self::V620_73_04),
             b"620.85.02" => Some(Self::V620_85_02),
@@ -87,7 +96,11 @@ impl GspFwRelease {
 /// patch releases it is defined for (`620.70.06`, `620.73.04`, `620.85.02`).
 pub const fn releases_for_abi(abi: GspAbiVersion) -> &'static [GspFwRelease] {
     match abi {
-        GspAbiVersion::R580 => &[GspFwRelease::V580_178_04, GspFwRelease::V580_196_07],
+        GspAbiVersion::R580 => &[
+            GspFwRelease::V580_178_04,
+            GspFwRelease::V580_196_07,
+            GspFwRelease::V580_173_02,
+        ],
         GspAbiVersion::R620 => &[
             GspFwRelease::V620_70_06,
             GspFwRelease::V620_73_04,
@@ -108,12 +121,17 @@ pub fn releases_for_abi_with_hint(
             Some(GspFwRelease::V580_196_07) => [
                 Some(GspFwRelease::V580_196_07),
                 Some(GspFwRelease::V580_178_04),
-                None,
+                Some(GspFwRelease::V580_173_02),
+            ],
+            Some(GspFwRelease::V580_173_02) => [
+                Some(GspFwRelease::V580_173_02),
+                Some(GspFwRelease::V580_178_04),
+                Some(GspFwRelease::V580_196_07),
             ],
             _ => [
                 Some(GspFwRelease::V580_178_04),
                 Some(GspFwRelease::V580_196_07),
-                None,
+                Some(GspFwRelease::V580_173_02),
             ],
         },
         GspAbiVersion::R620 => match GspFwRelease::from_version_bytes(preferred_version) {
@@ -203,7 +221,11 @@ pub fn probe_firmware<T>(
 /// The `.fwversion` strings a container of `abi` may carry.
 pub const fn accepted_fw_versions(abi: GspAbiVersion) -> &'static [&'static str] {
     match abi {
-        GspAbiVersion::R580 => &[EXPECTED_FW_VERSION, EXPECTED_FW_VERSION_580_196],
+        GspAbiVersion::R580 => &[
+            EXPECTED_FW_VERSION,
+            EXPECTED_FW_VERSION_580_196,
+            EXPECTED_FW_VERSION_580_173,
+        ],
         GspAbiVersion::R620 => &[
             EXPECTED_FW_VERSION_620,
             EXPECTED_FW_VERSION_620_73,
@@ -272,11 +294,13 @@ impl FirmwareFiles {
         match (container, release) {
             (C::Tu10x, R::V580_178_04) => files!("580.178.04", "tu10x", false),
             (C::Tu10x, R::V580_196_07) => files!("580.196.07", "tu10x", false),
+            (C::Tu10x, R::V580_173_02) => files!("580.173.02", "tu10x", false),
             (C::Tu10x, R::V620_70_06) => files!("620.70.06", "tu10x", true),
             (C::Tu10x, R::V620_73_04) => files!("620.73.04", "tu10x", true),
             (C::Tu10x, R::V620_85_02) => files!("620.85.02", "tu10x", true),
             (C::Ga10x, R::V580_178_04) => files!("580.178.04", "ga10x", false),
             (C::Ga10x, R::V580_196_07) => files!("580.196.07", "ga10x", false),
+            (C::Ga10x, R::V580_173_02) => files!("580.173.02", "ga10x", false),
             (C::Ga10x, R::V620_70_06) => files!("620.70.06", "ga10x", true),
             (C::Ga10x, R::V620_73_04) => files!("620.73.04", "ga10x", true),
             (C::Ga10x, R::V620_85_02) => files!("620.85.02", "ga10x", true),
@@ -556,8 +580,10 @@ pub const fn signature_section_name(
         (ArchFamily::Ada, _, false) => Some(".fwsignature_ad10x"),
         (ArchFamily::Hopper, _, false) => Some(".fwsignature_gh100"),
         (ArchFamily::Hopper, _, true) => Some(".fwsignature_cc_gh100"),
+        (ArchFamily::Blackwell1, 0xb, false) => Some(".fwsignature_gb10y"),
         (ArchFamily::Blackwell1, _, false) => Some(".fwsignature_gb10x"),
         (ArchFamily::Blackwell1, _, true) => Some(".fwsignature_cc_gb10x"),
+        (ArchFamily::Blackwell2, 0xb | 0xc, false) => Some(".fwsignature_gb20y"),
         (ArchFamily::Blackwell2 | ArchFamily::Rubin, _, false) => Some(".fwsignature_gb20x"),
         (ArchFamily::Blackwell2 | ArchFamily::Rubin, _, true) => Some(".fwsignature_cc_gb20x"),
         _ => None,
@@ -709,7 +735,11 @@ mod tests {
         );
         assert_eq!(
             releases_for_abi(GspAbiVersion::R580),
-            &[GspFwRelease::V580_178_04, GspFwRelease::V580_196_07]
+            &[
+                GspFwRelease::V580_178_04,
+                GspFwRelease::V580_196_07,
+                GspFwRelease::V580_173_02,
+            ]
         );
         assert_eq!(
             GspFwRelease::V620_73_04.fw_version(),
@@ -751,7 +781,7 @@ mod tests {
         assert!(accepted_fw_versions(GspAbiVersion::R620).contains(&EXPECTED_FW_VERSION_620_73));
         assert_eq!(
             accepted_fw_versions(GspAbiVersion::R580),
-            &["580.178.04", "580.196.07"]
+            &["580.178.04", "580.196.07", "580.173.02"]
         );
     }
 
@@ -787,6 +817,21 @@ mod tests {
         assert_eq!(
             signature_section_name(&gh100, true),
             Some(".fwsignature_cc_gh100")
+        );
+        let gb202 = profile_for(0x1b, 0x2).unwrap();
+        assert_eq!(
+            signature_section_name(&gb202, false),
+            Some(".fwsignature_gb20x")
+        );
+        let gb20b = profile_for(0x1b, 0xb).unwrap();
+        assert_eq!(
+            signature_section_name(&gb20b, false),
+            Some(".fwsignature_gb20y")
+        );
+        let gb20c = profile_for(0x1b, 0xc).unwrap();
+        assert_eq!(
+            signature_section_name(&gb20c, false),
+            Some(".fwsignature_gb20y")
         );
     }
 
@@ -838,7 +883,7 @@ mod tests {
             [
                 Some(GspFwRelease::V580_178_04),
                 Some(GspFwRelease::V580_196_07),
-                None,
+                Some(GspFwRelease::V580_173_02),
             ]
         );
     }
@@ -980,9 +1025,10 @@ mod tests {
         const FAMILIES: [GspFirmwareChipFamily; 11] = [
             Tu10x, Tu11x, Ga100, Ga10x, Ad10x, Gh100, Gb10x, Gb20x, Gb10y, Gb20y, Null,
         ];
-        const RELEASES: [GspFwRelease; 5] = [
+        const RELEASES: [GspFwRelease; 6] = [
             GspFwRelease::V580_178_04,
             GspFwRelease::V580_196_07,
+            GspFwRelease::V580_173_02,
             GspFwRelease::V620_70_06,
             GspFwRelease::V620_73_04,
             GspFwRelease::V620_85_02,

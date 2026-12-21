@@ -1014,12 +1014,14 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
  * modeset first (nvidia_modeset_remove), keep Bus Master enabled while the
  * bounded runtime-worker stop cleanly unloads any active GSP session, then
  * clear Bus Master Enable once the stop completes or its deadline expires. */
-extern void nv_rs_modeset_unregister_gpu(u32 gpu_id);
+extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (owner) {
-        nv_rs_modeset_unregister_gpu(nv_rs_pdev_gpu_id(pdev));
+        /* shutdown does not wait for modeset opens: stock nv_pci_shutdown calls nv_pci_remove_helper with
+         * block_if_gpu_in_use = false (615.71.09 nv-pci.c:2739, 2985) */
+        (void)nv_rs_modeset_unregister_gpu(nv_rs_pdev_gpu_id(pdev));
         (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 3000);
     }
     pci_clear_master(pdev);
@@ -1249,6 +1251,7 @@ int nv_rs_pci_driver_register(void)
     error = pci_register_driver(&nv_rs_driver);
     if (error) {
         nv_rs_gsp_clk_override_exit();
+        nv_rs_laptop_tgp_exit();
         nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
@@ -1261,6 +1264,7 @@ int nv_rs_pci_driver_register(void)
         nv_rs_rmapi_stop_backing_reclaim();
         pci_unregister_driver(&nv_rs_driver);
         nv_rs_gsp_clk_override_exit();
+        nv_rs_laptop_tgp_exit();
         nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
@@ -1276,6 +1280,7 @@ void nv_rs_pci_driver_unregister(void)
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
     nv_rs_gsp_clk_override_exit();
+    nv_rs_laptop_tgp_exit();
     nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();

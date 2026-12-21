@@ -789,7 +789,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_GPU_015F => gpu_015f(params),
         CMD_GPU_016B => gpu_016b(params),
         CMD_GPU_016C => gpu_016c(params),
-        CMD_GPU_0188 | CMD_MC_0809 => zero_and_return(params, 8, status::OK),
+        CMD_MC_0809 => zero_and_return(params, 8, status::OK),
         CMD_GPU_018B => gpu_018b(params),
         CMD_I2C_0601 | CMD_I2C_0602 | CMD_I2C_0603 | CMD_I2C_0604 => i2c_0601_0604(params),
         CMD_MC_0808 => zero_and_return(params, 44, status::OK),

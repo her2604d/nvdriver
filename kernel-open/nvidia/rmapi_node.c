@@ -73,6 +73,7 @@
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
+#include "acpi_power_adapter.h"
 #include "dmabuf_p2p.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
@@ -136,6 +137,8 @@ extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin
 extern size_t nv_rs_rmapi_reserve_build_version(void);
 extern void nv_rs_rmapi_finish_build_version(size_t reservation, u32 major);
 extern int nv_rs_rmapi_gpu_open(void *node, u32 minor);
+extern int nv_rs_rmapi_gpu_external_client(void *node, u32 minor, u32 incr);
+extern bool nv_rs_ga10x_pending_tgp_restore_for_probe(u64 dsn, u32 *last_status_out);
 extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(void *node, u32 minor, u32 index, bool *optional);
 extern bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor);
@@ -194,6 +197,7 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
                                              struct nv_rs_dmabuf_pin *pin);
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
+extern bool nv_rs_rmapi_nested_copy_out(const u8 *top, size_t top_length);
 extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_drain_uvm_unpins(void);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
@@ -206,6 +210,7 @@ extern void nv_rs_rmapi_hbm_slot_reclaim(void *node, u32 gpu_id);
 extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot, u8 function,
                                        void *os_device_ptr);
 extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
+extern bool nv_rs_modeset_retire_gpu(u32 gpu_id);
 extern u8 nv_rs_uvm_dma_bits_for_boot0(u32 boot0);
 
 struct nv_rs_gpu_nice_row {
@@ -823,12 +828,25 @@ struct nv_rs_rmapi_file {
     /* FIFO of data-bearing OS events (`NV_ESC_RM_GET_EVENT_DATA` -> `NvUnixEvent`). */
     spinlock_t event_lock;
     struct list_head event_queue;
+    /* Updated with WRITE_ONCE/smp_store_release under event_lock so nv_rs_rmapi_poll()
+     * can skip event_lock via READ_ONCE() when the queue is empty. */
     u32 event_queue_len;
     /* Deferred free so hardirq fast-post can drop `nv_rs_fast_nonstall_lock` before waking. */
     struct rcu_head rcu;
 };
 #define NV_RS_RMAPI_GCX_GC6 0x1   /* PDB_PROP_GPU_RTD3_GC6_SUPPORTED */
 #define NV_RS_RMAPI_GCX_GCOFF 0x2 /* PDB_PROP_GPU_RTD3_GCOFF_SUPPORTED or _LEGACY_GCOFF_SUPPORTED */
+/* Matches nv_rs_core::gpu::nvpcf::LAPTOP_TGP_STATUS_* */
+#define NV_RS_LAPTOP_TGP_STATUS_UNSET 0
+#define NV_RS_LAPTOP_TGP_STATUS_NON_MOBILE 1
+#define NV_RS_LAPTOP_TGP_STATUS_DEFAULT 2
+#define NV_RS_LAPTOP_TGP_STATUS_APPLIED 3
+#define NV_RS_LAPTOP_TGP_STATUS_DC_INACTIVE 4
+#define NV_RS_LAPTOP_TGP_STATUS_YIELDED 5
+#define NV_RS_LAPTOP_TGP_STATUS_UNSUPPORTED 6
+#define NV_RS_LAPTOP_TGP_STATUS_NOT_APPLIED 7
+#define NV_RS_LAPTOP_TGP_STATUS_PENDING 8
+#define NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING 9
 struct nv_rs_rmapi_gpu_node {
     struct miscdevice misc;
     char name[32];
@@ -862,6 +880,14 @@ struct nv_rs_rmapi_gpu_node {
     atomic64_t idle_pstate_transitions;
     atomic64_t idle_pstate_total_secs;
     atomic64_t power_cap_mw;
+    /* Coherent laptop TGP status snapshot protected by nv_rs_rmapi_gpu_dev_lock. */
+    u8 laptop_tgp_state;
+    u32 laptop_tgp_applied_mw;
+    u32 laptop_tgp_last_status;
+    u32 laptop_tgp_gen;
+    u32 laptop_tgp_target_mw;
+    u32 laptop_tgp_failclosed_epoch;
+    bool laptop_tgp_rollback_owned;
     atomic_t tensor_fp32_rate;
     int minor_index;
 #ifdef CONFIG_PROC_FS
@@ -912,6 +938,7 @@ static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
     init_waitqueue_head(&context->wait);
     spin_lock_init(&context->event_lock);
     INIT_LIST_HEAD(&context->event_queue);
+    WRITE_ONCE(context->event_queue_len, 0);
     return context;
 }
 
@@ -1303,6 +1330,25 @@ static struct cdev nv_rs_compat_gpu_cdev;
 static bool nv_rs_compat_ctl_registered;
 static bool nv_rs_compat_gpu_registered;
 
+static unsigned int device_file_uid;
+static unsigned int device_file_gid;
+static unsigned int device_file_mode = 0666U;
+module_param_named(NVreg_DeviceFileUID, device_file_uid, uint, 0444);
+MODULE_PARM_DESC(NVreg_DeviceFileUID,
+                 "Configured device-node UID reported in /proc/driver/nvidia/params; non-zero creates devtmpfs nodes with mode 0600 until udev applies ownership (default 0)");
+module_param_named(NVreg_DeviceFileGID, device_file_gid, uint, 0444);
+MODULE_PARM_DESC(NVreg_DeviceFileGID,
+                 "Configured device-node GID reported in /proc/driver/nvidia/params; non-zero creates devtmpfs nodes with mode 0600 until udev applies group (default 0)");
+module_param_named(NVreg_DeviceFileMode, device_file_mode, uint, 0444);
+MODULE_PARM_DESC(NVreg_DeviceFileMode,
+                 "Initial character device-node mode masked to rw bits (default 0666; 0 falls back to root-only 0600 in devtmpfs until udev applies permissions)");
+
+u16 nv_rs_device_file_initial_mode(void)
+{
+    return (u16)nv_rs_devnode_initial_mode(device_file_mode, device_file_uid, device_file_gid);
+}
+EXPORT_SYMBOL_GPL(nv_rs_device_file_initial_mode);
+
 #if defined(NV_RS_CLASS_DEVNODE_CONST_DEV) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
 static char *nv_rs_compat_devnode(const struct device *dev, umode_t *mode)
 #else
@@ -1311,7 +1357,7 @@ static char *nv_rs_compat_devnode(struct device *dev, umode_t *mode)
 {
     (void)dev;
     if (mode)
-        *mode = 0666;
+        *mode = nv_rs_device_file_initial_mode();
     return NULL;
 }
 
@@ -1404,6 +1450,9 @@ static void nv_rs_caps_chrdev_exit(void)
 static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 {
     struct nv_rs_proc_params_live live = {
+        .device_file_uid = device_file_uid,
+        .device_file_gid = device_file_gid,
+        .device_file_mode = device_file_mode & 0666U,
         .unpriv_profiling = nv_rs_unpriv_profiling(),
         .nvlink = nv_rs_nvlink_enabled(),
         .enable_resizable_bar = nv_rs_pci_resizable_bar_enabled(),
@@ -1624,8 +1673,7 @@ static const char *nv_rs_supported_str(bool supported)
 /* nv_procfs_read_power (580.178.04 nv-procfs.c) with rm_get_power_info's values, then nvdriver's own lines.
  * GC6 / GC-OFF: RmGetGpuGcxSupport, from the GSP-RM static config; "Not Supported" without one (stock's
  * PDB_PROP_GPU_UNIX_DYNAMIC_POWER_SUPPORTED is clear before Turing). S0ix status: s0ix_pm_enabled, never set
- * here (no EnableS0ixPowerManagement). Dynamic Boost: os_get_dynamic_boost_support answers "Not Supported"
- * when NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO is NOT_SUPPORTED, and this driver does not serve it. */
+ * here (no EnableS0ixPowerManagement). Dynamic Boost: reflects live ACPI \_SB.NPCF presence (0x0000_013b). */
 static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
 {
     struct nv_rs_rmapi_gpu_node *node = m->private;
@@ -1634,6 +1682,7 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     s64 transitions = node ? atomic64_read(&node->idle_pstate_transitions) : 0;
     s64 idle_secs = node ? atomic64_read(&node->idle_pstate_total_secs) : 0;
     s64 cap_mw = node ? atomic64_read(&node->power_cap_mw) : 0;
+    struct nv_rs_laptop_tgp_snapshot tgp;
 
     (void)v;
     seq_puts(m, "Runtime D3 status:          Not supported\n");
@@ -1644,7 +1693,8 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     seq_puts(m, "S0ix Power Management:\n");
     seq_printf(m, " Platform Support:          %s\n", nv_rs_supported_str(nv_rs_platform_supports_s0ix()));
     seq_puts(m, " Status:                    Disabled\n\n");
-    seq_puts(m, "Notebook Dynamic Boost:     Not Supported\n\n");
+    seq_printf(m, "Notebook Dynamic Boost:     %s\n\n",
+               nv_rs_supported_str(nv_rs_acpi_nvpcf_present()));
     seq_printf(m, "Idle P-State Governor:      %s\n", nv_rs_idle_pstate_mode_str(mode));
     seq_printf(m, "Idle P-State Transitions:   %lld\n", (long long)transitions);
     seq_printf(m, "Idle P-State Total Seconds: %lld\n", (long long)idle_secs);
@@ -1654,6 +1704,122 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
                    (unsigned long long)cap_mw % 1000ULL, (long long)cap_mw);
     else
         seq_puts(m, "Power Limit Override:       Default\n");
+    {
+        u8 tgp_state = NV_RS_LAPTOP_TGP_STATUS_UNSET;
+        u32 tgp_applied = 0u;
+        u32 tgp_last_st = 0u;
+        u32 tgp_pub_gen = 0u;
+        u32 tgp_pub_target = 0u;
+        u32 tgp_pub_fc_epoch = 0u;
+        bool tgp_rollback_owned = false;
+
+        /* Snapshot the published tuple before reading module configuration (keeping the
+         * parameter mutex outside the spinlock) so tgp.gen and tgp.failclosed_epoch are
+         * never older than the published tuple. */
+        if (node) {
+            unsigned long flags;
+
+            spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+            tgp_state = node->laptop_tgp_state;
+            tgp_applied = node->laptop_tgp_applied_mw;
+            tgp_last_st = node->laptop_tgp_last_status;
+            tgp_pub_gen = node->laptop_tgp_gen;
+            tgp_pub_target = node->laptop_tgp_target_mw;
+            tgp_pub_fc_epoch = node->laptop_tgp_failclosed_epoch;
+            tgp_rollback_owned = node->laptop_tgp_rollback_owned;
+            spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+        }
+        nv_rs_laptop_tgp_snapshot(&tgp);
+
+        if (tgp_state == NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING) {
+            if (tgp_last_st != 0u)
+                seq_printf(m, "Laptop TGP Override:        Restore Pending (status 0x%x)\n",
+                           tgp_last_st);
+            else
+                seq_puts(m, "Laptop TGP Override:        Restore Pending\n");
+        } else if (tgp_rollback_owned && tgp_pub_fc_epoch != tgp.failclosed_epoch) {
+            seq_puts(m, "Laptop TGP Override:        Restore Pending\n");
+        } else if (!tgp.allow_override) {
+            seq_puts(m, "Laptop TGP Override:        Disabled\n");
+        } else if (tgp_state != NV_RS_LAPTOP_TGP_STATUS_UNSET &&
+                   tgp_state != NV_RS_LAPTOP_TGP_STATUS_NON_MOBILE &&
+                   tgp_pub_gen != tgp.gen) {
+            if (tgp.target_mw == 0)
+                seq_puts(m, "Laptop TGP Override:        Pending (Default)\n");
+            else
+                seq_printf(m, "Laptop TGP Override:        Pending (%u mW target)\n",
+                           tgp.target_mw);
+        } else {
+            switch (tgp_state) {
+            case NV_RS_LAPTOP_TGP_STATUS_NON_MOBILE:
+                seq_puts(m, "Laptop TGP Override:        Not Supported (Non-Mobile GPU)\n");
+                break;
+            case NV_RS_LAPTOP_TGP_STATUS_DEFAULT:
+                seq_puts(m, "Laptop TGP Override:        Armed (Default)\n");
+                break;
+            case NV_RS_LAPTOP_TGP_STATUS_APPLIED:
+                seq_printf(m, "Laptop TGP Override:        Applied (%u mW, target %u mW)\n",
+                           tgp_applied, tgp_pub_target);
+                break;
+            case NV_RS_LAPTOP_TGP_STATUS_DC_INACTIVE:
+                seq_puts(m, "Laptop TGP Override:        Inactive (On Battery / Fail-Closed)\n");
+                break;
+            case NV_RS_LAPTOP_TGP_STATUS_YIELDED:
+                seq_printf(m, "Laptop TGP Override:        Yielded (External Limit, target %u mW)\n",
+                           tgp_pub_target);
+                break;
+            case NV_RS_LAPTOP_TGP_STATUS_UNSUPPORTED:
+                if (tgp_applied != 0u && tgp_last_st != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Not Supported (status 0x%x, active %u mW)\n",
+                               tgp_last_st, tgp_applied);
+                else if (tgp_applied != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Not Supported (active %u mW)\n",
+                               tgp_applied);
+                else if (tgp_last_st != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Not Supported (status 0x%x)\n",
+                               tgp_last_st);
+                else
+                    seq_puts(m, "Laptop TGP Override:        Not Supported\n");
+                break;
+            case NV_RS_LAPTOP_TGP_STATUS_NOT_APPLIED:
+                if (tgp_applied != 0u && tgp_last_st != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Not Applied (status 0x%x, target %u mW, active %u mW)\n",
+                               tgp_last_st, tgp_pub_target, tgp_applied);
+                else if (tgp_applied != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Not Applied (target %u mW, active %u mW)\n",
+                               tgp_pub_target, tgp_applied);
+                else if (tgp_last_st != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Not Applied (status 0x%x, target %u mW)\n",
+                               tgp_last_st, tgp_pub_target);
+                else
+                    seq_printf(m, "Laptop TGP Override:        Not Applied (target %u mW)\n",
+                               tgp_pub_target);
+                break;
+            case NV_RS_LAPTOP_TGP_STATUS_PENDING:
+                if (tgp_applied != 0u && tgp_last_st != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Pending (last status 0x%x, target %u mW, active %u mW)\n",
+                               tgp_last_st, tgp_pub_target, tgp_applied);
+                else if (tgp_applied != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Pending (%u mW target, active %u mW)\n",
+                               tgp_pub_target, tgp_applied);
+                else if (tgp_last_st != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Pending (last status 0x%x, target %u mW)\n",
+                               tgp_last_st, tgp_pub_target);
+                else
+                    seq_printf(m, "Laptop TGP Override:        Pending (%u mW target)\n",
+                               tgp_pub_target);
+                break;
+            case NV_RS_LAPTOP_TGP_STATUS_UNSET:
+            default:
+                if (tgp.target_mw == 0)
+                    seq_puts(m, "Laptop TGP Override:        Armed (Default)\n");
+                else
+                    seq_printf(m, "Laptop TGP Override:        Armed (%u mW target)\n",
+                               tgp.target_mw);
+                break;
+            }
+        }
+    }
     return 0;
 }
 
@@ -4907,6 +5073,65 @@ static void nv_rs_rmapi_unreserve_alloc(u64 count, enum nv_rs_pool_kind claim_ki
                                       claim_kind, local_claim);
 }
 
+/* Fill `pages[start..count)` for a non-contiguous sysmem allocation using descending
+ * buddy orders (9..4, then order-0 fallback). Returns the index reached (`< count` on OOM).
+ *
+ * Parity with 580.178.04 OGKM (`kernel-open/common/inc/nv-linux.h:288`,
+ * `kernel-open/nvidia/nv-vm.c:231-277,482-537`, `kernel-open/nvidia/nv.c:3876`):
+ * stock `nv_compute_gfp_mask()` allocates from the Normal zone (when the 64-bit DMA mask
+ * covers system RAM) with `NV_GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_ZERO`
+ * (`GFP_KERNEL | __GFP_NOWARN | __GFP_RETRY_MAYFAIL | __GFP_ZERO`) for each requested
+ * 2 MiB (order-9) chunk and returns `NV_ERR_NO_MEMORY` on the first failure so RM falls
+ * back to smaller page sizes for the rest of the allocation. We try cheap
+ * `__GFP_NORETRY | __GFP_NOWARN` first so already-available order-9 blocks avoid
+ * compaction overhead, retry order-9 with stock's `GFP_KERNEL | __GFP_RETRY_MAYFAIL |
+ * __GFP_NOWARN` on a fast-path miss, and latch `allow_order[0] = false` on the first
+ * failed retry (preventing repeated compaction stalls on fragmented RAM while matching
+ * stock's per-chunk retry semantics on compactable memory), falling back to orders 8..4
+ * and order-0 (`GFP_KERNEL | __GFP_ZERO`). */
+static u64 nv_rs_alloc_noncontig_fresh_pages(struct page **pages, u64 start, u64 count)
+{
+    static const unsigned int orders[] = { 9, 8, 7, 6, 5, 4 };
+    bool allow_order[ARRAY_SIZE(orders)] = { true, true, true, true, true, true };
+    u64 index = start;
+
+    while (index < count) {
+        u64 remain = count - index;
+        bool allocated = false;
+        unsigned int oi;
+
+        for (oi = 0; oi < ARRAY_SIZE(orders); oi++) {
+            unsigned int ord = orders[oi];
+            u64 span = 1ULL << ord;
+
+            if (allow_order[oi] && remain >= span) {
+                struct page *head = nv_rs_alloc_zeroed_order(
+                    ord, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
+                if (!head && ord == 9) {
+                    head = nv_rs_alloc_zeroed_order(
+                        ord, GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
+                }
+                if (head) {
+                    u64 k;
+                    for (k = 0; k < span; k++)
+                        pages[index + k] = head + k;
+                    index += span;
+                    allocated = true;
+                    break;
+                }
+                allow_order[oi] = false;
+            }
+        }
+        if (allocated)
+            continue;
+        pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        if (!pages[index])
+            return index;
+        index++;
+    }
+    return index;
+}
+
 /* nv_alloc_pages: `count` zeroed 4 KiB pages. Granules other than 4 KiB and contiguous
  * runs of more than one page are not provided. */
 u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token)
@@ -5027,8 +5252,6 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         for (; index < total_order_pages; index++)
             __free_page(head + index);
     } else {
-        static const unsigned int orders[] = { 9, 8, 7, 6, 5, 4 };
-        bool allow_order[ARRAY_SIZE(orders)] = { true, true, true, true, true, true };
         index = 0;
         if (cache == 0 && nv_rs_sysmem_pool_len() > 0) {
             u32 limit = (u32)min_t(u64, count, UINT_MAX);
@@ -5078,40 +5301,15 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 return NV_RS_STATUS_NO_MEMORY;
             }
         }
-        while (index < count) {
-            u64 remain = count - index;
-            bool allocated = false;
-            unsigned int oi;
-            for (oi = 0; oi < ARRAY_SIZE(orders); oi++) {
-                unsigned int ord = orders[oi];
-                u64 span = 1ULL << ord;
-                if (allow_order[oi] && remain >= span) {
-                    struct page *head = nv_rs_alloc_zeroed_order(
-                        ord, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
-                    if (head) {
-                        u64 k;
-                        for (k = 0; k < span; k++)
-                            alloc->pages[index + k] = head + k;
-                        index += span;
-                        allocated = true;
-                        break;
-                    }
-                    allow_order[oi] = false;
-                }
-            }
-            if (allocated)
-                continue;
-            alloc->pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
-            if (!alloc->pages[index]) {
-                if (index > pat_pooled)
-                    nv_rs_rmapi_free_page_array(&alloc->pages[pat_pooled], index - pat_pooled);
-                if (pat_pooled > 0 && nv_rs_sysmem_may_release(alloc->pages, pat_pooled, true))
-                    nv_rs_rmapi_free_page_array(alloc->pages, pat_pooled);
-                kvfree(alloc);
-                nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
-                return NV_RS_STATUS_NO_MEMORY;
-            }
-            index++;
+        index = nv_rs_alloc_noncontig_fresh_pages(alloc->pages, index, count);
+        if (index < count) {
+            if (index > pat_pooled)
+                nv_rs_rmapi_free_page_array(&alloc->pages[pat_pooled], index - pat_pooled);
+            if (pat_pooled > 0 && nv_rs_sysmem_may_release(alloc->pages, pat_pooled, true))
+                nv_rs_rmapi_free_page_array(alloc->pages, pat_pooled);
+            kvfree(alloc);
+            nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
+            return NV_RS_STATUS_NO_MEMORY;
         }
     }
     alloc->count = count;
@@ -10125,7 +10323,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
 
         spin_lock_irqsave(&context->event_lock, flags);
         list_splice_init(&context->event_queue, &pending);
-        context->event_queue_len = 0;
+        smp_store_release(&context->event_queue_len, 0);
         spin_unlock_irqrestore(&context->event_lock, flags);
         list_for_each_entry_safe(ev_node, ev_tmp, &pending, list) {
             list_del(&ev_node->list);
@@ -10879,7 +11077,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                                        struct nv_rs_rmapi_event_node, list);
             list_del(&ev_node->list);
             if (context->event_queue_len > 0)
-                context->event_queue_len--;
+                smp_store_release(&context->event_queue_len, context->event_queue_len - 1);
             more = !list_empty(&context->event_queue) ? 1u : 0u;
         }
         spin_unlock_irqrestore(&context->event_lock, flags);
@@ -11123,7 +11321,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         if (request.command == 0x2b && request.size >= 0x20) {
             u32 hclass = *(u32 *)(top + 12);
             u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
-            if (st != 0)
+            /* libnvidia-glcore probes GT200_DEBUGGER (0x83de) twice with hardcoded
+             * handle 0xc000000b on the same client without freeing the first;
+             * NV_ERR_INSERT_DUPLICATE_NAME (0x19) is expected and must not exhaust
+             * the shared pr_info_ratelimited bucket ahead of real alloc failures. */
+            if (st != 0 && !(hclass == 0x83deu && st == 0x19u))
                 pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
@@ -11165,7 +11367,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             break;
         }
     }
-    if (nested_len && copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len)) {
+    if (nested_len && nv_rs_rmapi_nested_copy_out(top, request.size) &&
+        copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len)) {
         reply_copied = false;
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
     }
@@ -12093,7 +12296,7 @@ bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 i
     spin_lock_irqsave(&context->event_lock, flags);
     if (context->event_queue_len < NV_RS_EVENT_QUEUE_MAX) {
         list_add_tail(&node->list, &context->event_queue);
-        context->event_queue_len++;
+        smp_store_release(&context->event_queue_len, context->event_queue_len + 1);
         queued = true;
     }
     spin_unlock_irqrestore(&context->event_lock, flags);
@@ -12135,6 +12338,8 @@ struct nv_rs_pending_modeset {
     u32 vblank_heads;
     u32 plug_mask;
     u32 unplug_mask;
+    /* per head, the vblank edge count taken with its bit (Rust PendingModeset::vblank_edges) */
+    u64 vblank_edges[4];
 };
 
 static void nv_rs_rmapi_events_retry_fn(struct work_struct *work);
@@ -12340,7 +12545,7 @@ u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask)
     }
     if (nv_rs_fast_nonstall_has_async) {
         remaining = mask;
-    } else {
+    } else if (nv_rs_fast_nonstall_gpu_count) {
         for (i = 0; i < nv_rs_fast_nonstall_gpu_count; i++) {
             if (nv_rs_fast_nonstall_gpus[i].gpu_id == gpu_id) {
                 remaining = mask & nv_rs_fast_nonstall_gpus[i].fallback_mask;
@@ -12390,17 +12595,19 @@ u32 nv_rs_rmapi_nonstall_fast_take_unposted(u32 gpu_id, u32 mask)
 static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
-    unsigned long flags;
-    bool has_data;
+    bool has_data = false;
     if (!(file->f_flags & O_NONBLOCK) && wait) {
         poll_wait(file, &context->wait, wait);
         /* Order waitqueue insertion before the pending checks below on all kernels
          * (Linux v6.0..v6.12 poll_wait lacks a full barrier before upstream cacd9ae4bf80). */
         smp_mb();
     }
-    spin_lock_irqsave(&context->event_lock, flags);
-    has_data = !list_empty(&context->event_queue);
-    spin_unlock_irqrestore(&context->event_lock, flags);
+    if (READ_ONCE(context->event_queue_len) != 0) {
+        unsigned long flags;
+        spin_lock_irqsave(&context->event_lock, flags);
+        has_data = !list_empty(&context->event_queue);
+        spin_unlock_irqrestore(&context->event_lock, flags);
+    }
     if (has_data) {
         clear_bit(0, &context->events);
         return EPOLLPRI | EPOLLIN;
@@ -12442,7 +12649,7 @@ static const struct file_operations nv_rs_rmapi_gpu_cdev_operations = {
 };
 static struct miscdevice nv_rs_rmapi_device = {
     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rs-rmapi-ctl",
-    .fops = &nv_rs_rmapi_operations, .mode = 0666,
+    .fops = &nv_rs_rmapi_operations,
 };
 
 /* NV_IS_CONSOLE_MAPPED (nv.h): a console at the start of the FB BAR (OS BAR 1) or at IMEM BAR (OS BAR 3) + 16 MiB. */
@@ -12547,7 +12754,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     node->misc.minor = MISC_DYNAMIC_MINOR;
     node->misc.name = node->name;
     node->misc.fops = &nv_rs_rmapi_gpu_operations;
-    node->misc.mode = 0666;
+    node->misc.mode = nv_rs_device_file_initial_mode();
     nv_rs_rmapi_lock_acquire();
     node->read32 = desc->read32;
     node->release = desc->release;
@@ -12556,10 +12763,20 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     {
         unsigned long flags;
         u32 gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
+        u8 init_tgp_state = NV_RS_LAPTOP_TGP_STATUS_UNSET;
+        u32 init_tgp_last_st = 0u;
 #ifdef CONFIG_PCI
         struct pci_dev *pdev = (desc->dev && dev_is_pci(desc->dev)) ? to_pci_dev(desc->dev) : NULL;
+        u64 pci_dsn = pdev ? pci_get_dsn(pdev) : 0ULL;
 #else
         struct pci_dev *pdev = NULL;
+        u64 pci_dsn = 0ULL;
+#endif
+#ifndef NV_RS_PCI_TEST_EDU
+        if (nv_rs_ga10x_pending_tgp_restore_for_probe(pci_dsn, &init_tgp_last_st))
+            init_tgp_state = NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING;
+#else
+        (void)pci_dsn;
 #endif
         node->generation = nv_rs_gpu_slot_activate((u32)minor, gpu_id,
                                                    gpu.bar0, gpu.bar0_size,
@@ -12578,6 +12795,13 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic64_set(&node->idle_pstate_transitions, 0);
         atomic64_set(&node->idle_pstate_total_secs, 0);
         atomic64_set(&node->power_cap_mw, 0);
+        node->laptop_tgp_state = init_tgp_state;
+        node->laptop_tgp_applied_mw = 0u;
+        node->laptop_tgp_last_status = init_tgp_last_st;
+        node->laptop_tgp_gen = 0u;
+        node->laptop_tgp_target_mw = 0u;
+        node->laptop_tgp_failclosed_epoch = 0u;
+        node->laptop_tgp_rollback_owned = (init_tgp_state == NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING);
         atomic_set(&node->tensor_fp32_rate, 0);
         atomic_set(&node->gcx_support, 0);
         /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
@@ -12692,6 +12916,25 @@ void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw)
     node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
     if (node)
         atomic64_set(&node->power_cap_mw, (s64)power_cap_mw);
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32 last_status, u32 gen, u32 target_mw, u32 failclosed_epoch, bool rollback_owned)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node) {
+        node->laptop_tgp_state = state;
+        node->laptop_tgp_applied_mw = applied_mw;
+        node->laptop_tgp_last_status = last_status;
+        node->laptop_tgp_gen = gen;
+        node->laptop_tgp_target_mw = target_mw;
+        node->laptop_tgp_failclosed_epoch = failclosed_epoch;
+        node->laptop_tgp_rollback_owned = rollback_owned;
+    }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
@@ -12839,8 +13082,24 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_dmabuf_flush_unpins();
     }
     /* Notify modeset/DRM consumers BEFORE tearing down GSP/DMA/RM state so
-     * drm_atomic_helper_shutdown() and display channels can complete cleanly. */
-    nv_rs_modeset_unregister_gpu(remove_gpu_id);
+     * drm_atomic_helper_shutdown() and display channels can complete cleanly
+     * (615.71.09 nv_pci_remove: nvidia_modeset_remove, nv-pci.c:2791). As stock
+     * (nv-pci.c:2822-2858), the removal then waits until the GPU's modeset opens,
+     * and closes still releasing one, are gone, so no successor at this address
+     * can be handed an open or a close of this one. */
+    if (nv_rs_modeset_unregister_gpu(remove_gpu_id)) {
+        bool waited = false;
+
+        while (!nv_rs_modeset_retire_gpu(remove_gpu_id)) {
+            if (!waited)
+                pr_err("nvidia_rs: Attempting to remove device %04x:%02x:%02x with a modeset open; waiting for it to close\n",
+                       domain, bus, slot);
+            waited = true;
+            msleep(500);
+        }
+        if (waited)
+            pr_err("nvidia_rs: Continuing with GPU removal for device %04x:%02x:%02x\n", domain, bus, slot);
+    }
     nv_rs_rmapi_lock_acquire();
     if (pdev)
         nv_rs_dmabuf_drop_pdev_pins(pdev);
@@ -12966,8 +13225,7 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
                                     PCI_SLOT(pdev->devfn), pdev);
 }
 
-int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
-int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
+int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client)
 {
     u32 domain = (gpu_id >> 16) & 0xffffU;
     u8 bus = (u8)((gpu_id >> 8) & 0xffU);
@@ -13005,12 +13263,14 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor) : -ENODEV;
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, (u32)minor);
+    /* nvidia_dev_get (615.71.09 nv.c:5488-5491): after the open, an external kernel client is counted. */
+    if (!result && external_client)
+        WARN_ON(nv_rs_rmapi_gpu_external_client(nv_rs_rmapi_state, (u32)minor, 1) != 0);
     mutex_unlock(&nv_rs_rmapi_lock);
     return result;
 }
 
-void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
-void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
+void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client)
 {
     u32 domain = (gpu_id >> 16) & 0xffffU;
     u8 bus = (u8)((gpu_id >> 8) & 0xffU);
@@ -13021,8 +13281,12 @@ void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
         return;
     nv_rs_rmapi_lock_acquire();
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
-    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS)
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS) {
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, (u32)minor);
+        /* nvidia_dev_put (615.71.09 nv.c:5513-5516): after the close, the external kernel client goes. */
+        if (external_client)
+            WARN_ON(nv_rs_rmapi_gpu_external_client(nv_rs_rmapi_state, (u32)minor, 0) != 0);
+    }
     mutex_unlock(&nv_rs_rmapi_lock);
 }
 
@@ -13218,9 +13482,14 @@ static void nv_rs_pgraph_rc_poll_retry_work_fn(struct work_struct *work)
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
 }
 
+/* Folds another request for the same runtime, instance and Xid into a queued one. An Xid 31
+ * (Pascal MMU fault) record is one fault: VA_HI:VA_LO in ex_mask:detail and INFO in warp_esr, so
+ * the first record is kept whole rather than combining address words of different faults. */
 static void nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot,
                                        u32 ex_mask, u32 detail, u32 warp_esr)
 {
+    if (slot->xid_code == 31u)
+        return;
     slot->ex_mask |= ex_mask;
     if (slot->xid_code == 32u) {
         slot->detail |= detail;
@@ -13694,6 +13963,8 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                                 q->poll_not_before = retry_at;
                             } else if (q->poll_runtime_gen == 0 ||
                                        q->poll_runtime_gen == poll_blocked_runtime_gen) {
+                                if (q->poll_runtime_gen == 0 && !q->poll_external_queued)
+                                    q->poll_runtime_gen = poll_blocked_runtime_gen;
                                 if (next_retries > q->poll_retries)
                                     q->poll_retries = next_retries;
                                 q->poll_delayed = true;
@@ -14110,6 +14381,7 @@ int nv_rs_rmapi_node_init(void)
 #endif
     nv_rs_rmapi_state = state;
     nv_rs_pat_pool_init();
+    nv_rs_rmapi_device.mode = nv_rs_device_file_initial_mode();
     result = misc_register(&nv_rs_rmapi_device);
     if (result) {
         nv_rs_pat_pool_exit();

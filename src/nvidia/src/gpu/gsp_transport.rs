@@ -13,11 +13,11 @@ use crate::gpu::gsp_boot::{
 };
 use crate::gpu::gsp_image::{accepted_fw_versions, GspFirmware};
 use crate::gpu::gsp_rpc::{
-    cmdq_head_reg, event, func, msgq_head_reg, pack_message, pack_message_620, unpack_message,
+    cmdq_head_reg, event, func, message_checksum, msgq_head_reg, pack_message, pack_message_620,
     unpack_message_620, BootPhase, ContinuationAssembler, ContinuationSplitter, Error,
     GspAbiVersion, GspPostNocatRecord, RpcHeader, MSG_ELEM_HDR_620_NO_ENC, MSG_ELEM_HEADER_BYTES,
-    MSG_PAGE_BYTES, NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
-    NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
+    MSG_ELEM_MAX_BYTES, MSG_PAGE_BYTES, NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
+    NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES, RPC_MAX_LENGTH,
 };
 use crate::gpu::gsp_sequencer::{execute_rpc_sequencer, SequencerHost};
 use crate::gpu::registers::RegisterIo;
@@ -27,6 +27,17 @@ use nv_rs_abi::NvStatus;
 
 /// Default queue index (`0`, primary CPU↔GSP RPC channel).
 pub const PRIMARY_QUEUE_ID: u32 = 0;
+
+/// A received RPC whose payload view includes only bytes staged from its status element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceivedRpc<'a> {
+    pub seq: u32,
+    pub rpc: RpcHeader,
+    pub payload: &'a [u8],
+    /// Stock's returned payload length before applying the element boundary; retained for transport
+    /// assertions and diagnostics, and not used by consumers as a slice bound.
+    pub declared_payload_len: usize,
+}
 /// `NV_PGSP_FALCON_MAILBOX0` BAR0 boot handoff register (low 32 bits of WPR2/LIBOS metadata DMA).
 pub const NV_PGSP_FALCON_MAILBOX0: u32 = 0x0011_0040;
 /// `NV_PGSP_FALCON_MAILBOX1` BAR0 boot handoff register (high 32 bits of WPR2/LIBOS metadata DMA).
@@ -210,70 +221,124 @@ pub fn send_rpc(
     )
 }
 
+/// Bytes of stock's staging area for one status element (`pMQI->pCmdQueueElement`,
+/// `GSP_MSG_QUEUE_ELEMENT_SIZE_MAX`, message_queue_cpu.c:133-145). `recv_rpc` uses as much of `scratch` as
+/// stock would of its staging area.
+const MSGQ_STAGING_BYTES: usize = MSG_ELEM_MAX_BYTES;
+
 /// Reads and verifies the next status element from `msgq_ring` into `scratch`, as stock
-/// `GspMsgQueueReceiveStatus` (`_nv000342rm`) does, and returns `Some((seq_num, RpcHeader, payload_len))`
-/// with the payload in `scratch[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES .. MSG_ELEM_HEADER_BYTES + rpc.length]`,
-/// or `None` when the queue is empty.
+/// `GspMsgQueueReceiveStatus` (`_nv000342rm`) does, and returns a [`ReceivedRpc`] containing the RPC,
+/// its payload bounded to bytes staged from this element, and `declared_payload_len` as stock's
+/// returned length (which consumers do not use as a bound), or `None` when the queue is empty.
 ///
-/// An element whose checksum fails, or whose `seqNum` is not `indices.rx_seq`, is read again, up to
-/// [`GSP_MSGQ_READ_ATTEMPTS`] times; an element older than `indices.rx_seq` that brings the reads closer to it
-/// is skipped (consumed) and earns one more read (message_queue_cpu.c:693-717). When the reads run out the
-/// element is still consumed, `indices.rx_seq` still advances, and the receive fails with
-/// `NV_ERR_INVALID_DATA` (`0x25`, :685-688, :772-782). An element that does not decode for another reason is
-/// refused with `0x2f` and left in the queue (master's own rule, see docs/OFFLINE_TESTING.md).
-pub fn recv_rpc(
+/// Each read copies the element's pages (`elemCount`, +0x28, counts them; a count of 0 reads the first page
+/// only); a page not yet queued fails that read with `NV_ERR_NOT_READY` (`0x55`, message_queue_cpu.c:636-645).
+/// A whole element is then checked: the XOR checksum over the first `0x30 + rpc.length` bytes (32-bit sum,
+/// whole 8-byte words) of the staged bytes, then its `seqNum` against `indices.rx_seq`; either failing fails the
+/// read with `NV_ERR_INVALID_DATA` (`0x25`, :685-688, :693-717). A failed read is repeated, up to
+/// [`GSP_MSGQ_READ_ATTEMPTS`] reads; an element older than `indices.rx_seq` that brings the reads closer to it
+/// is skipped (consumed) and earns one more read. A read that passes ends the loop and an `rpc.length` outside
+/// `0x20..=0xffd0` then fails with `NV_ERR_INVALID_PARAM_STRUCT` (`0x3a`, :761-770); the RPC header's version
+/// and signature are not checked. Whatever the outcome, the element's `elemCount` pages are then marked
+/// consumed; only a successful final consume advances `indices.rx_seq` (:772-782). If pages remain missing
+/// after a last producer-index look, or a register access such as the consumer-index write fails, nothing is
+/// consumed, the counter stays and the receive fails with `NV_ERR_GENERIC`.
+///
+/// Two inputs are refused with `0x2f` and left in the queue, because stock's outcome depends on bytes
+/// master does not hold: a whole element with a page past `scratch` or past stock's 16-page staging area, and
+/// a checksum that would cover bytes past either (see docs/OFFLINE_TESTING.md).
+pub fn recv_rpc<'a>(
     io: &mut impl RegisterIo,
     indices: &mut RingIndices,
     queue_id: u32,
     msgq_ring: &mut [u8],
-    scratch: &mut [u8],
-) -> Result<Option<(u32, RpcHeader, usize)>, NvStatus> {
+    scratch: &'a mut [u8],
+) -> Result<Option<ReceivedRpc<'a>>, NvStatus> {
     let (head_reg, tail_reg) = msgq_regs(queue_id)?;
+    let staging = scratch.len().min(MSGQ_STAGING_BYTES);
     let mut pending = msgq_pending(io, indices, head_reg)?;
     let mut max_reads = GSP_MSGQ_READ_ATTEMPTS;
     let mut seq_mismatch_diff = u32::MAX;
     let mut reads = 0u32;
-    loop {
-        // `msgqRxGetReadBuffer` (`_nv046458rm`) refreshes the producer index only when the cached count is
-        // used up; with nothing there on the first element the receive returns `NV_WARN_NOTHING_TO_DO`.
-        if pending == 0 {
-            pending = msgq_pending(io, indices, head_reg)?;
-            if pending == 0 {
-                return Ok(None);
-            }
-        }
-        let elem_count = read_message(io, indices, msgq_ring, scratch, pending, |first| {
-            Ok(idx::u32(first, 0x28))
-        })?;
-        let frame_bytes = (elem_count as usize) * MSG_PAGE_BYTES;
-        let status = match unpack_message(&scratch[..frame_bytes]) {
-            Ok((seq, rpc, payload)) if seq == indices.rx_seq => {
-                let payload_len = payload.len();
-                consume_message(io, indices, tail_reg, elem_count)?;
-                indices.rx_seq = indices.rx_seq.wrapping_add(1);
-                indices.advance_phase(rpc.function);
-                return Ok(Some((seq, rpc, payload_len)));
-            }
-            Ok((seq, _, _)) => {
-                // An older element is skipped while each skip brings the reads closer to `rx_seq`.
-                if seq < indices.rx_seq && indices.rx_seq - seq < seq_mismatch_diff {
-                    seq_mismatch_diff = indices.rx_seq - seq;
-                    consume_message(io, indices, tail_reg, elem_count)?;
-                    pending -= elem_count;
-                    max_reads += 1;
+    let (elem_count, status) = loop {
+        let elem_count = match read_status_element(
+            io,
+            indices,
+            head_reg,
+            msgq_ring,
+            &mut scratch[..staging],
+            &mut pending,
+        )? {
+            StatusRead::Empty => return Ok(None),
+            StatusRead::Unstaged => return Err(NvStatus::INVALID_LOCK_STATE),
+            StatusRead::Partial(elem_count) => {
+                reads += 1;
+                if reads >= max_reads {
+                    break (elem_count, status::NOT_READY);
                 }
-                status::INVALID_DATA
+                continue;
             }
-            Err(Error::BadChecksum) => status::INVALID_DATA,
-            Err(_) => return Err(NvStatus(0x2f)),
+            StatusRead::Whole(elem_count) => elem_count,
         };
+        // `0x619a188`-`0x619a1b8`: the length is taken modulo 2^32 and the sum runs over whole words.
+        let checked = idx::u32(scratch, MSG_ELEM_HEADER_BYTES + 8)
+            .wrapping_add(MSG_ELEM_HEADER_BYTES as u32) as usize;
+        let checked = checked.div_ceil(8) * 8;
+        if checked > staging {
+            return Err(NvStatus::INVALID_LOCK_STATE);
+        }
+        let seq = idx::u32(scratch, 0x24);
+        if message_checksum(&scratch[..checked]) != 0 {
+            // Fails the read below.
+        } else if seq == indices.rx_seq {
+            break (elem_count, NvStatus::OK);
+        } else if seq < indices.rx_seq && indices.rx_seq - seq < seq_mismatch_diff {
+            // An older element is skipped while each skip brings the reads closer to `rx_seq`; a failure
+            // to mark it consumed is only logged and the read is still earned (`0x619a283` ->
+            // `0x619a33d` -> `0x619a289`). That includes a failed register access, so no `?` here.
+            seq_mismatch_diff = indices.rx_seq - seq;
+            let _ = mark_consumed(io, indices, head_reg, tail_reg, &mut pending, elem_count);
+            max_reads += 1;
+        }
         reads += 1;
         if reads >= max_reads {
-            consume_message(io, indices, tail_reg, elem_count)?;
-            indices.rx_seq = indices.rx_seq.wrapping_add(1);
-            return Err(status);
+            break (elem_count, status::INVALID_DATA);
         }
+    };
+    let rpc = RpcHeader::read(&scratch[MSG_ELEM_HEADER_BYTES..]);
+    // `0x619a127`-`0x619a132`: `rpc.length - 0x20 > 0xffb0`, checked only after a read that passed.
+    let status = if status == NvStatus::OK
+        && rpc.length.wrapping_sub(RPC_HEADER_BYTES as u32)
+            > (RPC_MAX_LENGTH - RPC_HEADER_BYTES) as u32
+    {
+        status::INVALID_PARAM_STRUCT
+    } else {
+        status
+    };
+    // `0x619a138`-`0x619a140` -> `0x619a320`: every failure of the final `msgqRxMarkConsumed`, a failed
+    // register access included, is `0xffff`, and the receive sequence does not advance.
+    if !matches!(
+        mark_consumed(io, indices, head_reg, tail_reg, &mut pending, elem_count),
+        Ok(true)
+    ) {
+        return Err(status::GENERIC);
     }
+    indices.rx_seq = indices.rx_seq.wrapping_add(1);
+    if status != NvStatus::OK {
+        return Err(status);
+    }
+    indices.advance_phase(rpc.function);
+    let seq = idx::u32(scratch, 0x24);
+    let declared_payload_len = rpc.length as usize - RPC_HEADER_BYTES;
+    let staged_bytes = elem_count.max(1) as usize * MSG_PAGE_BYTES;
+    let payload_start = MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES;
+    let payload_len = declared_payload_len.min(staged_bytes.saturating_sub(payload_start));
+    Ok(Some(ReceivedRpc {
+        seq,
+        rpc,
+        payload: &scratch[payload_start..payload_start + payload_len],
+        declared_payload_len,
+    }))
 }
 
 /// 620.70.06 MCTP+NVDM outbound RPC send (`GspMsgQueueSendCommand` with `NVDM_TYPE_RM_RPC = 0x25`).
@@ -432,7 +497,8 @@ fn msgq_pending(
 
 /// Copies the status message at `indices.rx_tail` into `scratch` and returns its page count:
 /// `elem_count(first_page)` gives the count (or its own error); a count of zero or past the `pending` pages is
-/// refused with `0x2f`.
+/// refused with `0x2f`. This is the 620 element's rule (master's, not checked against a 620 binary); the R580
+/// element is read the way stock reads it, by [`read_status_element`].
 fn read_message(
     io: &mut impl RegisterIo,
     indices: &RingIndices,
@@ -475,6 +541,103 @@ fn consume_message(
     io.write32(tail_reg, new_tail)?;
     indices.rx_tail = new_tail;
     Ok(())
+}
+
+/// What one read of a status element found (the copy loop of `GspMsgQueueReceiveStatus`,
+/// message_queue_cpu.c:627-660).
+enum StatusRead {
+    /// Nothing queued at the first page (`NV_WARN_NOTHING_TO_DO`).
+    Empty,
+    /// A page of the element's `elemCount` is not queued even after a fresh look at the producer index.
+    Partial(u32),
+    /// All `elemCount` pages are queued and staged in `scratch` (a count of 0 stages the first page).
+    Whole(u32),
+    /// All pages are queued but one does not fit the staging area master was given.
+    Unstaged,
+}
+
+/// One read of the status element at `indices.rx_tail` into `staging`, as `_nv000342rm`'s copy loop does
+/// it: page `i` is taken through `msgqRxGetReadBuffer(i)` (`_nv046458rm`), which looks at the producer
+/// index again only when `i` is past the pages it already knows of (`pending`), and the first page's
+/// `elemCount` (+0x28) sets how many pages there are (`0x619a08c`).
+fn read_status_element(
+    io: &mut impl RegisterIo,
+    indices: &RingIndices,
+    head_reg: u32,
+    msgq_ring: &mut [u8],
+    staging: &mut [u8],
+    pending: &mut u32,
+) -> Result<StatusRead, NvStatus> {
+    let mut elem_count = 1u32;
+    let mut unstaged = false;
+    let mut stale = true;
+    let mut i = 0u32;
+    while i < elem_count {
+        if i >= *pending {
+            let fresh = msgq_pending(io, indices, head_reg)?;
+            stale |= fresh != *pending;
+            *pending = fresh;
+            if i >= *pending {
+                return Ok(if i == 0 {
+                    StatusRead::Empty
+                } else {
+                    StatusRead::Partial(elem_count)
+                });
+            }
+        }
+        let at = (i as usize) * MSG_PAGE_BYTES;
+        if at + MSG_PAGE_BYTES <= staging.len() {
+            // The producer index is visible before the payload in this protocol: pull the device-written
+            // pages into the CPU ring before copying newly queued ones.
+            if stale {
+                io.refresh_msgq(msgq_ring)?;
+                stale = false;
+            }
+            read_ring_pages(
+                msgq_ring,
+                indices.ring_pages,
+                indices.rx_tail + i,
+                1,
+                &mut staging[at..at + MSG_PAGE_BYTES],
+            )
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        } else if i == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        } else {
+            unstaged = true;
+        }
+        if i == 0 {
+            elem_count = idx::u32(staging, 0x28);
+        }
+        i += 1;
+    }
+    Ok(if unstaged {
+        StatusRead::Unstaged
+    } else {
+        StatusRead::Whole(elem_count)
+    })
+}
+
+/// `msgqRxMarkConsumed(n)` (`_nv046460rm`): when `n` is past the pages known to be queued it looks at the
+/// producer index once more, and if they are still not all there it consumes nothing and fails (`false`);
+/// otherwise it advances `NV_PGSP_MSGQ_TAIL` by `n` (0 rewrites the same value).
+fn mark_consumed(
+    io: &mut impl RegisterIo,
+    indices: &mut RingIndices,
+    head_reg: u32,
+    tail_reg: u32,
+    pending: &mut u32,
+    n: u32,
+) -> Result<bool, NvStatus> {
+    if n > *pending {
+        *pending = msgq_pending(io, indices, head_reg)?;
+        if n > *pending {
+            return Ok(false);
+        }
+    }
+    consume_message(io, indices, tail_reg, n)?;
+    *pending -= n;
+    Ok(true)
 }
 
 /// 620.70.06 fragmented RPC send using `CONTINUATION_RECORD` (`0x47`) over MCTP+NVDM.
@@ -606,18 +769,26 @@ pub fn recv_rpc_reassembled(
     out_payload: &mut [u8],
 ) -> Result<(NvStatus, usize), NvStatus> {
     let mut asm = ContinuationAssembler::new(expected_func, start_seq, out_payload.len());
-    while !asm.is_complete() {
-        let Some((_, rpc, plen)) = recv_rpc(io, indices, queue_id, msgq_ring, scratch)? else {
+    // A malformed non-empty stream must not keep this test helper looping indefinitely.
+    for _ in 0..64 {
+        if asm.is_complete() {
+            return Ok((asm.primary_status(), asm.received_bytes()));
+        }
+        let Some(received) = recv_rpc(io, indices, queue_id, msgq_ring, scratch)? else {
             return Err(status::TIMEOUT);
         };
+        let rpc = received.rpc;
         if !asm.expects(&rpc) {
             continue;
         }
-        let pstart = MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES;
-        asm.push(&rpc, &scratch[pstart..pstart + plen], out_payload)
+        let done = asm
+            .push(&rpc, received.payload, out_payload)
             .map_err(|_| status::INVALID_DATA)?;
+        if done {
+            return Ok((asm.primary_status(), asm.received_bytes()));
+        }
     }
-    Ok((asm.primary_status(), asm.received_bytes()))
+    Err(status::TIMEOUT)
 }
 
 /// Result of [`wait_for_rm_init_done`] (`_nv041450rm`).
@@ -667,25 +838,27 @@ pub fn wait_for_rm_init_done_with_abi<H: SequencerHost>(
     let mut nocat_records_seen = 0u32;
     let mut last_nocat = None;
     let polls = max_polls.max(1);
-    let pstart = match abi {
-        GspAbiVersion::R620 => MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES,
-        GspAbiVersion::R580 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
-    };
     for _ in 0..polls {
         let received = match abi {
-            GspAbiVersion::R620 => recv_rpc_620(host, indices, queue_id, msgq_ring, scratch)?
-                .map(|(_, rpc, plen)| (rpc, plen)),
+            GspAbiVersion::R620 => {
+                recv_rpc_620(host, indices, queue_id, msgq_ring, scratch)?.map(|(_, rpc, plen)| {
+                    (
+                        rpc,
+                        &scratch[MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES
+                            ..MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + plen],
+                    )
+                })
+            }
             GspAbiVersion::R580 => recv_rpc(host, indices, queue_id, msgq_ring, scratch)?
-                .map(|(_, rpc, plen)| (rpc, plen)),
+                .map(|received| (received.rpc, received.payload)),
         };
         match received {
-            Some((rpc, plen)) => {
+            Some((rpc, payload)) => {
                 if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
-                    let ran =
-                        dispatch_sequencer_event(host, &rpc, &scratch[pstart..pstart + plen])?;
+                    let ran = dispatch_sequencer_event(host, &rpc, payload)?;
                     sequencer_cmds_executed = sequencer_cmds_executed.saturating_add(ran);
                 } else if rpc.function == event::GSP_POST_NOCAT_RECORD {
-                    if let Ok(rec) = GspPostNocatRecord::decode(&scratch[pstart..pstart + plen]) {
+                    if let Ok(rec) = GspPostNocatRecord::decode(payload) {
                         last_nocat = Some(rec);
                     }
                     nocat_records_seen = nocat_records_seen.saturating_add(1);
@@ -1302,9 +1475,7 @@ pub fn boot_gsp_rm<H: SequencerHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::gsp_rpc::{
-        func, RmControlHeader, MSG_ELEM_HEADER_BYTES, RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES,
-    };
+    use crate::gpu::gsp_rpc::{func, RmControlHeader, RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES};
     use crate::gpu::gsp_sequencer::opcode;
     extern crate std;
     use std::{collections::BTreeMap, vec};
@@ -1481,9 +1652,11 @@ mod tests {
         let head = write_ring_pages(&mut host.msgq_dma, RING_PAGES, 0, &frame[..len]).unwrap();
         host.regs.insert(msgq_head_reg(0).unwrap(), head);
 
-        let (seq, decoded, _) = recv_rpc(&mut host, &mut indices, 0, &mut cpu_msgq, &mut scratch)
+        let received = recv_rpc(&mut host, &mut indices, 0, &mut cpu_msgq, &mut scratch)
             .unwrap()
             .unwrap();
+        let seq = received.seq;
+        let decoded = received.rpc;
 
         assert_eq!(seq, 7);
         assert_eq!(decoded.function, event::GSP_INIT_DONE);
@@ -1577,7 +1750,7 @@ mod tests {
         status: u32,
         payload: &[u8],
     ) {
-        let mut frame = vec![0u8; MSG_PAGE_BYTES];
+        let mut frame = vec![0u8; 2 * MSG_PAGE_BYTES];
         let mut rpc = RpcHeader::request(function, payload.len() as u32, seq, 0);
         rpc.rpc_result = status;
         rpc.rpc_result_private = 0;
@@ -1585,6 +1758,78 @@ mod tests {
         io.msg_seq += 1;
         *gsp_head = write_ring_pages(msgq_ring, ring_pages, *gsp_head, &frame[..len]).unwrap();
         io.regs.insert(msgq_head_reg(0).unwrap(), *gsp_head);
+    }
+
+    #[test]
+    fn boot_sequencer_refuses_commands_beyond_the_current_element() {
+        const RING_PAGES: u32 = 8;
+        let mut io = MockGspBar0::new();
+        let mut idx = RingIndices::new(RING_PAGES);
+        let mut msgq = vec![0u8; RING_PAGES as usize * MSG_PAGE_BYTES];
+        let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+        let mut head = 0;
+
+        let mut seq_payload = vec![0u8; 0x1000 - RPC_HEADER_BYTES];
+        crate::le::idx::put_u32(&mut seq_payload, 0, 1000);
+        crate::le::idx::put_u32(&mut seq_payload, 4, 997);
+        let mut word = 0usize;
+        for _ in 0..330 {
+            let at = 0x28 + word * 4;
+            crate::le::idx::put_u32(&mut seq_payload, at, opcode::REG_WRITE);
+            word += 3;
+        }
+        let at = 0x28 + word * 4;
+        crate::le::idx::put_u32(&mut seq_payload, at, opcode::REG_MODIFY);
+        word += 4;
+        assert_eq!(word, 994);
+        let stale_cmd = [
+            opcode::REG_WRITE,
+            0x0011_0100,
+            0xDEAD_BEEF,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mut stale_bytes = vec![0u8; stale_cmd.len() * 4];
+        for (index, word) in stale_cmd.into_iter().enumerate() {
+            crate::le::idx::put_u32(&mut stale_bytes, index * 4, word);
+        }
+
+        let mut previous = vec![0x11; seq_payload.len()];
+        let suffix_start = MSG_PAGE_BYTES - (MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES);
+        crate::le::idx::copy(
+            &mut previous[suffix_start..suffix_start + stale_bytes.len()],
+            &stale_bytes,
+        );
+        push_gsp_to_cpu(
+            &mut io, &mut msgq, RING_PAGES, &mut head, 0, 0x1003, 0, &previous,
+        );
+
+        let residual_payload_start = MSG_PAGE_BYTES - (MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES);
+        crate::le::idx::copy(
+            &mut seq_payload[residual_payload_start..residual_payload_start + stale_bytes.len()],
+            &stale_bytes,
+        );
+        let rpc = RpcHeader::request(event::GSP_RUN_CPU_SEQUENCER, seq_payload.len() as u32, 1, 0);
+        let mut frame = vec![0u8; 2 * MSG_PAGE_BYTES];
+        let (total, _) = pack_message(&mut frame, 1, &rpc, &seq_payload).unwrap();
+        crate::le::idx::put_u32(&mut frame, 0x28, 1);
+        crate::le::idx::zero(&mut frame[0x20..0x24]);
+        let sum = message_checksum(&frame[..total.div_ceil(8) * 8]);
+        crate::le::idx::put_u32(&mut frame, 0x20, sum);
+        head = write_ring_pages(&mut msgq, RING_PAGES, head, &frame[..MSG_PAGE_BYTES]).unwrap();
+        io.regs.insert(msgq_head_reg(0).unwrap(), head);
+
+        let result = wait_for_rm_init_done(&mut io, &mut idx, 0, &mut msgq, &mut scratch, 2);
+        assert_eq!(io.regs.get(&0x0011_0100), None);
+        assert_eq!(result, Err(NvStatus(0x25)));
+        assert_eq!((idx.rx_seq, idx.rx_tail), (2, 3));
     }
 
     #[test]
@@ -1648,11 +1893,10 @@ mod tests {
             &seq_payload,
         );
 
-        let (_, rpc, plen) = recv_rpc(&mut io, &mut idx, 0, &mut msgq, &mut scratch)
+        let received = recv_rpc(&mut io, &mut idx, 0, &mut msgq, &mut scratch)
             .unwrap()
             .unwrap();
-        let pstart = MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES;
-        let ran = dispatch_sequencer_event(&mut io, &rpc, &scratch[pstart..pstart + plen]).unwrap();
+        let ran = dispatch_sequencer_event(&mut io, &received.rpc, received.payload).unwrap();
         assert_eq!(ran, 1);
         assert_eq!(io.regs[&0x0011_0040], 0xCAFE_BABE);
 
@@ -1735,9 +1979,11 @@ mod tests {
             0,
             &ctrl_buf,
         );
-        let (rseq, rrpc, _) = recv_rpc(&mut io, &mut idx, 0, &mut msgq, &mut scratch)
+        let received = recv_rpc(&mut io, &mut idx, 0, &mut msgq, &mut scratch)
             .unwrap()
             .unwrap();
+        let rseq = received.seq;
+        let rrpc = received.rpc;
         // Third status element; the RPC header carries the request's sequence.
         assert_eq!((rseq, rrpc.sequence), (2, seq));
         assert_eq!(rrpc.status(), NvStatus::OK);
@@ -2078,16 +2324,15 @@ mod tests {
             0,
             &ctrl_buf,
         );
-        let (rseq, rrpc, plen) =
-            recv_rpc(&mut io, &mut outcome.indices, 0, &mut msgq, &mut scratch)
-                .unwrap()
-                .unwrap();
+        let received = recv_rpc(&mut io, &mut outcome.indices, 0, &mut msgq, &mut scratch)
+            .unwrap()
+            .unwrap();
+        let rseq = received.seq;
+        let rrpc = received.rpc;
         assert_eq!((rseq, rrpc.sequence), (io.msg_seq - 1, seq));
         assert_eq!(rrpc.function, func::GSP_RM_CONTROL);
         assert_eq!(rrpc.status(), NvStatus::OK);
-        let pstart = MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES;
-        let (dec_hdr, dec_params) =
-            RmControlHeader::decode(&scratch[pstart..pstart + plen]).unwrap();
+        let (dec_hdr, dec_params) = RmControlHeader::decode(received.payload).unwrap();
         assert_eq!(dec_hdr.cmd, 0x2080_1701);
         assert_eq!(dec_params, &payload_in);
     }
@@ -2148,12 +2393,12 @@ mod tests {
             0x2_0000,
             32 << 30,
         );
-        // Blackwell SoC GB20B (arch 0x1b, impl 0xb) -> gsp_ga10x.bin, 0 VGA workspace (`_nv041390rm`)
+        // Blackwell SoC GB20B (arch 0x1b, impl 0xb) -> gsp_ga10x.bin, `.fwsignature_gb20y`, 0 VGA workspace (`_nv041390rm`)
         run_arch_boot_and_rm_control_loopback(
             0x1bb0_00a1,
             0x1bb0_0000,
             "nvidia/580.178.04/gsp_ga10x.bin",
-            ".fwsignature_gb20x",
+            ".fwsignature_gb20y",
             0,
             32 << 30,
         );

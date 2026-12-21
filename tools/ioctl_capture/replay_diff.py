@@ -346,7 +346,7 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
         "ours_steps": len(cand),
         "matched_steps": matched_steps,
         "status_matches": status_matches,
-        "status_match_rate_pct": round(100.0 * status_matches / matched_steps, 2) if matched_steps else 100.0,
+        "status_match_rate_pct": round(100.0 * status_matches / matched_steps, 2) if matched_steps else None,
         "not_supported_fallbacks": not_supported_fallbacks,
         "payload_checked_steps": payload_checked_steps,
         "payload_exact_matches": payload_exact_matches,
@@ -366,6 +366,10 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
         },
     }
     return issues + payload_issues, metrics
+
+
+def format_rate(rate):
+    return "n/a" if rate is None else f"{rate}%"
 
 
 def cmd_diff(a):
@@ -421,9 +425,10 @@ def cmd_diff(a):
     if metrics["payload_checked_steps"]:
         payload_info = (
             f", payload {metrics['payload_exact_matches']}/{metrics['payload_checked_steps']} "
-            f"({metrics['payload_byte_match_rate_pct']}% bytes)"
+            f"({format_rate(metrics['payload_byte_match_rate_pct'])} bytes)"
         )
-    print(f"{name}: stock {len(gold)} steps, ours {len(cand)}, status {metrics['status_match_rate_pct']}%{payload_info}, "
+    print(f"{name}: stock {len(gold)} steps, ours {len(cand)}, "
+          f"status {format_rate(metrics['status_match_rate_pct'])}{payload_info}, "
           f"divergences {len(issues)} (new {len(new)}, fixed {len(fixed)})")
     for i in new[: a.limit]:
         print("  NEW", i)

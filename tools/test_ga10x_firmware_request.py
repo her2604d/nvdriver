@@ -301,7 +301,9 @@ struct DeviceMapping { address: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 @DMA_BUF@
 impl DmaBuf {
+    @DMA_VALID_ALIGNMENT@
     @DMA_ALLOC@
+    @DMA_ALLOC_ALIGNED@
     @DMA_FREE@
     @DMA_WRITE@
 }
@@ -1042,7 +1044,9 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@PROBE_FUNCTION@": extract_item(image, r"^pub fn probe_firmware\b"),
         "@REQUEST_CSTR@": extract_item(firmware, r"^pub\(crate\) unsafe fn request_cstr\("),
         "@DMA_BUF@": extract_item(source, r"^pub\(crate\) struct DmaBuf\b"),
+        "@DMA_VALID_ALIGNMENT@": extract_item(source, r"^[ \t]*pub fn valid_dma_alignment\("),
         "@DMA_ALLOC@": extract_item(source, r"^[ \t]*pub fn alloc_into\("),
+        "@DMA_ALLOC_ALIGNED@": extract_item(source, r"^[ \t]*pub fn alloc_into_aligned\("),
         "@DMA_FREE@": extract_item(source, r"^[ \t]*pub fn free\(&mut self, dma:"),
         "@DMA_WRITE@": extract_item(source, r"^[ \t]*pub fn write\(&self, dma:"),
         "@HS_STRUCT@": extract_item(source, r"^struct Hs\b"),

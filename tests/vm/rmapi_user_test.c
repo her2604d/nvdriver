@@ -525,9 +525,11 @@ int main(void)
         CHECK(make(fd, client, hdev, htsg + 3, 0xc3b5, engine) == 0x36);
         /* Controls that read channel state: no channel can exist. */
         CHECK(control(fd, client, hdev, 0x80170d, &listing, 24, &status) == 0 && status == 0x1f);
-        words[0] = 0x1234;
-        listing.count = 1; listing.handles = (uintptr_t)words;
-        CHECK(control(fd, client, hdev, 0x80170d, &listing, 24, &status) == 0 && status == 0 && words[0] == 0xffffffff);
+        words[0] = 0x1234; words[1] = 0x5678;
+        listing.count = 1; listing.handles = (uintptr_t)words; listing.ids = (uintptr_t)&words[1];
+        /* A failed control (no such hObject) copies nothing out to pChannelList. */
+        CHECK(control(fd, client, 0xbad, 0x80170d, &listing, 24, &status) == 0 && status == 0x57 && words[1] == 0x5678 &&
+              control(fd, client, hdev, 0x80170d, &listing, 24, &status) == 0 && status == 0 && words[1] == 0xffffffff);
         words[0] = 0x1234; words[1] = 0; words[2] = 0; words[3] = 0;
         CHECK(control(fd, client, hsub, 0x20801218, words, 16, &status) == 0 && status == 0x57);
         CHECK(control(fd, client, hdev, 0xa06c0101, words, 3, &status) == 0 && status == 0x56);

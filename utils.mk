@@ -29,6 +29,8 @@ else
 NM ?= nm
 OBJCOPY ?= objcopy
 endif
+# Honor the active toolchain on PATH and retain the rustup fallback.
+CARGO ?= $(or $(shell command -v cargo),$(wildcard $(HOME)/.cargo/bin/cargo),cargo)
 # Resolve rustc via rustup (including ~/.cargo/bin when non-interactive PATH omits it),
 # falling back to ~/.cargo/bin/rustc or PATH rustc. Override with RUSTC=... as before.
 RUSTC ?= $(or $(shell cd $(call nv_rs_shell_quote,$(ROOT)) && PATH="$(HOME)/.cargo/bin:$$PATH" rustup which rustc 2>/dev/null),$(wildcard $(HOME)/.cargo/bin/rustc),$(shell command -v rustc))
@@ -40,6 +42,11 @@ RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARG
     --emit=obj -C opt-level=2 -C panic=abort -C relocation-model=static \
     -C code-model=small -C target-feature=-neon -C force-frame-pointers=yes \
     -C overflow-checks=yes -C debuginfo=1
+# Keep bounded aggregate copies in the Rust object. LLVM's AArch64 defaults
+# lower even medium-sized struct moves to kernel libcalls. The object gate
+# still rejects any surviving calls and any oversized stack frame.
+RUST_KERNEL_FLAGS += -Cllvm-args=--max-store-memcpy=4096 -Cllvm-args=--max-store-memset=4096 \
+    -Cllvm-args=--max-store-memmove=32 -Cllvm-args=--disable-memcpy-idiom -Cllvm-args=--disable-memmove-idiom
 NV_RS_ARM64_ABI_MISMATCH :=
 NV_RS_KERNEL_ARM64_BTI ?= $(if $(shell grep -q '^CONFIG_ARM64_BTI_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 NV_RS_KERNEL_ARM64_PAC ?= $(if $(shell grep -q '^CONFIG_ARM64_PTR_AUTH_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
@@ -170,15 +177,43 @@ ifeq ($(strip $(RUST_BINUTILS_KEY)),)
 $(error Cannot compute RUST_BINUTILS_KEY)
 endif
 RUST_KERNEL_RLIB_DIR := $(ROOT)/target/kernel-rlib/$(RUST_CONFIG_KEY)
+NV_RS_PRIOR_DEFAULT_GOAL := $(.DEFAULT_GOAL)
+NV_RS_ARM_SYSROOT_READY :=
+ifeq ($(RUST_KERNEL_TARGET)-$(NV_RS_KERNEL_SCS),aarch64-unknown-none-1)
+# The distributed core may use x18 even if every local crate reserves it.
+# The configuration key above already includes the compiler and target flags.
+NV_RS_ARM_SYSROOT := $(RUST_KERNEL_RLIB_DIR)/sysroot
+NV_RS_ARM_STD_FLAGS := $(filter-out --edition=% --crate-type=% --target=% --emit=%,$(RUST_KERNEL_FLAGS)) -Cembed-bitcode=yes
+RUST_KERNEL_FLAGS += --sysroot=$(NV_RS_ARM_SYSROOT)
+# Build in a private directory so stale archives cannot enter this sysroot.
+# Enough codegen units keep the weak C builtins in separable archive members
+# for prepare_kernel_archive.py. Never change rustup's installed libraries.
+NV_RS_ARM_SYSROOT_READY := $(NV_RS_ARM_SYSROOT)/.ready
+$(NV_RS_ARM_SYSROOT_READY): $(ROOT)/utils.mk $(ROOT)/rust-toolchain.toml $(ROOT)/Cargo.lock
+	@set -eu; cd "$(ROOT)"; mkdir -p "$(RUST_KERNEL_RLIB_DIR)"; \
+	tmp=$$(mktemp -d "$(RUST_KERNEL_RLIB_DIR)/std.XXXXXXXX"); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	unset CARGO_ENCODED_RUSTFLAGS; \
+	RUSTC_BOOTSTRAP=1 RUSTC="$(RUSTC)" CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1024 \
+	RUSTFLAGS="$(NV_RS_ARM_STD_FLAGS)" \
+	"$(CARGO)" -Zbuild-std=core build --locked --offline --release -p nv-rs-abi \
+	    --target $(RUST_KERNEL_TARGET) --target-dir "$$tmp/build"; \
+	lib="$(NV_RS_ARM_SYSROOT)/lib/rustlib/$(RUST_KERNEL_TARGET)/lib"; \
+	mkdir -p "$$lib"; \
+	for name in core compiler_builtins; do \
+	    find "$$tmp/build" -name "lib$$name-*.rlib" -type f -exec cp {} "$$tmp/" \;; \
+	    set -- "$$tmp"/lib$$name-*.rlib; test "$$#" = 1; \
+	    mv -f "$$1" "$$lib/lib$$name.rlib"; \
+	done; touch "$@"
+endif
 # Explicit absolute targets work before OUT is assigned by src/nvidia/Makefile.
 # EXTRA_PREREQS preserves the original first prerequisite used by rustc $<.
 # Changed receipts invalidate every Rust artifact using the selected configuration and compiler flags.
 ifeq ($(RUST_RECEIPT_DIR),$(ROOT)/target/build-product)
-NV_RS_PRIOR_DEFAULT_GOAL := $(.DEFAULT_GOAL)
 $(ROOT)/kernel-open/nvidia/libnv_rs_abi.rlib \
 $(ROOT)/kernel-open/nvidia/libnv_rs_core.rlib \
 $(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT) $(RUST_CALL_PADDING_RECEIPT) $(RUST_FLAGS_RECEIPT)
 $(ROOT)/kernel-open/nvidia/libnv_rs_kernel.kernel.a \
 $(ROOT)/kernel-open/nvidia/nv-rust.o_binary: .EXTRA_PREREQS := $(RUST_BINUTILS_RECEIPT)
-.DEFAULT_GOAL := $(NV_RS_PRIOR_DEFAULT_GOAL)
 endif
+.DEFAULT_GOAL := $(NV_RS_PRIOR_DEFAULT_GOAL)

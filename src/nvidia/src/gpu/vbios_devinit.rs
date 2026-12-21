@@ -13,6 +13,65 @@ pub mod gm107_gpio;
 use super::{acr_load::PMU_BASE, bus_stage, nvdec_hs_run as flcn, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
+/// Pascal architecture selected from `PMC_BOOT_0` for cold VBIOS Devinit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PascalDevinitChip {
+    Gp102,
+    Gp104,
+    Gp106,
+    Gp107,
+    Gp108,
+}
+
+impl PascalDevinitChip {
+    /// Map the supported Pascal PMC_BOOT_0 architecture field, refusing bus faults.
+    pub const fn from_boot0(boot0: Option<u32>) -> Option<Self> {
+        let value = match boot0 {
+            Some(value) if value != u32::MAX && value >> 20 != 0xbad => value,
+            _ => return None,
+        };
+        match (value >> 20) & 0x1ff {
+            0x132 => Some(Self::Gp102),
+            0x134 => Some(Self::Gp104),
+            0x136 => Some(Self::Gp106),
+            0x137 => Some(Self::Gp107),
+            0x138 => Some(Self::Gp108),
+            _ => None,
+        }
+    }
+
+    pub const fn uses_gp107_sequence(self) -> bool {
+        matches!(self, Self::Gp107 | Self::Gp108)
+    }
+
+    pub const fn matches_verified_device(self, device: u16) -> bool {
+        matches!(
+            (device, self),
+            (0x1b81 | 0x1bb3, Self::Gp104) | (0x1cb3, Self::Gp107)
+        )
+    }
+}
+
+/// GeForce GTX 1080 device IDs (desktop `0x1b80`, mobile `0x1ba0`, Max-Q `0x1be0`; one name
+/// index in stock's device-name table). #545 reports a cold GTX 1080 failing on the legacy path.
+pub const GTX_1080_DEVICES: [u16; 3] = [0x1b80, 0x1ba0, 0x1be0];
+
+/// Whether the selected unverified Pascal cold-POST path admits this device and identity.
+pub const fn cold_post_admitted(
+    device: u16,
+    chip: PascalDevinitChip,
+    allow_unverified: bool,
+) -> bool {
+    if is_gtx_1080(device) || matches!(chip, PascalDevinitChip::Gp102) {
+        return false;
+    }
+    chip.matches_verified_device(device) || allow_unverified
+}
+
+pub const fn is_gtx_1080(device: u16) -> bool {
+    device == GTX_1080_DEVICES[0] || device == GTX_1080_DEVICES[1] || device == GTX_1080_DEVICES[2]
+}
+
 /// Register polled by GP104 `_nv031120rm(gpu, 2)` and GV100 `_nv031121rm(gpu, 2)`.
 pub const REG_DEVINIT_COMPLETED: u32 = 0x2_240c;
 pub const DEVINIT_COMPLETED_BIT: u32 = 1 << 1;
@@ -119,10 +178,10 @@ pub fn gp104_prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool) -> Resul
 /// program the memory controller and the board stays un-POSTed `[O]`.
 ///
 /// The ClockManager+378 hook differs from GP104 `[A]`: `_nv005865rm` installs
-/// `_nv020722rm` for HAL index group 1 bits 0..2 (GP106/GP107/GP108) instead of
-/// `_nv020721rm`. It reads `0x205e4` first, runs ClockManager+380 (`_nv020717rm`,
-/// the same `0x1373xx` writes as GP104) only when bit 0 is clear, and never writes
-/// `0xe9f8`.
+/// `_nv020722rm` for HAL index group 1 bits 0..2 (GP107/GP108) instead of
+/// `_nv020721rm` (GP102/GP104/GP106) [D: stock HAL binders]. It reads `0x205e4`
+/// first, runs ClockManager+380 (`_nv020717rm`, the same `0x1373xx` writes) only
+/// when bit 0 is clear, and never writes `0xe9f8` [D: stock decompilation].
 pub fn gp107_prepare_devinit<I: RegisterIo>(io: &mut I) -> Result<(), NvStatus> {
     io.read32(NV_PMC_ENABLE)?;
     io.write32(NV_PMC_ENABLE, 0xffff_ffff)?;
@@ -1315,6 +1374,51 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::vec;
+
+    #[test]
+    fn pascal_chip_comes_from_boot0_and_selects_stock_clock_group() {
+        for (boot0, chip, gp107_sequence) in [
+            (0x1320_00a1, PascalDevinitChip::Gp102, false),
+            (0x1340_00a1, PascalDevinitChip::Gp104, false),
+            (0x1360_00a1, PascalDevinitChip::Gp106, false),
+            (0x1370_00a1, PascalDevinitChip::Gp107, true),
+            (0x1380_00a1, PascalDevinitChip::Gp108, true),
+        ] {
+            let decoded = PascalDevinitChip::from_boot0(Some(boot0)).unwrap();
+            assert_eq!(decoded, chip);
+            assert_eq!(decoded.uses_gp107_sequence(), gp107_sequence);
+        }
+    }
+
+    #[test]
+    fn pascal_chip_mapping_rejects_unreadable_faulting_and_unknown_boot0() {
+        assert_eq!(PascalDevinitChip::from_boot0(None), None);
+        assert_eq!(PascalDevinitChip::from_boot0(Some(u32::MAX)), None);
+        assert_eq!(PascalDevinitChip::from_boot0(Some(0xbadf_1002)), None);
+        assert_eq!(PascalDevinitChip::from_boot0(Some(0x1390_00a1)), None);
+    }
+
+    #[test]
+    fn verified_pascal_devices_keep_their_architecture_cross_checks() {
+        assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1b81));
+        assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1bb3));
+        assert!(PascalDevinitChip::Gp107.matches_verified_device(0x1cb3));
+        assert!(!PascalDevinitChip::Gp102.matches_verified_device(0x1b81));
+        assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1cb3));
+    }
+
+    #[test]
+    fn unverified_cold_post_excludes_gp102_and_gtx_1080() {
+        for device in [0x1b06, 0x1b38, 0x1b07] {
+            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp102, true));
+        }
+        for device in GTX_1080_DEVICES {
+            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp104, true));
+        }
+        assert!(cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, true));
+        assert!(!cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, false));
+        assert!(cold_post_admitted(0x1b81, PascalDevinitChip::Gp104, false));
+    }
 
     #[test]
     fn p4_vram_requires_completed_post_and_valid_geometry() {

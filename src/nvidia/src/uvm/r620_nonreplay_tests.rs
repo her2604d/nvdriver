@@ -290,6 +290,7 @@ const CTX: DecodeCtx = DecodeCtx {
     utlb_per_gpc: 13,
     utlb_count: 156,
     cpu_va_bits: 48,
+    prefetch_fatal: false,
 };
 const INST: u64 = 0x5_d27e_b000;
 const PDB: u64 = 0x1_2345_6000;
@@ -646,7 +647,7 @@ fn a_kill_for_a_released_channel_is_never_sent() {
             assert_eq!(d.kq.len(), 1);
             match how {
                 0 => assert!(t.remove(TOKEN).is_some()),
-                1 => assert_eq!(t.remove_pdb(PDB), 1),
+                1 => assert_eq!(t.remove_pdb(PDB).0, 1),
                 _ => assert_eq!(t.remove_client(CLIENT), (1, false)),
             }
             if purge {

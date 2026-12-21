@@ -127,6 +127,66 @@ mokutil --sb-state
 
 ## Step 4 — Build & Install
 
+### Read-only installation preflight
+
+Before building or replacing a working driver, run:
+
+```sh
+python3 tools/install_preflight.py
+```
+
+The JSON report distinguishes unreadable or missing prepared kernel files,
+a mismatched kernel release, module-version/signature settings, compiler
+availability, Secure Boot state, PCI device ownership and visible firmware
+files across the base, updates and target-release firmware roots, including
+the private nvdriver store. Explicit RUSTC overrides are checked as a single
+executable pathname, matching the build, without running the compiler. Malformed or duplicate reported boolean flags are unverified, with no raw assignment values disclosed. Disagreements between readable `.config` and `include/config/auto.conf` are also reported as unverified. The report distinguishes parsed, missing, inaccessible and undecodable configuration files. Source-only values are identified separately; an undecodable prepared configuration cannot confirm them. It performs no build, signing, GPU access or system modification.
+For a different prepared kernel tree, use `--kernel-release` and
+`--kernel-output`; otherwise the tool follows the build's environment
+overrides. Missing information is explicitly reported; this is advisory
+diagnostics, not an installation gate or proof of driver compatibility.
+The report does not explicitly collect hostnames, GPU UUIDs or absolute user
+paths. Kernel release strings (`running_kernel`, `target_kernel` and
+`kernel_build.configured_release`) are reported verbatim and may contain a
+hostname or other identifying build label. Review these fields and the rest
+of the report before sharing.
+
+#### Pop!\_OS / `linux-system76` graphics modes
+
+On systems managed by `system76-power`, **integrated** graphics mode can
+remove the NVIDIA dGPU from the PCI bus entirely. Before interpreting an empty
+`pci.nvidia_functions` list, check `pci.identification_complete` and any
+incomplete-enumeration warning: an unreadable PCI vendor can hide a device
+without producing a stock-ownership warning. If enumeration is complete, an
+empty list means there is no visible NVIDIA device to test, not that replacement
+is safe.
+
+Check the current graphics mode:
+
+```sh
+system76-power graphics
+```
+
+If it is `integrated`, switch to a mode that exposes the dGPU, such as
+`hybrid` or `compute`, and reboot only if the change succeeds:
+
+```sh
+sudo system76-power graphics hybrid && sudo reboot
+```
+
+Mode changes rebuild the initramfs and require a reboot; they are not a hot
+switch. After reboot, use `lspci -nnk` and rerun the preflight. In hybrid
+mode, if the stock driver owns the GPU, the expected warning is
+`Stock NVIDIA owns PCI functions; assess active desktop/workloads before replacement`.
+Do not replace an active driver without planning for loss of the desktop and
+a recovery path. PCI visibility alone does not establish driver compatibility.
+
+`/etc/modprobe.d/system76-power.conf` is generated and rewritten on graphics
+mode changes. Do not edit it or add your own stock NVIDIA options or
+blacklist lines there; let `system76-power` manage it. In integrated mode its
+`alias ... off` entries can make stock `modprobe nvidia*` requests resolve to
+`off`, which is easy to misread. These aliases do not apply to `nvidia_rs`.
+
 ### Option A: One-command install (recommended)
 
 ```sh
@@ -152,30 +212,6 @@ What `./install.sh` does automatically:
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
 Concurrent installs serialize their configuration writes through `/run/lock/nvdriver-policy.lock`; if an install was killed mid-way, remove that directory before the next run.
-
-#### Read-only installation preflight
-
-Before building or replacing a working driver, run:
-
-```sh
-python3 tools/install_preflight.py
-```
-
-The JSON report distinguishes unreadable or missing prepared kernel files,
-a mismatched kernel release, module-version/signature settings, compiler
-availability, Secure Boot state, PCI device ownership and visible firmware
-files across the base, updates and target-release firmware roots, including
-the private nvdriver store. Explicit RUSTC overrides are checked as a single
-executable pathname, matching the build, without running the compiler. Malformed or duplicate reported boolean flags are unverified, with no raw assignment values disclosed. Disagreements between readable `.config` and `include/config/auto.conf` are also reported as unverified. The report distinguishes parsed, missing, inaccessible and undecodable configuration files. Source-only values are identified separately; an undecodable prepared configuration cannot confirm them. It performs no build, signing, GPU access or system modification.
-For a different prepared kernel tree, use `--kernel-release` and
-`--kernel-output`; otherwise the tool follows the build's environment
-overrides. Missing information is explicitly reported; this is advisory
-diagnostics, not an installation gate or proof of driver compatibility.
-The report does not explicitly collect hostnames, GPU UUIDs or absolute user
-paths. Kernel release strings (`running_kernel`, `target_kernel` and
-`kernel_build.configured_release`) are reported verbatim and may contain a
-hostname or other identifying build label. Review these fields and the rest
-of the report before sharing.
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
@@ -394,9 +430,9 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
 
 ### GP104 recovery after a Devinit DMA timeout
 
-If a Tesla P4 or GTX 1070 logs `Devinit DMA retained`, close its clients and unbind it from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. Cleanup checks for disabled bus mastering and drained PCIe transactions while the function is unbound.
+If a Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
 
-Binding the function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle. The driver can also release the buffers when PCI reports a physical disconnect.
+Binding the connected function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again; this line can also follow physical disconnect, when there is no function to bind. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle.
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 

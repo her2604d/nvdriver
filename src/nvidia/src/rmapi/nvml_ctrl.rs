@@ -31,7 +31,7 @@ fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
 
 /// BAR0 window of the GPU's PROM (`NV_PROM_DATA`, 1 MiB).
 const PROM_BASE: u64 = 0x30_0000;
-const PROM_BYTES: u32 = 0x10_0000;
+pub(crate) const PROM_BYTES: u32 = 0x10_0000;
 
 /// 4 KiB-paged PROM reader over `PROM_BASE..PROM_BASE + PROM_BYTES`.
 ///
@@ -2085,6 +2085,205 @@ pub fn thermal_device_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Maximum number of thermal device entries in `NV2080_CTRL_BOARDOBJGRP_E32`.
+pub const MAX_VBIOS_THERMAL_DEVICES: usize = 32;
+
+/// One decoded VBIOS Thermal Device Table entry (`BIT 'P'` v2 slot `0x14`) used by
+/// `0x20808536` (`NV2080_CTRL_CMD_THERMAL_DEVICE_GET_INFO`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosThermalDeviceEntry {
+    pub dev_type: u8,
+    /// Subclass payload byte at entry offset `+0x05` in `NV2080_CTRL_THERMAL_DEVICE_INFO`
+    /// (`gpu_sci` flags for `0x01`, `i2c_dev_idx` for I2C classes `0x02`/`0x09`..`0x0e`,
+    /// `gpc_idx` for `0x10`/`0x12`).
+    pub param0: u8,
+}
+
+impl VbiosThermalDeviceEntry {
+    pub const ZERO: Self = Self {
+        dev_type: 0,
+        param0: 0,
+    };
+}
+
+/// Decoded VBIOS Thermal Device Table (`BIT 'P'` v2 slot `0x14` -> `_nv060094rm` / `_nv000264rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosThermalDevice {
+    pub device_mask: u32,
+    pub entries: [VbiosThermalDeviceEntry; MAX_VBIOS_THERMAL_DEVICES],
+}
+
+impl VbiosThermalDevice {
+    pub const EMPTY: Self = Self {
+        device_mask: 0,
+        entries: [VbiosThermalDeviceEntry::ZERO; MAX_VBIOS_THERMAL_DEVICES],
+    };
+}
+
+/// Resets a `VbiosThermalDevice` record to empty field-by-field without emitting `memcpy`/`memset`.
+#[inline(never)]
+pub fn reset_vbios_thermal_device(out: &mut VbiosThermalDevice) {
+    out.device_mask = 0;
+    for e in &mut out.entries {
+        e.dev_type = 0;
+        e.param0 = 0;
+    }
+}
+
+/// Copies a `VbiosThermalDevice` record field-by-field without emitting `memcpy`/`memset`.
+#[inline(never)]
+pub fn copy_vbios_thermal_device(dst: &mut VbiosThermalDevice, src: &VbiosThermalDevice) {
+    dst.device_mask = src.device_mask;
+    for (d, s) in dst.entries.iter_mut().zip(src.entries.iter()) {
+        d.dev_type = s.dev_type;
+        d.param0 = s.param0;
+    }
+}
+
+/// Maps a VBIOS Thermal Device Table 1.0 `class` byte (1-based index into `.rodata+0x4c4bd40`)
+/// to `NV2080_CTRL_THERMAL_THERM_DEVICE_CLASS_*` (`0` = invalid/skip).
+fn map_vbios_thermal_device_v10_class(vbios_class: u8) -> u8 {
+    match vbios_class {
+        0x01 => 0x01, // GPU -> GPU_SCI
+        0x02 => 0x02, // I2C_MAX6649
+        0x03 => 0x03, // GPU_GPC_COMBINED
+        0x04 => 0x04, // ADM1032
+        0x05 => 0x05, // ADT7461
+        0x20 => 0x06,
+        0x21 => 0x07,
+        0x40 => 0x08,
+        0x41 => 0x09, // I2C_TMP411
+        0x42 => 0x0a,
+        0x43 => 0x0b,
+        0x44 => 0x0c,
+        0x45 => 0x0d,
+        0x46 => 0x0e,
+        0x60 => 0x0f,
+        0x70 => 0x10, // GPU_GPC_SCI
+        0x71 => 0x11, // HBM2_COMBINED / HBM2_SITE
+        0x72 => 0x12,
+        0x73 => 0x13,
+        _ => 0,
+    }
+}
+
+/// Decodes the VBIOS Thermal Device Table 1.0 from PROM (`BIT 'P'` v2 slot `0x14`) into `out`.
+///
+/// Matches stock 580.178.04 (`_nv060094rm` / `_nv000264rm` / `_nv013051rm` / `_nv059431rm`):
+/// returns `true` when `BIT 'P'` v2 reaches slot `0x14` and either `slot 0x14 == 0` (empty table,
+/// `_nv000264rm` returns `0x56` treated as empty `device_mask = 0` by `_nv059436rm`) or a valid
+/// v1.0 table is decoded; returns `false` on missing `'P'` token, unsupported table versions
+/// (such as v2.0), invalid headers, or out-of-window pointers so callers keep fallback behavior.
+#[inline(never)]
+pub fn read_prom_vbios_thermal_device_into(
+    mut rd32: impl FnMut(u64) -> u32,
+    out: &mut VbiosThermalDevice,
+) -> bool {
+    const THERMAL_DEVICE_TOKEN_SLOT: u32 = 0x14;
+    const MIN_TOKEN_BYTES: u32 = THERMAL_DEVICE_TOKEN_SLOT + 4;
+
+    let Some((dptr, size, image0_end, expansion_delta)) = prom_bit_perf_v2_token(&mut rd32) else {
+        return false;
+    };
+    if size < MIN_TOKEN_BYTES || PROM_BYTES - dptr < MIN_TOKEN_BYTES {
+        return false;
+    }
+
+    let raw = prom_u32(&mut rd32, dptr + THERMAL_DEVICE_TOKEN_SLOT);
+    if raw == 0 {
+        reset_vbios_thermal_device(out);
+        return true;
+    }
+
+    let Some(ptr) = adjust_prom_ptr(raw, image0_end, expansion_delta) else {
+        return false;
+    };
+    if PROM_BYTES - ptr < 4 {
+        return false;
+    }
+
+    // `_nv060166rm` reads header version byte masked with 0xf0; only v1.0 (0x10) uses `_nv013051rm`.
+    let version = prom_u8(&mut rd32, ptr);
+    if (version & 0xf0) != 0x10 {
+        return false;
+    }
+    let header_size = u32::from(prom_u8(&mut rd32, ptr + 1));
+    if header_size < 4 || header_size > PROM_BYTES - ptr {
+        return false;
+    }
+    let raw_entry_size = u32::from(prom_u8(&mut rd32, ptr + 2));
+    let entry_count = u32::from(prom_u8(&mut rd32, ptr + 3));
+    if entry_count as usize > MAX_VBIOS_THERMAL_DEVICES {
+        return false;
+    }
+    let entry_stride = raw_entry_size.max(3);
+    let Some(entries_bytes) = entry_count.checked_mul(entry_stride) else {
+        return false;
+    };
+    if entries_bytes > PROM_BYTES - ptr - header_size {
+        return false;
+    }
+
+    reset_vbios_thermal_device(out);
+    for idx in 0..entry_count {
+        let eoff = ptr + header_size + idx * entry_stride;
+        let vbios_class = prom_u8(&mut rd32, eoff);
+        let rm_class = map_vbios_thermal_device_v10_class(vbios_class);
+        if rm_class == 0 {
+            continue;
+        }
+        // Reject classes refused with 0x40 in `_nv013051rm` / `_nv059431rm` (`0x06..0x08`, `0x0a`, `0x0f`).
+        let param0 = match rm_class {
+            0x01 => {
+                // `_nv013051rm` reads bit 0 of param0 (`flags`) when `entry_size > 3` into
+                // `GPU_SCI+0xe8` (`+0x05` in `0x20808536`). With `entry_size == 3` (Tesla P4
+                // `01 00 00`), stock `580.178.04` reports `0x01` at `+0x05` (matching GV100).
+                if raw_entry_size > 3 {
+                    prom_u8(&mut rd32, eoff + 1) & 1
+                } else {
+                    1
+                }
+            }
+            0x02 | 0x09 | 0x0b..=0x0e | 0x10 | 0x12 => prom_u8(&mut rd32, eoff + 1),
+            0x03 | 0x04 | 0x05 | 0x11 | 0x13 => 0,
+            _ => return false,
+        };
+        out.device_mask |= 1u32 << idx;
+        out.entries[idx as usize] = VbiosThermalDeviceEntry {
+            dev_type: rm_class,
+            param0,
+        };
+    }
+    true
+}
+
+/// 0x20808536 `_nv058643rm` (`NV2080_CTRL_CMD_THERMAL_DEVICE_GET_INFO`, 1812 bytes) served from
+/// a decoded VBIOS Thermal Device Table when available, else [`thermal_device_info`].
+#[inline(never)]
+pub fn thermal_device_info_with_vbios(
+    vbios: Option<&VbiosThermalDevice>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 1812 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(vbios) = vbios else {
+        return thermal_device_info(params);
+    };
+    zero_slice(params);
+    put(params, 0x000, 0x1);
+    put(params, 0x004, vbios.device_mask);
+    for (idx, entry) in vbios.entries.iter().enumerate() {
+        if (vbios.device_mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let base = 0x014 + idx * 0x038;
+        params[base] = entry.dev_type;
+        params[base + 5] = entry.param0;
+    }
+    status::OK
+}
+
 /// 0x2080853a `_nv058638rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_INFO`, 1456 bytes).
 #[inline(never)]
 pub fn thermal_channel_info(params: &mut [u8]) -> NvStatus {
@@ -3768,13 +3967,7 @@ impl VbiosVoltPwmV50 {
     }
 }
 
-/// Sign-extends the 22-bit signed voltage field in Voltage Device Table 5.0
-/// (`_nv000251rm` `0x2a74f3..0x2a7506`: `shl $10; sar $31; shl $22; or (raw & 0xffffff)`).
-#[inline(always)]
-const fn sign_extend_volt_v50_22(raw: u32) -> i32 {
-    let sign = (((raw << 10) as i32) >> 31) as u32;
-    ((raw & 0x00ff_ffff) | (sign << 22)) as i32
-}
+use crate::gpu::gv100_pmu_tables::sign_extend_volt_22 as sign_extend_volt_v50_22;
 
 /// Reads Maxwell/Kepler VBIOS Voltage Device Table 5.0 (`BIT 'P'` slot `0x0c`,
 /// header version `0x50`, format `6b5d1b1w`, mode `3` = PWM) through 32-bit BAR0 reads
@@ -3876,22 +4069,56 @@ pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<
     }
     // Stock order: rails, then devices, then policies; the first empty group ends the chain.
     let locate = (token_ptr, image0_end, expansion_delta);
-    let Some(rails) = Volt3xTable::at_slot(&mut rd32, locate, RAIL_SLOT)? else {
+    let Some(rails) = PerfGroupTable::at_slot(&mut rd32, locate, RAIL_SLOT)? else {
         return Some(false);
     };
     if !rails.rails_built()? {
         return Some(false);
     }
-    let Some(devices) = Volt3xTable::at_slot(&mut rd32, locate, DEVICE_SLOT)? else {
+    let Some(devices) = PerfGroupTable::at_slot(&mut rd32, locate, DEVICE_SLOT)? else {
         return Some(false);
     };
     if !devices.devices_built(&mut rd32)? {
         return Some(false);
     }
-    let Some(policies) = Volt3xTable::at_slot(&mut rd32, locate, POLICY_SLOT)? else {
+    let Some(policies) = PerfGroupTable::at_slot(&mut rd32, locate, POLICY_SLOT)? else {
         return Some(false);
     };
     policies.policies_built(&mut rd32)
+}
+
+/// Whether stock 580.178.04 builds its Fan 2.x Fan Cooler `BOARDOBJGRP` (`OBJFAN+0x139`
+/// `bFan2xEnabled`) from this VBIOS (`BIT 'P'` version 2 dword 22 = slot `0x58`).
+///
+/// `_nv037435rm` populates the Fan Cooler Table pointer (`0x430`) only from a `BIT 'P'` v2 token
+/// wide enough to hold dword 22 (`size >= 0x5c`). `_nv027043rm` -> `_nv000199rm` -> `_nv013029rm`
+/// skips `type == 0` (`INVALID`) entries and constructs only types `1` (`ACTIVE`) and `2`
+/// (`ACTIVE_PWM`). When the cooler group stays empty, `_nv027043rm` returns `0x56`
+/// (`NV_ERR_NOT_SUPPORTED`) and `bFan2xEnabled` stays `0`, so `0x2080852e` returns an empty mask
+/// (`NV_OK`) and `0x2080852f` returns `NV_ERR_NOT_SUPPORTED`.
+///
+/// `Some(true)`: Fan Cooler Table is present with at least one entry of type `1` or `2`.
+/// `Some(false)`: `BIT 'P'` v2 omits slot `0x58` (`size < 0x5c`), slot `0x58` is `0`, or no entry
+/// has type `1` or `2` (passive/headless boards).
+/// `None`: no `BIT 'P'` v2 token in PROM, or an unmodelled/truncated Fan Cooler Table.
+#[inline(never)]
+pub fn read_prom_vbios_fan_cooler_built(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+    const FAN_COOLER_SLOT: u32 = 22 * 4;
+    const MIN_TOKEN_BYTES: u32 = FAN_COOLER_SLOT + 4;
+
+    let (token_ptr, token_size, image0_end, expansion_delta) = prom_bit_perf_v2_token(&mut rd32)?;
+    if token_size < MIN_TOKEN_BYTES {
+        return Some(false);
+    }
+    let Some(coolers) = PerfGroupTable::at_slot(
+        &mut rd32,
+        (token_ptr, image0_end, expansion_delta),
+        FAN_COOLER_SLOT,
+    )?
+    else {
+        return Some(false);
+    };
+    coolers.fan_coolers_built(&mut rd32)
 }
 
 /// The data pointer and size of the first BIT `'P'` version 2 token whose data lies inside the
@@ -3927,10 +4154,10 @@ fn prom_bit_perf_v2_token(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32
     None
 }
 
-/// The common header of the VBIOS VOLT 3.x rail, device and policy tables (stock reads it
-/// with the format at `DAT_05d6976f`: version, header size, entry size, entry count, byte 4).
+/// The common header of VBIOS `BIT 'P'` v2 group tables (VOLT 3.x rail/device/policy tables and
+/// Fan 2.x cooler table: version, header size, entry size, entry count, and optional byte 4).
 #[derive(Clone, Copy)]
-struct Volt3xTable {
+struct PerfGroupTable {
     ptr: u32,
     version: u8,
     header_size: u32,
@@ -3939,7 +4166,7 @@ struct Volt3xTable {
     byte4: u8,
 }
 
-impl Volt3xTable {
+impl PerfGroupTable {
     /// The table that BIT `'P'` dword `slot` points at. `Some(None)`: the pointer is 0 (stock's
     /// `0x56`, no table). `None`: the pointer or the header lies outside the PROM window.
     fn at_slot(
@@ -3956,7 +4183,7 @@ impl Volt3xTable {
     }
 
     fn read(rd32: &mut impl FnMut(u64) -> u32, ptr: u32) -> Option<Self> {
-        if ptr.checked_add(5)? > PROM_BYTES {
+        if ptr.checked_add(4)? > PROM_BYTES {
             return None;
         }
         let header_size = u32::from(prom_u8(rd32, ptr + 1));
@@ -3964,13 +4191,18 @@ impl Volt3xTable {
         if ptr.checked_add(header_size)? > PROM_BYTES {
             return None;
         }
+        let byte4 = if header_size >= 5 {
+            prom_u8(rd32, ptr + 4)
+        } else {
+            0
+        };
         Some(Self {
             ptr,
             version: prom_u8(rd32, ptr),
             header_size,
             entry_size: u32::from(prom_u8(rd32, ptr + 2)),
             count: u32::from(prom_u8(rd32, ptr + 3)),
-            byte4: prom_u8(rd32, ptr + 4),
+            byte4,
         })
     }
 
@@ -4037,6 +4269,17 @@ impl Volt3xTable {
             return None;
         }
         self.any_entry_type(rd32, |t| (1..=5).contains(&t))
+    }
+
+    /// `_nv000199rm` -> `_nv013029rm`: version `0x1x`, header size 4 or more, entry size `0x16`
+    /// or more (`0x40` otherwise; `> 0x19` still decodes the common 25-byte prefix and advances
+    /// by `entry_size`, as seen on Pascal `esz=0x1a`). Entry types 1 (`ACTIVE`) and 2
+    /// (`ACTIVE_PWM`) build a cooler; type 0 (`INVALID`) and other types are skipped.
+    fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+        if self.version & 0xf0 != 0x10 || self.header_size < 4 || self.entry_size < 0x16 {
+            return None;
+        }
+        self.any_entry_type(rd32, |t| t == 1 || t == 2)
     }
 }
 
@@ -6149,6 +6392,115 @@ mod tests {
         }
     }
 
+    fn fan_cooler_prom(token_size: u16, table_raw_ptr: u32, table: &[u8]) -> [u8; 0x500] {
+        let mut prom = [0u8; 0x500];
+        prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x1b8] = 12;
+        prom[0x1b9] = 6;
+        prom[0x1ba] = 1;
+        let sum = prom[0x1b0..0x1bb]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        prom[0x1bb] = sum.wrapping_neg();
+        let size = token_size.to_le_bytes();
+        prom[0x1bc..0x1c2].copy_from_slice(&[b'P', 0x02, size[0], size[1], 0x00, 0x02]);
+        if !table.is_empty() {
+            prom[0x200 + 22 * 4..0x204 + 22 * 4].copy_from_slice(&table_raw_ptr.to_le_bytes());
+            prom[table_raw_ptr as usize..table_raw_ptr as usize + table.len()]
+                .copy_from_slice(table);
+        }
+        prom
+    }
+
+    #[test]
+    fn fan_cooler_built_distinguishes_active_and_passive_pascal_tables() {
+        // Exact Tesla P4 (GP104 passive) Fan Cooler Table at BIT 'P' slot 0x58:
+        // ver=0x10, hsz=4, esz=0x1a (26), cnt=1, entry[0].type = 0 (INVALID).
+        let passive_p4: [u8; 30] = [
+            0x10, 0x04, 0x1a, 0x01, 0x00, 0x00, 0x14, 0x64, 0x3d, 0x02, 0x00, 0x10, 0x00, 0x00,
+            0x09, 0x78, 0x69, 0x00, 0x78, 0x05, 0xc0, 0x12, 0x85, 0x0b, 0x88, 0x13, 0x00, 0x64,
+            0x00, 0x00,
+        ];
+        assert_eq!(
+            read_prom_vbios_fan_cooler_built(prom_reader(&fan_cooler_prom(
+                0x9c,
+                0x300,
+                &passive_p4
+            ))),
+            Some(false)
+        );
+
+        // Expansion-ROM shifted image check (matching PCIR image0=0x400 + UEFI delta=0x400).
+        extern crate std;
+        let mut exp_prom = std::vec![0u8; 0xa00];
+        let base = fan_cooler_prom(0x9c, 0x450, &[]);
+        exp_prom[..base.len()].copy_from_slice(&base);
+        exp_prom[0..2].copy_from_slice(&[0x55, 0xaa]);
+        exp_prom[0x18..0x1a].copy_from_slice(&0x100u16.to_le_bytes());
+        exp_prom[0x100..0x104].copy_from_slice(b"PCIR");
+        exp_prom[0x110..0x112].copy_from_slice(&2u16.to_le_bytes()); // image0 = 0x400
+        exp_prom[0x400..0x402].copy_from_slice(&[0x55, 0xaa]);
+        exp_prom[0x418..0x41a].copy_from_slice(&0x20u16.to_le_bytes());
+        exp_prom[0x420..0x424].copy_from_slice(b"PCIR");
+        exp_prom[0x430..0x432].copy_from_slice(&2u16.to_le_bytes()); // delta = 0x400
+        exp_prom[0x434] = 0x03;
+        exp_prom[0x435] = 0x80;
+        exp_prom[0x200 + 22 * 4..0x204 + 22 * 4].copy_from_slice(&0x450u32.to_le_bytes());
+        exp_prom[0x850..0x850 + passive_p4.len()].copy_from_slice(&passive_p4);
+        assert_eq!(
+            read_prom_vbios_fan_cooler_built(prom_reader(&exp_prom)),
+            Some(false)
+        );
+        exp_prom[0x854] = 2; // type = 2 (ACTIVE_PWM)
+        assert_eq!(
+            read_prom_vbios_fan_cooler_built(prom_reader(&exp_prom)),
+            Some(true)
+        );
+
+        // Active (type=1) builds the cooler group.
+        let mut active_type1 = passive_p4;
+        active_type1[4] = 1;
+        assert_eq!(
+            read_prom_vbios_fan_cooler_built(prom_reader(&fan_cooler_prom(
+                0x9c,
+                0x300,
+                &active_type1
+            ))),
+            Some(true)
+        );
+
+        // Short token (< 0x5c), zero slot pointer, cnt=0, or unbuilt type=3 -> Some(false).
+        let mut type3 = passive_p4;
+        type3[4] = 3;
+        for prom in [
+            fan_cooler_prom(0x58, 0x300, &active_type1),
+            fan_cooler_prom(0x9c, 0, &[]),
+            fan_cooler_prom(0x9c, 0x300, &[0x10, 0x04, 0x1a, 0x00]),
+            fan_cooler_prom(0x9c, 0x300, &type3),
+        ] {
+            assert_eq!(
+                read_prom_vbios_fan_cooler_built(prom_reader(&prom)),
+                Some(false)
+            );
+        }
+
+        // Unmodelled version/header/entry sizes or missing BIT 'P' v2 -> None.
+        let mut bad_ver = active_type1;
+        bad_ver[0] = 0x20;
+        let mut bad_hsz = active_type1;
+        bad_hsz[1] = 3;
+        let mut bad_esz = active_type1;
+        bad_esz[2] = 0x15;
+        for prom in [
+            fan_cooler_prom(0x9c, 0x300, &bad_ver),
+            fan_cooler_prom(0x9c, 0x300, &bad_hsz),
+            fan_cooler_prom(0x9c, 0x300, &bad_esz),
+            [0u8; 0x500],
+        ] {
+            assert_eq!(read_prom_vbios_fan_cooler_built(prom_reader(&prom)), None);
+        }
+    }
+
     #[test]
     fn read_prom_vbios_volt_pwm_v50_parses_gm200_and_decodes_live_vid0() {
         // Exact MSI GTX 980 Ti GAMING 6G (GM200, VBIOS 84.00.36.00.07) Voltage Device Table 5.0
@@ -6625,5 +6977,112 @@ mod tests {
         assert_eq!(half(&gv_vp_info, 0x4c + 6 + 16), 3505);
         assert_eq!(half(&gv_vp_info, 0x154 + 6), 1178);
         assert_eq!(half(&gv_vp_info, 0x364 + 6), 1178);
+    }
+
+    #[test]
+    fn vbios_thermal_device_table_decodes_p4_and_multi_device_and_rejects_bad() {
+        // Construct a synthetic expansion-ROM image resembling Tesla P4:
+        // image 0 = 0x2000, image 1 = 0x1000 (`expansion_delta = 0x1000`), BIT 'P' v2 with
+        // +0x14 pointing into image 1 (`raw = 0x2200 -> adj = 0x3200`).
+        let mut prom = [0u8; 0x4000];
+        prom[0..2].copy_from_slice(&[0x55, 0xaa]);
+        prom[0x18..0x1a].copy_from_slice(&0x1cu16.to_le_bytes());
+        prom[0x1c..0x20].copy_from_slice(b"PCIR");
+        prom[0x1c + 0x10..0x1c + 0x12].copy_from_slice(&0x10u16.to_le_bytes()); // 0x2000
+        prom[0x1c + 0x15] = 0x00;
+
+        prom[0x2000..0x2002].copy_from_slice(&[0x55, 0xaa]);
+        prom[0x2000 + 0x18..0x2000 + 0x1a].copy_from_slice(&0x1cu16.to_le_bytes());
+        prom[0x201c..0x2020].copy_from_slice(b"PCIR");
+        prom[0x201c + 0x10..0x201c + 0x12].copy_from_slice(&0x08u16.to_le_bytes()); // 0x1000
+        prom[0x201c + 0x14] = 0x03;
+        prom[0x201c + 0x15] = 0x80;
+
+        bit_header_at(&mut prom, 0x100, 12, 6, 1, true);
+        // Token 'P' (0x50), v2, size 0x20, dptr 0x200
+        prom[0x10c] = 0x50;
+        prom[0x10d] = 2;
+        prom[0x10e..0x110].copy_from_slice(&0x20u16.to_le_bytes());
+        prom[0x110..0x112].copy_from_slice(&0x200u16.to_le_bytes());
+        prom[0x214..0x218].copy_from_slice(&0x2200u32.to_le_bytes());
+        // Tesla P4 Thermal Device Table at 0x3200: 10 04 03 04 | 01 00 00 | 00 00 00 ...
+        prom[0x3200..0x3208].copy_from_slice(&[0x10, 0x04, 0x03, 0x04, 0x01, 0x00, 0x00, 0x00]);
+
+        let mut dev = VbiosThermalDevice::EMPTY;
+        assert!(read_prom_vbios_thermal_device_into(
+            prom_reader(&prom),
+            &mut dev
+        ));
+        assert_eq!(dev.device_mask, 0x1);
+        assert_eq!(
+            dev.entries[0],
+            VbiosThermalDeviceEntry {
+                dev_type: 1,
+                param0: 1
+            }
+        );
+
+        let mut out = [0xffu8; 1812];
+        assert_eq!(
+            thermal_device_info_with_vbios(Some(&dev), &mut out),
+            status::OK
+        );
+        assert_eq!(get(&out, 0x000), 1);
+        assert_eq!(get(&out, 0x004), 1);
+        assert_eq!(get(&out, 0x014), 1);
+        assert_eq!(get(&out, 0x018), 0x100);
+        assert!(out[0x01c..].iter().all(|&b| b == 0));
+
+        // Multi-device v1.0 table with entry_size=4: GPU_SCI(flag=1), skipped(0), I2C(0x41 -> 0x09, idx=2),
+        // GPU_GPC_COMBINED(0x03), GPU_GPC_SCI(0x70 -> 0x10, idx=3), HBM2(0x71 -> 0x11).
+        prom[0x3200..0x3204].copy_from_slice(&[0x10, 0x04, 0x04, 0x06]);
+        prom[0x3204..0x3208].copy_from_slice(&[0x01, 0x01, 0x00, 0x00]);
+        prom[0x3208..0x320c].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        prom[0x320c..0x3210].copy_from_slice(&[0x41, 0x02, 0x00, 0x00]);
+        prom[0x3210..0x3214].copy_from_slice(&[0x03, 0x99, 0x00, 0x00]);
+        prom[0x3214..0x3218].copy_from_slice(&[0x70, 0x03, 0x00, 0x00]);
+        prom[0x3218..0x321c].copy_from_slice(&[0x71, 0x88, 0x00, 0x00]);
+        assert!(read_prom_vbios_thermal_device_into(
+            prom_reader(&prom),
+            &mut dev
+        ));
+        assert_eq!(dev.device_mask, 0b11_1101);
+        assert_eq!(
+            thermal_device_info_with_vbios(Some(&dev), &mut out),
+            status::OK
+        );
+        assert_eq!(get(&out, 0x004), 0x3d);
+        assert_eq!((get(&out, 0x014), get(&out, 0x018)), (0x01, 0x100));
+        assert_eq!((get(&out, 0x04c), get(&out, 0x050)), (0x00, 0x000));
+        assert_eq!((get(&out, 0x084), get(&out, 0x088)), (0x09, 0x200));
+        assert_eq!((get(&out, 0x0bc), get(&out, 0x0c0)), (0x03, 0x000));
+        assert_eq!((get(&out, 0x0f4), get(&out, 0x0f8)), (0x10, 0x300));
+        assert_eq!((get(&out, 0x12c), get(&out, 0x130)), (0x11, 0x000));
+
+        // Slot 0x14 == 0 => valid empty table (device_mask = 0).
+        prom[0x214..0x218].copy_from_slice(&0u32.to_le_bytes());
+        assert!(read_prom_vbios_thermal_device_into(
+            prom_reader(&prom),
+            &mut dev
+        ));
+        assert_eq!(dev.device_mask, 0);
+
+        // Unsupported v2.0 version (0x20), unsupported RM class (0x20 -> 0x06), or missing token => false.
+        prom[0x214..0x218].copy_from_slice(&0x2200u32.to_le_bytes());
+        prom[0x3200] = 0x20;
+        assert!(!read_prom_vbios_thermal_device_into(
+            prom_reader(&prom),
+            &mut dev
+        ));
+        prom[0x3200..0x3208].copy_from_slice(&[0x10, 0x04, 0x03, 0x01, 0x20, 0x00, 0x00, 0x00]);
+        assert!(!read_prom_vbios_thermal_device_into(
+            prom_reader(&prom),
+            &mut dev
+        ));
+        assert!(!read_prom_vbios_thermal_device_into(|_| 0, &mut dev));
+
+        // None fallback keeps GV100 table intact.
+        assert_eq!(thermal_device_info_with_vbios(None, &mut out), status::OK);
+        assert_eq!(get(&out, 0x004), 0xfa7f);
     }
 }

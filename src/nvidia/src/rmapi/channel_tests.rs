@@ -61,6 +61,8 @@ pub(super) struct RecordingEngine {
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
+    /// The engine has no serviced replayable fault buffer (the legacy Pascal runtime).
+    pub no_replayable_faults: bool,
     pascal_pool: Option<u64>,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
@@ -93,6 +95,7 @@ impl Default for RecordingEngine {
             runlist_prefix: 0,
             timeslice: None,
             dummy: None,
+            no_replayable_faults: false,
             pascal_pool: None,
             ce2_runlist: None,
             unavailable_userd_block: None,
@@ -153,6 +156,9 @@ impl Engine for RecordingEngine {
     }
     fn dummy_page(&mut self, _: u32) -> Option<u64> {
         self.dummy
+    }
+    fn services_replayable_faults(&mut self, _: u32) -> bool {
+        !self.no_replayable_faults
     }
     fn instance_begin(&mut self, _: u32, instance: Instance, phase: Phase) -> NvStatus {
         self.log
@@ -1531,6 +1537,36 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
     );
 }
 
+/// An engine that services no replayable faults (legacy Pascal: no GP10x fault buffer) gets
+/// a channel without the fault-replay bits even in a fault-capable space, in the base and
+/// the subcontext copy, so a bad access is a fatal MMU fault instead of a silent stall (#2037).
+#[test]
+fn channel_without_serviced_replayable_faults_has_no_fault_replay_bits() {
+    let mut world = World::new();
+    world.engine.no_replayable_faults = true;
+    world.compute_group(TSG, SHARE);
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let block = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(world.engine.word(block, 0x200), Some(0xfdf6_4c00));
+    assert_eq!(
+        world.engine.word(block, 0x2a0 + 16 * 0x3f),
+        Some(0xfdf6_4c00)
+    );
+}
+
 #[test]
 fn compute_channel_image_carries_its_subcontext() {
     let mut world = World::new();
@@ -1730,6 +1766,90 @@ fn channel_retains_installed_roots(sysmem: bool) {
         .recover_retired_channels(&mut world.engine, GPU);
     for root in [root_a, root_b] {
         assert!(!world.node.classes.root_in_use(0, GPU, root.address, sysmem));
+    }
+}
+
+/// `kchangrpapiSetLegacyMode` allocates the group's SYNC and ASYNC shares through `pRmApi->Alloc`, and the group stays
+/// in legacy mode whatever happens to the channel afterwards. A channel refused after that transition (here its
+/// subDeviceId) leaves the shares recorded under the group, so a retry takes the legacy branch and finds them, and a
+/// free of the group frees them in both tables.
+#[test]
+fn a_channel_refused_after_the_legacy_transition_leaves_the_shares_recorded() {
+    let mut world = World::new();
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    let mut refused = ChannelParams::workload(0, 0, 0).bytes();
+    put(&mut refused, 0x88, 2);
+    assert_eq!(
+        world
+            .alloc(COPY_TSG, CH0, channel::CLASS_CHANNEL, &refused)
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .is_none());
+    assert!(world.node.server.object(world.client, CH0).is_none());
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap();
+    assert!(group.legacy && group.subcontexts == 3);
+    for share in group.legacy_shares {
+        assert!(world
+            .node
+            .classes
+            .channels
+            .share(world.client, share)
+            .is_some());
+        assert_eq!(
+            world
+                .node
+                .server
+                .object(world.client, share)
+                .map(|object| (object.parent, object.class)),
+            Some((COPY_TSG, channel::CLASS_SHARE))
+        );
+    }
+
+    // The retry finds the group legacy and its shares in place.
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    let retried = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert_eq!((retried.veid, retried.share), (0, group.legacy_shares[0]));
+
+    assert_eq!(world.free(COPY_TSG), 0);
+    for share in group.legacy_shares {
+        assert!(world
+            .node
+            .classes
+            .channels
+            .share(world.client, share)
+            .is_none());
+        assert!(world.node.server.object(world.client, share).is_none());
     }
 }
 
@@ -3510,11 +3630,13 @@ fn dma_map_read_only_decision() {
         lock: 1,
         pages: 1,
         writable: false,
+        gpu_cacheable: false,
     };
     let rw = Backing::UserPages {
         lock: 1,
         pages: 1,
         writable: true,
+        gpu_cacheable: false,
     };
     for flags in [0u32, 2, 3, 0x8_0000] {
         assert_eq!(
@@ -3553,6 +3675,13 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
     for arm in [system, user_pages] {
         assert!(arm.contains("nv_rs_rmapi_os_page_dma_batch(g.gpu_id,"));
     }
+    assert!(user_pages.contains("gpu_cacheable,"));
+    let rmapi = include_str!("../../kernel/rmapi_node.rs");
+    let lookup = fn_body(rmapi, "lookup_memory");
+    let (_, lookup_user) = lookup.split_once("Backing::UserPages {").unwrap();
+    let lookup_user = lookup_user.split_once("Backing::Video").unwrap().0;
+    assert!(lookup_user.contains("gpu_cacheable"));
+    assert!(lookup_user.contains("(false, pages, 0, !writable, gpu_cacheable)"));
 }
 
 #[test]

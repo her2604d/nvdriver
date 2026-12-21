@@ -19,7 +19,10 @@ Code: `src/nvidia/src/gpu/fake_gsp.rs` (model) and `fake_gsp/tests.rs` (tests), 
   the driver publishes (XOR checksum, element count, sequence) and records violations, and it
   writes replies, including ones split into `CONTINUATION_RECORD`s, into the status ring.
 - Faults: a reply with a bad checksum (persistent, or gone on the next read), a status element
-  whose `seqNum` is ahead of or behind the driver's receive counter, a full command ring (with or
+  whose `seqNum` is ahead of or behind the driver's receive counter, a status element whose
+  `elemCount` is 0 or past the pages queued (pages published late, during or after the reads, or
+  never), an RPC header with another version or signature, an `rpc.length` out of range or past the
+  element, a full command ring (with or
   without GSP freeing it during the wait), a continuation record with a skipped RPC sequence, a
   reply cut short after its primary packet, a `GSP_INIT_DONE` that never comes or carries an
   `rpc_result`. The model keeps a clock that only the driver's `delay_us` advances.
@@ -42,6 +45,42 @@ sources: `message_queue_cpu.c` and `kernel_gsp.c` in `src/nvidia/src/kernel/gpu/
   `0x25`, consumed, counter advanced), except that an older element which brings the reads closer
   to the counter is skipped and earns one more read; when only such elements were queued the
   receive ends with an empty queue.
+- A status element whose `elemCount` (+0x28) is past the pages queued: each read stops at the first
+  missing page with `NV_ERR_NOT_READY` (`0x55`, `message_queue_cpu.c:636-645`); after the three reads
+  stock looks at the producer index once more before marking the element consumed. Still missing:
+  nothing is consumed, the receive counter stays, and the receive fails with `NV_ERR_GENERIC`
+  (`0xffff`, `:772-778`), the same again on the next receive. Arrived: the pages are consumed
+  unchecked, the counter advances, and the receive fails with `0x55`. Pages that arrive during the
+  reads are read normally.
+- A status element whose `elemCount` is 0: only its first page is read and checked; a good element is
+  returned but zero pages are marked consumed while the counter advances (`:772-782`), so it stays at
+  the head of the queue and every later receive reads it as an older element: skipped once without
+  moving, four reads, `0x25`, counter advanced.
+- The RPC header's version and signature are not checked on receive (stock's status queue and
+  `_kgspRpcDrainOneEvent`, `kernel_gsp.c:1808-1820`, never read them).
+- `rpc.length` outside `0x20..=0xffd0`: the checksum covers `0x30 + rpc.length` bytes taken modulo
+  2^32, rounded up to whole 8-byte words, then the sequence is checked, and only then the length:
+  `NV_ERR_INVALID_PARAM_STRUCT` (`0x3a`, `:761-770`) when checksum and sequence pass and the final
+  consume succeeds. A failed checksum still gets three reads and `0x25`; a failed final consume
+  returns `0xffff` without advancing the counter. The checksum is taken from the staging area
+  (`scratch`, stock's `pCmdQueueElement`), so an in-range length past the element's pages includes
+  whatever bytes were already there. `recv_rpc` preserves that transport result and declared length,
+  but its `ReceivedRpc.payload` view ends at the bytes staged from the current element. Reply assembly,
+  boot and runtime event dispatch use that bounded view. An incomplete reply waits for continuation
+  data and times out if none arrives; in the runtime engine, a following message that is not the
+  matching continuation or a handled event is refused with our existing `0x25` rule. A sequencer
+  stream whose declared command span reaches beyond the view fails its existing length check (`0x25`).
+  These are our consumer rules; stock proceeds with the staged bytes.
+  Reply assembly also compares each staged slice with that fragment's declared payload span. A short
+  staged fragment leaves a permanent gap: later continuation bytes cannot move into its missing suffix,
+  and the bounded wait ends with `NV_ERR_TIMEOUT` (`0x65`). The transport still consumes and accounts for
+  the element according to stock. In `recv_rpc_reassembled`, a contiguous reply that completes on receive
+  64 is returned as success; an incomplete stream after 64 consumed receives still times out. The runtime
+  engine's message bound is `max(1, max_poll_iters) + 64` consumed messages.
+- A consumer-index write that fails (`LegacyGsp::fail_msgq_tail_write`): the receive does not return
+  the register status. On the final consume it fails with `NV_ERR_GENERIC` (`0xffff`) and the counter
+  stays; on the skip of an older element the failure is ignored, the extra read is still granted, and
+  the receive ends at the final consume (`_nv000342rm`, `reports/gsp-status-decode-rea/README.md`).
 - A full command ring: `send_rpc` waits up to 1 s for each element's space
   (`message_queue_cpu.c:522-547`), then returns `NV_ERR_BUSY_RETRY` (`0x03`, `:549-556`) without
   publishing; `send_rpc_fragmented` turns that into `NV_ERR_GENERIC` (`0xffff`, `rpc.c:2081`,
@@ -66,18 +105,17 @@ sources: `message_queue_cpu.c` and `kernel_gsp.c` in `src/nvidia/src/kernel/gpu/
   time it spends in `delay_us` (10 µs steps) and not the register reads between them, and the model
   advances its clock only on `delay_us`. Stock's retry log throttling (`txBufferFull`) is not
   reproduced.
-- Status elements stock reads differently and master still refuses with its own `0x2f` without
-  consuming them: an element count past the queued pages (stock reads it three times with
-  `NV_ERR_NOT_READY`, then fails to mark it consumed and returns `NV_ERR_GENERIC` without advancing
-  its receive counter), an element count of 0 (stock checks the first page as the whole element and
-  marks zero pages consumed), an RPC header whose version or signature is wrong (stock's queue does not
-  check these), and an RPC length out of range (stock checks it after the checksum and sequence,
-  returns `NV_ERR_INVALID_PARAM_STRUCT` and consumes the element). These are outside the tested
-  faults and were left as they are.
+- Status elements whose stock outcome depends on bytes master does not hold. `recv_rpc` refuses them
+  with its own `0x2f` and leaves them queued: a whole element with a page past `scratch` (the kernel's
+  is 2 pages; stock stages up to 16 and writes past its staging area beyond that), and a checksum
+  that would cover bytes past `scratch` or past stock's 64 KiB staging area (stock sums what is
+  there, or memory after it). The confidential-compute variant of the receive (checksum over every
+  page, then decryption) is not modelled.
+- The `SysmemGspQueue` receive in `gsp_msgq.rs` keeps its own rules (`0x2f` for a bad element).
 - The kernel's `GspRpcEngine` (`gsp_bringup`) reassembles replies with its own loop: it skips late
   replies of timed-out requests but still refuses any other message that does not match the
   awaited function and sequence with `0x25`, where stock drops it and keeps waiting. Its tests run
-  the 620 path (`DEFAULT_GSP_ABI`), so the R580 element changes above are not exercised there.
+  the 620 path (`DEFAULT_GSP_ABI`), so the R580 consumer-boundary tests exercise it explicitly.
 - The 620 MCTP+NVDM element on the same rings (`send_rpc_620`, `recv_rpc_620`,
   `send_rpc_fragmented_620`), which `gsp_bringup` uses when `gsp_abi` is 620. The element has
   no checksum (`unpack_message_620`) and no `seqNum`; a full command ring still refuses the RPC

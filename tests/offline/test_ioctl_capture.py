@@ -158,6 +158,33 @@ class IoctlCaptureTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(baseline.read_text()), [])
 
+    def test_cli_rates_require_comparable_steps_and_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gold, raw, report = (Path(td) / name for name in ("gold.json", "ours.jsonl", "report.json"))
+            stock = _make_rm_control_record("/dev/nvidiactl", 0x20800102, 2, 0)
+            step = replay_diff.step_of(dict(stock, pout="0102"), keep_payload=True)
+            gold.write_text(json.dumps({"workloads": {"sample": [step]}}))
+            cli = [sys.executable, str(ROOT / "tools/ioctl_capture/replay_diff.py")]
+            for candidate, expected, summary in (
+                (_make_rm_alloc_48_record("/dev/nvidia1", 0x40, 16, 0), None, "status n/a"),
+                (stock, 100.0, "status 100.0%, payload 0/1 (n/a bytes)"),
+                (_make_rm_control_record("/dev/nvidiactl", 0x20800102, 2, 1), 0.0, "status 0.0%"),
+            ):
+                with self.subTest(summary=summary):
+                    raw.write_text(json.dumps(candidate) + "\n")
+                    diff = subprocess.run(
+                        [*cli, "diff", str(gold), "sample", str(raw), "--diff-payload",
+                         "--json-report", str(report)], capture_output=True, text=True)
+                    self.assertEqual(diff.returncode, 1, diff.stderr)
+                    self.assertIn(summary, diff.stdout)
+                    metrics = json.loads(report.read_text())["metrics"]
+                    self.assertEqual(metrics["status_match_rate_pct"], expected)
+                    self.assertIsNone(metrics["payload_byte_match_rate_pct"])
+                    score = subprocess.run(
+                        [*cli, "score", str(gold), f"sample:{raw}"], capture_output=True, text=True)
+                    self.assertEqual(score.returncode, 0, score.stderr)
+                    self.assertEqual(json.loads(score.stdout)["workloads"][0]["metrics"], metrics)
+
     def test_alignment_distinguishes_rm_parameter_sizes(self) -> None:
         for kind, field, identifier in (("control", "cmd", 0x20800101),
                                         ("alloc", "class", 0x40)):

@@ -31,7 +31,15 @@ struct pci_dev;
 #define NV_RS_HWMON_PIN_GUARD_IMBALANCE   (1u << 1)
 #define NV_RS_HWMON_12VHPWR_CRIT_MA 9500
 
-/* Layout-identical to Rust `nv_rs_core::gpu::hwmon_telemetry::HwmonSample` (120 bytes). */
+/* Not a channel: the provider measures the limits at every poll, so a limit bit it
+ * leaves out of a successful sample means there is no current value. */
+#define NV_RS_HWMON_VALID_LIMITS_LIVE  (1u << 14)
+/* Not a channel: source_time_ms and source_deadline_ms date the sample's values
+ * from their measurement (the RUSD provider); without it they are dated at the
+ * poll. */
+#define NV_RS_HWMON_VALID_SOURCE_AGE   (1u << 15)
+
+/* Layout-identical to Rust `nv_rs_core::gpu::hwmon_telemetry::HwmonSample` (128 bytes). */
 struct nv_rs_hwmon_sample {
     u32 valid_mask;
     s32 temp_mc;
@@ -54,6 +62,13 @@ struct nv_rs_hwmon_sample {
     u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
     u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
     u32 pin_acq_age_ms;
+    /* With NV_RS_HWMON_VALID_SOURCE_AGE, on CLOCK_MONOTONIC (ktime_get_ns) in
+     * milliseconds, the low 32 bits: when the oldest value was measured, and the
+     * time after which the source serves none of the values. Absolute, so a
+     * delay between the provider and the adapter does not extend their life;
+     * compared with the clock modulo 2^32. */
+    u32 source_time_ms;
+    u32 source_deadline_ms;
 };
 
 /* Optional on-demand telemetry poll callback for platform/non-GSP GPUs. */

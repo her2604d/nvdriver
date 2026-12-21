@@ -48,7 +48,7 @@ const SCRUB_SEM_VA: u64 = SCRUB_GPFIFO_VA + SEM_OFF;
 
 /// `NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET + NV_VIRTUAL_FUNCTION_DOORBELL` (`0x00b8_0000 + 0x3_0090`),
 /// shared across Turing through Blackwell (`kfifoUpdateUsermodeDoorbell_{TU102,GA100}`).
-const VF_DOORBELL: u32 = 0x00bb_0090;
+pub(crate) const VF_DOORBELL: u32 = 0x00bb_0090;
 /// `GPPut` dword offset inside `USERD` (`Nv*Control.GPPut`).
 const USERD_GPPUT_OFF: u64 = 0x8c;
 

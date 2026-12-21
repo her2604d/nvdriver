@@ -24,17 +24,20 @@ use nv_rs_core::gpu::gsp_gmc::rm_layout::ChannelAlloc;
 use nv_rs_core::gpu::kchan::{self, Build, ChannelMemory, Classes, PageRuns, Rpc, Spec, Step};
 
 unsafe extern "C" {
-    fn nv_rs_rmapi_os_alloc_pages(
+    pub(crate) fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,
         contiguous: bool,
         cache: u32,
         token: *mut u64,
     ) -> u32;
-    fn nv_rs_rmapi_os_free_pages(token: u64);
-    fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
-    fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
-    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_free_pages(token: u64);
+    pub(crate) fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
+    pub(crate) fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_mem_pin_atomic(gpu_id: u32, token: u64, offset: u64, length: u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_mem_unpin_atomic(token: u64);
+    pub(crate) fn nv_rs_rmapi_os_abandon_pages(token: u64);
     fn nv_rs_os_tgid() -> u32;
 }
 
@@ -133,6 +136,32 @@ impl KernelCeChannel {
         self.pb_token = 0;
         self.pb_cpu = ptr::null_mut();
         self.pb_bytes = 0;
+    }
+
+    /// Hands the channel buffer pages to the RM API node's abandoned allocations when the GPU is retired without
+    /// GSP-RM's stop confirmed (`Ga10xGpu::abandon_dma`, with the GSP-RM and `SysPool` memory): they leave the registry
+    /// still allocated and DMA-mapped, and are never freed or unmapped while the GPU may still write them
+    /// (`nv_rs_rmapi_abandon_pages_locked`). The coherence pin goes first; nothing maps them again.
+    pub(crate) fn abandon_pages(&mut self) {
+        if self.pb_token != 0 {
+            unsafe {
+                nv_rs_rmapi_os_mem_unpin_atomic(self.pb_token);
+                nv_rs_rmapi_os_abandon_pages(self.pb_token);
+            }
+            self.pb_forget();
+        }
+    }
+
+    /// Frees channel buffer pages kept until GSP-RM stopped: a channel held at teardown
+    /// ([`hold_until_gsp_stop`]), or one whose client free [`release`] could not confirm. Only once
+    /// `gsp.fini()` confirmed GSP-RM and the falcons stopped (`dma_closed`): nothing can reach the
+    /// pages any more. They are OS pages, not `SysPool` memory, so `SysPool::close` does not cover
+    /// them.
+    pub(crate) fn free_pages_after_gsp_stop(&mut self) {
+        if self.pb_token != 0 {
+            unsafe { nv_rs_rmapi_os_free_pages(self.pb_token) };
+            self.pb_forget();
+        }
     }
 }
 
@@ -463,7 +492,7 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     }
     if !g.sys.is_open() {
         g.sys
-            .open(g.pci)
+            .open(g.pci, g.host_page_size)
             .map_err(|e| Fail::errno(Step::MethodBuffer, e))?;
     }
     let mut size = [0u8; 4];
@@ -499,6 +528,14 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     }
     ch(g, cfg).pb_token = token;
     let st = unsafe { nv_rs_rmapi_os_kernel_map(token, pages << 12) };
+    if st != 0 {
+        return Err(Fail::status(Step::ChannelBuffer, st));
+    }
+    // The pushbuffer, GPFIFO, USERD and semaphore are read and written straight through the kernel mapping, with no
+    // DMA sync between CPU and GPU, so the pages must stay coherent with every GPU mapping of them: pinned before the
+    // first DMA mapping (the PTEs and USERD below), a bounced or non-coherent mapping is refused
+    // (`NV_ERR_NOT_SUPPORTED`) and the build fails. The pin goes with the pages (`nv_rs_rmapi_alloc_destroy`).
+    let st = unsafe { nv_rs_rmapi_os_mem_pin_atomic(g.gpu_id, token, 0, pages << 12) };
     if st != 0 {
         return Err(Fail::status(Step::ChannelBuffer, st));
     }
@@ -695,6 +732,23 @@ pub(crate) fn release(g: &mut Ga10xGpu, cfg: &KchanConfig) -> bool {
 #[inline(never)]
 pub(crate) fn release_idle(g: &mut Ga10xGpu, cfg: &KchanConfig, drain: fn()) -> bool {
     release_with(g, cfg, true, Some(drain))
+}
+
+/// At GPU teardown, in place of [`release`]: nothing is sent to GSP-RM. Its unload (`gsp.fini()`) ends the channel's
+/// client with the rest of the session, as it does the internal client (`Ga10xGpu::teardown`), so teardown does not wait
+/// for a FREE reply under the RM API node lock. Until GSP-RM is confirmed stopped nothing of the channel may be reused:
+/// the slot stays held, and its VA space leaves the object tables without its root going back to the allocator
+/// ([`objs::keep_kernel_vas`]), so the session sweep (`release_all`) cannot recycle page tables GSP-RM may still walk.
+/// The channel buffer pages go in [`KernelCeChannel::free_pages_after_gsp_stop`]; the notifier and method buffer are
+/// `SysPool` memory, closed with it after the stop; the instance block, USERD in video memory and the IDs go with the
+/// GPU's kernel-side state.
+#[inline(never)]
+pub(crate) fn hold_until_gsp_stop(g: &mut Ga10xGpu, cfg: &KchanConfig) {
+    let h = cfg.spec.handles;
+    objs::keep_kernel_vas(g, h.client, h.vaspace);
+    let s = ch(g, cfg);
+    s.held = true;
+    s.vas_root = 0;
 }
 
 #[inline(never)]
