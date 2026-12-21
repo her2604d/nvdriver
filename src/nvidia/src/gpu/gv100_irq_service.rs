@@ -583,6 +583,9 @@ pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_MMU_FAULT: u32 = 0x1000_0000;
 pub const PFIFO_INTR_MMU_FAULT_ID: u32 = 0x0000_259c;
+/// Pascal per-unit MMU fault record base (`0x2800 + unit * 0x10`: INST, VA_LO, VA_HI, INFO).
+pub const PFIFO_INTR_MMU_FAULT_INST_BASE: u32 = 0x0000_2800;
+pub const PFIFO_INTR_MMU_FAULT_STRIDE: u32 = 0x10;
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
 const PPBDMA_METHOD0_BASE: u32 = 0x0004_00c0;
 const PPBDMA_METHOD_SLOTS: u32 = 4;
@@ -727,8 +730,119 @@ pub const GV100_PBDMA_COUNT: u32 = 14;
 pub const PFIFO_SCHED_ERROR_CTXSW_TIMEOUT: u32 = 0x0a;
 /// NVIDIA Xid 8 (`ROBUST_CHANNEL_FIFO_ERROR_IDLE_TIMEOUT` / `CTXSW_TIMEOUT`).
 pub const XID_FIFO_CTXSW_TIMEOUT: u32 = 8;
+/// NVIDIA Xid 31 (`ROBUST_CHANNEL_FIFO_ERROR_MMU_ERR_FLT`).
+pub const XID_FIFO_MMU_FAULT: u32 = crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
 /// NVIDIA Xid 32 (`ROBUST_CHANNEL_PBDMA_ERROR`).
 pub const XID_PBDMA_ERROR: u32 = 32;
+
+/// Outcome of one Pascal per-unit `NV_PFIFO_INTR_MMU_FAULT_ID` (`0x259c`) capture-before-ack
+/// pass shared between managed IRQ servicing (`StormGuardedServicer`) and synchronous polls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PascalMmuFaultStep {
+    /// Units successfully captured (or carrying zero instance pointer) and targeted for W1C.
+    pub queued_mask: u32,
+    /// Units left pending strictly because `sink.can_accept()` returned `false`.
+    pub deferred_mask: u32,
+    /// Units left pending because `INST` (PRI fault / I/O error) or payload words failed to read.
+    pub unreadable_mask: u32,
+    /// `true` when `0x259c` W1C failed after one or more units were already recorded in `sink`.
+    pub ack_err: bool,
+}
+
+impl PascalMmuFaultStep {
+    /// Units not acknowledged in `0x259c` due to either capacity backpressure or read error.
+    #[inline]
+    pub const fn uncaptured_mask(self) -> u32 {
+        self.deferred_mask | self.unreadable_mask
+    }
+
+    /// `true` when any per-unit register read or the `0x259c` W1C acknowledgement failed.
+    #[inline]
+    pub const fn has_io_err(self) -> bool {
+        self.unreadable_mask != 0 || self.ack_err
+    }
+}
+
+/// Captures Pascal MMU faults from `0x259c` (`NV_PFIFO_INTR_MMU_FAULT_ID`) and
+/// `0x2800 + unit * 0x10` (`INST`, `VA_LO`, `VA_HI`, `INFO`) into `sink` BEFORE
+/// W1C-acknowledging strictly the captured units in `0x259c`.
+///
+/// - Rejects PRI fault words on `0x259c` (`Err(0x40)`) and on per-unit `INST` (recorded in
+///   `unreadable_mask` while continuing to scan other pending units).
+/// - Never applies the PRI-error heuristic to `VA_LO`, `VA_HI`, or `INFO` (arbitrary fault
+///   payload data may contain `0xbad*` bits).
+/// - Leaves units unacknowledged in `0x259c` when `sink.can_accept()` returns `false`
+///   (`deferred_mask`), preserving capacity deferral distinct from I/O errors (`has_io_err()`).
+/// - Preserves already-recorded entries in `sink` if the final `0x259c` W1C write fails
+///   (`ack_err = true`).
+pub fn service_pascal_mmu_faults_with_sink(
+    io: &mut impl RegisterIo,
+    outcome: &mut ServiceOutcome,
+    sink: &mut impl FatalFaultSink,
+) -> Result<PascalMmuFaultStep, NvStatus> {
+    let units = io.read32(PFIFO_INTR_MMU_FAULT_ID)?;
+    if is_pri_fault_word(units) {
+        return Err(NvStatus(0x40));
+    }
+    let mut step = PascalMmuFaultStep::default();
+    if units == 0 {
+        return Ok(step);
+    }
+    let mut rem = units;
+    while rem != 0 {
+        let unit = rem.trailing_zeros();
+        let bit = 1u32 << unit;
+        rem &= !bit;
+        let base = PFIFO_INTR_MMU_FAULT_INST_BASE + unit * PFIFO_INTR_MMU_FAULT_STRIDE;
+        let Ok(inst) = io.read32(base) else {
+            step.unreadable_mask |= bit;
+            continue;
+        };
+        if is_pri_fault_word(inst) {
+            step.unreadable_mask |= bit;
+            continue;
+        }
+        // Only INST uses the PRI-error heuristic (bits 31:30 unused); VA_LO, VA_HI, and INFO
+        // are arbitrary fault payload words (e.g. a faulting VA of `0x1_bad00000`).
+        let (Ok(va_lo), Ok(va_hi), Ok(info)) = (
+            io.read32(base + 4),
+            io.read32(base + 8),
+            io.read32(base + 12),
+        ) else {
+            step.unreadable_mask |= bit;
+            continue;
+        };
+        let inst_word = inst & 0x0fff_ffff;
+        let inst_ptr = u64::from(inst_word) << 12;
+        if inst_ptr != 0 {
+            if !sink.can_accept() {
+                step.deferred_mask |= bit;
+                continue;
+            }
+            let summary = PgraphExceptionSummary {
+                exception: va_hi,
+                gpc_detail: va_lo,
+                warp_esr: info,
+                current_ctx: 0x8000_0000 | inst_word,
+                ..PgraphExceptionSummary::default()
+            };
+            if outcome.fatal_xid == 0 {
+                outcome.fatal_xid = XID_FIFO_MMU_FAULT;
+                outcome.fatal_inst_ptr = inst_ptr;
+            }
+            sink.record(summary, XID_FIFO_MMU_FAULT);
+        }
+        step.queued_mask |= bit;
+    }
+    if step.queued_mask != 0
+        && io
+            .write32(PFIFO_INTR_MMU_FAULT_ID, step.queued_mask)
+            .is_err()
+    {
+        step.ack_err = true;
+    }
+    Ok(step)
+}
 
 /// GV100 non-replayable HUB MMU fault PRI registers (`580.196.07` `_nv040892rm`,
 /// `_nv040901rm`, `_nv040898rm`, `_nv040904rm`, `_nv040998rm`).
@@ -1039,6 +1153,10 @@ pub struct StormGuardedServicer {
     /// a real PGRAPH exception arriving right at pass-budget exhaustion, keeping persistent
     /// exception storms strictly bounded (quarantined on the next IRQ pass).
     pub pgraph_ex_deferred: bool,
+    /// When `true` (Pascal GP10x), `PFIFO_INTR_0_MMU_FAULT` (`0x259c`) routes through
+    /// capture-before-ack [`service_pascal_mmu_faults_with_sink`] so Xid 31 records are
+    /// captured into `sink` before W1C-clearing unit bits.
+    pub pascal_mmu_faults: bool,
 }
 
 impl StormGuardedServicer {
@@ -1048,7 +1166,13 @@ impl StormGuardedServicer {
             stuck_mask: 0,
             total_serviced: 0,
             pgraph_ex_deferred: false,
+            pascal_mmu_faults: false,
         }
+    }
+
+    pub const fn with_pascal_mmu_faults(mut self, enabled: bool) -> Self {
+        self.pascal_mmu_faults = enabled;
+        self
     }
 
     /// Masks all PMC stall and non-stall interrupts, flushes the write, and verifies the
@@ -1335,13 +1459,25 @@ impl StormGuardedServicer {
                     }
                 }
             }
+            let mut defer_mmu = false;
             if (fifo & PFIFO_INTR_0_MMU_FAULT) != 0 {
-                let fault_id = io.read32(PFIFO_INTR_MMU_FAULT_ID)?;
-                if is_pri_fault_word(fault_id) {
-                    return Err(NvStatus(0x40));
-                }
-                if fault_id != 0 {
-                    io.write32(PFIFO_INTR_MMU_FAULT_ID, fault_id)?;
+                if self.pascal_mmu_faults {
+                    let step = service_pascal_mmu_faults_with_sink(io, outcome, sink)?;
+                    if step.has_io_err() {
+                        return Err(NvStatus(0x40));
+                    }
+                    if step.deferred_mask != 0 {
+                        defer_mmu = true;
+                        deferred_for_batch = true;
+                    }
+                } else {
+                    let fault_id = io.read32(PFIFO_INTR_MMU_FAULT_ID)?;
+                    if is_pri_fault_word(fault_id) {
+                        return Err(NvStatus(0x40));
+                    }
+                    if fault_id != 0 {
+                        io.write32(PFIFO_INTR_MMU_FAULT_ID, fault_id)?;
+                    }
                 }
             }
             if (fifo & 0x0000_0001) != 0 {
@@ -1416,7 +1552,7 @@ impl StormGuardedServicer {
             } else {
                 fifo
             };
-            if defer_sched_bit || defer_pbdma {
+            if defer_sched_bit || defer_pbdma || defer_mmu {
                 break;
             }
         }
@@ -4884,5 +5020,145 @@ mod tests {
             .expect("pass 2 succeeds and quarantines");
         assert_eq!(storm_svc.stuck_mask, PMC_BIT_PGRAPH);
         assert_eq!(storm_svc.active_mask, 0);
+    }
+
+    #[test]
+    fn pascal_mmu_fault_captures_xid31_before_ack_and_preserves_pgraph() {
+        struct CapSink {
+            cap: usize,
+            entries: std::vec::Vec<(u64, u32, u32, u32, u32)>,
+        }
+        impl FatalFaultSink for CapSink {
+            fn can_accept(&mut self) -> bool {
+                self.entries.len() < self.cap
+            }
+            fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+                self.entries.push((
+                    summary.faulting_inst_ptr().unwrap_or(0),
+                    xid_code,
+                    summary.exception,
+                    summary.gpc_detail,
+                    summary.warp_esr,
+                ));
+            }
+        }
+        struct FailWriteIo {
+            inner: FakeGpu,
+            fail_write_reg: u32,
+        }
+        impl RegisterIo for FailWriteIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == self.fail_write_reg {
+                    return Err(NvStatus(0x40));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        // Case A: Pascal managed servicer captures unit 3 (including a 0xbad00000 fault VA!)
+        // into sink as Xid 31 BEFORE acknowledging unit 3 in 0x259c.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PFIFO_INTR_0, PFIFO_INTR_0_MMU_FAULT);
+        gpu.set(PFIFO_INTR_MMU_FAULT_ID, 1 << 3);
+        gpu.set(PFIFO_INTR_MMU_FAULT_INST_BASE + 3 * 0x10, 0x1001_2345);
+        gpu.set(PFIFO_INTR_MMU_FAULT_INST_BASE + 3 * 0x10 + 4, 0xbad0_0000);
+        gpu.set(PFIFO_INTR_MMU_FAULT_INST_BASE + 3 * 0x10 + 8, 0x0000_0001);
+        gpu.set(PFIFO_INTR_MMU_FAULT_INST_BASE + 3 * 0x10 + 12, 0x0000_0080);
+        let mut svc =
+            StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH).with_pascal_mmu_faults(true);
+        let mut out = ServiceOutcome::default();
+        let mut sink = CapSink {
+            cap: 4,
+            entries: std::vec::Vec::new(),
+        };
+        svc.drain_masked_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .expect("Pascal capture-before-ack succeeds");
+        assert_eq!(
+            sink.entries,
+            std::vec![(0x1234_5000, XID_FIFO_MMU_FAULT, 1, 0xbad0_0000, 0x80)]
+        );
+        assert_eq!(gpu.get(PFIFO_INTR_MMU_FAULT_ID), 0);
+        assert_eq!(gpu.get(PFIFO_INTR_0), 0);
+        assert_eq!(svc.stuck_mask, 0);
+
+        // Case B: Full sink leaves unit 3 unacknowledged in 0x259c without quarantining PFIFO
+        // and still services independent PGRAPH work.
+        let mut gpu_full = FakeGpu::new();
+        gpu_full.set(PFIFO_INTR_0, PFIFO_INTR_0_MMU_FAULT);
+        gpu_full.set(PFIFO_INTR_MMU_FAULT_ID, 1 << 3);
+        gpu_full.set(PFIFO_INTR_MMU_FAULT_INST_BASE + 3 * 0x10, 0x1001_2345);
+        gpu_full.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        gpu_full.set(PGRAPH_TRAPPED_ADDR, 0x0000_0100);
+        let mut svc_full =
+            StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH).with_pascal_mmu_faults(true);
+        let mut out_full = ServiceOutcome::default();
+        let mut empty_sink = CapSink {
+            cap: 0,
+            entries: std::vec::Vec::new(),
+        };
+        svc_full
+            .drain_masked_into_with_sink(&mut gpu_full, &mut out_full, &mut empty_sink)
+            .expect("capacity deferral must not abort pass");
+        assert_eq!(gpu_full.get(PFIFO_INTR_MMU_FAULT_ID), 1 << 3);
+        assert_eq!(
+            svc_full.stuck_mask, 0,
+            "deferred MMU fault must not quarantine PFIFO"
+        );
+        assert_eq!(
+            out_full.sw_methods_serviced, 1,
+            "independent PGRAPH still serviced"
+        );
+
+        // Case C: Unreadable unit 5 INST alongside readable unit 3 still captures+acks unit 3,
+        // leaves unit 5 pending, services independent PGRAPH, and tags PFIFO error.
+        let mut gpu_bad = FakeGpu::new();
+        gpu_bad.set(PFIFO_INTR_0, PFIFO_INTR_0_MMU_FAULT);
+        gpu_bad.set(PFIFO_INTR_MMU_FAULT_ID, (1 << 3) | (1 << 5));
+        gpu_bad.set(PFIFO_INTR_MMU_FAULT_INST_BASE + 3 * 0x10, 0x1002_3456);
+        gpu_bad.set(PFIFO_INTR_MMU_FAULT_INST_BASE + 3 * 0x10 + 4, 0x1234_0000);
+        gpu_bad.set(PFIFO_INTR_MMU_FAULT_INST_BASE + 5 * 0x10, 0xbadf_1000);
+        gpu_bad.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        gpu_bad.set(PGRAPH_TRAPPED_ADDR, 0x0000_0100);
+        let mut svc_bad =
+            StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH).with_pascal_mmu_faults(true);
+        let mut out_bad = ServiceOutcome::default();
+        let mut sink_bad = CapSink {
+            cap: 4,
+            entries: std::vec::Vec::new(),
+        };
+        assert!(svc_bad
+            .drain_masked_into_with_sink(&mut gpu_bad, &mut out_bad, &mut sink_bad)
+            .is_err());
+        assert_eq!(sink_bad.entries.len(), 1);
+        assert_eq!(sink_bad.entries[0].0, 0x2345_6000);
+        assert_eq!(gpu_bad.get(PFIFO_INTR_MMU_FAULT_ID), 1 << 5);
+        assert_eq!(out_bad.error_source_mask, PMC_BIT_PFIFO);
+        assert_eq!(out_bad.sw_methods_serviced, 1);
+
+        // Case D: Failed 0x259c W1C write preserves already-captured unit 3 in sink and flags ack_err.
+        let mut gpu_ack = FailWriteIo {
+            inner: FakeGpu::new(),
+            fail_write_reg: PFIFO_INTR_MMU_FAULT_ID,
+        };
+        gpu_ack.inner.set(PFIFO_INTR_MMU_FAULT_ID, 1 << 3);
+        gpu_ack
+            .inner
+            .set(PFIFO_INTR_MMU_FAULT_INST_BASE + 3 * 0x10, 0x1003_4567);
+        let mut out_ack = ServiceOutcome::default();
+        let mut sink_ack = CapSink {
+            cap: 4,
+            entries: std::vec::Vec::new(),
+        };
+        let step = service_pascal_mmu_faults_with_sink(&mut gpu_ack, &mut out_ack, &mut sink_ack)
+            .expect("ack failure is reported via step.ack_err");
+        assert!(step.ack_err);
+        assert!(step.has_io_err());
+        assert_eq!(step.queued_mask, 1 << 3);
+        assert_eq!(step.deferred_mask, 0);
+        assert_eq!(sink_ack.entries.len(), 1);
+        assert_eq!(sink_ack.entries[0].0, 0x3456_7000);
     }
 }

@@ -16,12 +16,13 @@ use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
-    clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, service_pbdma_intr_with_sink,
-    FatalFaultSink, PbdmaServiceStep, PgraphClearPhaseError, PgraphExceptionSummary,
+    clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into,
+    service_pascal_mmu_faults_with_sink, service_pbdma_intr_with_sink, FatalFaultSink,
+    PascalMmuFaultStep, PbdmaServiceStep, PgraphClearPhaseError, PgraphExceptionSummary,
     ServiceOutcome, StormGuardedServicer, GV100_PBDMA_COUNT, PFIFO_INTR_0_PBDMA_INTR,
     PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT, PMC_BIT_PFIFO, PMC_BIT_PGRAPH,
     PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_CLEAR_0, PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE,
-    XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
+    XID_FIFO_CTXSW_TIMEOUT, XID_FIFO_MMU_FAULT, XID_PBDMA_ERROR, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -226,6 +227,17 @@ impl FatalFaultBatch {
         for i in 0..count {
             let slot = unsafe { self.faults[i].assume_init_mut() };
             if slot.inst_ptr == inst_ptr && slot.xid_code == xid_code {
+                if xid_code == XID_FIFO_MMU_FAULT {
+                    // Never bitwise-OR distinct faulting virtual addresses together;
+                    // deduplicate only exact replays (e.g. retry after a failed 0x259c W1C).
+                    if slot.ex_mask == summary.exception
+                        && slot.detail == summary.gpc_detail
+                        && slot.warp_esr == summary.warp_esr
+                    {
+                        return;
+                    }
+                    continue;
+                }
                 slot.ex_mask |= summary.exception;
                 if xid_code == XID_PBDMA_ERROR {
                     slot.detail |= summary.gpc_detail;
@@ -423,6 +435,7 @@ fn log_gv100_service_outcome(
     let gr_other = outcome.pgraph_serviced & !(0x10 | 0x0020_0000);
     let pgraph_fatal = outcome.fatal_xid != 0
         && outcome.fatal_xid != XID_FIFO_CTXSW_TIMEOUT
+        && outcome.fatal_xid != XID_FIFO_MMU_FAULT
         && outcome.fatal_xid != XID_PBDMA_ERROR;
     if gr_other != 0
         || (!pgraph_fatal && (outcome.pgraph_exception != 0 || outcome.pgraph_sm_global_esr != 0))
@@ -497,6 +510,7 @@ struct LiveIrqContext {
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
     pgraph_ex_deferred: AtomicBool,
+    pascal_mmu_faults: AtomicBool,
     last_unmask_error: AtomicI32,
 }
 
@@ -522,6 +536,7 @@ impl LiveIrqContext {
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
             pgraph_ex_deferred: AtomicBool::new(false),
+            pascal_mmu_faults: AtomicBool::new(false),
             last_unmask_error: AtomicI32::new(0),
         }
     }
@@ -574,6 +589,8 @@ impl LiveIrqContext {
             .store(servicer.total_serviced, Ordering::Release);
         self.pgraph_ex_deferred
             .store(servicer.pgraph_ex_deferred, Ordering::Release);
+        self.pascal_mmu_faults
+            .store(servicer.pascal_mmu_faults, Ordering::Release);
         self.last_unmask_error.store(0, Ordering::Release);
         self.unconfirmed_mask_bits.store(0, Ordering::SeqCst);
         self.pending_reenable_bits.store(0, Ordering::SeqCst);
@@ -658,6 +675,7 @@ impl LiveIrqContext {
             stuck_mask: self.stuck_mask.load(Ordering::Acquire),
             total_serviced: self.total_serviced.load(Ordering::Acquire),
             pgraph_ex_deferred: self.pgraph_ex_deferred.load(Ordering::Acquire),
+            pascal_mmu_faults: self.pascal_mmu_faults.load(Ordering::Acquire),
         }
     }
 
@@ -851,6 +869,7 @@ impl LiveIrqContext {
                 stuck_mask: 0,
                 total_serviced: 0,
                 pgraph_ex_deferred: base_servicer.pgraph_ex_deferred,
+                pascal_mmu_faults: false,
             };
             let mut pgraph_out = ServiceOutcome::default();
             if pgraph_only
@@ -898,6 +917,7 @@ impl LiveIrqContext {
                             .total_serviced
                             .saturating_add(pgraph_only.total_serviced),
                         pgraph_ex_deferred: pgraph_only.pgraph_ex_deferred,
+                        pascal_mmu_faults: base_servicer.pascal_mmu_faults,
                     };
                     outcome.stuck_mask |= PMC_BIT_PFIFO;
                     succeeded = true;
@@ -4115,7 +4135,8 @@ impl LiveEngine {
             let _ = self.release_or_retain_pfifo_claim_after_mask_fail(claim_seq, false);
             return Err(-5);
         }
-        let mut servicer = StormGuardedServicer::new(MANAGED_STALL_IRQ_MASK);
+        let mut servicer = StormGuardedServicer::new(MANAGED_STALL_IRQ_MASK)
+            .with_pascal_mmu_faults(self.arch_mode.is_pascal());
         let mut outcome = ServiceOutcome::default();
         let mut drained = if let Some(batch) = follow_up.as_deref_mut() {
             batch.set_gpu_id(self.gpu_id);
@@ -4123,9 +4144,16 @@ impl LiveEngine {
                 .drain_masked_into_with_sink(self, &mut outcome, batch)
                 .is_ok()
         } else {
-            let mut noop = ();
+            struct NoRecoverySink;
+            impl FatalFaultSink for NoRecoverySink {
+                fn can_accept(&mut self) -> bool {
+                    false
+                }
+                fn record(&mut self, _: PgraphExceptionSummary, _: u32) {}
+            }
+            let mut reject = NoRecoverySink;
             servicer
-                .drain_masked_into_with_sink(self, &mut outcome, &mut noop)
+                .drain_masked_into_with_sink(self, &mut outcome, &mut reject)
                 .is_ok()
         };
         if !drained
@@ -4444,7 +4472,8 @@ impl LiveEngine {
             return;
         }
         let mask_ok = StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_ok();
-        let mut servicer = StormGuardedServicer::new(MANAGED_STALL_IRQ_MASK);
+        let mut servicer = StormGuardedServicer::new(MANAGED_STALL_IRQ_MASK)
+            .with_pascal_mmu_faults(self.arch_mode.is_pascal());
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
         let drained = mask_ok
@@ -8397,11 +8426,18 @@ impl LiveEngine {
             }
         }
         if capture_mmu_faults {
-            let uncaptured = self.queue_pascal_mmu_faults();
-            if uncaptured == u32::MAX {
-                any_error = true;
-            } else if uncaptured != 0 {
-                any_deferred = true;
+            match self.queue_pascal_mmu_faults() {
+                Ok(step) => {
+                    if step.has_io_err() {
+                        any_error = true;
+                    }
+                    if step.deferred_mask != 0 {
+                        any_deferred = true;
+                    }
+                }
+                Err(_) => {
+                    any_error = true;
+                }
             }
         }
         match self.pci_read32_checked(0x2100) {
@@ -11134,7 +11170,10 @@ impl LiveEngine {
         let triggered_unit = 1u32 << (TRIGGER & 0x1f);
         let pascal = self.arch_mode.is_pascal();
         let uncaptured = if pascal {
-            self.queue_pascal_mmu_faults()
+            match self.queue_pascal_mmu_faults() {
+                Ok(step) => step.uncaptured_mask(),
+                Err(_) => u32::MAX,
+            }
         } else {
             0
         };
@@ -11151,7 +11190,7 @@ impl LiveEngine {
                                 self.wr32(0x259c, triggered_unit);
                             }
                             Some(_) => {
-                                self.queue_pascal_mmu_faults();
+                                let _ = self.queue_pascal_mmu_faults();
                             }
                             None => {}
                         }
@@ -11415,68 +11454,79 @@ impl LiveEngine {
 
     /// Pascal MMU faults: `NV_PFIFO_INTR_0` bit 28 with the faulting units in `0x259c` and each unit's
     /// record at `0x2800 + unit * 0x10` (INST: pointer `27:0` in 4 KiB units, VA_LO, VA_HI, INFO).
-    /// Stock 580.178.04 `_nv027958rm` [A] reads `0x2100`, tests bit 28, then walks the 32 unit bits of
-    /// `0x259c`: each record is filled through a HAL read (`+0x570`), logged, `0x259c` is W1C-cleared and
-    /// the record goes to the fault service (`+0x138`, the RC path). Here each faulting unit is queued
-    /// for the deferred RC worker as Xid 31 (`rc_recover_by_instance`: error notifier, channel/TSG
-    /// disable), with the faulting VA as `ex_mask:detail` and INFO as `warp_esr`. No MMU cancel: these
-    /// faults are not replayable, and in a stock trace the W1C of `0x259c` is followed by the engine
-    /// reset (`NV_PMC_ENABLE`), not by an invalidate with cancel (that is UVM's, for replayable ones). A
-    /// unit the RC ring has no room for stays pending (returned, as all bits when the bitmap cannot
-    /// be read; no other Pascal path clears an uncaptured unit); the reservation then marks a retry
-    /// poll, so the worker queues it again.
+    /// Delegates to shared [`service_pascal_mmu_faults_with_sink`] so both synchronous polls and
+    /// managed Pascal IRQ servicing share identical capture-before-ack semantics and separate
+    /// capacity backpressure (`deferred_mask`) from register-read / `0x259c` W1C errors (`has_io_err`).
     #[inline(never)]
-    fn queue_pascal_mmu_faults(&self) -> u32 {
-        let Some(units) = self.read_pri_register(0x259c) else {
-            return u32::MAX;
-        };
-        if units == 0 {
-            return 0;
-        }
-        let mut queued = 0u32;
-        for unit in 0..32u32 {
-            if units & (1 << unit) == 0 {
-                continue;
-            }
-            let base = 0x2800 + unit * 0x10;
-            // The PRI-error heuristic fits the INST word (bits 31:30 unused) but not the payload:
-            // a fault VA such as 0x1_bad00000 is data.
-            let (Some(inst), Some(va_lo), Some(va_hi), Some(info)) = (
-                self.read_pri_register(base),
-                self.read_pci_checked(u64::from(base + 4)),
-                self.read_pci_checked(u64::from(base + 8)),
-                self.read_pci_checked(u64::from(base + 0xc)),
-            ) else {
-                continue;
-            };
-            let inst_ptr = u64::from(inst & 0x0fff_ffff) << 12;
+    fn queue_pascal_mmu_faults(&self) -> Result<PascalMmuFaultStep, NvStatus> {
+        struct PascalPollMmuSink {
             #[cfg(not(nv_rs_edu_guest))]
-            if inst_ptr != 0 && self.gpu_id != 0 {
-                let epoch = unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) };
-                if epoch == 0 {
-                    continue;
+            gpu_id: u32,
+            #[cfg(not(nv_rs_edu_guest))]
+            runtime_gen: u64,
+            #[cfg(not(nv_rs_edu_guest))]
+            reserved_epoch: u64,
+        }
+        impl FatalFaultSink for PascalPollMmuSink {
+            fn can_accept(&mut self) -> bool {
+                #[cfg(not(nv_rs_edu_guest))]
+                if self.gpu_id != 0 && self.reserved_epoch == 0 {
+                    // SAFETY: FFI reserves one RC recovery-ring slot (`from_poll = true`).
+                    let epoch = unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) };
+                    if epoch == 0 {
+                        return false;
+                    }
+                    self.reserved_epoch = epoch;
                 }
-                unsafe {
-                    nv_rs_rmapi_schedule_pgraph_rc_fault(
-                        self.gpu_id,
-                        self.runtime_gen,
-                        inst_ptr,
-                        nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT,
-                        va_hi,
-                        va_lo,
-                        info,
-                        epoch,
-                    );
+                true
+            }
+            fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(inst_ptr) = summary.faulting_inst_ptr()
+                    && self.gpu_id != 0
+                {
+                    let epoch = self.reserved_epoch;
+                    self.reserved_epoch = 0;
+                    // SAFETY: `epoch` was reserved above; enqueues Xid 31 onto the RC worker ring.
+                    unsafe {
+                        nv_rs_rmapi_schedule_pgraph_rc_fault(
+                            self.gpu_id,
+                            self.runtime_gen,
+                            inst_ptr,
+                            xid_code,
+                            summary.exception,
+                            summary.gpc_detail,
+                            summary.warp_esr,
+                            epoch,
+                        );
+                    }
+                }
+                #[cfg(nv_rs_edu_guest)]
+                let _ = (summary, xid_code);
+            }
+        }
+        impl Drop for PascalPollMmuSink {
+            fn drop(&mut self) {
+                #[cfg(not(nv_rs_edu_guest))]
+                if self.reserved_epoch != 0 && self.gpu_id != 0 {
+                    let epoch = self.reserved_epoch;
+                    self.reserved_epoch = 0;
+                    // SAFETY: releases an unused slot reservation from the matching epoch.
+                    unsafe { nv_rs_rmapi_pgraph_rc_release_slots(self.gpu_id, epoch, 1) };
                 }
             }
-            #[cfg(nv_rs_edu_guest)]
-            let _ = (inst_ptr, va_lo, va_hi, info);
-            queued |= 1 << unit;
         }
-        if queued != 0 {
-            let _ = self.write_pascal_register(0x259c, queued);
-        }
-        units & !queued
+        let mut io = IrqCheckedIo(self.pci);
+        let mut outcome = ServiceOutcome::default();
+        let mut sink = PascalPollMmuSink {
+            #[cfg(not(nv_rs_edu_guest))]
+            gpu_id: self.gpu_id,
+            #[cfg(not(nv_rs_edu_guest))]
+            runtime_gen: self.runtime_gen,
+            #[cfg(not(nv_rs_edu_guest))]
+            reserved_epoch: 0,
+        };
+        service_pascal_mmu_faults_with_sink(&mut io, &mut outcome, &mut sink)
     }
 
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
@@ -17811,12 +17861,58 @@ mod tests {
         RC_RING_FULL.with(|f| f.set(true));
         let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
         let mut batch = FatalFaultBatch::new(0);
-        eng.service_interrupts(&mut batch);
+        let outcome = eng.service_interrupts_outcome(&mut batch);
         RC_RING_FULL.with(|f| f.set(false));
+        assert_eq!(outcome, PfifoPollOutcome::Deferred);
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         assert!(mock_writes_to(0x259c).iter().all(|&w| w & (1 << 3) == 0));
         assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
         eng.clear_and_free();
+    }
+
+    /// Failed `0x259c` W1C ack and unreadable per-unit MMU registers must classify as
+    /// `RetryableIoError` (not `Complete` or capacity `Deferred`), while preserving any
+    /// already-captured units.
+    #[test]
+    fn pascal_mmu_fault_poll_distinguishes_io_errors_from_capacity_deferral() {
+        // Case A: Capture succeeds for unit 3, but `0x259c` W1C fails -> fault stays queued
+        // in RC ring AND poll reports `RetryableIoError` (not `Complete`).
+        {
+            let mock = MockPraminGuard::install();
+            RC_RING_FULL.with(|f| f.set(false));
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+            MOCK_PRAMIN.with(|m| {
+                m.borrow_mut().as_mut().unwrap().fail_reg_write = Some(0x259c);
+            });
+            let mut batch = FatalFaultBatch::new(0);
+            assert_eq!(
+                eng.service_interrupts_outcome(&mut batch),
+                PfifoPollOutcome::RetryableIoError
+            );
+            assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 1);
+            eng.clear_and_free();
+        }
+
+        // Case B: Unit 5 has unreadable `INST` (`0xbadf_1000`) while unit 3 is readable ->
+        // unit 3 is captured & acknowledged, unit 5 stays pending, AND poll reports
+        // `RetryableIoError` (not capacity `Deferred`).
+        {
+            let mock = MockPraminGuard::install();
+            RC_RING_FULL.with(|f| f.set(false));
+            let mut eng = pascal_engine_with_mmu_fault(
+                &mock,
+                &[(0x259c, (1 << 3) | (1 << 5)), (0x2850, 0xbadf_1000)],
+            );
+            let mut batch = FatalFaultBatch::new(0);
+            assert_eq!(
+                eng.service_interrupts_outcome(&mut batch),
+                PfifoPollOutcome::RetryableIoError
+            );
+            assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 1);
+            assert!(mock_writes_to(0x259c).contains(&(1 << 3)));
+            assert!(mock_writes_to(0x259c).iter().all(|&w| w & (1 << 5) == 0));
+            eng.clear_and_free();
+        }
     }
 
     /// The fault VA is data: a VA_LO of 0xbad00000 is not taken for a PRI error, so the fault is

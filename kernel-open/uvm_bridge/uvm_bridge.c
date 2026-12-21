@@ -289,6 +289,8 @@ static void bridge_gpu_retire_stale_gen(int gpu_idx, u64 bar0_vaddr, u32 stale_g
 		 * (RegisterGpu/DeviceCreate for unchanged UUID+BAR0, or ChannelAllocate/
 		 * InitFaultInfo when BAR0 moved). */
 		g_bridge_gpus[gpu_idx].bar0_pub_gen = 0;
+		if (!bridge_any_pollable_gpu_locked())
+			atomic_set(&g_pbdma_poll_active, 0);
 	}
 	mutex_unlock(&g_bridge_lock);
 }
@@ -337,8 +339,11 @@ static void bridge_gpu_refresh_bar0(int gpu_idx)
 			 * Keep `bar0_vaddr` as an untrusted hint (polling requires
 			 * `bar0_pub_gen != 0`) so later explicit re-entry after the same BAR0
 			 * is republished still revalidates against RM. */
-			if (g_bridge_gpus[gpu_idx].bar0_pub_gen == saved_gen)
+			if (g_bridge_gpus[gpu_idx].bar0_pub_gen == saved_gen) {
 				g_bridge_gpus[gpu_idx].bar0_pub_gen = 0;
+				if (!bridge_any_pollable_gpu_locked())
+					atomic_set(&g_pbdma_poll_active, 0);
+			}
 		} else {
 			u32 cur_gen = g_bridge_gpus[gpu_idx].bar0_pub_gen;
 
@@ -423,20 +428,21 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 			count++;
 		}
 	}
+	if (count == 0)
+		atomic_set(&g_pbdma_poll_active, 0);
 	mutex_unlock(&g_bridge_lock);
+	if (count == 0)
+		return;
 
 	for (k = 0; k < count; k++) {
 		void __iomem *b = (void __iomem *)(uintptr_t)g_pbdma_poll_active_gpus[k].bar0;
 		u32 pub_gen = g_pbdma_poll_active_gpus[k].pub_gen;
-		bool skip_fault_poll = false;
 
 		if (nv_rs_uvm_iface_pbdma_poll_gate(g_pbdma_poll_active_gpus[k].bar0, pub_gen, true)) {
 			u32 pbdma_id = readl(b + 0x25a0);
 			u32 i;
 
-			if (uvm_bridge_is_pri_fault_word(pbdma_id)) {
-				skip_fault_poll = true;
-			} else if (pbdma_id) {
+			if (!uvm_bridge_is_pri_fault_word(pbdma_id) && pbdma_id) {
 				for (i = 0; i < 16; i++) {
 					if (pbdma_id & (1u << i)) {
 						u32 pi0 = readl(b + 0x40108 + i * 0x2000);
@@ -480,24 +486,25 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 			}
 			nv_rs_uvm_iface_pbdma_poll_gate(g_pbdma_poll_active_gpus[k].bar0, pub_gen, false);
 		}
-		if (skip_fault_poll)
-			continue;
 		/* Dispatch GV100 replayable MMU page fault notifications to stock nvidia-uvm.ko's
 		 * registered isrTopHalf callback whenever fault buffer GET != PUT or the replayable
 		 * fault interrupt bit (0x08000000 in 0x100a20) is asserted. Fault polling uses its
 		 * own BAR0 mapping-lifetime gate and NV_PMC_BOOT_0 accessibility check rather than
-		 * inheriting PBDMA ownership denial. */
+		 * inheriting PBDMA ownership denial or PBDMA selector read errors. */
 		if (atomic_read(&g_uvm_ops_valid)) {
 			smp_rmb();
 			if (g_uvm_ops.isrTopHalf) {
 				bool notify_fault = false;
 
 				if (nv_rs_uvm_iface_fault_poll_gate(g_pbdma_poll_active_gpus[k].bar0, pub_gen, true)) {
-					if (readl(b + 0x000000) != U32_MAX) {
+					u32 boot0 = readl(b + 0x000000);
+					if (!uvm_bridge_is_pri_fault_word(boot0)) {
 						u32 fget = readl(b + 0x100e40);
 						u32 fput = readl(b + 0x100e44);
 						u32 pmc_mmu = readl(b + 0x100a20);
-						if (fget != U32_MAX && fput != U32_MAX && pmc_mmu != U32_MAX &&
+						if (!uvm_bridge_is_pri_fault_word(fget) &&
+						    !uvm_bridge_is_pri_fault_word(fput) &&
+						    !uvm_bridge_is_pri_fault_word(pmc_mmu) &&
 						    (fget != fput || (pmc_mmu & 0x08000000u))) {
 							notify_fault = true;
 						}
@@ -513,8 +520,14 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 			}
 		}
 	}
-	if (atomic_read(&g_pbdma_poll_active))
-		schedule_delayed_work(&g_pbdma_work, 1);
+	mutex_lock(&g_bridge_lock);
+	if (atomic_read(&g_pbdma_poll_active)) {
+		if (bridge_any_pollable_gpu_locked())
+			schedule_delayed_work(&g_pbdma_work, 1);
+		else
+			atomic_set(&g_pbdma_poll_active, 0);
+	}
+	mutex_unlock(&g_bridge_lock);
 }
 
 static int bridge_mem_insert(u64 va_space, u64 gpu_va, void *cpu_ptr, size_t alloc_size, bool pages_exact)
