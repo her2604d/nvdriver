@@ -135,8 +135,24 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
         0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
         0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
-        0xc3b0 => Some(MediaEngineProfile::for_chip(family, arch[1]).nvdec_class),
-        0xc3b7 => MediaEngineProfile::for_chip(family, arch[1]).nvenc_class,
+        // Only map the media classes through the chip profile for families whose channel
+        // allocation path accepts those IDs (Turing and later). On Kepler/Maxwell/Pascal,
+        // keep the previous pass-through IDs: GM204/GP100 advertise 0xb6b0/0xd0b7 or
+        // 0xc1b0/0xc1b7 under the profile, which their allocator does not accept (#1894).
+        0xc3b0 => match family {
+            ArchFamily::Kepler
+            | ArchFamily::Maxwell1
+            | ArchFamily::Maxwell2
+            | ArchFamily::Pascal => Some(class),
+            _ => Some(MediaEngineProfile::for_chip(family, arch[1]).nvdec_class),
+        },
+        0xc3b7 => match family {
+            ArchFamily::Kepler
+            | ArchFamily::Maxwell1
+            | ArchFamily::Maxwell2
+            | ArchFamily::Pascal => Some(class),
+            _ => MediaEngineProfile::for_chip(family, arch[1]).nvenc_class,
+        },
         other => Some(other),
     }
 }
@@ -415,17 +431,47 @@ mod tests {
                 assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc0b7));
                 continue;
             }
+            let legacy = matches!(
+                profile.family,
+                crate::gpu::chip_arch::ArchFamily::Kepler
+                    | crate::gpu::chip_arch::ArchFamily::Maxwell1
+                    | crate::gpu::chip_arch::ArchFamily::Maxwell2
+                    | crate::gpu::chip_arch::ArchFamily::Pascal
+            );
             let media = MediaEngineProfile::for_chip(profile.family, boot42_impl);
+            let (nvdec, nvenc) = if legacy {
+                (Some(0xc3b0), Some(0xc3b7))
+            } else {
+                (Some(media.nvdec_class), media.nvenc_class)
+            };
             assert_eq!(
                 map_class_for_arch(arch, 0xc3b0),
-                Some(media.nvdec_class),
+                nvdec,
                 "NVDEC class for arch {boot42_arch:#x} impl {boot42_impl:#x}"
             );
             assert_eq!(
                 map_class_for_arch(arch, 0xc3b7),
-                media.nvenc_class,
+                nvenc,
                 "NVENC class for arch {boot42_arch:#x} impl {boot42_impl:#x}"
             );
+        }
+        // #1894 follow-up: GM204 and GP100 keep the legacy media IDs their allocator accepts;
+        // their MediaEngineProfile IDs (0xb6b0/0xd0b7, 0xc1b0/0xc1b7) must not be advertised.
+        for (boot42_arch, boot42_impl) in [(0x12u32, 4u32), (0x13, 0)] {
+            let arch = [boot42_arch << 4, boot42_impl, 0xa1];
+            assert_eq!(map_class_for_arch(arch, 0xc3b0), Some(0xc3b0));
+            assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc3b7));
+            let prof = MediaEngineProfile::for_chip(
+                profile_for(boot42_arch, boot42_impl).unwrap().family,
+                boot42_impl,
+            );
+            if (boot42_arch, boot42_impl) == (0x12, 4) {
+                assert_eq!(prof.nvdec_class, 0xb6b0);
+                assert_eq!(prof.nvenc_class, Some(0xd0b7));
+            } else {
+                assert_eq!(prof.nvdec_class, 0xc1b0);
+                assert_eq!(prof.nvenc_class, Some(0xc1b7));
+            }
         }
         // Turing's class IDs differ from Volta's for all three media/usermode classes.
         let tu106 = [0x160, 6, 0xa1];

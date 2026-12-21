@@ -135,6 +135,25 @@ nv_rs_desktop_release() { # nv_rs_desktop_release KVER
     esac
 }
 
+# 0 when the nvidia_rs.ko KO has RELEASE's driver profile compiled in: its `nv_rs_profiles` (MODULE_INFO from
+# kernel-open/nvidia/nv-rs-profiles.h, which tools/driver_profile.py generate writes with the registry) lists it.
+# nv_rs_desktop_release checks the checkout, i.e. what a build of this tree has; this checks the module that is
+# installed or loaded, which may come from another build.
+nv_rs_check_core_profile() { # nv_rs_check_core_profile KO RELEASE
+    local p
+    p="$(modinfo -F nv_rs_profiles "$1" 2>/dev/null)" || p=""
+    case " ${p} " in
+        *" $2 "*) return 0 ;;
+    esac
+    if [ -z "${p}" ]; then
+        echo "error: $1 states no driver profiles (built before nv_rs_profiles, or not an nvidia_rs.ko);" \
+            "rebuild it: make modules" >&2
+    else
+        echo "error: $1 has the driver profiles ${p}, not $2; rebuild it from this checkout: make modules" >&2
+    fi
+    return 1
+}
+
 # The nvidia_rs parameters that select the release, on top of compat_chardev_major, pci_target and
 # runtime_engines. A driver profile's form: as the trial of a profile (tools/ada_single_gpu_trial.sh INSMOD_ARGS,
 # GSP_RM=<release>), which keeps gsp_abi=580.

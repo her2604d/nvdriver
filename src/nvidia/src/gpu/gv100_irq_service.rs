@@ -105,6 +105,17 @@ pub const SM_ECC_UNIT_TPC_SUMMARY: u32 = 1 << 5;
 /// use RESET = bit 30; GPCCS `_nv032497rm` uses RESET = bit 31).
 const BCAST_GPC_ECC_BIT30_REGS: [u32; 2] = [0x0041_9044, 0x0041_8310];
 const BCAST_GPCCS_ECC_STATUS: u32 = 0x0041_a678;
+/// GP10x per-TPC SM error registers (`base + off`; one SM per TPC). Volta moved them to
+/// `+0x730`/`+0x734` and put SM ECC status registers in this range: on GP10x `+0x64c` is
+/// the warp ESR report mask (`0x17f`), not an ICACHE ECC status.
+const GP10X_SM_HWW_WARP_ESR: u32 = 0x648;
+const GP10X_SM_HWW_GLOBAL_ESR: u32 = 0x650;
+/// Fatal GP10x global ESR bits: Volta's, and bit 5 (`BPT_PAUSE`). A shader `trap` raises only
+/// that bit, with a zero warp ESR; with no debugger to resume the SM the kernel never ends, and
+/// stock fails the channel (CUDA 719).
+const GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK: u32 = SM_HWW_GLOBAL_ESR_FATAL_MASK | (1 << 5);
+const BCAST_TPC_BASE: u32 = 0x0041_9800;
+const PMC_BOOT_0: u32 = 0;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
 const PPWR_FALCON_IRQSCLR: u32 = 0x0010_a004;
 const THERM_INTR_0: u32 = 0x0002_0100;
@@ -196,9 +207,13 @@ pub struct PgraphExceptionSummary {
     /// Snapshot of `NV_PGRAPH_EXCEPTION` (`0x400108`) before clearing.
     pub exception: u32,
     /// Compact GPC/TPC detail when `PGRAPH_EX_GPC` was set:
-    /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)`.
+    /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)` on Volta;
+    /// `(gpc << 28) | (tpc << 24)` on GP10x (no SM ECC status is read there), of the first TPC
+    /// with fatal evidence, else of the first TPC with an exception.
     pub gpc_detail: u32,
-    /// Non-zero SM0/SM1 `HWW_WARP_ESR & 0xffff` error code captured on a faulting TPC.
+    /// SM `HWW_WARP_ESR` captured on a faulting TPC (non-zero error code in bits 15:0): the
+    /// SM0/SM1 code `& 0xffff` on Volta, the whole register (`+0x648`) on GP10x, where it is the
+    /// first non-zero one and can come from a later TPC than `gpc_detail` names.
     pub warp_esr: u32,
     /// Non-zero SM0/SM1 `HWW_GLOBAL_ESR` (`base + 0x734`/`0x7b4`, `_nv032293rm`) or
     /// TPC `SM_HWW_GLOBAL_ESR` (`base + 0x614`) bits observed before clearing.
@@ -211,6 +226,53 @@ pub struct PgraphExceptionSummary {
     /// Non-zero bitmask of SM SRAM units on a faulting TPC that reported uncorrectable ECC
     /// errors (`SM_ECC_UNIT_*`).
     pub sm_ecc_uncorrected: u32,
+    /// `true` when `gpc_detail` was populated from a TPC with `tpc_ex != 0`.
+    pub gpc_detail_valid: bool,
+    /// `true` when `gpc_detail` came from a TPC carrying fatal evidence (uncorrectable SM ECC,
+    /// non-zero warp ESR, or fatal SM global ESR).
+    pub gpc_detail_fatal: bool,
+}
+
+/// Updates `(detail, valid, fatal)` with a candidate TPC detail without using `0`
+/// (legitimate GPC 0 / TPC 0) as an unset sentinel: selects the first fatal detail,
+/// else the first valid detail.
+#[inline]
+fn merge_gpc_detail_fields(
+    detail: &mut u32,
+    valid: &mut bool,
+    fatal: &mut bool,
+    cand_detail: u32,
+    cand_fatal: bool,
+) {
+    if !*fatal && (cand_fatal || !*valid) {
+        *detail = cand_detail;
+        *valid = true;
+        *fatal = cand_fatal;
+    }
+}
+
+/// Merges a candidate `summary` GPC/TPC detail into an aggregated `(detail, valid, fatal)`
+/// state without using `0` (legitimate GPC 0 / TPC 0) as an unset sentinel.
+///
+/// Ignores summaries with `gpc_detail_valid == false`; otherwise selects the first fatal
+/// detail, else the first valid detail.
+#[inline]
+pub fn merge_gpc_detail(
+    detail: &mut u32,
+    valid: &mut bool,
+    fatal: &mut bool,
+    summary: &PgraphExceptionSummary,
+) {
+    if !summary.gpc_detail_valid {
+        return;
+    }
+    merge_gpc_detail_fields(
+        detail,
+        valid,
+        fatal,
+        summary.gpc_detail,
+        summary.gpc_detail_fatal,
+    );
 }
 
 impl PgraphExceptionSummary {
@@ -228,7 +290,7 @@ impl PgraphExceptionSummary {
             Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
         } else if (self.exception & PGRAPH_EX_NON_GPC_HWW_MASK) != 0
             || (self.warp_esr & 0x0000_ffff) != 0
-            || (self.sm_global_esr_fatal & SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0
+            || self.sm_global_esr_fatal != 0
         {
             Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
         } else {
@@ -341,6 +403,10 @@ fn read_optional_snapshot_reg(io: &mut impl RegisterIo, reg: u32) -> u32 {
     }
 }
 
+const fn is_pri_error(value: u32) -> bool {
+    value >> 16 == 0xbadf
+}
+
 fn clear_pgraph_exceptions_impl(
     io: &mut impl RegisterIo,
     force_all: bool,
@@ -371,6 +437,8 @@ fn clear_pgraph_exceptions_impl(
         out.current_ctx = read_required_snapshot_reg(io, FECS_CURRENT_CTX, strict_capture)?;
     }
     let eff = if force_all { u32::MAX } else { ex };
+    let gp10x = (eff & PGRAPH_EX_GPC) != 0
+        && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0).unwrap_or(0), 0).is_gp10x();
 
     if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
@@ -387,7 +455,34 @@ fn clear_pgraph_exceptions_impl(
                     // snapshot into CaptureFailed.
                     let strict_tpc = strict_capture && out.fatal_xid_code().is_none();
                     let tpc_ex = read_required_snapshot_reg(io, base + 0x508, strict_tpc)?;
-                    if tpc_ex != 0 {
+                    if tpc_ex != 0 && gp10x {
+                        let warp = read_required_snapshot_reg(
+                            io,
+                            base + GP10X_SM_HWW_WARP_ESR,
+                            strict_tpc,
+                        )?;
+                        let global = read_optional_snapshot_reg(io, base + GP10X_SM_HWW_GLOBAL_ESR);
+                        // After an MMU fault the SM can answer with a PRI error (`0xbadf1300`).
+                        let warp = if is_pri_error(warp) { 0 } else { warp };
+                        let global = if is_pri_error(global) { 0 } else { global };
+                        let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
+                        let fatal_here = (warp & 0xffff) != 0
+                            || (global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0;
+                        merge_gpc_detail_fields(
+                            &mut out.gpc_detail,
+                            &mut out.gpc_detail_valid,
+                            &mut out.gpc_detail_fatal,
+                            detail,
+                            fatal_here,
+                        );
+                        // The first non-zero warp ESR, also when an earlier TPC's fatal global
+                        // ESR named the detail.
+                        if (warp & 0xffff) != 0 && out.warp_esr == 0 {
+                            out.warp_esr = warp;
+                        }
+                        out.sm_global_esr |= global;
+                        out.sm_global_esr_fatal |= global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK;
+                    } else if tpc_ex != 0 {
                         let lrf_st = read_optional_snapshot_reg(io, base + 0x358);
                         let l1_data_st = read_optional_snapshot_reg(io, base + 0x36c);
                         let g_esr = read_optional_snapshot_reg(io, base + 0x614);
@@ -398,9 +493,13 @@ fn clear_pgraph_exceptions_impl(
                             | ((tpc & 0xf) << 24)
                             | ((g_esr & 0xff) << 16)
                             | (lrf_st & 0xffff);
-                        if out.gpc_detail == 0 {
-                            out.gpc_detail = detail;
-                        }
+                        merge_gpc_detail_fields(
+                            &mut out.gpc_detail,
+                            &mut out.gpc_detail_valid,
+                            &mut out.gpc_detail_fatal,
+                            detail,
+                            false,
+                        );
                         let mut uncorr = 0u32;
                         if (lrf_st & SM_LRF_ECC_UNCORRECTED_MASK) != 0 {
                             uncorr |= SM_ECC_UNIT_LRF;
@@ -421,9 +520,13 @@ fn clear_pgraph_exceptions_impl(
                             uncorr |= SM_ECC_UNIT_TPC_SUMMARY;
                         }
                         if uncorr != 0 {
-                            if out.sm_ecc_uncorrected == 0 {
-                                out.gpc_detail = detail;
-                            }
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                true,
+                            );
                             out.sm_ecc_uncorrected |= uncorr;
                         }
                         // Re-evaluate after uncorrectable SM ECC capture so same-TPC warp
@@ -434,23 +537,30 @@ fn clear_pgraph_exceptions_impl(
                         let w0 = sm0_warp & 0x0000_ffff;
                         let w1 = sm1_warp & 0x0000_ffff;
                         let w = if w0 != 0 { w0 } else { w1 };
-                        if w != 0 && out.warp_esr == 0 {
-                            out.warp_esr = w;
-                            if out.sm_ecc_uncorrected == 0 {
-                                out.gpc_detail = detail;
+                        if w != 0 {
+                            if out.warp_esr == 0 {
+                                out.warp_esr = w;
                             }
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                true,
+                            );
                         }
                         let sm0_global = read_optional_snapshot_reg(io, base + 0x734);
                         let sm1_global = read_optional_snapshot_reg(io, base + 0x7b4);
                         out.sm_global_esr |= sm0_global | sm1_global | g_esr;
                         let g_fatal = (sm0_global | sm1_global) & SM_HWW_GLOBAL_ESR_FATAL_MASK;
                         if g_fatal != 0 {
-                            if out.sm_global_esr_fatal == 0
-                                && out.sm_ecc_uncorrected == 0
-                                && out.warp_esr == 0
-                            {
-                                out.gpc_detail = detail;
-                            }
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                true,
+                            );
                             out.sm_global_esr_fatal |= g_fatal;
                         }
                     }
@@ -491,10 +601,13 @@ fn clear_pgraph_exceptions_impl(
     }
 
     if (eff & PGRAPH_EX_GPC) != 0 {
-        // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE).
-        for reg in BCAST_SM_ECC_STATUS_REGS {
-            io.write32(reg, PGRAPH_HWW_RESET_BIT30)
-                .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE). GP10x
+        // has other SM registers at these offsets.
+        if !gp10x {
+            for reg in BCAST_SM_ECC_STATUS_REGS {
+                io.write32(reg, PGRAPH_HWW_RESET_BIT30)
+                    .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            }
         }
         // Broadcast GPC ECC status registers (GCC L1.5, GPCMMU L1TLB, GPCCS).
         for reg in BCAST_GPC_ECC_BIT30_REGS {
@@ -506,16 +619,21 @@ fn clear_pgraph_exceptions_impl(
 
         // Broadcast TPC (`0x419800`): SM0/SM1 HWW warp & global ESRs + TPC SM global ESR
         // (`_nv032293rm`) and TPC TEX/PE HWW ESR (`_nv032405rm`).
-        io.write32(0x0041_9f30, 0)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        io.write32(0x0041_9fb0, 0)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        io.write32(0x0041_9f34, u32::MAX)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        io.write32(0x0041_9fb4, u32::MAX)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        io.write32(0x0041_9e14, u32::MAX)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        const GP10X_SM: &[(u32, u32)] = &[
+            (BCAST_TPC_BASE + GP10X_SM_HWW_WARP_ESR, 0),
+            (BCAST_TPC_BASE + GP10X_SM_HWW_GLOBAL_ESR, u32::MAX),
+        ];
+        const GV100_SM: &[(u32, u32)] = &[
+            (0x0041_9f30, 0),
+            (0x0041_9fb0, 0),
+            (0x0041_9f34, u32::MAX),
+            (0x0041_9fb4, u32::MAX),
+            (0x0041_9e14, u32::MAX),
+        ];
+        for &(reg, value) in if gp10x { GP10X_SM } else { GV100_SM } {
+            io.write32(reg, value)
+                .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        }
         io.write32(0x0041_9c30, 0x403f_0000)
             .map_err(PgraphClearPhaseError::CleanupFailed)?;
 
@@ -930,6 +1048,10 @@ pub struct ServiceOutcome {
     pub pgraph_incomplete: bool,
     pub pgraph_exception: u32,
     pub pgraph_exception_detail: u32,
+    /// `true` when `pgraph_exception_detail` was populated from a TPC exception summary.
+    pub pgraph_exception_detail_valid: bool,
+    /// `true` when `pgraph_exception_detail` came from a pass with fatal TPC evidence.
+    pub pgraph_exception_detail_fatal: bool,
     pub pgraph_warp_esr: u32,
     pub pgraph_sm_global_esr: u32,
     pub fatal_xid: u32,
@@ -1333,21 +1455,18 @@ impl StormGuardedServicer {
                 // clear-write error so an earlier ESR clear cannot lose the fault record.
                 outcome.pgraph_exception |= summary.exception;
                 outcome.pgraph_sm_global_esr |= summary.sm_global_esr;
-                if outcome.pgraph_exception_detail == 0 {
-                    outcome.pgraph_exception_detail = summary.gpc_detail;
-                }
+                merge_gpc_detail(
+                    &mut outcome.pgraph_exception_detail,
+                    &mut outcome.pgraph_exception_detail_valid,
+                    &mut outcome.pgraph_exception_detail_fatal,
+                    &summary,
+                );
                 if outcome.pgraph_warp_esr == 0 && summary.warp_esr != 0 {
                     outcome.pgraph_warp_esr = summary.warp_esr;
-                    if summary.gpc_detail != 0 {
-                        outcome.pgraph_exception_detail = summary.gpc_detail;
-                    }
                 }
                 if let Some(xid) = summary.fatal_xid_code() {
                     if outcome.fatal_xid == 0 {
                         outcome.fatal_xid = xid;
-                        if summary.gpc_detail != 0 {
-                            outcome.pgraph_exception_detail = summary.gpc_detail;
-                        }
                     }
                     if outcome.fatal_inst_ptr == 0 {
                         if let Some(inst_ptr) = summary.faulting_inst_ptr() {
@@ -2259,6 +2378,114 @@ mod tests {
         assert_eq!(gpu.get(FECS_ECC_STATUS), PGRAPH_ECC_RESET_BIT31);
         // Unrelated unit ESR not touched when force_all=false.
         assert_eq!(gpu.get(0x0040_4600), 0);
+    }
+
+    /// A shader `trap` on GP10x: only `BPT_PAUSE` in the global ESR, no warp ESR. It must end the
+    /// channel (Xid 13); left alone, the kernel hangs. On Volta the bit stays non-fatal.
+    #[test]
+    fn gp10x_trap_is_fatal() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_464c, 0x17f);
+        gpu.set(0x0050_4650, 0x20);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.warp_esr, 0);
+        assert_eq!(
+            summary.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        );
+    }
+
+    /// A misaligned store on a GP107, with the values stock 580.196.07 logs for it: Xid 13 with
+    /// the warp ESR, not an uncorrectable ECC error read out of the warp ESR report mask.
+    #[test]
+    fn gp10x_warp_exception_is_not_an_ecc_error() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4648, 0x0100_000f);
+        gpu.set(0x0050_464c, 0x17f);
+        gpu.set(0x0041_9e4c, 0x17f);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.warp_esr, 0x0100_000f);
+        assert_eq!(summary.sm_ecc_uncorrected, 0);
+        assert_eq!(
+            summary.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        );
+        // The warp ESR report mask survives the clear.
+        assert_eq!(gpu.get(0x0041_9e4c), 0x17f);
+        assert_eq!(gpu.get(0x0041_9e50), u32::MAX);
+
+        // An SM that answers with a PRI error reports no exception of its own.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4648, 0xbadf_1300);
+        gpu.set(0x0050_4650, 0xbadf_1300);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.fatal_xid_code(), None);
+
+        // A benign exception on TPC 1, then a fatal global ESR on TPC 2 whose warp ESR is a PRI
+        // error: the detail names TPC 2, as on Volta.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4d08, 2);
+        gpu.set(0x0050_5508, 2);
+        gpu.set(0x0050_5648, 0xbadf_1300);
+        gpu.set(0x0050_5650, SM_HWW_GLOBAL_ESR_FATAL_MASK & (1 << 2));
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.gpc_detail, 2 << 24);
+        assert_ne!(summary.sm_global_esr_fatal, 0);
+
+        // A fatal global ESR on TPC 1 (warp ESR a PRI error), then a warp ESR on TPC 2: the
+        // detail stays on TPC 1, the warp ESR is TPC 2's.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4d08, 2);
+        gpu.set(0x0050_4e48, 0xbadf_1300);
+        gpu.set(0x0050_4e50, 1 << 2);
+        gpu.set(0x0050_5508, 2);
+        gpu.set(0x0050_5648, 0x0100_000f);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(
+            (summary.gpc_detail, summary.warp_esr),
+            (1 << 24, 0x0100_000f)
+        );
+
+        // A fatal TPC 0 (detail 0), then a benign TPC 1: the detail stays on TPC 0.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4648, 0xbadf_1300);
+        gpu.set(0x0050_4650, 1 << 2);
+        gpu.set(0x0050_4d08, 2);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.gpc_detail, 0);
+        assert_ne!(summary.sm_global_esr_fatal, 0);
+
+        // Two benign TPCs: the first (TPC 0, detail 0) is named, not the later one.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4d08, 2);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.gpc_detail, 0);
     }
 
     #[test]
@@ -5160,5 +5387,198 @@ mod tests {
         assert_eq!(step.deferred_mask, 0);
         assert_eq!(sink_ack.entries.len(), 1);
         assert_eq!(sink_ack.entries[0].0, 0x3456_7000);
+    }
+
+    #[test]
+    fn pgraph_detail_aggregation_preserves_zero_gpc0_tpc0_across_passes_gp10x_and_volta() {
+        /// Multi-pass mock GPU that serves a sequence of `PGRAPH_INTR_EXCEPTION` snapshots,
+        /// advancing to the next snapshot each time `PGRAPH_INTR` is W1C-cleared.
+        struct MultiPassPgraphGpu {
+            boot0: u32,
+            en0: u32,
+            passes: std::vec::Vec<BTreeMap<u32, u32>>,
+            idx: usize,
+        }
+        impl MultiPassPgraphGpu {
+            fn active(&self) -> bool {
+                self.idx < self.passes.len()
+            }
+        }
+        impl RegisterIo for MultiPassPgraphGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PMC_BOOT_0 => Ok(self.boot0),
+                    PMC_INTR_0 => Ok(if self.active() { PMC_BIT_PGRAPH } else { 0 }),
+                    PMC_INTR_EN_0 => Ok(self.en0),
+                    PGRAPH_INTR => Ok(if self.active() {
+                        PGRAPH_INTR_EXCEPTION
+                    } else {
+                        0
+                    }),
+                    PGRAPH_FIFO => Ok(1),
+                    _ => Ok(self
+                        .passes
+                        .get(self.idx)
+                        .and_then(|m| m.get(&offset).copied())
+                        .unwrap_or(0)),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    PMC_INTR_EN_SET_0 => self.en0 |= value,
+                    PMC_INTR_EN_CLEAR_0 => self.en0 &= !value,
+                    PGRAPH_INTR
+                        if (value & PGRAPH_INTR_EXCEPTION) != 0 && self.idx < self.passes.len() =>
+                    {
+                        self.idx += 1;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let gpc0_tpc0 = 0x0050_4000u32;
+        let gpc0_tpc1 = 0x0050_4800u32;
+
+        // Helper builders for GP10x (detail = (gpc << 28) | (tpc << 24), so GPC0/TPC0 == 0).
+        let gp10x_fatal_tpc0 = || {
+            let mut m = BTreeMap::new();
+            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            m.insert(PGRAPH_EXCEPTION1, 1);
+            m.insert(FECS_CURRENT_CTX, 0x8000_0100);
+            m.insert(gpc0_tpc0 + 0x508, 2);
+            m.insert(gpc0_tpc0 + GP10X_SM_HWW_WARP_ESR, 0x0000_000f);
+            m
+        };
+        let gp10x_benign_tpc1 = || {
+            let mut m = BTreeMap::new();
+            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            m.insert(PGRAPH_EXCEPTION1, 1);
+            m.insert(gpc0_tpc1 + 0x508, 2);
+            m
+        };
+
+        // 1. GP10x: fatal GPC0/TPC0 (detail=0) followed by benign GPC0/TPC1 -> keeps 0.
+        let mut gpu = MultiPassPgraphGpu {
+            boot0: 0x1370_00a1,
+            en0: PMC_BIT_PGRAPH,
+            passes: std::vec![gp10x_fatal_tpc0(), gp10x_benign_tpc1()],
+            idx: 0,
+        };
+        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+            .thread_service(&mut gpu)
+            .expect("gp10x fatal-then-benign succeeds");
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.pgraph_exception_detail, 0);
+        assert!(out.pgraph_exception_detail_valid);
+        assert!(out.pgraph_exception_detail_fatal);
+
+        // 2. GP10x: benign GPC0/TPC1 followed by fatal GPC0/TPC0 (detail=0) -> reports 0.
+        let mut gpu = MultiPassPgraphGpu {
+            boot0: 0x1370_00a1,
+            en0: PMC_BIT_PGRAPH,
+            passes: std::vec![gp10x_benign_tpc1(), gp10x_fatal_tpc0()],
+            idx: 0,
+        };
+        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+            .thread_service(&mut gpu)
+            .expect("gp10x benign-then-fatal succeeds");
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.pgraph_exception_detail, 0);
+        assert!(out.pgraph_exception_detail_valid);
+        assert!(out.pgraph_exception_detail_fatal);
+
+        // Helper builders for Volta (GPC0/TPC0 with lrf_st=0 & g_esr=0 also yields detail == 0).
+        let volta_fatal_tpc0 = || {
+            let mut m = BTreeMap::new();
+            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            m.insert(PGRAPH_EXCEPTION1, 1);
+            m.insert(FECS_CURRENT_CTX, 0x8000_0200);
+            m.insert(gpc0_tpc0 + 0x508, 2);
+            m.insert(gpc0_tpc0 + 0x730, 0x0000_000d); // SM0 warp ESR -> Xid 13, detail == 0
+            m
+        };
+        let volta_benign_tpc1 = || {
+            let mut m = BTreeMap::new();
+            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            m.insert(PGRAPH_EXCEPTION1, 1);
+            m.insert(gpc0_tpc1 + 0x508, 2);
+            m.insert(gpc0_tpc1 + 0x358, 0x0020); // benign corrected LRF SBE -> detail 0x0100_0020
+            m
+        };
+
+        // 3. Volta: fatal GPC0/TPC0 (detail=0) followed by benign GPC0/TPC1 -> keeps 0.
+        let mut gpu = MultiPassPgraphGpu {
+            boot0: 0x1400_00a1,
+            en0: PMC_BIT_PGRAPH,
+            passes: std::vec![volta_fatal_tpc0(), volta_benign_tpc1()],
+            idx: 0,
+        };
+        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+            .thread_service(&mut gpu)
+            .expect("volta fatal-then-benign succeeds");
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.pgraph_exception_detail, 0);
+        assert!(out.pgraph_exception_detail_valid);
+        assert!(out.pgraph_exception_detail_fatal);
+
+        // 4. Volta: benign GPC0/TPC1 followed by fatal GPC0/TPC0 (detail=0) -> reports 0.
+        let mut gpu = MultiPassPgraphGpu {
+            boot0: 0x1400_00a1,
+            en0: PMC_BIT_PGRAPH,
+            passes: std::vec![volta_benign_tpc1(), volta_fatal_tpc0()],
+            idx: 0,
+        };
+        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+            .thread_service(&mut gpu)
+            .expect("volta benign-then-fatal succeeds");
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.pgraph_exception_detail, 0);
+        assert!(out.pgraph_exception_detail_valid);
+        assert!(out.pgraph_exception_detail_fatal);
+
+        // 5. Volta single pass: fatal GPC0/TPC0 (detail=0) alongside benign GPC0/TPC1 -> keeps 0.
+        let mut single = FakeGpu::new();
+        single.set(PMC_BOOT_0, 0x1400_00a1);
+        single.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        single.set(PGRAPH_EXCEPTION1, 1);
+        single.set(FECS_CURRENT_CTX, 0x8000_0300);
+        single.set(gpc0_tpc0 + 0x508, 2);
+        single.set(gpc0_tpc0 + 0x730, 0x0000_000d);
+        single.set(gpc0_tpc1 + 0x508, 2);
+        single.set(gpc0_tpc1 + 0x358, 0x0020);
+        let summary = clear_pgraph_exceptions(&mut single, false).unwrap();
+        assert_eq!(summary.gpc_detail, 0);
+        assert!(summary.gpc_detail_valid);
+        assert!(summary.gpc_detail_fatal);
+        assert_eq!(
+            summary.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        );
+
+        // 6. Volta single pass: fatal global ESR on GPC0/TPC0 (detail=0) followed by
+        //    warp ESR + uncorrectable ECC on GPC0/TPC1 keeps GPC0/TPC0 as first fatal detail
+        //    while still capturing TPC1's warp_esr and sm_ecc_uncorrected.
+        let mut first_fatal = FakeGpu::new();
+        first_fatal.set(PMC_BOOT_0, 0x1400_00a1);
+        first_fatal.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        first_fatal.set(PGRAPH_EXCEPTION1, 1);
+        first_fatal.set(FECS_CURRENT_CTX, 0x8000_0400);
+        first_fatal.set(gpc0_tpc0 + 0x508, 2);
+        first_fatal.set(gpc0_tpc0 + 0x734, 0x0004); // MULTIPLE_WARP_ERRORS on TPC0 (detail == 0)
+        first_fatal.set(gpc0_tpc1 + 0x508, 2);
+        first_fatal.set(gpc0_tpc1 + 0x358, 0x8000); // uncorrectable LRF ECC on TPC1
+        first_fatal.set(gpc0_tpc1 + 0x730, 0x000d); // warp ESR on TPC1
+        let summary2 = clear_pgraph_exceptions(&mut first_fatal, false).unwrap();
+        assert_eq!(summary2.gpc_detail, 0);
+        assert!(summary2.gpc_detail_valid);
+        assert!(summary2.gpc_detail_fatal);
+        assert_eq!(summary2.warp_esr, 0x000d);
+        assert_eq!(summary2.sm_ecc_uncorrected, SM_ECC_UNIT_LRF);
+        assert_eq!(
+            summary2.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
+        );
     }
 }

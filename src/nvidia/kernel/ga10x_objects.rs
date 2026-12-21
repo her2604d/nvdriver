@@ -38,6 +38,9 @@ const MAX_CHAN: usize = CHIDS;
 // A CUDA context takes 16 channels in 3 groups, so 256 groups are enough for 85 contexts.
 const MAX_TSG: usize = nv_rs_core::gpu_nice::MAX_TRACKED_TSGS;
 const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
+// every channel of the GPU fits in UVM's fault-handler instance table (`uvm_r620`), so a registration is never refused
+// for want of an entry while its channels are live
+const _: () = assert!(MAX_CHAN <= nv_rs_core::uvm::r620_service::INSTANCE_TABLE_ENTRIES);
 const MAX_SHARE: usize = 1024;
 const MAX_VAS: usize = 256;
 const CHID_MIN: usize = 8;
@@ -58,6 +61,7 @@ fn chan_mem_bucket(client: u32, memory: u32) -> usize {
 const ST_BUSY_RETRY: u32 = nv_rs_core::rmapi::status::BUSY_RETRY.0;
 const ST_INSERT_DUPLICATE_NAME: u32 = nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
 const ST_NO_MEMORY: u32 = 0x51;
+#[cfg(test)]
 const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
@@ -1632,9 +1636,8 @@ pub(crate) fn tsg_alloc(
     }
 }
 
-/// `FERMI_CONTEXT_SHARE_A`: the kernel side picks the subcontext id (params: hVASpace, flags, subctxId): ASYNC
-/// (flags 1) the highest free one, SYNC the lowest (`kctxshareInitCommon`); the id stays taken until the share is
-/// freed.
+/// `FERMI_CONTEXT_SHARE_A`: select the subcontext ID using `kctxshareInitCommon`'s
+/// heap ordering. Reserve it after the firmware accepts the allocation.
 #[inline(never)]
 pub(crate) fn ctxshare_alloc(
     g: &mut Ga10xGpu,
@@ -1663,15 +1666,19 @@ pub(crate) fn ctxshare_alloc(
     if params.len() < 12 {
         return Err(EINVAL);
     }
-    let used = g.objs.tsg[t].subctx;
-    let async_ = fw::rd32(params, 4).unwrap_or(0) & 1 != 0;
-    let id = if async_ {
-        (0..64).rev().find(|&i| used & (1 << i) == 0)
+    use nv_rs_core::rmapi::channel::{MAX_SUBCONTEXTS, select_veid};
+
+    let limit = if g.gr_max_subctx == 0 {
+        MAX_SUBCONTEXTS
     } else {
-        (0..64).find(|&i| used & (1 << i) == 0)
+        g.gr_max_subctx
     };
-    let Some(id) = id else {
-        return Ok(ST_INSUFFICIENT_RESOURCES);
+    let used = g.objs.tsg[t].subctx;
+    let flags = fw::rd32(params, 4).map_err(|_| EINVAL)?;
+    let requested = fw::rd32(params, 8).map_err(|_| EINVAL)?;
+    let id = match select_veid(used, limit, flags, requested) {
+        Ok(id) => id,
+        Err(status) => return Ok(status.0),
     };
     fw::wr32(params, 8, id).map_err(|_| EINVAL)?;
     let st = g.rm_alloc(client, parent, object, 0x9067, params)?;
@@ -3742,6 +3749,35 @@ mod tests {
             assert_eq!(g.objs.free_chid(CHID_MIN), first);
             assert!(!has_retained_channel_memory(g, 1));
             assert_eq!(g.objs.chan_mem_count, 0);
+        });
+    }
+
+    #[test]
+    fn ctxshare_reserves_only_the_selected_veid_after_firmware_success() {
+        use nv_rs_core::rmapi::channel::{SHARE_ASYNC, SHARE_ASYNC_PREFER_LOWER, SHARE_SPECIFIED};
+
+        let ok = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
+        let mut rejected = ok;
+        fw::wr32(&mut rejected, 16, ST_INVALID_STATE).unwrap();
+        let alloc = fw::function::GSP_RM_ALLOC;
+        with_zero_fb_replies(&[(alloc, &rejected), (alloc, &ok), (alloc, &ok), (alloc, &ok)], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            g.gr_max_subctx = 4;
+            let mut share = |handle, flags, id| {
+                let mut p = [0; 12];
+                fw::wr32(&mut p, 4, flags).unwrap();
+                fw::wr32(&mut p, 8, id).unwrap();
+                let result = ctxshare_alloc(g, 1, 3, handle, &mut p).unwrap();
+                (result, fw::rd32(&p, 8).unwrap())
+            };
+            assert_eq!(share(4, SHARE_SPECIFIED, 2).0, ST_INVALID_STATE);
+            assert_eq!(share(4, SHARE_SPECIFIED, 2), (0, 2));
+            assert_eq!(share(5, SHARE_SPECIFIED, 2).0, ST_NO_MEMORY);
+            assert_eq!(share(5, SHARE_SPECIFIED, 4).0, ST_NO_MEMORY);
+            assert_eq!(share(5, 4, 0).0, ST_INVALID_ARGUMENT);
+            assert_eq!(share(5, SHARE_ASYNC, 0), (0, 3));
+            assert_eq!(share(6, SHARE_ASYNC_PREFER_LOWER, 0), (0, 1));
+            assert_eq!(g.objs.tsg[0].subctx, 0b1110);
         });
     }
 

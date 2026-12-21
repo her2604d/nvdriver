@@ -3985,7 +3985,7 @@ pub(super) fn gpu_info_v2_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     let max_count = params.len().saturating_sub(4) / 8;
-    let count = get(params, 0) as usize;
+    let count = crate::le::get::u32(params, 0).unwrap_or(0) as usize;
     if count == 0 || count > max_count {
         return status::INVALID_ARGUMENT;
     }
@@ -4117,7 +4117,7 @@ fn bus_info_v2_for_family(
     link_caps: Option<cpu_rm_info::LinkCaps>,
     params: &mut [u8],
 ) -> NvStatus {
-    let count = get(params, 0) as usize;
+    let count = crate::le::get::u32(params, 0).unwrap_or(0) as usize;
     if count == 0 || count > BUS_INFO_MAX_LIST_SIZE || params.len() < 4 + 8 * count {
         return status::INVALID_ARGUMENT;
     }
@@ -4682,7 +4682,27 @@ pub fn patch_fb_info_v2_gsp_reply(
     );
 }
 
-/// Same as [`patch_fb_info_v2_gsp_reply`], plus dynamic BAR1 availability indices
+/// Stock 580.178.04 `FB_GET_INFO_V2` BAR1 availability for a `bar1_size_bytes` aperture, as
+/// `(avail_bytes, max_contiguous_bytes)` for [`patch_fb_info_v2_gsp_reply_with_bar1`].
+///
+/// Stock on a 256 MiB BAR1 board (`10de:1e30`) answers `BAR1_AVAIL_SIZE` (`0x1d`) 259,456 KiB
+/// and `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` (`0x1f`) 259,392 KiB: 2,688 KiB and 2,752 KiB below
+/// the aperture, keeping the 64 KiB gap between them. Below a 1 MiB aperture this uses the
+/// same 32 GiB fallback aperture as `fb_info_bar1_kib`.
+pub fn turing_580_bar1_avail_stats(bar1_size_bytes: u64) -> (u64, u64) {
+    const STOCK_BAR1_AVAIL_DEDUCTION_KIB: u32 = 2_688;
+    const STOCK_BAR1_MAX_CONTIG_DEDUCTION_KIB: u32 = 2_752;
+    let bar1_kib = if bar1_size_bytes >= (1u64 << 20) {
+        (bar1_size_bytes >> 10).min(u64::from(u32::MAX)) as u32
+    } else {
+        0x200_0000
+    };
+    let avail_kib = bar1_kib.saturating_sub(STOCK_BAR1_AVAIL_DEDUCTION_KIB);
+    let max_contig_kib = bar1_kib.saturating_sub(STOCK_BAR1_MAX_CONTIG_DEDUCTION_KIB);
+    (u64::from(avail_kib) << 10, u64::from(max_contig_kib) << 10)
+}
+
+/// Same as [`patch_fb_info_v2_gsp_reply`], plus BAR1 availability indices
 /// (`BAR1_AVAIL_SIZE` `0x1d` and `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` `0x1f`, in KiB) when
 /// `bar1_stats` is `Some((avail_bytes, max_contiguous_bytes))`.
 pub fn patch_fb_info_v2_gsp_reply_with_bar1(
@@ -10532,6 +10552,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             gpus: &*self.gpus,
             device: Some(device),
         };
+        // Check the VA before creating the GSP placeholder. The kernel selects
+        // the VEID before firmware sees the request, so a bad VA must fail here.
+        if self
+            .gpus
+            .facts(device.gpu_id)
+            .is_some_and(GpuFacts::uses_gsp_rm)
+        {
+            if params.len() < channel::SHARE_PARAMS {
+                return status::INVALID_ARGUMENT;
+            }
+            if let Err(st) = view.share_space(object.client, get(params, 0)) {
+                return st;
+            }
+            return self.child(object, Kind::BinaryApi);
+        }
         let result = classes.channels.share_alloc(
             &mut *self.engine,
             &view,
@@ -11393,7 +11428,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let is_gsp_only_class = matches!(
             object.class,
             0xa06c
-                | 0x9067
                 | 0x902d
                 | 0x9072
                 // NV2082_BINAPI_PRIVILEGED (`RS_FLAGS_ALLOC_RPC_TO_PHYS_RM`, like NV2081_BINAPI); the server's

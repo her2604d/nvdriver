@@ -230,6 +230,26 @@ impl PmaRegions {
         (pma.usable != 0).then_some(pma)
     }
 
+    /// The single non-reserved, non-protected region `[base, limit]` (inclusive): the 580 GSP-RM
+    /// static-info heap of a Turing GPU, whose region table is not decoded (`pma` stays zero).
+    pub const fn single_region(base: u64, limit: u64) -> Option<Self> {
+        if limit <= base {
+            return None;
+        }
+        let Some(size) = (limit - base).checked_add(1) else {
+            return None;
+        };
+        let Some(top) = limit.checked_add(1) else {
+            return None;
+        };
+        Some(Self {
+            usable: size,
+            last: size,
+            last_top: top,
+            largest_other: 0,
+        })
+    }
+
     /// Accumulates a region in GSP-RM table order.
     pub(crate) fn add_region(
         &mut self,
@@ -296,7 +316,8 @@ impl PmaRegions {
         }
     }
 
-    /// Remove the CPU-RM's top carves from a matching single-region GSP reply.
+    /// Remove the CPU-RM's top carves from a matching single-region GSP reply (the decoded
+    /// 615/R580 region table, or [`Self::single_region`] for the 580 Turing static-info heap).
     /// If the client heap reaches into the carve (e.g. a bottom-placed internal
     /// pool), keep the raw GSP bounds for UVM. In that case the region span and
     /// `HEAP_SIZE` can differ: the latter reports capacity, not an address bound.

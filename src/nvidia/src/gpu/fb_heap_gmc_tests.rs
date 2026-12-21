@@ -289,3 +289,75 @@ fn turing_580_total_matches_stock_quadro_rtx_6000_and_tu117() {
     // A smaller VRAM limit cap is kept (total larger than the client extent).
     assert_eq!(cap_client_extent(base, old_last, u64::MAX), old_last);
 }
+
+#[test]
+fn turing_580_single_region_reply_carves_the_stock_fb_region() {
+    use crate::gpu::ga10x_gsp::{wr32, wr64};
+
+    // TU102 Quadro RTX 6000 (10de:1e30) under stock 580.178.04: the GSP-RM static-info heap is
+    // 0x8f40000..0x5f3b6ffff and FB_GET_FB_REGION_INFO (0x20801320) reports one region
+    // 0x8f40000..0x5e64fffff (extent 0x5dd5c0000 = 25,188,630,528 B), the CPU-RM carve off the top.
+    let base = 0x8f4_0000u64;
+    let limit = 0x5_f3b6_ffffu64;
+    let usable = limit - base + 1;
+    let total = turing_total_from_usable(usable, true);
+    assert_eq!(total, 25_188_630_528);
+    let pma = PmaRegions::single_region(base, limit).unwrap();
+    assert_eq!(
+        pma,
+        PmaRegions {
+            usable,
+            last: usable,
+            last_top: limit + 1,
+            largest_other: 0,
+        }
+    );
+    assert_eq!(PmaRegions::single_region(base, base), None);
+    assert_eq!(PmaRegions::single_region(base, base - 1), None);
+    assert_eq!(PmaRegions::single_region(base, u64::MAX), None);
+
+    let raw_reply = || {
+        let mut raw = [0u8; 0x388];
+        wr32(&mut raw, 0, 1).unwrap();
+        wr64(&mut raw, 8, base).unwrap();
+        wr64(&mut raw, 0x10, limit).unwrap();
+        wr32(&mut raw, 0x20, 12).unwrap();
+        raw[0x24..=0x25].fill(1);
+        raw
+    };
+    let limit_of = |raw: &[u8]| u64::from_le_bytes(raw[0x10..0x18].try_into().unwrap());
+    let stock_region = 0x5_e64f_ffffu64;
+    let client_last = cap_client_extent(base, limit, total);
+    assert_eq!(client_last, stock_region);
+
+    let mut raw = raw_reply();
+    pma.patch_single_region_reply(&mut raw, total, client_last);
+    assert_eq!(limit_of(&raw), stock_region);
+    assert_eq!(limit_of(&raw) - base + 1, total);
+
+    // A bottom-placed internal pool moves the client heap into the carve: keep the raw GSP bounds for UVM.
+    let mut bottom = raw_reply();
+    pma.patch_single_region_reply(&mut bottom, total, stock_region + 1);
+    assert_eq!(bottom, raw_reply());
+
+    // Replies of another shape, with a reserved/protected region, a wrong base, or no total are left alone.
+    for mutate in [
+        (0usize, [2u8, 0, 0, 0].as_slice()),
+        (0x18usize, [1, 0, 0, 0, 0, 0, 0, 0].as_slice()),
+        (0x26usize, [1].as_slice()),
+    ] {
+        let mut other = raw_reply();
+        other[mutate.0..mutate.0 + mutate.1.len()].copy_from_slice(mutate.1);
+        let unmodified = other;
+        pma.patch_single_region_reply(&mut other, total, client_last);
+        assert_eq!(other, unmodified);
+    }
+    let mut wrong_base = raw_reply();
+    wr64(&mut wrong_base, 8, base + 0x20000).unwrap();
+    let unmodified = wrong_base;
+    pma.patch_single_region_reply(&mut wrong_base, total, client_last);
+    assert_eq!(wrong_base, unmodified);
+    let mut zero_total = raw_reply();
+    pma.patch_single_region_reply(&mut zero_total, 0, client_last);
+    assert_eq!(zero_total, raw_reply());
+}

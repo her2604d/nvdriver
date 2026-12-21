@@ -220,6 +220,33 @@ fn base_layouts_match_rea() {
     assert!(rc.field("rcChannelInfoType").is_none());
 }
 
+#[test]
+fn post_event_bounds_data_by_both_declared_and_received_lengths() {
+    // rpc_post_event_v17_00 ends its fixed fields at byte 29, before C tail padding.
+    for abi in [&BASE, P620.rpc] {
+        let mut payload = [0u8; 36];
+        payload[24..28].copy_from_slice(&3u32.to_le_bytes());
+        payload[28..32].copy_from_slice(&[1, 9, 8, 7]);
+        let event = gsp_rpc::event::POST_EVENT;
+        assert!(matches!(
+            decode(abi, event, &payload[..28]),
+            Event::Truncated {
+                need: 29,
+                have: 28,
+                ..
+            }
+        ));
+        for len in [29, 31, 32, 36] {
+            let Event::PostEvent(post) = decode(abi, event, &payload[..len]) else {
+                panic!("expected POST_EVENT for {} at length {len}", abi.release);
+            };
+            assert!(post.notify_list);
+            assert_eq!(post.event_data_size, 3);
+            assert_eq!(post.event_data, &payload[29..len.min(32)]);
+        }
+    }
+}
+
 fn rc_payload(abi: &RpcAbi, set: &[(&str, u64)]) -> std::vec::Vec<u8> {
     let st = abi.layout("rpc_rc_triggered_v17_02").unwrap();
     let mut p = std::vec![0u8; st.bytes as usize];

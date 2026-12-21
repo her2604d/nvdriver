@@ -114,6 +114,8 @@ if [ "${NV_RS_FORM}" != 580 ]; then
         echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${NV_RS_RELEASE}" >&2
         exit 1
     fi
+    # the checkout compiles the release in (nv_rs_desktop_release); the staged core must have been built with it too
+    nv_rs_check_core_profile "${STAGE}/nvidia_rs.ko" "${NV_RS_RELEASE}" || exit 1
     # Stage 1 is a driver profile's only entry, and its hook reads the stock modules' dependencies from these files and loads
     # them for this kernel: each must be in its module tree (or built in) before the earlier entries are withdrawn.
     for module in "${STOCK_MODESET}" "${STOCK_DRM}"; do

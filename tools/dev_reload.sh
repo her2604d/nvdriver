@@ -57,8 +57,16 @@ read_bool_param() {
     fi
 }
 
-v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat)
-[ "$v" != 1 ] || set -- uvm_sysfs_compat=1 "$@"
+# Carry the live UVM sysfs compatibility setting either way (default on, opt-out =0). An
+# explicit uvm_sysfs_compat=... argument overrides it and is not duplicated.
+have_uvm_param=0
+for a in "$@"; do
+    case "$a" in uvm_sysfs_compat=*) have_uvm_param=1 ;; esac
+done
+if [ "$have_uvm_param" = 0 ]; then
+    v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat)
+    [ -z "$v" ] || set -- "uvm_sysfs_compat=$v" "$@"
+fi
 
 if [ -e /sys/module/nvidia_rs_modeset ]; then
     [ -f "$MODESET_KO" ] || { echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"; exit 2; }

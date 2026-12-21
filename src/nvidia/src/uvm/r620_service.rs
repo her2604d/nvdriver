@@ -357,10 +357,13 @@ pub fn unregister(io: &mut impl BufferIo) -> Unregistered {
 
 // ---- the instance table (uvm_gpu.c:3518-3631, 3779-3895; uvm_user_channel.c:684, 797-840) ----
 
-/// How many retained channels the table holds at once (stock's is a radix tree without bound). A channel past them
-/// is not entered ([`InstanceTable::insert`] answers false); its faults find no VA space and are cancelled
-/// globally.
-pub const INSTANCE_TABLE_ENTRIES: usize = 512;
+/// How many retained channels the table holds at once: every channel nvidia_rs can hold on a GA10x GPU (its object
+/// table's `MAX_CHAN`, asserted there to fit). A channel takes one entry (its token, [`InstanceTable::insert`]) and
+/// leaves when RM frees it, so the table does not run full while its channels are live, just as stock's
+/// `instance_ptr_table` (an rb tree) refuses no channel RM could allocate: `uvm_parent_gpu_add_user_channel` fails
+/// only in `parent_gpu_add_user_channel_subctx_info` (uvm_gpu.c:3736-3755, :3518). Past them
+/// [`InstanceTable::insert`] still answers false.
+pub const INSTANCE_TABLE_ENTRIES: usize = 2048;
 
 /// The fault handler's instance table of one GPU (`parent_gpu->instance_ptr_table`): every retained channel's
 /// [`InstanceEntry`] (its `va_space` the [`va_space_key`] of its GPU VA space's page tree), keyed by the channel's

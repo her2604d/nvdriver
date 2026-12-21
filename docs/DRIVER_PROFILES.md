@@ -179,7 +179,11 @@ refuses the block unless it is exactly what `generate` writes for them, as code 
 attribute before it). A hand edit there (a comment, a `#[cfg(...)]`, another layout) makes the scripts accept no
 profile release until `generate` runs again. `make modeset-bridge` and
 `tools/stock_abi.py` look at the file names only, so a profile file added by hand without a registry entry counts for
-them and not for the desktop scripts (rustc does not compile it). Build the bridge for the release first
+them and not for the desktop scripts (rustc does not compile it). The registry says what a build of the checkout
+has; the module that is installed or loaded may come from another build. `generate` therefore also writes
+`kernel-open/nvidia/nv-rs-profiles.h`, which `nvidia_rs.ko` states as `modinfo -F nv_rs_profiles` (the compiled-in
+releases, oldest first), and install and reload refuse a staged `nvidia_rs.ko` that does not list the release before
+they change anything. Build the bridge for the release first
 (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware
 (`/lib/firmware/nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin`) must be installed by its own driver.
 

@@ -65,7 +65,8 @@ class TestDevLoopScripts(unittest.TestCase):
                         start_status=0, verify_status=0, insmod_status=0,
                         fresh=False, display_status=None, restore_health_status=0,
                         start_timeout=False, settle_status=0, restore_state="live",
-                        load_state="loaded", activity=None, stop_status=0):
+                        load_state="loaded", activity=None, stop_status=0, live_uvm="Y",
+                        extra_args=("uvm_sysfs_compat=0",)):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -78,7 +79,7 @@ class TestDevLoopScripts(unittest.TestCase):
             params = root / "sys/module/nvidia_rs/parameters"
             if not fresh:
                 params.mkdir(parents=True)
-                (params / "uvm_sysfs_compat").write_text("Y\n")
+                (params / "uvm_sysfs_compat").write_text(live_uvm)
                 (params.parent / "initstate").write_text("live\n")
             if display_status is not None:
                 (root / "sys/module/nvidia_rs_modeset").mkdir(parents=True)
@@ -162,7 +163,7 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_STOP_STATUS=str(stop_status),
                        TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status))
             proc = subprocess.run(
-                ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
+                ["sh", str(script), "driver.ko", *extra_args],
                 env=env, capture_output=True, text=True, timeout=5,
             )
             return proc, (root / "services.log").read_text()
@@ -173,9 +174,25 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertNotIn("start nvidia-persistenced", calls)
         insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
         self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
-                         ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
+                         ["uvm_sysfs_compat=0"])
         self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
         self.assertIn("health:post", calls)
+
+    def test_dev_reload_forwards_live_uvm_sysfs_compat_value(self):
+        # #1893: the live value is preserved both ways; an explicit argument overrides it once.
+        for live, extra, expected in (
+            ("N\n", (), ["uvm_sysfs_compat=0"]),
+            ("0\n", (), ["uvm_sysfs_compat=0"]),
+            ("Y\n", (), ["uvm_sysfs_compat=1"]),
+            ("1\n", (), ["uvm_sysfs_compat=1"]),
+            ("N\n", ("uvm_sysfs_compat=1",), ["uvm_sysfs_compat=1"]),
+        ):
+            with self.subTest(live=live, extra=extra):
+                proc, _ = self.exercise_reload(live_uvm=live, extra_args=extra)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
+                self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
+                                 expected)
 
     def test_persistence_must_be_stoppable_before_teardown(self):
         for options in ({"load_state": "masked"}, {"load_state": "not-found"}, {"load_state": "error"},

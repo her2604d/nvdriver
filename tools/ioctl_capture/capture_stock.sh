@@ -5,6 +5,7 @@
 #   sh tools/ioctl_capture/capture_stock.sh run NAME -- CMD...   # record CMD into <artifact-root>/NAME.jsonl (+ .stdout/.stderr/.verdict)
 #   sh tools/ioctl_capture/capture_stock.sh restore   # unload stock, reload nvidia_rs via dev_reload.sh
 #
+# NV_CAPTURE_UVM_ABI=580 or 620 opts into ABI-sized UVM records with rm_status.
 # NV_CAPTURE_LIBRARY_PATH overrides the workload library path after CAPTURE_SUDO.
 # Use only trusted library directories, especially for privileged captures.
 # NV_CAPTURE_ROOT selects the artifact root for this invocation; it defaults to
@@ -163,7 +164,7 @@ run)
         # workload executable containing "=" as another assignment.
         set -- bash -p -c 'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
     fi
-    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$out" NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" LD_PRELOAD="$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
+    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$out" NV_CAPTURE_UVM_ABI="${NV_CAPTURE_UVM_ABI:-}" NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" LD_PRELOAD="$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
         > "$stdout" 2> "$stderr"
     rc=$?
     records=$(wc -l < "$out" | tr -d '[:space:]')

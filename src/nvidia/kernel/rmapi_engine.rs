@@ -175,6 +175,8 @@ pub(crate) struct FatalFaultBatch {
     gpu_id: u32,
     count: u8,
     reserved: u8,
+    detail_valid_mask: u8,
+    detail_fatal_mask: u8,
 }
 
 impl FatalFaultBatch {
@@ -185,6 +187,8 @@ impl FatalFaultBatch {
             gpu_id,
             count: 0,
             reserved: 0,
+            detail_valid_mask: 0,
+            detail_fatal_mask: 0,
         }
     }
 
@@ -244,14 +248,23 @@ impl FatalFaultBatch {
                     slot.warp_esr |= summary.warp_esr;
                     return;
                 }
-                if slot.detail == 0 {
-                    slot.detail = summary.gpc_detail;
+                let bit = 1u8 << i;
+                let mut valid = (self.detail_valid_mask & bit) != 0;
+                let mut fatal = (self.detail_fatal_mask & bit) != 0;
+                nv_rs_core::gpu::gv100_irq_service::merge_gpc_detail(
+                    &mut slot.detail,
+                    &mut valid,
+                    &mut fatal,
+                    &summary,
+                );
+                if valid {
+                    self.detail_valid_mask |= bit;
+                }
+                if fatal {
+                    self.detail_fatal_mask |= bit;
                 }
                 if slot.warp_esr == 0 && summary.warp_esr != 0 {
                     slot.warp_esr = summary.warp_esr;
-                    if summary.gpc_detail != 0 {
-                        slot.detail = summary.gpc_detail;
-                    }
                 }
                 return;
             }
@@ -264,6 +277,17 @@ impl FatalFaultBatch {
                 detail: summary.gpc_detail,
                 warp_esr: summary.warp_esr,
             });
+            let bit = 1u8 << count;
+            if summary.gpc_detail_valid {
+                self.detail_valid_mask |= bit;
+            } else {
+                self.detail_valid_mask &= !bit;
+            }
+            if summary.gpc_detail_fatal {
+                self.detail_fatal_mask |= bit;
+            } else {
+                self.detail_fatal_mask &= !bit;
+            }
             self.count = (count + 1) as u8;
         }
     }
@@ -885,9 +909,17 @@ impl LiveIrqContext {
                 outcome.pgraph_incomplete |= pgraph_out.pgraph_incomplete;
                 outcome.pgraph_exception |= pgraph_out.pgraph_exception;
                 outcome.pgraph_sm_global_esr |= pgraph_out.pgraph_sm_global_esr;
-                if outcome.pgraph_exception_detail == 0 {
-                    outcome.pgraph_exception_detail = pgraph_out.pgraph_exception_detail;
-                }
+                nv_rs_core::gpu::gv100_irq_service::merge_gpc_detail(
+                    &mut outcome.pgraph_exception_detail,
+                    &mut outcome.pgraph_exception_detail_valid,
+                    &mut outcome.pgraph_exception_detail_fatal,
+                    &PgraphExceptionSummary {
+                        gpc_detail: pgraph_out.pgraph_exception_detail,
+                        gpc_detail_valid: pgraph_out.pgraph_exception_detail_valid,
+                        gpc_detail_fatal: pgraph_out.pgraph_exception_detail_fatal,
+                        ..PgraphExceptionSummary::default()
+                    },
+                );
                 if outcome.pgraph_warp_esr == 0 {
                     outcome.pgraph_warp_esr = pgraph_out.pgraph_warp_esr;
                 }
@@ -929,9 +961,10 @@ impl LiveIrqContext {
             unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_SERVICED, outcome.pgraph_serviced) };
         }
         if outcome.pgraph_exception != 0 {
+            // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_PGRAPH_EXCEPTION, outcome.pgraph_exception);
-                if outcome.pgraph_exception_detail != 0 {
+                if outcome.pgraph_exception_detail_valid {
                     nv_rs_bringup_note(
                         pci,
                         NOTE_PGRAPH_EXCEPTION_DETAIL,
@@ -30819,5 +30852,72 @@ mod tests {
         // SAFETY: `cold_irq` is quiesced and detached from `pool` and `LIVE_IRQ_CONTEXTS`.
         unsafe { nv_rs_test_irq_free_raw(cold_irq) };
         assert!(register_live_gpu_bar0(gpu_id, 0));
+    }
+
+    #[test]
+    fn fatal_fault_batch_preserves_zero_gpc0_tpc0_detail_on_merge() {
+        const PGRAPH_EX_GPC: u32 = 1 << 24;
+        let xid = nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
+        let ctx = 0x8000_0100;
+
+        // Fatal GPC0/TPC0 (detail=0) followed by benign-detail pass on same (inst, xid) keeps 0.
+        let mut batch = FatalFaultBatch::new(1);
+        batch.record(
+            PgraphExceptionSummary {
+                exception: PGRAPH_EX_GPC,
+                gpc_detail: 0,
+                gpc_detail_valid: true,
+                gpc_detail_fatal: true,
+                warp_esr: 0,
+                sm_global_esr_fatal: 0x4,
+                current_ctx: ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            xid,
+        );
+        batch.record(
+            PgraphExceptionSummary {
+                exception: PGRAPH_EX_GPC,
+                gpc_detail: 0x0100_0020,
+                gpc_detail_valid: true,
+                gpc_detail_fatal: false,
+                warp_esr: 0x000f,
+                current_ctx: ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            xid,
+        );
+        let slot = batch.get(0).expect("merged slot");
+        assert_eq!(slot.detail, 0);
+        assert_eq!(slot.warp_esr, 0x000f);
+
+        // Non-fatal GPC1 detail followed by fatal GPC0/TPC0 (detail=0) upgrades to 0.
+        let mut batch2 = FatalFaultBatch::new(1);
+        batch2.record(
+            PgraphExceptionSummary {
+                exception: PGRAPH_EX_GPC,
+                gpc_detail: 0x1000_0020,
+                gpc_detail_valid: true,
+                gpc_detail_fatal: false,
+                current_ctx: ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            xid,
+        );
+        batch2.record(
+            PgraphExceptionSummary {
+                exception: PGRAPH_EX_GPC,
+                gpc_detail: 0,
+                gpc_detail_valid: true,
+                gpc_detail_fatal: true,
+                warp_esr: 0x000d,
+                current_ctx: ctx,
+                ..PgraphExceptionSummary::default()
+            },
+            xid,
+        );
+        let slot2 = batch2.get(0).expect("upgraded slot");
+        assert_eq!(slot2.detail, 0);
+        assert_eq!(slot2.warp_esr, 0x000d);
     }
 }

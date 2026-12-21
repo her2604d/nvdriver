@@ -108,6 +108,8 @@ if [ "${NV_RS_FORM}" != 580 ]; then
         echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${DRIVER_VER}" >&2
         exit 1
     fi
+    # the checkout compiles the release in (nv_rs_desktop_release); the core this reload loads must have it too
+    nv_rs_check_core_profile "${RS_KO}" "${DRIVER_VER}" || exit 1
 fi
 # A failed teardown restores the removed modules from the files this reload installs, so the running stack must be
 # the same release. Refuse before anything is replaced when it is not (a driver update since the stack was loaded):

@@ -1264,7 +1264,7 @@ fn full_kill_queue_reclaims_stale_slot_before_rejecting_live_replacement() {
     assert_eq!(d.kq.len(), KILL_QUEUE);
     assert_eq!(d.kq.dropped, 0);
 
-    // 3. When all 512 slots belong to genuinely live channels, a 513th channel is still rejected.
+    // 3. When every slot belongs to a genuinely live channel, one more channel is still rejected.
     let extra = NrChannel {
         chid: 999,
         runlist: 2,

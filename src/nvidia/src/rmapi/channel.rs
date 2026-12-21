@@ -145,6 +145,24 @@ pub const SHARE_ASYNC_PREFER_LOWER: u32 = 3;
 /// captured ASYNC allocation returned 0x3f) and in legacy mode.
 pub const MAX_SUBCONTEXTS: u32 = 64;
 pub const LEGACY_SUBCONTEXTS: u32 = 2;
+
+/// Pick a free VEID in the heap order of kctxshareInitCommon_IMPL (channel REA Q4.3).
+pub fn select_veid(occupied: u64, limit: u32, flags: u32, requested: u32) -> Result<u32, NvStatus> {
+    // The reservation bitmap represents at most 64 subcontexts.
+    let limit = limit.min(MAX_SUBCONTEXTS);
+    let free = |veid: u32| veid < limit && occupied >> veid & 1 == 0;
+    let veid = match flags {
+        SHARE_SYNC => free(0).then_some(0),
+        SHARE_ASYNC => (0..limit).rev().find(|veid| free(*veid)),
+        SHARE_SPECIFIED => free(requested).then_some(requested),
+        // Try zero only when the preferred nonzero range is full.
+        SHARE_ASYNC_PREFER_LOWER => (1..limit)
+            .find(|veid| free(*veid))
+            .or_else(|| free(0).then_some(0)),
+        _ => return Err(status::INVALID_ARGUMENT),
+    };
+    veid.ok_or(status::NO_MEMORY)
+}
 /// `kfifoGetMaxChannelGroupSize_GV100` = `NV_RAMRL_ENTRY_TSG_LENGTH_MAX`.
 pub const MAX_GROUP_CHANNELS: usize = 128;
 /// `kfifoGetNumRunqueues` of a GV100: one fault method buffer each per group.
@@ -1736,6 +1754,14 @@ pub trait Resolver {
     /// such handle OBJECT_NOT_FOUND, a handle of another class INVALID_OBJECT_HANDLE, 0 on
     /// a device without a default space INVALID_STATE.
     fn space(&self, client: u32, handle: u32) -> Result<SpaceInfo, NvStatus>;
+    /// kctxshareInitCommon checks the address space before the requested VEID.
+    fn share_space(&self, client: u32, handle: u32) -> Result<SpaceInfo, NvStatus> {
+        let space = self.space(client, handle)?;
+        if space.space.externally_owned && space.directory.is_none() {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(space)
+    }
     /// A `Memory`-class object of the client.
     fn memory(&self, client: u32, handle: u32) -> Option<MemoryInfo>;
     /// Whether `handle` names any live object of `client` (used to distinguish
@@ -2537,19 +2563,7 @@ impl<A: RmAlloc> Table<A> {
         } else {
             MAX_SUBCONTEXTS
         };
-        let free = |veid: u32| veid < limit && group.subcontexts >> veid & 1 == 0;
-        let veid = match flags {
-            SHARE_SYNC => free(0).then_some(0),
-            SHARE_ASYNC => (0..limit).rev().find(|veid| free(*veid)),
-            SHARE_SPECIFIED => free(requested).then_some(requested),
-            // Grows up from 1; when that range is full the whole heap is tried.
-            SHARE_ASYNC_PREFER_LOWER => (1..limit)
-                .find(|veid| free(*veid))
-                .or_else(|| free(0).then_some(0)),
-            _ => return Err(status::INVALID_ARGUMENT),
-        };
-        // eheapAlloc's failure status.
-        let veid = veid.ok_or(status::NO_MEMORY)?;
+        let veid = select_veid(group.subcontexts, limit, flags, requested)?;
         group.subcontexts |= 1 << veid;
         Ok(veid)
     }
@@ -2576,22 +2590,18 @@ impl<A: RmAlloc> Table<A> {
         );
         // A legacy-mode group uses its own space, any other the handle or the device's
         // default; no space is INVALID_STATE.
-        let space = if group.legacy {
-            match group.space {
-                Some(handle) => resolver.space(request.client, handle),
-                None => Err(status::INVALID_STATE),
-            }
+        let handle = if group.legacy {
+            let Some(handle) = group.space else {
+                return status::INVALID_STATE;
+            };
+            handle
         } else {
-            resolver.space(request.client, space_handle)
+            space_handle
         };
-        let space = match space {
+        let space = match resolver.share_space(request.client, handle) {
             Ok(space) => space,
             Err(status) => return status,
         };
-        // kctxshareInitCommon: an externally owned space must have its page directory.
-        if space.space.externally_owned && space.directory.is_none() {
-            return status::INVALID_STATE;
-        }
         if flags > SHARE_ASYNC_PREFER_LOWER {
             return status::INVALID_ARGUMENT;
         }
