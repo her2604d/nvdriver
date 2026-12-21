@@ -112,6 +112,8 @@ is unloaded); it is validated at the top of the block, exported to its child pro
 `pci_target`, both unbind paths, the launcher `--bdf`, the information path and manual recovery.
 
 ```text
+# full offline validation gate before any hardware run (docs/GPU_BRINGUP_GUIDE.md section 3)
+sh tools/validate_all.sh || exit 1
 # build (per arm: master f0d31766, or f0d31766 + merge of #1858 head 17b6178b)
 LLVM=1 make modules || exit 1
 python3 tools/check_kernel_module.py || exit 1
@@ -236,13 +238,19 @@ on_interrupt() {
             stock_unloaded=0
         fi
         thaw_udev || true
+        cleanup_firmware
+        restore_services || true
     else
         # A probe may still be running or stuck in D state: never unbind automatically here,
-        # only thaw udev and restart the recorded services.
+        # and do not restart the GPU-facing services (they could open the device again,
+        # docs/GPU_BRINGUP_GUIDE.md stop rule) - only thaw udev and leave them for the
+        # operator to start after recovery.
         thaw_udev || true
+        cleanup_firmware
+        if [ "${#active_services[@]}" -gt 0 ]; then
+            echo "GPU services left stopped (${active_services[*]}); start them after recovery: systemctl start ${active_services[*]}" >&2
+        fi
     fi
-    cleanup_firmware
-    restore_services || true
     exit 130
 }
 saved_trap_int=$(trap -p INT)
@@ -356,11 +364,17 @@ if ! udevadm settle --timeout=10 || ! udevadm control --stop-exec-queue; then
 fi
 # record and remove only the NVIDIA stock modules that are actually loaded (nvidia_uvm /
 # nvidia_drm are optional in a headless setup); a failed or partial rmmod reloads exactly
-# the recorded modules via restore_stock
+# the recorded modules via restore_stock. The udev queue is already frozen here: if rmmod
+# has not returned within about 15 s, treat it as a stop signal (docs/GPU_BRINGUP_GUIDE.md,
+# "Recorded unload failure") - do not retry the unload; from a separate console run
+# `udevadm control --start-exec-queue`, keep that console open and power cycle the host.
 stock_mods=()
 for m in nvidia_uvm nvidia_drm nvidia_modeset nvidia; do
     [ -d "/sys/module/$m" ] && stock_mods+=("$m")
 done
+# Print the recovery values before the handoff: these shell variables do not exist in a
+# separate console, so copy this line into the operator's log for D-state recovery.
+echo "recovery: BDF=$BDF stock_mods=${stock_mods[*]}" >&2
 if [ "${#stock_mods[@]}" -gt 0 ]; then
     stock_unloaded=1
     if ! rmmod "${stock_mods[@]}"; then
@@ -431,8 +445,9 @@ teardown_restore() {
 #    down nvidia_rs and restores stock. A timeout (rc 124) or kill-after status (rc 137)
 #    does NOT prove the probe exited: without --foreground, timeout signals the whole
 #    group, and a probe can still be alive or stuck in D state. On those statuses the block
-#    stops probing, only thaws udev and restarts the recorded services, and leaves
-#    nvidia_rs loaded for the separate-console recovery noted below (no automatic unbind).
+#    stops probing, only thaws udev and leaves the GPU-facing services stopped and
+#    nvidia_rs loaded for the separate-console recovery noted below (no automatic unbind,
+#    no service restart while the probe may still be stuck).
 probe() {
     probing_started=1
     timeout -k 5 20 "$@"
@@ -445,7 +460,9 @@ probe() {
         echo "probe timed out or was killed (rc=$rc): $*; stopping probes; the probe may still be running, so no automatic unbind: see the D-state recovery note" >&2
         thaw_udev || true
         cleanup_firmware
-        restore_services
+        if [ "${#active_services[@]}" -gt 0 ]; then
+            echo "GPU services left stopped (${active_services[*]}); start them after recovery: systemctl start ${active_services[*]}" >&2
+        fi
         exit 1
     fi
     echo "probe failed (rc=$rc): $*; stopping probes and restoring stock" >&2
@@ -486,11 +503,15 @@ attempt. Do not continue past an error other than that expected `EINVAL` or past
 
 If a probe is stuck in uninterruptible kernel sleep (D state), `timeout -k` cannot reap it either,
 and its exit status does not prove it is gone. That is why a timeout or kill-after status (rc 124/137)
-does not trigger an automatic unbind: the block only restarts the udev queue and the recorded
-services and leaves `nvidia_rs` loaded. Recover from a separate console: unbind the device with
-`echo "$BDF" > /sys/bus/pci/drivers/nvidia_rs/unbind` (the `BDF` set at the top of the block), then
-`rmmod nvidia_rs`, or reboot. After either, run `udevadm control --start-exec-queue` (system-wide)
-and restore the recorded stock modules with `modprobe`.
+does not trigger an automatic unbind or a service restart: the block only thaws the udev queue,
+leaves the GPU-facing services stopped (they could open the device again, docs/GPU_BRINGUP_GUIDE.md
+stop rule) and leaves `nvidia_rs` loaded. Before the handoff the block prints
+`recovery: BDF=<bdf> stock_mods=<modules>` — copy that line into the operator's log, because these
+shell variables do not exist in a separate console. Recover from a separate console: set `BDF=<bdf>`
+from that line, unbind the device with `echo "$BDF" > /sys/bus/pci/drivers/nvidia_rs/unbind`, then
+`rmmod nvidia_rs`, or reboot. After either, run `udevadm control --start-exec-queue` (system-wide),
+restore the printed stock modules with `modprobe` in reverse of the printed (unload) order, and start
+the stopped GPU services (`systemctl start <services>` printed when the probe stopped).
 Note that while an RMAPI open is stuck in D state the unbind itself blocks: removal reaches
 `nv_rs_rmapi_node_gpu_remove`, which waits uninterruptibly for the open's runtime start-user count
 (kernel-open/nvidia/pci_driver.c:330 -> rmapi_node.c:12695), so that unbind cannot be interrupted from
