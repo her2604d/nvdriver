@@ -2808,13 +2808,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
-            crate::rmapi_node::activate_legacy_runtime(
+            if let Err(act_err) = crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
                 main_ctx_size,
                 vram_bytes,
                 userd_eligible,
-            )?;
+            ) {
+                let _ = restore_legacy_memory_baselines(pci, lease, profile.id.is_pascal());
+                return Err(act_err);
+            }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let init_power_mw = match legacy_ina3221 {
                 None => {
@@ -2877,78 +2880,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // Invalidate live power telemetry on legacy runtime retirement so a stopped
             // producer never leaves a stale reading in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
-            let mut restore_err: Option<i32> = None;
-            if profile.id.is_pascal() {
-                match lease.lock_register_io() {
-                    Ok(mut g) => {
-                        if let Some(base) = lease.gp100_hbm_baseline() {
-                            if restore_gp100_hbm_baseline(pci, &mut g, base) {
-                                lease.clear_gp100_hbm_baseline();
-                            } else {
-                                restore_err = Some(-5);
-                            }
-                        }
-                        if let Some(snap) = load_retained_gddr5x_baseline(pci) {
-                            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap)
-                                .is_ok()
-                            {
-                                clear_retained_gddr5x_baseline(pci);
-                            } else if restore_err.is_none() {
-                                restore_err = Some(-5);
-                            }
-                        }
-                        if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
-                            mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
-                            false,
-                        ) {
-                            let _ = exec_legacy_mmio_ops(&mut g, &[op]);
-                        }
-                    }
-                    Err(err) => {
-                        if lease.gp100_hbm_baseline().is_some() {
-                            nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32);
-                            restore_err = Some(err);
-                        }
-                        if load_retained_gddr5x_baseline(pci).is_some() && restore_err.is_none() {
-                            restore_err = Some(err);
-                        }
-                    }
-                }
-            }
+            let restore_err =
+                restore_legacy_memory_baselines(pci, lease, profile.id.is_pascal());
             let retired = crate::rmapi_node::deactivate_runtime(pci);
             return restore_err.or(park_err).map_or(retired, Err);
         }
     }
 
-    let mut restore_err: Option<i32> = None;
-    let has_gp100_hbm = lease.gp100_hbm_baseline().is_some();
-    let has_gddr5x = load_retained_gddr5x_baseline(pci).is_some();
-    if has_gp100_hbm || has_gddr5x {
-        match unsafe { lease.lock_register_io() } {
-            Ok(mut g) => {
-                if let Some(base) = lease.gp100_hbm_baseline() {
-                    if restore_gp100_hbm_baseline(pci, &mut g, base) {
-                        lease.clear_gp100_hbm_baseline();
-                    } else {
-                        restore_err = Some(-5);
-                    }
-                }
-                if let Some(snap) = load_retained_gddr5x_baseline(pci) {
-                    if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap).is_ok() {
-                        clear_retained_gddr5x_baseline(pci);
-                    } else if restore_err.is_none() {
-                        restore_err = Some(-5);
-                    }
-                }
-            }
-            Err(err) => {
-                if has_gp100_hbm {
-                    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32) };
-                }
-                restore_err = Some(err);
-            }
-        }
-    }
+    let restore_err = restore_legacy_memory_baselines(pci, lease, false);
 
     if let Some(err) = restore_err {
         Err(err)
@@ -2957,6 +2896,57 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         Err(-95)
     }
+}
+
+#[inline(never)]
+fn restore_legacy_memory_baselines(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    disable_pascal_fault_intr: bool,
+) -> Option<i32> {
+    use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal;
+    let has_gp100_hbm = lease.gp100_hbm_baseline().is_some();
+    let has_gddr5x = unsafe { load_retained_gddr5x_baseline(pci) }.is_some();
+    if !has_gp100_hbm && !has_gddr5x && !disable_pascal_fault_intr {
+        return None;
+    }
+    let mut restore_err: Option<i32> = None;
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut g) => {
+            if let Some(base) = lease.gp100_hbm_baseline() {
+                if unsafe { restore_gp100_hbm_baseline(pci, &mut g, base) } {
+                    lease.clear_gp100_hbm_baseline();
+                } else {
+                    restore_err = Some(-5);
+                }
+            }
+            if let Some(snap) = unsafe { load_retained_gddr5x_baseline(pci) } {
+                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap).is_ok() {
+                    unsafe { clear_retained_gddr5x_baseline(pci) };
+                } else if restore_err.is_none() {
+                    restore_err = Some(-5);
+                }
+            }
+            if disable_pascal_fault_intr
+                && let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
+                    mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
+                    false,
+                )
+            {
+                let _ = exec_legacy_mmio_ops(&mut g, &[op]);
+            }
+        }
+        Err(err) => {
+            if has_gp100_hbm {
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32) };
+                restore_err = Some(err);
+            }
+            if has_gddr5x && restore_err.is_none() {
+                restore_err = Some(err);
+            }
+        }
+    }
+    restore_err
 }
 
 /// Resolves the effective opt-in downward VRAM ceiling (MiB) for `pci`, honoring

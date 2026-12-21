@@ -285,6 +285,14 @@ pub trait Engine {
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
 
+    /// True on pre-Volta architectures (Maxwell `0xb06f` / Pascal `0xc06f`) whose
+    /// instance blocks use `gk104_chan_ramfc_write` (`+0xf4 = 0`, `+0x9c = 0x100`,
+    /// `+0xac = 0x1f`, `+0xb8 = 0xf800_0000`, `+0xfc = 0x1000_0010`) and have no
+    /// Volta subcontext table (`+0x298..0x69f`) or fault method buffer (`+0x220/+0x224`).
+    fn uses_pre_volta_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
     /// in the order the record stores them: `[high, low]`. Level 6 (the timer is running
@@ -405,6 +413,13 @@ pub trait Engine {
     /// = `word` (`fifo::ccsr_binding`: `0x80000000 | target << 28 | instance >> 12`).
     /// Level 6.
     fn bind(&mut self, gpu: u32, channel: u32, word: u32) -> NvStatus;
+
+    /// Runlist-aware channel bind: on Maxwell/Pascal (`gk104_chan_bind`), writes
+    /// `NV_PCCSR_CHANNEL_RUNLIST` (`0x800004 + 8 * channel` bits `[19:16]`) before
+    /// binding `0x800000 + 8 * channel`. Defaults to [`Self::bind`] for GV100+ and mocks.
+    fn bind_on_runlist(&mut self, gpu: u32, channel: u32, _runlist: u32, word: u32) -> NvStatus {
+        self.bind(gpu, channel, word)
+    }
 
     /// `_nv027689rm` -> KernelFifo+0x2d0 `_nv040207rm`: R `0x800004 + 8 * channel`,
     /// W the value `| 0x400` (`fifo::ccsr_enable_command(raw, true)`), then the status
@@ -3208,7 +3223,7 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::INVALID_STATE;
         };
-        let result = engine.bind(channel.gpu, channel.id, word);
+        let result = engine.bind_on_runlist(channel.gpu, channel.id, channel.runlist, word);
         if result != status::OK {
             return result;
         }
@@ -3295,10 +3310,11 @@ impl<A: RmAlloc> Table<A> {
                 space.fault_capable && replay,
             )))
         };
+        let pre_volta = engine.uses_pre_volta_ramfc(gpu);
         let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
             apply(engine, gpu, instance, op)
         });
-        if result == status::OK {
+        if result == status::OK && !pre_volta {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }
@@ -3306,7 +3322,7 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return Err(result);
         }
-        // `_nv028300rm`.
+        // `_nv028300rm` (GV100+) or `gk104_chan_ramfc_write` (Maxwell/Pascal).
         let policy = engine.ramfc_policy(gpu);
         let parameters = RamfcParameters {
             gpfifo_va: physical.gpfifo,
@@ -3328,7 +3344,13 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = if pre_volta {
+                image::ramfc_words_pre_volta(&parameters, &mut |op| {
+                    apply(engine, gpu, instance, op)
+                })
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -4239,7 +4261,7 @@ impl<A: RmAlloc> Table<A> {
                     bind_err = Some(status::INVALID_STATE);
                     break;
                 };
-                let result = engine.bind(channel.gpu, channel.id, word);
+                let result = engine.bind_on_runlist(channel.gpu, channel.id, channel.runlist, word);
                 if result != status::OK {
                     bind_err = Some(result);
                     break;
@@ -7908,5 +7930,41 @@ mod unit_tests {
             table.channels.iter().flatten().any(|ch| ch.id == 6),
         ];
         assert_eq!(remaining, [true, false]);
+    }
+
+    #[test]
+    fn pre_volta_ramfc_slots_match_gk104_and_omit_pbentry_trap() {
+        let params = RamfcParameters {
+            gpfifo_va: 0x1_2345_6000,
+            gpfifo_entries: 1024,
+            channel_id: 7,
+            veid: 3,
+            device_mask: 0,
+            default_device: 0,
+            acquire_timeout_ms: 0,
+            acquire_timeout_enabled: false,
+            privileged: true,
+            flag_3f9: true,
+            engine_mode_84c: Some(2),
+            method_buffer: Some(0xdead_beef_0000),
+        };
+        let slots = image::ramfc_pre_volta_slots(&params).unwrap();
+        assert!(slots.contains(&(0x10, 0xface)));
+        assert!(slots.contains(&(0x30, 0xffff_f902)));
+        assert!(slots.contains(&(0x48, 0x2345_6000)));
+        assert!(slots.contains(&(0x4c, 0x000a_0001)));
+        assert!(slots.contains(&(0x84, 0x2040_0000)));
+        assert!(slots.contains(&(0x94, 0x3000_0001)));
+        assert!(slots.contains(&(0x9c, 0x100)));
+        assert!(slots.contains(&(0xac, 0x1f)));
+        assert!(slots.contains(&(0xe4, 0x20)));
+        assert!(slots.contains(&(0xe8, 7)));
+        assert!(slots.contains(&(0xb8, 0xf800_0000)));
+        assert!(slots.contains(&(0xf8, 0x1000_3080)));
+        assert!(slots.contains(&(0xfc, 0x1000_0010)));
+        // Must NOT write 0xf4 (PBENTRY trap on Pascal), 0x218 (VEID), or 0x220/0x224 (method buffer).
+        assert!(!slots
+            .iter()
+            .any(|&(off, _)| matches!(off, 0xf4 | 0x218 | 0x220 | 0x224)));
     }
 }

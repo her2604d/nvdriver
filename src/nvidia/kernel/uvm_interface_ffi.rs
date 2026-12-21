@@ -887,20 +887,31 @@ unsafe fn register_live_gpu_inner(
     uuid: [u8; 16],
     pci_device_id: u32,
     fb_size_bytes: u64,
-    legacy_arch: Option<(nv_rs_core::gpu::chip_arch::ArchFamily, u32, u32, bool)>,
+    legacy_arch: Option<(
+        nv_rs_core::gpu::chip_arch::ArchFamily,
+        u32,
+        u32,
+        bool,
+        Option<[Option<u8>; 9]>,
+    )>,
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     fault_ring_cpu: usize,
     fault_ring_size: u32,
     pma_window: (u64, u64),
+    active_nvlink_mask: u32,
 ) {
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
-        if let Some((family, gpu_arch, gpu_implementation, ecc_enabled)) = legacy_arch {
+        desc.active_nvlink_mask = active_nvlink_mask;
+        if let Some((family, gpu_arch, gpu_implementation, ecc_enabled, copy_runlists)) =
+            legacy_arch
+        {
             desc.family = family;
             desc.gpu_arch = gpu_arch;
             desc.gpu_implementation = gpu_implementation;
             desc.ecc_enabled = ecc_enabled;
+            desc.copy_runlists = copy_runlists;
         }
         desc.gpu_id = gpu_id;
         desc.pci_dev_cookie = pci_dev_cookie;
@@ -952,6 +963,7 @@ pub(crate) unsafe fn register_live_gv100(
             fault_ring_cpu,
             fault_ring_size,
             pma_window,
+            0,
         );
     }
 }
@@ -974,6 +986,8 @@ pub(crate) unsafe fn register_live_legacy_gpu(
     gpu_arch: u32,
     gpu_implementation: u32,
     ecc_enabled: bool,
+    copy_runlists: Option<[Option<u8>; 9]>,
+    active_nvlink_mask: u32,
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     pma_window: (u64, u64),
@@ -984,12 +998,13 @@ pub(crate) unsafe fn register_live_legacy_gpu(
             uuid,
             pci_device_id,
             fb_size_bytes,
-            Some((family, gpu_arch, gpu_implementation, ecc_enabled)),
+            Some((family, gpu_arch, gpu_implementation, ecc_enabled, copy_runlists)),
             pci_dev_cookie,
             bar0_vaddr,
             0,
             0,
             pma_window,
+            active_nvlink_mask,
         );
     }
 }
@@ -2110,8 +2125,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             }
             return st.0;
         }
-        let binding = crate::rmapi_node::uvm_hw_bind_ce_channel(
-            gpu_id, lifetime, u32::from(hw_chid), pde3, gpfifo_va, p.num_gp_fifo_entries, userd_phys,
+        let binding = crate::rmapi_node::uvm_hw_bind_ce_channel_on_runlist(
+            gpu_id,
+            lifetime,
+            u32::from(hw_chid),
+            runlist,
+            pde3,
+            gpfifo_va,
+            p.num_gp_fifo_entries,
+            userd_phys,
         );
         let inst_phys = match binding {
             Ok(inst_phys) => inst_phys,
