@@ -59,8 +59,14 @@ const DP_GET_CAPS_DSC_BYTES: usize = 28;
 
 pub const SIZE_580_GPU_GET_INFO_V2: usize = 564;
 pub const SIZE_620_GPU_GET_INFO_V2: usize = 588;
+/// 610.43.03 `0x2080_0102` (`GPU_GET_INFO_V2`) has 72 entries (indices `0x00..=0x47`, 580 bytes).
+pub const SIZE_610_GPU_GET_INFO_V2: usize = 580;
 pub const GPU_INFO_V2_MAX_580: usize = 70;
 pub const GPU_INFO_V2_MAX_620: usize = 73;
+pub const GPU_INFO_V2_MAX_610: usize = 72;
+/// Highest `NV2080_CTRL_GPU_INFO_INDEX_*` supported by 610.43.03: the 580 set plus the two
+/// coherent-caching entries (`0x46`, `0x47`); CXL (`0x48`) is only in 620.
+pub const GPU_INFO_INDEX_MAX_610: u32 = 0x47;
 /// Highest `NV2080_CTRL_GPU_INFO_INDEX_*` supported by 580.178.04 (`0x00..=0x45`, 70 items).
 pub const GPU_INFO_INDEX_MAX_580: u32 = 0x45;
 /// Highest `NV2080_CTRL_GPU_INFO_INDEX_*` supported by 620.73.04 (`0x00..=0x48`, 73 items).
@@ -125,11 +131,33 @@ const FAN_COOLER_STATUS_ENTRY_620: usize = 52;
 
 pub const SIZE_580_PMGR_PWR_POLICY_INFO: usize = 8_620;
 pub const SIZE_620_PMGR_PWR_POLICY_INFO: usize = 20_512;
+/// 610.43.03 `NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO_PARAMS` (accepted next to 580/620).
+pub const SIZE_610_PMGR_PWR_POLICY_INFO: usize = 20_000;
 const PWR_POLICY_COUNT_580: usize = 32;
 const PWR_POLICY_ENTRY_580: usize = 228;
 const PWR_POLICY_ENTRY_620: usize = 260;
 const PWR_POLICY_REL_COUNT_580: usize = 32;
 const PWR_POLICY_REL_ENTRY_SIZE: usize = 36;
+
+/// 610.43.03 userspace sizes for the power/clock telemetry controls whose layouts grew
+/// beyond the 580.178.04 tables (sizes from live `libnvidia-ml.so.610.43.03` ioctl captures).
+pub const CMD_CLK_DOMAINS_GET_INFO: u32 = 0x2080_9019;
+pub const SIZE_580_CLK_DOMAINS_GET_INFO: usize = 10_800;
+pub const SIZE_610_CLK_DOMAINS_GET_INFO: usize = 12_336;
+pub const CMD_PERF_PSTATES_GET_INFO: u32 = 0x2080_a0a7;
+pub const SIZE_580_PERF_PSTATES_GET_INFO: usize = 14_988;
+pub const SIZE_610_PERF_PSTATES_GET_INFO: usize = 17_676;
+pub const CMD_PERF_PSTATES_GET_STATUS: u32 = 0x2080_a0a8;
+pub const SIZE_580_PERF_PSTATES_GET_STATUS: usize = 19_724;
+pub const SIZE_610_PERF_PSTATES_GET_STATUS: usize = 32_908;
+pub const CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_a613;
+pub const SIZE_580_PMGR_PWR_MONITOR_GET_STATUS: usize = 16_916;
+pub const SIZE_610_PMGR_PWR_MONITOR_GET_STATUS: usize = 79_936;
+pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
+pub const SIZE_580_PMGR_PWR_POLICY_GET_CONTROL: usize = 4_432;
+pub const SIZE_610_PMGR_PWR_POLICY_GET_CONTROL: usize = 13_840;
+const CLK_DOMAIN_COUNT: usize = 10;
+const CLK_DOMAIN_ENTRY_610: usize = 0x180;
 
 /// `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS`: 56 B in 580, 320 B in 615/620/621.
 pub const SIZE_580_GPU_FABRIC_PROBE_INFO: usize = 56;
@@ -284,7 +312,9 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
     match (cmd, params_len) {
         (CMD_DISP_SYSTEM_GET_ACTIVE, SIZE_620_DISP_GET_ACTIVE) => Some(SIZE_580_DISP_GET_ACTIVE),
         (CMD_DISP_DP_GET_CAPS, SIZE_620_DISP_DP_GET_CAPS) => Some(SIZE_580_DISP_DP_GET_CAPS),
-        (CMD_GPU_GET_INFO_V2, SIZE_620_GPU_GET_INFO_V2) => Some(SIZE_580_GPU_GET_INFO_V2),
+        (CMD_GPU_GET_INFO_V2, SIZE_620_GPU_GET_INFO_V2 | SIZE_610_GPU_GET_INFO_V2) => {
+            Some(SIZE_580_GPU_GET_INFO_V2)
+        }
         (CMD_GPU_GET_NAME_STRING, SIZE_620_GPU_GET_NAME) => Some(SIZE_580_GPU_GET_NAME),
         (CMD_GPU_QUERY_ECC_STATUS, SIZE_620_GPU_ECC_STATUS | SIZE_595_GPU_ECC_STATUS) => {
             Some(SIZE_580_GPU_ECC_STATUS)
@@ -304,8 +334,24 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_PMGR_PWR_MONITOR_GET_INFO, SIZE_620_PMGR_PWR_MONITOR_INFO) => {
             Some(SIZE_580_PMGR_PWR_MONITOR_INFO)
         }
-        (CMD_PMGR_PWR_POLICY_GET_INFO, SIZE_620_PMGR_PWR_POLICY_INFO) => {
-            Some(SIZE_580_PMGR_PWR_POLICY_INFO)
+        (
+            CMD_PMGR_PWR_POLICY_GET_INFO,
+            SIZE_620_PMGR_PWR_POLICY_INFO | SIZE_610_PMGR_PWR_POLICY_INFO,
+        ) => Some(SIZE_580_PMGR_PWR_POLICY_INFO),
+        (CMD_PMGR_PWR_MONITOR_GET_STATUS, SIZE_610_PMGR_PWR_MONITOR_GET_STATUS) => {
+            Some(SIZE_580_PMGR_PWR_MONITOR_GET_STATUS)
+        }
+        (CMD_PMGR_PWR_POLICY_GET_CONTROL, SIZE_610_PMGR_PWR_POLICY_GET_CONTROL) => {
+            Some(SIZE_580_PMGR_PWR_POLICY_GET_CONTROL)
+        }
+        (CMD_CLK_DOMAINS_GET_INFO, SIZE_610_CLK_DOMAINS_GET_INFO) => {
+            Some(SIZE_580_CLK_DOMAINS_GET_INFO)
+        }
+        (CMD_PERF_PSTATES_GET_INFO, SIZE_610_PERF_PSTATES_GET_INFO) => {
+            Some(SIZE_580_PERF_PSTATES_GET_INFO)
+        }
+        (CMD_PERF_PSTATES_GET_STATUS, SIZE_610_PERF_PSTATES_GET_STATUS) => {
+            Some(SIZE_580_PERF_PSTATES_GET_STATUS)
         }
         (CMD_BINARY_API_108, SIZE_620_BINAPI_108) => Some(SIZE_580_BINAPI_108),
         _ => None,
@@ -449,6 +495,56 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
                 && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_INFO =>
         {
             // Output-only control.
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_INFO
+            if r620_in.len() == SIZE_610_PMGR_PWR_POLICY_INFO
+                && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_INFO =>
+        {
+            // Output-only control.
+            Ok(())
+        }
+        CMD_PMGR_PWR_MONITOR_GET_STATUS
+            if r620_in.len() == SIZE_610_PMGR_PWR_MONITOR_GET_STATUS
+                && v580_out.len() == SIZE_580_PMGR_PWR_MONITOR_GET_STATUS =>
+        {
+            // The 610 struct sends the channel mask at +0x04; 580 GSP-RM expects the
+            // `0xff` selector at +0x00 and the same mask at +0x04.
+            let mask = rd32(r620_in, 0x04);
+            wr32(v580_out, 0x00, 0xff);
+            wr32(v580_out, 0x04, mask);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_CONTROL
+            if r620_in.len() == SIZE_610_PMGR_PWR_POLICY_GET_CONTROL
+                && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL =>
+        {
+            // Input `policyMask` stays at +0x10 between 610 and 580; GSP-RM's answer for
+            // the 610 mask is resolved by the 610 reply fallback in gsp_route.
+            copy(&mut v580_out[..0x14], &r620_in[..0x14]);
+            Ok(())
+        }
+        CMD_CLK_DOMAINS_GET_INFO
+            if r620_in.len() == SIZE_610_CLK_DOMAINS_GET_INFO
+                && v580_out.len() == SIZE_580_CLK_DOMAINS_GET_INFO =>
+        {
+            // Output-only control.
+            Ok(())
+        }
+        CMD_PERF_PSTATES_GET_INFO
+            if r620_in.len() == SIZE_610_PERF_PSTATES_GET_INFO
+                && v580_out.len() == SIZE_580_PERF_PSTATES_GET_INFO =>
+        {
+            // Output-only control.
+            Ok(())
+        }
+        CMD_PERF_PSTATES_GET_STATUS
+            if r620_in.len() == SIZE_610_PERF_PSTATES_GET_STATUS
+                && v580_out.len() == SIZE_580_PERF_PSTATES_GET_STATUS =>
+        {
+            // Request selects the pstate/domain mask at +0x04 (0x49 on nvidia-smi);
+            // the 580 request carries the same input word.
+            copy(&mut v580_out[..12], &r620_in[..12]);
             Ok(())
         }
         CMD_NVLINK_GET_PLATFORM_INFO
@@ -759,6 +855,112 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             copy(&mut r620_out[0x5000..0x5004], &v580_in[0x1cd8..0x1cdc]);
             Ok(())
         }
+        CMD_PMGR_PWR_POLICY_GET_INFO
+            if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_INFO
+                && r620_out.len() == SIZE_610_PMGR_PWR_POLICY_INFO =>
+        {
+            // 610 NVML reads bit 2 of +0x04 (policy info supported) and bit 1 of +0x98
+            // (policy 1 present); the limits sit at +0x2cc/+0x2d0/+0x2d4. They are the
+            // limits of the GPU-ceiling policy (type 0x900), entry 2 on Turing GSP-RM:
+            // 580 policy entries start at 0x4c (stride 0xe4), header word 0x30 at
+            // 0x58 + i*0xe4, limits at header+8/+12/+16.
+            zero(r620_out);
+            wr32(r620_out, 0x04, 0x4);
+            wr32(r620_out, 0x98, 0x2);
+            let mut min_mw = rd32(v580_in, 0x228);
+            let mut def_mw = rd32(v580_in, 0x22c);
+            let mut max_mw = rd32(v580_in, 0x230);
+            let mut i = 0usize;
+            while i < 32 {
+                let h = 0x58 + i * 0xe4;
+                if rd32(v580_in, h) == 0x30 && rd32(v580_in, h + 4) == 0x900 {
+                    min_mw = rd32(v580_in, h + 8);
+                    def_mw = rd32(v580_in, h + 12);
+                    max_mw = rd32(v580_in, h + 16);
+                    break;
+                }
+                i += 1;
+            }
+            wr32(r620_out, 0x2cc, min_mw);
+            wr32(r620_out, 0x2d0, def_mw);
+            wr32(r620_out, 0x2d4, max_mw);
+            Ok(())
+        }
+        CMD_PMGR_PWR_MONITOR_GET_STATUS
+            if v580_in.len() == SIZE_580_PMGR_PWR_MONITOR_GET_STATUS
+                && r620_out.len() == SIZE_610_PMGR_PWR_MONITOR_GET_STATUS =>
+        {
+            // 610 NVML reads the board total power (mW) at +0x1558 of the 79,936-byte reply.
+            zero(r620_out);
+            let mw = rd32(v580_in, 0x008);
+            wr32(r620_out, 0x24, mw);
+            wr32(r620_out, 0x40, mw);
+            wr32(r620_out, 0x1558, mw);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_CONTROL
+            if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL
+                && r620_out.len() == SIZE_610_PMGR_PWR_POLICY_GET_CONTROL =>
+        {
+            // 610 NVML reads `Requested Power Limit` (mW) at +0x1a0; the 580 GSP-RM reply
+            // carries it at +0x110 (0x208 is the 580 CPU-RM fallback offset).
+            zero(r620_out);
+            copy(&mut r620_out[0x0c..0x10], &v580_in[0x0c..0x10]);
+            wr32(r620_out, 0x1a0, rd32(v580_in, 0x110));
+            Ok(())
+        }
+        CMD_CLK_DOMAINS_GET_INFO
+            if v580_in.len() == SIZE_580_CLK_DOMAINS_GET_INFO
+                && r620_out.len() == SIZE_610_CLK_DOMAINS_GET_INFO =>
+        {
+            // 610 NVML needs the clock-domain flags in its 0x180-byte entry layout. The
+            // ten legacy domains are fixed; write their canonical flags directly so the
+            // 610 domain map (and thus Max Clocks) never depends on the GSP-RM 580 stride.
+            zero(r620_out);
+            copy(&mut r620_out[..0x30], &v580_in[..0x30]);
+            const DOMAIN_FLAGS: [u32; CLK_DOMAIN_COUNT] =
+                [1, 2, 0x10, 4, 8, 0x10_0000, 0x8_0000, 0x40, 0x20_0000, 0x20];
+            let mut i = 0usize;
+            while i < CLK_DOMAIN_COUNT {
+                let d = 0x30 + i * CLK_DOMAIN_ENTRY_610;
+                wr32(r620_out, d + 4, DOMAIN_FLAGS[i]);
+                i += 1;
+            }
+            Ok(())
+        }
+        CMD_PERF_PSTATES_GET_INFO
+            if v580_in.len() == SIZE_580_PERF_PSTATES_GET_INFO
+                && r620_out.len() == SIZE_610_PERF_PSTATES_GET_INFO =>
+        {
+            // Minimal 610 pstate table header NVML needs to locate the Max Clocks entries;
+            // the clock values themselves come from the 610 PSTATES_GET_STATUS reply.
+            zero(r620_out);
+            wr32(r620_out, 0x04, 0x49);
+            wr32(r620_out, 0x08, 0x35);
+            wr32(r620_out, 0xd00, 0x1);
+            wr32(r620_out, 0xd08, 0x40402);
+            Ok(())
+        }
+        CMD_PERF_PSTATES_GET_STATUS
+            if v580_in.len() == SIZE_580_PERF_PSTATES_GET_STATUS
+                && r620_out.len() == SIZE_610_PERF_PSTATES_GET_STATUS =>
+        {
+            // The Turing 580.178.04 GSP-RM reply keeps the same header block at 0x000 and
+            // the same two 10-record P-state clock tables, relocated: 0x744 -> 0xc18 and
+            // 0xe7c -> 0x1824 (the second copy holds the populated maxima NVML reads at
+            // +0x1838 graphics, +0x1878 memory, +0x18d8 video).
+            zero(r620_out);
+            copy(&mut r620_out[..0x150], &v580_in[..0x150]);
+            copy(
+                &mut r620_out[0xc18..0xc18 + 0x144],
+                &v580_in[0x744..0x744 + 0x144],
+            );
+            copy(
+                &mut r620_out[0x1824..0x1824 + 0x144],
+                &v580_in[0xe7c..0xe7c + 0x144],
+            );
+            Ok(())
+        }
         CMD_BINARY_API_108
             if v580_in.len() == SIZE_580_BINAPI_108 && r620_out.len() == SIZE_620_BINAPI_108 =>
         {
@@ -810,14 +1012,16 @@ impl GpuInfoV2Plan {
     }
 }
 
-/// Validates a 588-byte R620 `0x2080_0102` request and builds a [`GpuInfoV2Plan`].
+/// Validates a 588-byte R620 or 580-byte R610 `0x2080_0102` request and builds a [`GpuInfoV2Plan`].
 #[inline(never)]
 pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
-    if r620_in.len() != SIZE_620_GPU_GET_INFO_V2 {
-        return Err(status::INVALID_ARGUMENT.0);
-    }
+    let (max_count, max_index) = match r620_in.len() {
+        SIZE_620_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_620, GPU_INFO_INDEX_MAX_620),
+        SIZE_610_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_610, GPU_INFO_INDEX_MAX_610),
+        _ => return Err(status::INVALID_ARGUMENT.0),
+    };
     let count = idx::u32(r620_in, 0) as usize;
-    if count == 0 || count > GPU_INFO_V2_MAX_620 {
+    if count == 0 || count > max_count {
         return Err(status::INVALID_ARGUMENT.0);
     }
     let mut plan = GpuInfoV2Plan {
@@ -829,7 +1033,7 @@ pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
     let mut i = 0usize;
     while i < count {
         let idx = idx::u32(r620_in, 4 + i * 8);
-        if idx > GPU_INFO_INDEX_MAX_620 {
+        if idx > max_index {
             return Err(status::INVALID_ARGUMENT.0);
         }
         if idx <= GPU_INFO_INDEX_MAX_580 {
@@ -1781,5 +1985,164 @@ mod tests {
             CMD_FB_GET_REMAPPED_BANKS,
             16
         ));
+    }
+
+    #[test]
+    fn r610_power_clock_controls_translate_to_r580() {
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_POLICY_GET_INFO, 20_000),
+            Some(8_620)
+        );
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_MONITOR_GET_STATUS, 79_936),
+            Some(16_916)
+        );
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_POLICY_GET_CONTROL, 13_840),
+            Some(4_432)
+        );
+        assert_eq!(
+            target_580_size(CMD_CLK_DOMAINS_GET_INFO, 12_336),
+            Some(10_800)
+        );
+        assert_eq!(
+            target_580_size(CMD_PERF_PSTATES_GET_INFO, 17_676),
+            Some(14_988)
+        );
+        assert_eq!(
+            target_580_size(CMD_PERF_PSTATES_GET_STATUS, 32_908),
+            Some(19_724)
+        );
+        assert_eq!(
+            target_580_size(CMD_PMGR_PWR_MONITOR_GET_STATUS, 16_916),
+            None
+        );
+
+        // 0x2080_a613: channel mask moves to the 580 request (+0x04/+0x00=0xff), total power
+        // (mW) lands at +0x1558 of the 79,936-byte 610 reply.
+        let mut req = vec![0u8; SIZE_610_PMGR_PWR_MONITOR_GET_STATUS];
+        wr32(&mut req, 4, 0x81fff);
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_MONITOR_GET_STATUS];
+        encode_single_req(CMD_PMGR_PWR_MONITOR_GET_STATUS, &req, &mut v580).unwrap();
+        assert_eq!(rd32(&v580, 0), 0xff);
+        assert_eq!(rd32(&v580, 4), 0x81fff);
+        wr32(&mut v580, 0x008, 50_510);
+        let mut out = vec![0xffu8; SIZE_610_PMGR_PWR_MONITOR_GET_STATUS];
+        decode_single_reply(CMD_PMGR_PWR_MONITOR_GET_STATUS, &v580, &mut out).unwrap();
+        assert_eq!(rd32(&out, 0x1558), 50_510);
+
+        // 0x2080_a618: limits of the type-0x900 policy entry (580 entry 2 at 0x220:
+        // header 0x30/0x900, limits at 0x228/0x22c/0x230) land at 610 +0x2cc/+0x2d0/+0x2d4.
+        let req = vec![0u8; SIZE_610_PMGR_PWR_POLICY_INFO];
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_INFO];
+        encode_single_req(CMD_PMGR_PWR_POLICY_GET_INFO, &req, &mut v580).unwrap();
+        wr32(&mut v580, 0x220, 0x30);
+        wr32(&mut v580, 0x224, 0x900);
+        wr32(&mut v580, 0x228, 100_000);
+        wr32(&mut v580, 0x22c, 225_000);
+        wr32(&mut v580, 0x230, 225_000);
+        let mut out = vec![0xffu8; SIZE_610_PMGR_PWR_POLICY_INFO];
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_INFO, &v580, &mut out).unwrap();
+        assert_eq!(rd32(&out, 0x04), 0x4);
+        assert_eq!(rd32(&out, 0x98), 0x2);
+        assert_eq!(rd32(&out, 0x2cc), 100_000);
+        assert_eq!(rd32(&out, 0x2d0), 225_000);
+        assert_eq!(rd32(&out, 0x2d4), 225_000);
+
+        // 0x2080_a61a: policyMask stays 0x4 in the 580 request; the 580 GSP-RM reply
+        // carries Requested Power Limit at +0x110, written to 610 +0x1a0.
+        let mut req = vec![0u8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
+        wr32(&mut req, 0x10, 4);
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+        encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req, &mut v580).unwrap();
+        assert_eq!(rd32(&v580, 0x10), 4);
+        wr32(&mut v580, 0x0c, 0xff);
+        wr32(&mut v580, 0x10, 4);
+        wr32(&mut v580, 0x110, 225_000);
+        let mut out = vec![0xffu8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
+        assert_eq!(rd32(&out, 0x0c), 0xff);
+        assert_eq!(rd32(&out, 0x1a0), 225_000);
+
+        // 0x2080_9019: canonical domain flags land in the 610 0x180-byte entries
+        // regardless of the GSP-RM 580 entry stride.
+        let flags = [
+            1u32, 2, 0x10, 4, 8, 0x10_0000, 0x8_0000, 0x40, 0x20_0000, 0x20,
+        ];
+        let req = vec![0u8; SIZE_610_CLK_DOMAINS_GET_INFO];
+        let mut v580 = vec![0u8; SIZE_580_CLK_DOMAINS_GET_INFO];
+        encode_single_req(CMD_CLK_DOMAINS_GET_INFO, &req, &mut v580).unwrap();
+        wr32(&mut v580, 0x04, 0x3ff);
+        let mut out = vec![0xffu8; SIZE_610_CLK_DOMAINS_GET_INFO];
+        decode_single_reply(CMD_CLK_DOMAINS_GET_INFO, &v580, &mut out).unwrap();
+        assert_eq!(rd32(&out, 0x04), 0x3ff);
+        for (i, flag) in flags.iter().enumerate() {
+            assert_eq!(rd32(&out, 0x30 + i * CLK_DOMAIN_ENTRY_610 + 4), *flag);
+        }
+
+        // 0x2080_a0a7 / a0a8: max clocks from the populated 580 P-state table copy:
+        // GPC +0xe90, MCLK +0xed0, NVDCLK +0xf30 -> +0x1838/+0x1878/+0x18d8.
+        let req = vec![0u8; SIZE_610_PERF_PSTATES_GET_INFO];
+        let mut v580 = vec![0u8; SIZE_580_PERF_PSTATES_GET_INFO];
+        encode_single_req(CMD_PERF_PSTATES_GET_INFO, &req, &mut v580).unwrap();
+        let mut out = vec![0xffu8; SIZE_610_PERF_PSTATES_GET_INFO];
+        decode_single_reply(CMD_PERF_PSTATES_GET_INFO, &v580, &mut out).unwrap();
+        assert_eq!(rd32(&out, 0x04), 0x49);
+        assert_eq!(rd32(&out, 0x08), 0x35);
+        assert_eq!(rd32(&out, 0xd00), 1);
+        assert_eq!(rd32(&out, 0xd08), 0x40402);
+
+        let mut req = vec![0u8; SIZE_610_PERF_PSTATES_GET_STATUS];
+        wr32(&mut req, 4, 0x49);
+        let mut v580 = vec![0u8; SIZE_580_PERF_PSTATES_GET_STATUS];
+        encode_single_req(CMD_PERF_PSTATES_GET_STATUS, &req, &mut v580).unwrap();
+        assert_eq!(rd32(&v580, 4), 0x49);
+        wr32(&mut v580, 0x04, 0x49);
+        wr32(&mut v580, 0x744, 0x404);
+        wr32(&mut v580, 0x758, 2_100_000);
+        wr32(&mut v580, 0xe7c, 0x404);
+        wr32(&mut v580, 0xe84, 8);
+        wr32(&mut v580, 0xe90, 2_100_000);
+        wr32(&mut v580, 0xec8, 7_001_000);
+        wr32(&mut v580, 0xed0, 7_001_000);
+        wr32(&mut v580, 0xf30, 1_950_000);
+        wr32(&mut v580, 0xfbc, 705_000);
+        let mut out = vec![0xffu8; SIZE_610_PERF_PSTATES_GET_STATUS];
+        decode_single_reply(CMD_PERF_PSTATES_GET_STATUS, &v580, &mut out).unwrap();
+        assert_eq!(rd32(&out, 0x04), 0x49);
+        assert_eq!(rd32(&out, 0xc18 + 0x14), 2_100_000);
+        assert_eq!(rd32(&out, 0x1824), 0x404);
+        assert_eq!(rd32(&out, 0x1838), 2_100_000);
+        assert_eq!(rd32(&out, 0x1878), 7_001_000);
+        assert_eq!(rd32(&out, 0x18d8), 1_950_000);
+        assert_eq!(rd32(&out, 0x1964), 705_000);
+
+        // 0x2080_0102: the 610 request has 72 entries (indices 0x00..=0x47, 580 bytes); the
+        // 580 GSP-RM gets only indices <= 0x45 and answers 0x46/0x47 itself.
+        assert_eq!(
+            target_580_size(CMD_GPU_GET_INFO_V2, SIZE_610_GPU_GET_INFO_V2),
+            Some(SIZE_580_GPU_GET_INFO_V2)
+        );
+        let mut r610 = vec![0u8; SIZE_610_GPU_GET_INFO_V2];
+        wr32(&mut r610, 0, 72);
+        for i in 0..72usize {
+            wr32(&mut r610, 4 + i * 8, i as u32);
+        }
+        let plan = gpu_info_v2_plan(&r610).unwrap();
+        assert_eq!(plan.total_count, 72);
+        assert_eq!(plan.forwarded_len, 70);
+        let mut v580 = vec![0u8; SIZE_580_GPU_GET_INFO_V2];
+        gpu_info_v2_encode_batch(&plan, 0, 70, &r610, &mut v580);
+        assert_eq!(rd32(&v580, 0), 70);
+        assert_eq!(rd32(&v580, 4 + 69 * 8), 0x45);
+        wr32(&mut v580, 4 + 69 * 8 + 4, 0x1234);
+        gpu_info_v2_decode_batch(&plan, 0, 70, &v580, &mut r610);
+        gpu_info_v2_fill_r620_only(&plan, &mut r610);
+        assert_eq!(rd32(&r610, 4 + 69 * 8 + 4), 0x1234);
+        assert_eq!(rd32(&r610, 4 + 70 * 8 + 4), 0);
+        assert_eq!(rd32(&r610, 4 + 71 * 8 + 4), 0);
+        // An index CXL (0x48) is not part of the 610 interface.
+        wr32(&mut r610, 4 + 71 * 8, 0x48);
+        assert!(gpu_info_v2_plan(&r610).is_err());
     }
 }

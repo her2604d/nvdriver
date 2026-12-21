@@ -372,6 +372,23 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
+/// R610 (610.43.03) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:
+/// sizes from `libnvidia-ml.so.610.43.03` captures on a CMP 50HX (stock 610.43.03 and nvdriver).
+/// Only the controls with a verified translation are listed; other 610 resizes stay refused.
+pub const fn r610_resized_control(cmd: u32) -> Option<u32> {
+    match cmd {
+        0x2080_0102 => Some(580),
+        0x2080_9019 => Some(12_336),
+        0x2080_a0a7 => Some(17_676),
+        0x2080_a0a8 => Some(32_908),
+        0x2080_a06e => Some(12),
+        0x2080_a613 => Some(79_936),
+        0x2080_a618 => Some(20_000),
+        0x2080_a61a => Some(13_840),
+        _ => None,
+    }
+}
+
 /// R595 (595.112.07) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:
 /// sizes from the 595 `nv-kernel.o_binary` export table, equal to `libcuda.so.595.112.07`'s
 /// paramsSize immediates. Other 595 resizes stay refused (no verified translation).
@@ -384,9 +401,10 @@ pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
-/// Whether `size` is the R620 or R595 size of `cmd` (accepted next to the 580 table size).
+/// Whether `size` is the R620, R610 or R595 size of `cmd` (accepted next to the 580 table size).
 pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
     matches!(r620_resized_control(cmd), Some(s) if s == size)
+        || matches!(r610_resized_control(cmd), Some(s) if s == size)
         || matches!(r595_resized_control(cmd), Some(s) if s == size)
 }
 

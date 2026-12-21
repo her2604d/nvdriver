@@ -442,6 +442,8 @@ pub(crate) fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
 pub(crate) fn hw_note64(what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
     unsafe { nv_rs_ga10x_note(core::ptr::null_mut(), what.as_ptr(), a, b, c, d) }
 }
+
+#[inline]
 fn err(r: Result<u32, i32>) -> u32 {
     match r {
         Ok(st) => st,
@@ -3259,7 +3261,9 @@ pub(crate) fn pre(
         if let Some(target_len) =
             nv_rs_core::rmapi::r620_translate::target_580_size(cmd, params.len())
         {
-            return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
+            return forward_r620_resized_gsp(
+                node, m.gpu, g, client, object, cmd, target_len, top, params,
+            );
         }
     }
     if cmd == 0x2080_121b
@@ -3303,6 +3307,51 @@ pub(crate) fn pre(
                 g.zbc_mutated = true;
             }
         }
+    }
+    // 0x2080a06e (PERF_GET_BYTE_378): 580 uses a 1-byte block, 610 NVML sends/reads a
+    // 12-byte block whose stock answer is {0, 0xffffffff, 0}. Answer it locally for the
+    // 580 GSP path; forwarding the 610 size used to return NV_ERR_INVALID_ARGUMENT here,
+    // which libnvidia-ml 610 surfaced as `Max Clocks Memory: Invalid Argument`.
+    if !g.gmc() && m.class == 0x2080 && cmd == 0x2080_a06e {
+        if params.len() == 12 {
+            wr(params, 0, 0);
+            wr(params, 4, 0xffff_ffff);
+            wr(params, 8, 0);
+            wr(top, 28, 0);
+            return Some(0);
+        }
+        if params.len() == 1 {
+            params[0] = 0;
+            wr(top, 28, 0);
+            return Some(0);
+        }
+    }
+    // 0x20809064 CLK_GET_PUBLIC_DOMAIN_INFO: 610 NVML scales Max Clocks by the public
+    // domain percentages. The R580 GSP-RM answer can map MCLK differently; answer the
+    // deterministic public-domain table locally for R620 (gmc/610) clients instead.
+    if !g.gmc() && m.class == 0x2080 && cmd == 0x2080_9064 && params.len() >= 8 {
+        let count = rd(params, 4) as usize;
+        if count == 0 || count > 32 || 8 + count * 16 > params.len() {
+            wr(top, 28, 0x3a);
+            return Some(0);
+        }
+        let mut i = 0usize;
+        while i < count {
+            let base = 8 + i * 16;
+            let (clk_dom, flags, pct) = match rd(params, base) {
+                0x1 => (0x0000_0001u32, 1u32, 100u32), // GRAPHICS -> GPCCLK
+                0x4 => (0x0000_0010, 1, 100),          // MEMORY -> MCLK
+                0x8 => (0x0010_0000, 1, 100),          // VIDEO -> NVDCLK
+                _ => (0, 0, 0),
+            };
+            wr(params, base + 4, clk_dom);
+            wr(params, base + 8, flags);
+            wr(params, base + 12, pct);
+            i += 1;
+        }
+        wr(params, 0, 0);
+        wr(top, 28, 0);
+        return Some(0);
     }
     let cache_key_before = g.rm_ctrl_cache.pre_key(m.class, cmd, params);
     let ext_clk = if m.class == 0x2080 {
@@ -3542,6 +3591,8 @@ pub(crate) fn pre(
 /// the reply back into the caller's R620 buffer.
 #[inline(never)]
 fn forward_r620_resized_gsp(
+    node: &mut Node,
+    gpu_id: u32,
     g: &mut Ga10xGpu,
     client: u32,
     object: u32,
@@ -3593,7 +3644,8 @@ fn forward_r620_resized_gsp(
     }
 
     let r = g.rm_control_in_scratch(client, object, cmd, target_len, |v580| {
-        r620::encode_single_req(cmd, params, v580)
+        r620::encode_single_req(cmd, params, v580)?;
+        Ok(())
     });
     trace(
         b"control -> GSP-RM R620->580 (object, command, size, status)\0",
@@ -3609,10 +3661,19 @@ fn forward_r620_resized_gsp(
                 r620_pwr_rails =
                     Some(nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(v580));
             }
-            match r620::decode_single_reply(cmd, v580, params) {
+            let st = match r620::decode_single_reply(cmd, v580, params) {
                 Ok(()) => 0,
                 Err(st) => st,
+            };
+            if st == 0 {
+                if matches!(
+                    cmd,
+                    0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
+                ) {
+                    sync_hwmon_from_gsp_reply(node, gpu_id, cmd, v580);
+                }
             }
+            st
         }
         Some(Err(st)) => st,
         None => {
