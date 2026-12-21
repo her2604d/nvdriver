@@ -112,8 +112,10 @@ is unloaded); it is validated at the top of the block, exported to its child pro
 `pci_target`, both unbind paths, the launcher `--bdf`, the information path and manual recovery.
 
 ```text
-# full offline validation gate before any hardware run (docs/GPU_BRINGUP_GUIDE.md section 3)
-sh tools/validate_all.sh || exit 1
+# full validation gate before any hardware run (docs/GPU_BRINGUP_GUIDE.md section 3). It is not
+# strictly offline: it includes the live control check (tools/run_live_control.py), which loads
+# and unloads nvidia_rs with an empty pci_target. NV_RS_SKIP_LIVE=0 keeps that check enabled.
+NV_RS_SKIP_LIVE=0 sh tools/validate_all.sh || exit 1
 # build (per arm: master f0d31766, or f0d31766 + merge of #1858 head 17b6178b)
 LLVM=1 make modules || exit 1
 python3 tools/check_kernel_module.py || exit 1
