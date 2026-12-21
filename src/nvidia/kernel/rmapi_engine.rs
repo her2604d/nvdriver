@@ -5343,7 +5343,14 @@ impl LiveEngine {
         gpfifo_entries: u32,
         userd_phys: u64,
     ) -> Result<u64, (NvStatus, Option<u64>)> {
-        if !self.active || self.pci.is_null() || pde3 == 0 || !gpfifo_entries.is_power_of_two() {
+        if !self.active
+            || self.pci.is_null()
+            || pde3 == 0
+            || !gpfifo_entries.is_power_of_two()
+            || hw_chid < nv_rs_core::uvm::interface_dispatch::UVM_CE_HW_CHID_BASE
+            || hw_chid >= nv_rs_core::uvm::interface_dispatch::UVM_CE_HW_CHID_END
+            || hw_chid >= self.num_channels
+        {
             return Err((status::INVALID_STATE, None));
         }
         // Allocate or reuse the hidden BAR2 fault method buffer BEFORE saving
@@ -10148,8 +10155,10 @@ impl Engine for LiveEngine {
     }
 
     fn kernel_ids(&mut self, _gpu: u32) -> KernelIds {
+        // Reserve UVM's CE CCSR channel range (`64..320`, blocks `8..40`) so RM channel
+        // allocation and UVM CE CCSR bind/runlist programming stay strictly disjoint.
         KernelIds {
-            channel_blocks: 0,
+            channel_blocks: nv_rs_core::uvm::interface_dispatch::UVM_CE_CHANNEL_BLOCKS,
             groups: 0,
             channels: self.num_channels,
         }
@@ -24916,11 +24925,24 @@ mod tests {
         eng.vram_cursor = cursor;
 
         let pde3 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        // RM channel IDs outside UVM's reserved CCSR slice (`64..320`) must be rejected
+        // before touching CCSR, and `kernel_ids()` must reserve those blocks from RM.
+        assert_eq!(
+            eng.kernel_ids(62).channel_blocks,
+            nv_rs_core::uvm::interface_dispatch::UVM_CE_CHANNEL_BLOCKS
+        );
+        assert_eq!(
+            eng.uvm_bind_ce_channel_on_runlist(17, 6, pde3, 0x1_0000_0000, 1024, 0x20_0000),
+            Err((status::INVALID_STATE, None))
+        );
+        mock.with(|m| assert!(m.ccsr_writes.is_empty()));
+
+        let uvm_chid = nv_rs_core::uvm::interface_dispatch::UVM_CE_HW_CHID_BASE + 17;
         let inst = eng
-            .uvm_bind_ce_channel_on_runlist(17, 6, pde3, 0x1_0000_0000, 1024, 0x20_0000)
+            .uvm_bind_ce_channel_on_runlist(uvm_chid, 6, pde3, 0x1_0000_0000, 1024, 0x20_0000)
             .unwrap();
-        let expected_bind_reg = CCSR_BASE + 8 * 17;
-        let expected_enable_reg = CCSR_BASE + 4 + 8 * 17;
+        let expected_bind_reg = CCSR_BASE + 8 * u64::from(uvm_chid);
+        let expected_enable_reg = CCSR_BASE + 4 + 8 * u64::from(uvm_chid);
         let expected_bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video).unwrap();
         mock.with(|m| {
             assert_eq!(

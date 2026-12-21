@@ -38,6 +38,23 @@ pub const MAX_UVM_ADDRESS_SPACES: usize = 64;
 pub const MAX_UVM_P2P_OBJECTS: usize = 64;
 pub const MAX_UVM_TSGS: usize = 128;
 pub const MAX_UVM_CHANNELS: usize = 256;
+/// First hardware CCSR channel ID reserved for UVM CE channels (`64..320`,
+/// aligned to `rmapi::channel::CHID_BLOCK == 8`, blocks `8..40`).
+pub const UVM_CE_HW_CHID_BASE: u32 = 64;
+/// Exclusive upper bound of hardware CCSR channel IDs reserved for UVM CE channels.
+pub const UVM_CE_HW_CHID_END: u32 = UVM_CE_HW_CHID_BASE + MAX_UVM_CHANNELS as u32;
+/// `KernelIds::channel_blocks` bitmask (8 CHIDs per block) excluding UVM CE channel IDs
+/// `64..320` from RM's channel allocator so UVM and RM CCSR channel slots stay disjoint.
+pub const UVM_CE_CHANNEL_BLOCKS: u64 =
+    ((1u64 << (MAX_UVM_CHANNELS / (crate::rmapi::channel::CHID_BLOCK as usize))) - 1)
+        << (UVM_CE_HW_CHID_BASE / crate::rmapi::channel::CHID_BLOCK);
+
+const _: () = {
+    let block = crate::rmapi::channel::CHID_BLOCK;
+    assert!(UVM_CE_HW_CHID_BASE.is_multiple_of(block));
+    assert!((MAX_UVM_CHANNELS as u32).is_multiple_of(block));
+    assert!(UVM_CE_HW_CHID_END / block <= 64);
+};
 pub const UVM_HW_PDE0_WINDOW_BASE: u64 = 0x1_0000_0000;
 pub const UVM_HW_PDE0_WINDOW_END: u64 = 0x1_2000_0000;
 pub const MAX_UVM_PAGING_CHANNELS: usize = 32;
@@ -3431,7 +3448,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         for (idx, slot) in self.channels.iter_mut().enumerate() {
             if let Some(c) = slot.as_mut() {
                 if c.handle == channel {
-                    let hw_chid = (64 + idx) as u16;
+                    let hw_chid = (UVM_CE_HW_CHID_BASE as usize + idx) as u16;
                     c.hw_gpu_id = gpu_id;
                     c.hw_runlist = runlist;
                     c.hw_tsg_id = hw_tsg_id;
