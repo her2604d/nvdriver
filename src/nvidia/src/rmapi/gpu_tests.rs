@@ -8166,16 +8166,19 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         );
     }
 
-    // The 580 table sizes still reach their native bodies (not refused as R610-only).
+    // The 580 table sizes still reach their native bodies and succeed (not refused as
+    // R610-only, not rejected by the plan).
     let mut info580 = std::vec![0u8; 564];
-    assert_ne!(
+    info580[0..4].copy_from_slice(&1u32.to_le_bytes());
+    info580[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+    assert_eq!(
         run_ctrl(&mut node, subdev, 0x2080_0102, &mut info580),
-        status::NOT_SUPPORTED.0
+        status::OK.0
     );
     let mut a06e580 = std::vec![0u8; 1];
-    assert_ne!(
+    assert_eq!(
         run_ctrl(&mut node, subdev, 0x2080_a06e, &mut a06e580),
-        status::NOT_SUPPORTED.0
+        status::OK.0
     );
 }
 
