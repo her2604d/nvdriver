@@ -1032,7 +1032,7 @@ def require_same_gpu(st, cuda_busid):
 
 def check_nvml_power(nv, st):
     use = nv.uint("nvmlDeviceGetPowerUsage", required=False)
-    if use is not None and use > 2_000_000:  # mW: 2 kW is beyond any board
+    if use is not None and not (0 < use <= 2_000_000):  # mW: 0 = unfilled buffer, >2 kW implausible
         raise RuntimeError(f"power usage {use} mW implausible")
     mn, mx = ctypes.c_uint(), ctypes.c_uint()
     have_constraints = nv.opt("nvmlDeviceGetPowerManagementLimitConstraints", nv.h, ctypes.byref(mn), ctypes.byref(mx))
@@ -1148,14 +1148,14 @@ def check_hwmon(nv, st):
     pstate = rd("pstate")
     if not re.fullmatch(r"P(?:\d|1[0-5])", pstate):
         raise RuntimeError(f"pstate {pstate!r} is not P0..P15")
-    for f in ("power1_average", "in0_input", "gpc_clock_mhz", "mem_clock_mhz"):
-        if ints[f] < 0:
-            raise RuntimeError(f"{f}={ints[f]} negative")
     if not 0 < ints["temp1_input"] < 120000:
         raise RuntimeError(f"temp1_input={ints['temp1_input']} mC implausible")
-    for f in ("temp1_max", "temp1_crit", "power1_cap"):
+    for f in ("temp1_max", "temp1_crit", "power1_average", "power1_cap",
+              "in0_input", "gpc_clock_mhz", "mem_clock_mhz"):
         if ints[f] <= 0:
             raise RuntimeError(f"{f}={ints[f]} not positive")
+    if ints["power1_average"] > 2_000_000_000:  # uW: 2 kW matches NVML power ceiling
+        raise RuntimeError(f"power1_average={ints['power1_average']} uW implausible")
     if ints["temp1_crit"] < ints["temp1_max"]:
         raise RuntimeError(f"temp1_crit {ints['temp1_crit']} < temp1_max {ints['temp1_max']}")
     for f in ("gpu_util_pct", "mem_util_pct"):

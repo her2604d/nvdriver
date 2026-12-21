@@ -692,8 +692,14 @@ def hwmon_value_cases():
                     open(os.path.join(t, k), "w").write(f"{v}\n")
                 return m.check_hwmon(None, {})
             must("pstate=P8" in run(), "valid node rejected")
-            for over, text in (({"pstate": "P32"}, "pstate"), ({"pstate": ""}, "pstate"), ({"gpc_clock_mhz": -1}, "negative"),
-                               ({"in0_input": -5}, "negative"), ({"gpu_util_pct": 101}, "out of range")):
+            # Idle GPUs legitimately report 0% utilization while clocks, voltage and power stay positive.
+            must("gpu_util_pct=0 mem_util_pct=0" in run(gpu_util_pct=0, mem_util_pct=0), "idle zero util rejected")
+            for over, text in (({"pstate": "P32"}, "pstate"), ({"pstate": ""}, "pstate"),
+                               ({"gpc_clock_mhz": -1}, "not positive"), ({"gpc_clock_mhz": 0}, "not positive"),
+                               ({"mem_clock_mhz": 0}, "not positive"), ({"power1_average": 0}, "not positive"),
+                               ({"power1_average": 2_000_000_001}, "implausible"),
+                               ({"in0_input": -5}, "not positive"), ({"in0_input": 0}, "not positive"),
+                               ({"gpu_util_pct": 101}, "out of range")):
                 try:
                     run(**over)
                 except RuntimeError as e:
@@ -722,11 +728,12 @@ def hwmon_value_cases():
                 m.os.path.isdir = orig_isdir
         finally:
             m.find_hwmon = orig_find
-    # NVML telemetry range checks
+    # NVML telemetry range checks (overflow sentinel and unfilled-zero power usage)
     class T:
         h = 0
+        power_usage = 4294967295
         def uint(self, name, *pre, required=True):
-            return {"nvmlDeviceGetFanSpeed": 4294967295, "nvmlDeviceGetPowerUsage": 4294967295}.get(name, 1)
+            return {"nvmlDeviceGetFanSpeed": 4294967295, "nvmlDeviceGetPowerUsage": self.power_usage}.get(name, 1)
         def opt(self, name, *a):
             if name == "nvmlDeviceGetPerformanceState":
                 a[1]._obj.value = 0
@@ -741,6 +748,14 @@ def hwmon_value_cases():
             must("out of range" in str(e) or "implausible" in str(e), (fn.__name__, e))
         else:
             raise AssertionError(f"{fn.__name__} accepted an impossible value")
+    zero_pwr = T()
+    zero_pwr.power_usage = 0
+    try:
+        m.check_nvml_power(zero_pwr, {})
+    except RuntimeError as e:
+        must("implausible" in str(e), e)
+    else:
+        raise AssertionError("check_nvml_power accepted 0 mW power usage")
 
 
 def verdict_cases():
