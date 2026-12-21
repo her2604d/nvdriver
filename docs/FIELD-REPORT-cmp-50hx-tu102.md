@@ -82,8 +82,8 @@ streams/events, stream memory ops, multi-process IPC, multiple and primary conte
 kernels, UVM/managed memory, global symbols, 2D textures, 3D surfaces, graphs (capture, child
 graphs, memory nodes), VMM (2 MiB granules), cuBLAS SGEMM/tensor/batched, cuBLASLt, cuFFT 1D/2D,
 cuRAND, cuSPARSE, cuSOLVER and NVRTC. The device reports CC 7.5, 56 SMs, 1545 MHz SM / 7001 MHz
-memory, 320-bit bus, 5 MiB L2, 3 async engines, `pageable_memory_access: 0`. Digests were identical
-between two boots (e.g. `cublas_sgemm 0x9ae69dc5`, `cublas_tensor 0xea699dc5`, `cufft 0xa040fd07`,
+memory, 320-bit bus, 5 MiB L2, 3 async engines, `pageable_memory_access: 0`. Digests matched the
+stock reference run on the same card (e.g. `cublas_sgemm 0x9ae69dc5`, `cublas_tensor 0xea699dc5`, `cufft 0xa040fd07`,
 `cufft2d 0x172a25d6`, `curand 0x3322e91b`, `nvrtc 0x33558dc5`, `cusparse 0xb8b96ac5`,
 `cusolver 0x1f2ae445`); the first attempt ran without `libcusparse`/`libcusolver` staged and
 reported only `cusparse_ok: false` / `cusolver_ok: false` — with those two libraries present the
@@ -296,20 +296,32 @@ exec 8>&-; rm -f "$probe"
 #    removed again by cleanup_firmware on every exit path.
 if [ ! -e "$FW_DST" ] && [ ! -L "$FW_DST" ]; then
     mkdir -p "${FW_DST%/*}" || { restore_services; exit 1; }
-    # Defer signals until the exclusively created stage path has been recorded.
+    # Defer signals until the exclusively created stage path has been recorded. The
+    # mktemp child ignores INT/TERM/HUP (SIG_IGN survives exec), so a process-group
+    # signal cannot create the stage file after its name would have been lost.
     fw_pending=0
     trap 'fw_pending=1' INT TERM HUP
-    fw_stage=$(mktemp "${FW_DST}.tmp.XXXXXXXXXX")
+    fw_stage=$( (trap '' INT TERM HUP; mktemp "${FW_DST}.tmp.XXXXXXXXXX") )
     trap on_interrupt INT TERM HUP
     if [ "$fw_pending" -eq 1 ]; then on_interrupt; fi
     [ -n "$fw_stage" ] || { restore_services; exit 1; }
     cat "$FIRMWARE" > "$fw_stage" && chmod 0644 "$fw_stage" \
         || { cleanup_firmware; restore_services; exit 1; }
-    if ln "$fw_stage" "$FW_DST" 2>/dev/null; then
+    if [ -d "$FW_DST" ]; then
+        cleanup_firmware
+        echo "refusing: $FW_DST is a directory" >&2
+        restore_services
+        exit 1
+    fi
+    if ln -T "$fw_stage" "$FW_DST" 2>/dev/null; then
         : # Keep the stage until cleanup so its inode identifies our link.
     else
         cleanup_firmware
-        if [ -e "$FW_DST" ] || [ -L "$FW_DST" ]; then
+        if [ -d "$FW_DST" ]; then
+            echo "refusing: $FW_DST is a directory" >&2
+            restore_services
+            exit 1
+        elif [ -e "$FW_DST" ] || [ -L "$FW_DST" ]; then
             if cmp -s "$FIRMWARE" "$FW_DST"; then
                 echo "$FW_DST appeared concurrently with identical contents; leaving it in place" >&2
             else
