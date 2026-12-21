@@ -294,6 +294,13 @@ pub trait Engine {
     /// `pChidMgr->channelGrpMgr.pHwIdInUse`). No hardware access. Level 6.
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds;
 
+    /// Whether hardware group (TSG) id `group` on `gpu` is reserved by a kernel
+    /// subsystem outside the 64-bit [`KernelIds::groups`] bitmap (for example UVM's
+    /// CE TSG range `32..160`). No hardware access.
+    fn group_id_reserved(&self, _gpu: u32, _group: u32) -> bool {
+        false
+    }
+
     /// Runlist of an engine given by its NV2080 type: column 3 of the engine table
     /// (`kfifoEngineInfoXlate_GV100` `_nv040256rm`; `mmu/engine_discovery.rs`, built from
     /// the PTOP registers). `None` when the table has no such engine. Level 6.
@@ -2517,9 +2524,10 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// `kfifoChidMgrAllocChannelGroupHwID_IMPL`: the least unused group id.
-    fn allocate_group_id(&self, gpu: u32, kernel: &KernelIds) -> Option<u32> {
+    fn allocate_group_id(&self, gpu: u32, kernel: &KernelIds, engine: &dyn Engine) -> Option<u32> {
         (0..kernel.channels).find(|id| {
             !(*id < 64 && kernel.groups >> id & 1 != 0)
+                && !engine.group_id_reserved(gpu, *id)
                 && !self
                     .groups
                     .iter()
@@ -2607,7 +2615,7 @@ impl<A: RmAlloc> Table<A> {
         // kchangrpInit: group id, default timeslice, the heaps, the method buffers, the
         // unique id.
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) = self.allocate_group_id(request.gpu, &kernel) else {
+        let Some(id) = self.allocate_group_id(request.gpu, &kernel, engine) else {
             // `_nv040225rm` with a full bitmap.
             return status::NO_FREE_FIFOS;
         };

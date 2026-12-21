@@ -10164,6 +10164,14 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn group_id_reserved(&self, _gpu: u32, group: u32) -> bool {
+        // Reserve UVM's CE hardware TSG range (`32..160`) so RM and UVM never emit
+        // colliding TSG IDs on shared copy-engine runlists (such as pre-Volta PTOP CE1).
+        (nv_rs_core::uvm::interface_dispatch::UVM_CE_HW_TSG_BASE
+            ..nv_rs_core::uvm::interface_dispatch::UVM_CE_HW_TSG_END)
+            .contains(&group)
+    }
+
     fn engine_runlist(&mut self, _gpu: u32, engine: u32) -> Option<u32> {
         // GV100 PTOP device-info table (BAR0 0x22700, verified on physical 0000:b3:00.0):
         // - Runlist 0: GR0 (0x01), CE0 (0x09), CE1 (0x0a)
@@ -13215,6 +13223,11 @@ impl Engine for LiveEnginePool {
                 channels: 0,
             },
         }
+    }
+
+    fn group_id_reserved(&self, gpu: u32, group: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|e| e.group_id_reserved(gpu, group))
     }
 
     fn engine_runlist(&mut self, gpu: u32, engine: u32) -> Option<u32> {
@@ -26623,5 +26636,26 @@ mod tests {
         );
         mock.with(|m| m.fail_bus_flush_after = None);
         assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
+    }
+
+    #[test]
+    fn live_engine_and_pool_reserve_uvm_ce_tsg_ids() {
+        use nv_rs_core::rmapi::channel::Engine;
+        use nv_rs_core::uvm::interface_dispatch::{UVM_CE_HW_TSG_BASE, UVM_CE_HW_TSG_END};
+
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = 0x100;
+        let eng = &pool.engines[0];
+        assert!(!eng.group_id_reserved(0x100, UVM_CE_HW_TSG_BASE - 1));
+        assert!(eng.group_id_reserved(0x100, UVM_CE_HW_TSG_BASE));
+        assert!(eng.group_id_reserved(0x100, UVM_CE_HW_TSG_END - 1));
+        assert!(!eng.group_id_reserved(0x100, UVM_CE_HW_TSG_END));
+
+        assert!(!pool.group_id_reserved(0x100, UVM_CE_HW_TSG_BASE - 1));
+        assert!(pool.group_id_reserved(0x100, UVM_CE_HW_TSG_BASE));
+        assert!(pool.group_id_reserved(0x100, UVM_CE_HW_TSG_END - 1));
+        assert!(!pool.group_id_reserved(0x100, UVM_CE_HW_TSG_END));
+        assert!(!pool.group_id_reserved(0x999, UVM_CE_HW_TSG_BASE));
     }
 }

@@ -38,6 +38,10 @@ pub const MAX_UVM_ADDRESS_SPACES: usize = 64;
 pub const MAX_UVM_P2P_OBJECTS: usize = 64;
 pub const MAX_UVM_TSGS: usize = 128;
 pub const MAX_UVM_CHANNELS: usize = 256;
+/// First hardware TSG ID reserved for UVM CE TSGs (`32..160`).
+pub const UVM_CE_HW_TSG_BASE: u32 = 32;
+/// Exclusive upper bound of hardware TSG IDs reserved for UVM CE TSGs.
+pub const UVM_CE_HW_TSG_END: u32 = UVM_CE_HW_TSG_BASE + MAX_UVM_TSGS as u32;
 /// First hardware CCSR channel ID reserved for UVM CE channels (`64..320`,
 /// aligned to `rmapi::channel::CHID_BLOCK == 8`, blocks `8..40`).
 pub const UVM_CE_HW_CHID_BASE: u32 = 64;
@@ -51,6 +55,7 @@ pub const UVM_CE_CHANNEL_BLOCKS: u64 =
 
 const _: () = {
     let block = crate::rmapi::channel::CHID_BLOCK;
+    assert!(UVM_CE_HW_TSG_END <= u16::MAX as u32);
     assert!(UVM_CE_HW_CHID_BASE.is_multiple_of(block));
     assert!((MAX_UVM_CHANNELS as u32).is_multiple_of(block));
     assert!(UVM_CE_HW_CHID_END / block <= 64);
@@ -3423,7 +3428,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         } else {
             0
         };
-        let hw_tsg_id = (32 + idx) as u16;
+        let hw_tsg_id = (UVM_CE_HW_TSG_BASE + idx as u32) as u16;
         Some((
             t.va_space_handle,
             gpu_id,
