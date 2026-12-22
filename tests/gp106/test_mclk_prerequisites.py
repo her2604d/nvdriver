@@ -1,0 +1,134 @@
+"""Prerequisite handling of the GP106 MCLK oracle (tools/gp106/mclk.py).
+
+The oracle must report an unusable reference binary as a prerequisite gap
+(SKIP, exit 2) and keep exit 1 for a real mismatch. These tests cover the
+shared NV_RS_ORIGINAL / NV_RS_580_BINARY overrides, which the all-run gate
+also uses for the 580.178.04 object, and a malformed reference ELF.
+"""
+
+import importlib.util
+import os
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+ORACLE = ROOT / "tools/gp106/mclk.py"
+
+
+def load_oracle():
+    spec = importlib.util.spec_from_file_location("gp106_mclk_oracle", ORACLE)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def minimal_elf(*, symtab=b"\x00" * 24, strtab=b"\x00", rela_text=b""):
+    """Build a small relocatable ELF64 with the sections the oracle reads."""
+    names = [b"", b".text", b".data", b".rodata", b".bss", b".symtab",
+             b".strtab", b".rela.text", b".shstrtab"]
+    shstrtab = b""
+    offsets = {}
+    for name in names[1:]:
+        offsets[name] = len(shstrtab)
+        shstrtab += name + b"\x00"
+    contents = {
+        b".text": b"\xc3",
+        b".data": b"",
+        b".rodata": b"",
+        b".bss": b"",
+        b".symtab": symtab,
+        b".strtab": strtab,
+        b".rela.text": rela_text,
+        b".shstrtab": shstrtab,
+    }
+    types = {
+        b".text": 1, b".data": 1, b".rodata": 1, b".bss": 8, b".symtab": 2,
+        b".strtab": 3, b".rela.text": 4, b".shstrtab": 3,
+    }
+    body = b""
+    header_size = 64
+    placed = {}
+    for name in names[1:]:
+        if name == b".bss":
+            placed[name] = (0, 8)
+            continue
+        placed[name] = (header_size + len(body), len(contents[name]))
+        body += contents[name]
+    section_count = len(names)
+    section_header_offset = header_size + len(body)
+    headers = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    index = {name: number for number, name in enumerate(names)}
+    for number, name in enumerate(names[1:], start=1):
+        offset, size = placed[name]
+        link = index[b".strtab"] if name == b".symtab" else 0
+        if name == b".rela.text":
+            link = index[b".symtab"]
+        entsize = 24 if name in (b".symtab", b".rela.text") else 0
+        headers += struct.pack(
+            "<IIQQQQIIQQ", offsets[name], types[name], 0, 0, offset, size,
+            link, 0, 8 if name == b".symtab" else 1, entsize)
+    ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    header = ident + struct.pack(
+        "<HHIQQQIHHHHHH", 1, 62, 1, 0, 0, section_header_offset, 0, 64, 0, 0,
+        64, section_count, index[b".shstrtab"])
+    return header + body + headers
+
+
+class MclkPrerequisiteTests(unittest.TestCase):
+    def test_dedicated_override_is_not_version_checked(self):
+        oracle = load_oracle()
+        with tempfile.TemporaryDirectory() as work:
+            other = Path(work) / "nv-kernel.o_binary"
+            other.write_bytes(b"580.178.04 object")
+            with mock.patch.dict(os.environ, {"NV_RS_GP106_MCLK_BINARY": str(other)}, clear=True):
+                path, shared = oracle.find_binary()
+            self.assertEqual(path, other)
+            self.assertFalse(shared)
+
+    def test_shared_overrides_require_the_580_196_07_version(self):
+        oracle = load_oracle()
+        with tempfile.TemporaryDirectory() as work:
+            other = Path(work) / "nv-kernel.o_binary"
+            other.write_bytes(b"580.178.04 object")
+            for variable in ("NV_RS_ORIGINAL", "NV_RS_580_BINARY"):
+                with mock.patch.dict(os.environ, {variable: str(other)}, clear=True):
+                    path, shared = oracle.find_binary()
+                self.assertEqual(path, other)
+                self.assertTrue(shared)
+                self.assertFalse(oracle.has_version_string(path))
+
+    def test_version_string_is_found_across_read_chunks(self):
+        oracle = load_oracle()
+        with tempfile.TemporaryDirectory() as work:
+            reference = Path(work) / "reference.o"
+            reference.write_bytes(b"\x00" * 10 + b"580.196.07" + b"\x00" * 10)
+            self.assertTrue(oracle.has_version_string(reference, chunk=8))
+            self.assertFalse(oracle.has_version_string(reference, chunk=8, version=b"580.196.08"))
+
+    def test_malformed_reference_is_a_prerequisite_gap(self):
+        oracle = load_oracle()
+        if oracle.ELFFile is None:
+            self.skipTest("pyelftools not available")
+        with tempfile.TemporaryDirectory() as work:
+            # .symtab size is not a multiple of the 24-byte symbol entry.
+            truncated = Path(work) / "truncated.o"
+            truncated.write_bytes(minimal_elf(symtab=b"\x00" * 7))
+            with self.assertRaises(oracle.MissingPrerequisite):
+                oracle.load_elf(truncated)
+            # The first symbol name runs past the end of .strtab.
+            unterminated = Path(work) / "unterminated.o"
+            unterminated.write_bytes(minimal_elf(symtab=b"\x00" * 24, strtab=b"abc"))
+            with self.assertRaises(oracle.MissingPrerequisite):
+                oracle.load_elf(unterminated)
+            # A well-formed reference parses.
+            valid = Path(work) / "valid.o"
+            valid.write_bytes(minimal_elf())
+            oracle.load_elf(valid)
+
+
+if __name__ == "__main__":
+    unittest.main()

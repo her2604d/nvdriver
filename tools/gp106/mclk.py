@@ -8,7 +8,9 @@ extracted directly by this script. Evidence class [E].
 
 Reference binary: set NV_RS_GP106_MCLK_BINARY (or NV_RS_ORIGINAL) to an
 uncompressed stock nvidia.ko / nv-kernel.o_binary. The default path is
-target/reference-580.196.07-nvidia.ko. Exit status 2 means prerequisites are
+target/reference-580.196.07-nvidia.ko. NV_RS_ORIGINAL and NV_RS_580_BINARY are
+shared with the 580.178.04 oracles, so a binary from them is accepted only when
+it carries the 580.196.07 version string. Exit status 2 means prerequisites are
 missing (validate_all reports SKIP), 1 means a real oracle mismatch.
 """
 import hashlib
@@ -66,11 +68,38 @@ HEAP_SIZE, OBJ_SIZE = 0x200000, 0x200000
 MASK64 = (1 << 64) - 1
 
 
+REFERENCE_VERSION = b"580.196.07"
+
+
 def find_binary():
-    explicit = (os.environ.get("NV_RS_GP106_MCLK_BINARY")
-                or os.environ.get("NV_RS_ORIGINAL")
-                or os.environ.get("NV_RS_580_BINARY"))
-    return Path(explicit) if explicit else DEFAULT_BINARY
+    """Resolve the reference binary and whether it came from a shared override.
+
+    NV_RS_GP106_MCLK_BINARY names this oracle's own reference and is used as
+    given. NV_RS_ORIGINAL and NV_RS_580_BINARY are shared with the 580.178.04
+    oracles (the all-run gate resolves its object through them), so a binary
+    from them must carry the 580.196.07 version string.
+    """
+    explicit = os.environ.get("NV_RS_GP106_MCLK_BINARY")
+    if explicit:
+        return Path(explicit), False
+    shared = os.environ.get("NV_RS_ORIGINAL") or os.environ.get("NV_RS_580_BINARY")
+    if shared:
+        return Path(shared), True
+    return DEFAULT_BINARY, False
+
+
+def has_version_string(path, version=REFERENCE_VERSION, chunk=1 << 20):
+    """True when the file contains the driver version string (streamed)."""
+    tail = b""
+    with path.open("rb") as stream:
+        while True:
+            block = stream.read(chunk)
+            if not block:
+                return False
+            window = tail + block
+            if version in window:
+                return True
+            tail = window[-(len(version) - 1):]
 
 
 def load_elf(path):
@@ -99,42 +128,46 @@ def load_elf(path):
             for name in (".text", ".data", ".rodata"):
                 sec = elf.get_section_by_name(".rela" + name)
                 relocations[name] = sec.data() if sec is not None else b""
+        section_base = {index[name]: base for name, base in BASES.items()}
+        symbols, by_name, externals, functions = [], {}, {}, []
+        for name_offset, info, other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
+            name = strings[name_offset:strings.index(b"\0", name_offset)].decode()
+            address = None
+            if section == 0 and name:
+                address = externals.setdefault(name, EXT + 0x100 + 16 * len(externals))
+            elif section in section_base:
+                address = section_base[section] + value
+                if name:
+                    by_name.setdefault(name, address)
+                if info & 15 == 2 and section == index[".text"]:
+                    functions.append((address, size, name))
+            symbols.append(address)
+        functions.sort()
+        starts = [entry[0] for entry in functions]
+        for name, blob in relocations.items():
+            data, base = sections[name], BASES[name]
+            for offset, info, addend in struct.iter_unpack("<QQq", blob):
+                kind, target = info & 0xffffffff, symbols[info >> 32]
+                if target is None or kind == 0:
+                    continue
+                if kind == 1:
+                    struct.pack_into("<Q", data, offset, (target + addend) & MASK64)
+                elif kind in (2, 4):
+                    struct.pack_into("<i", data, offset, target + addend - (base + offset))
+                elif kind == 10:
+                    struct.pack_into("<I", data, offset, target + addend)
+                elif kind == 11:
+                    struct.pack_into("<i", data, offset, target + addend)
+                elif kind == 24:  # R_X86_64_PC64
+                    struct.pack_into("<q", data, offset, target + addend - (base + offset))
+                else:
+                    raise SystemExit(f"unsupported relocation {kind} in {name}")
     except ELFError as error:
         raise MissingPrerequisite(f"{path}: {error}") from error
-    section_base = {index[name]: base for name, base in BASES.items()}
-    symbols, by_name, externals, functions = [], {}, {}, []
-    for name_offset, info, other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
-        name = strings[name_offset:strings.index(b"\0", name_offset)].decode()
-        address = None
-        if section == 0 and name:
-            address = externals.setdefault(name, EXT + 0x100 + 16 * len(externals))
-        elif section in section_base:
-            address = section_base[section] + value
-            if name:
-                by_name.setdefault(name, address)
-            if info & 15 == 2 and section == index[".text"]:
-                functions.append((address, size, name))
-        symbols.append(address)
-    functions.sort()
-    starts = [entry[0] for entry in functions]
-    for name, blob in relocations.items():
-        data, base = sections[name], BASES[name]
-        for offset, info, addend in struct.iter_unpack("<QQq", blob):
-            kind, target = info & 0xffffffff, symbols[info >> 32]
-            if target is None or kind == 0:
-                continue
-            if kind == 1:
-                struct.pack_into("<Q", data, offset, (target + addend) & MASK64)
-            elif kind in (2, 4):
-                struct.pack_into("<i", data, offset, target + addend - (base + offset))
-            elif kind == 10:
-                struct.pack_into("<I", data, offset, target + addend)
-            elif kind == 11:
-                struct.pack_into("<i", data, offset, target + addend)
-            elif kind == 24:  # R_X86_64_PC64
-                struct.pack_into("<q", data, offset, target + addend - (base + offset))
-            else:
-                raise SystemExit(f"unsupported relocation {kind} in {name}")
+    except (IndexError, struct.error, UnicodeDecodeError, ValueError) as error:
+        # A truncated or inconsistent symbol/relocation table is an unusable
+        # reference, not an oracle mismatch: report it as a prerequisite gap.
+        raise MissingPrerequisite(f"{path}: malformed reference: {error}") from error
     return raw, sections, symbols, by_name, externals, functions, starts
 
 
@@ -289,14 +322,18 @@ def main():
     if _MISSING_IMPORT:
         print(f"SKIP: {_MISSING_IMPORT}", file=sys.stderr)
         return 2
-    binary = find_binary()
+    binary, shared_override = find_binary()
     if not binary.is_file():
         print(f"SKIP: reference stock nvidia.ko not found at {binary} "
               "(set NV_RS_GP106_MCLK_BINARY)", file=sys.stderr)
         return 2
+    if shared_override and not has_version_string(binary):
+        print(f"SKIP: {binary} is not the 580.196.07 reference "
+              "(set NV_RS_GP106_MCLK_BINARY to run)", file=sys.stderr)
+        return 2
     try:
         oracle = Oracle(binary)
-    except (ImportError, OSError, MissingPrerequisite) as error:
+    except (ImportError, OSError, KeyError, MissingPrerequisite) as error:
         print(f"SKIP: {error}", file=sys.stderr)
         return 2
     cases = []
