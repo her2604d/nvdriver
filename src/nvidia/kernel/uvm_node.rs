@@ -5803,11 +5803,19 @@ pub extern "C" fn nv_rs_uvm_set_module_config(bits: u32) {
 /// path with 610 userspace. No major negotiated yet: 580.178.04 (proprietary) behaviour.
 /// Limited to [`HMM_SUPPORT`].
 fn environment(file: &UvmFile) -> Environment {
+    let support = hmm_support();
+    // The H3 trial (`uvm_r620_faults=3`) is an explicit opt-in to the open-module/HMM
+    // environment for every UVM file: CUDA clients launched through the rmapi namespace
+    // launcher reach UVM without an RM major latched (init_flags_mask 3), so open_module
+    // by mask alone keeps pageable_memory off for them on the 610 userspace stack.
+    let open = nv_rs_core::profile::active().is_some()
+        || file.open_module()
+        || support.pageable_faults;
     let config = ModuleConfig::from_bits(
         MODULE_CONFIG.load(core::sync::atomic::Ordering::Acquire),
-        nv_rs_core::profile::active().is_some() || file.open_module(),
+        open,
     );
-    Environment::stock(config).limited_to(hmm_support())
+    Environment::stock(config).limited_to(support)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
