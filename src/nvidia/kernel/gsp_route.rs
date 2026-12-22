@@ -3825,6 +3825,21 @@ pub(crate) fn pre(
         if event == 0x15 || event == 0x16 {
             if let Some(tc) = g.thermal_shutdown_c() {
                 if nv_rs_core::rmapi::nvml_ctrl::fill_thermal_event_temp_reply(params, event, tc) {
+                    // Publish the cached shutdown limit to hwmon even when the poll is
+                    // passive (`hwmon_poll_ms=0`): with no `poll_hwmon` cycle nothing else
+                    // sets the valid bit and sysfs `temp1_crit` would read -ENODATA. Record
+                    // it from the cache (not from the event id: `0x15` is not
+                    // `THERMAL_EVENT_SHUTDOWN`) through the same sample path
+                    // `sync_hwmon_from_gsp_reply` uses for event `0x16`.
+                    use nv_rs_core::gpu::hwmon_telemetry as ht;
+                    let mut sample = ht::HwmonSample::default();
+                    sample.temp_crit_mc = (tc as i32).saturating_mul(1000);
+                    sample.valid_mask |= ht::VALID_TEMP_CRIT;
+                    #[cfg(not(test))]
+                    unsafe {
+                        nv_rs_hwmon_update_sample(m.gpu, &sample);
+                    }
+                    let _ = (m.gpu, sample);
                     wr(top, 28, 0);
                     return Some(0);
                 }
