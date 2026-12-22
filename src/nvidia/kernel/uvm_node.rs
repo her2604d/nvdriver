@@ -5339,11 +5339,34 @@ fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
 
 static mut PAGEABLE_MAPPINGS: KernelVec<PageableMapping> = KernelVec::new();
 
-/// What the r620 mode-3 servicer does for one pageable fault.
+/// What the r620 mode-3 servicer does for one pageable fault (the code is logged by the caller).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageableFault {
     Mapped,
+    Existing,
+    NoTree,
     NotPageable,
-    Failed,
+    NoMm,
+    PinFailed(i32),
+    DmaFailed,
+    MapFailed,
+    TableFull,
+}
+
+impl PageableFault {
+    pub(crate) fn code(self) -> u64 {
+        match self {
+            PageableFault::Mapped => 1,
+            PageableFault::Existing => 2,
+            PageableFault::NoTree => 3,
+            PageableFault::NotPageable => 4,
+            PageableFault::NoMm => 5,
+            PageableFault::PinFailed(e) => 0x1000_0000 | (e as u32 as u64),
+            PageableFault::DmaFailed => 6,
+            PageableFault::MapFailed => 7,
+            PageableFault::TableFull => 8,
+        }
+    }
 }
 
 /// One H3 pageable fault from the r620 mode-3 servicer (called under the RM API node lock
@@ -5356,7 +5379,7 @@ pub(crate) fn r620_pageable_fault(gpu_id: u32, pdb: u64, va: u64, write: bool) -
     let Some(tree) = trees.iter_mut().find(|t| {
         t.active && t.gpu_id == gpu_id && t.va_space_key() == pdb && !t.pdb_detached && !t.is_quarantined()
     }) else {
-        return PageableFault::NotPageable;
+        return PageableFault::NoTree;
     };
     let owner = tree.owner;
     if owner == 0 || owner == KEPT_OWNER {
@@ -5369,13 +5392,13 @@ pub(crate) fn r620_pageable_fault(gpu_id: u32, pdb: u64, va: u64, write: bool) -
     }
     let mm = file.mm_ptr();
     if mm == 0 {
-        return PageableFault::NotPageable;
+        return PageableFault::NoMm;
     }
     let table = unsafe { &mut *ptr::addr_of_mut!(PAGEABLE_MAPPINGS) };
     if table.iter().any(|m| {
         m.owner == owner as u64 && m.gpu_id == gpu_id && m.va == va_page
     }) {
-        return PageableFault::Mapped;
+        return PageableFault::Existing;
     }
     let mut page = 0u64;
     let mut cpu = 0u64;
@@ -5384,7 +5407,7 @@ pub(crate) fn r620_pageable_fault(gpu_id: u32, pdb: u64, va: u64, write: bool) -
     #[cfg(nv_rs_edu_guest)]
     let rc = -1;
     if rc != 0 || page == 0 || cpu == 0 {
-        return PageableFault::NotPageable;
+        return PageableFault::PinFailed(rc);
     }
     let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu as *mut c_void) };
     if dma == 0
@@ -5400,7 +5423,11 @@ pub(crate) fn r620_pageable_fault(gpu_id: u32, pdb: u64, va: u64, write: bool) -
         unsafe {
             nv_rs_hmm_unpin_page(page)
         };
-        return PageableFault::Failed;
+        return if dma == 0 {
+            PageableFault::DmaFailed
+        } else {
+            PageableFault::MapFailed
+        };
     }
     let tree_token = tree.token;
     if table
@@ -5421,7 +5448,7 @@ pub(crate) fn r620_pageable_fault(gpu_id: u32, pdb: u64, va: u64, write: bool) -
         unsafe {
             nv_rs_hmm_unpin_page(page)
         };
-        return PageableFault::Failed;
+        return PageableFault::TableFull;
     }
     PageableFault::Mapped
 }

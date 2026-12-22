@@ -59,6 +59,9 @@ pub(crate) struct Service {
 
 /// One GPU's buffer. Valid all-zero (none).
 pub(crate) struct UvmR620 {
+    /// H3 trial: pageable faults serviced / failed through `service_fault`.
+    serviced_pageable: u64,
+    failed_pageable: u64,
     /// GSP-RM may write into the buffer: registered, or the UNREGISTER was not confirmed.
     gsp_holds: bool,
     /// A registration failed in this GSP-RM session: not tried again.
@@ -292,10 +295,25 @@ impl ServiceIo for Hw<'_> {
 
     fn service_fault(&mut self, pdb: u64, f: &Fault) -> Serviced {
         let write = matches!(f.access, Access::Write | Access::AtomicWeak | Access::AtomicStrong);
-        match crate::uvm_node::r620_pageable_fault(self.g.gpu_id, pdb, f.fault_address, write) {
-            crate::uvm_node::PageableFault::Mapped => Serviced::Mapped,
-            crate::uvm_node::PageableFault::NotPageable => Serviced::NotManaged,
-            crate::uvm_node::PageableFault::Failed => Serviced::NotManaged,
+        let outcome = crate::uvm_node::r620_pageable_fault(self.g.gpu_id, pdb, f.fault_address, write);
+        ga10x_gsp::note(
+            self.g.pci,
+            b"uvm r620: pageable service_fault (va, write, pdb, code)\0",
+            f.fault_address,
+            u64::from(write),
+            pdb,
+            outcome.code(),
+        );
+        match outcome {
+            crate::uvm_node::PageableFault::Mapped
+            | crate::uvm_node::PageableFault::Existing => {
+                self.g.uvm_r620.serviced_pageable = self.g.uvm_r620.serviced_pageable.saturating_add(1);
+                Serviced::Mapped
+            }
+            _ => {
+                self.g.uvm_r620.failed_pageable = self.g.uvm_r620.failed_pageable.saturating_add(1);
+                Serviced::NotManaged
+            }
         }
     }
 
@@ -327,6 +345,14 @@ fn mode() -> u32 {
 #[inline(never)]
 pub(crate) fn link(g: &mut Ga10xGpu) {
     let m = mode();
+    ga10x_gsp::note(
+        g.pci,
+        b"uvm r620: link (mode, kchan_ready, gsp_holds, failed)\0",
+        u64::from(m),
+        u64::from(crate::uvm_kchan::ready(g)),
+        u64::from(g.uvm_r620.gsp_holds),
+        u64::from(g.uvm_r620.failed),
+    );
     if m < 2 {
         return;
     }
@@ -376,6 +402,7 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
     // SAFETY: ServiceState and Work are valid all-zero (r620_service).
     let Some(svc) = (unsafe { Heap::<Service>::zeroed() }) else {
         g.uvm_r620.failed = true;
+        ga10x_gsp::error(g.pci, b"uvm r620: service heap allocation failed\0", 0, 0, 0, 0);
         return;
     };
     let Ok(mut params) = ga10x_gsp::Bytes::zeroed(rf::GMMU_REGISTER_FAULT_BUFFER_PARAMS) else {
