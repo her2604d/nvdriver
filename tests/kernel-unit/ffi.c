@@ -400,6 +400,7 @@ u64 nv_rs_hmm_grab_current_mm(void) { return 0; }
 bool nv_rs_hmm_mm_get_not_zero(u64 mm) { (void)mm; return false; }
 void nv_rs_hmm_mm_put(u64 mm) { (void)mm; }
 void nv_rs_hmm_mm_drop(u64 mm) { (void)mm; }
+int nv_rs_hmm_mm_register_notifiers(u64 mm) { (void)mm; return 0; }
 
 void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
 void nv_rs_uvm_schedule_deferred_drain(void) {}

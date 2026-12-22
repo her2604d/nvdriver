@@ -56,6 +56,8 @@ unsafe extern "C" {
     fn nv_rs_hmm_mm_put(mm: u64);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_hmm_mm_drop(mm: u64);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_hmm_mm_register_notifiers(mm: u64) -> i32;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_r620(on: bool);
     fn nv_rs_uvm_schedule_deferred_drain();
@@ -3593,6 +3595,9 @@ impl Backend for KernelUvmBackend {
     fn mm_drop(&mut self, mm: u64) {
         hmm_mm_drop(mm)
     }
+    fn mm_register_notifiers(&mut self, mm: u64) -> bool {
+        hmm_mm_register_notifiers(mm)
+    }
     fn retain_gpu(
         &mut self,
         uuid: &[u8; 16],
@@ -5672,6 +5677,18 @@ fn hmm_mm_drop(mm: u64) {
 }
 #[cfg(nv_rs_edu_guest)]
 fn hmm_mm_drop(_mm: u64) {}
+#[cfg(not(nv_rs_edu_guest))]
+fn hmm_mm_register_notifiers(mm: u64) -> bool {
+    if mm != 0 {
+        unsafe { nv_rs_hmm_mm_register_notifiers(mm) == 0 }
+    } else {
+        false
+    }
+}
+#[cfg(nv_rs_edu_guest)]
+fn hmm_mm_register_notifiers(_mm: u64) -> bool {
+    false
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_file_size() -> usize {
@@ -6069,6 +6086,18 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         }
         with_rmapi_lock(|| release_file(file));
     }
+}
+
+/// H3 `mmu_interval_notifier` invalidation callback: a CPU unmap/remap over `[start, end]`
+/// of the mm whose GPU pageable mappings belong to `token`. Fills the pageable mapping table
+/// in a later H3 change; until then nothing is mapped through it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_hmm_invalidate(
+    _token: u64,
+    _start: u64,
+    _end: u64,
+    _seq: u64,
+) {
 }
 
 /// The opaque mm handle of a VA-space file (0 when it is not a VA space or its mm association

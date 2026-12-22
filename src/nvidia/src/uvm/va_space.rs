@@ -483,6 +483,12 @@ pub trait Backend {
     /// `uvm_va_space_mm_unregister`: `mmdrop(mm)`, dropping the mm_count reference of
     /// `mm_grab_current`.
     fn mm_drop(&mut self, _mm: u64) {}
+    /// `uvm_va_space_mm_register`: `__mmu_notifier_register(NULL, mm)` when pageable access is
+    /// enabled (H3). The kernel adapter holds the mm's `mmap_write_lock` around
+    /// `UVM_INITIALIZE`, as stock's `uvm_va_space_create` does. False on failure.
+    fn mm_register_notifiers(&mut self, _mm: u64) -> bool {
+        true
+    }
     /// `uvm_gpu_retain_by_uuid`: `nvUvmInterfaceRegisterGpu`, `GetGpuInfo` and, for the
     /// first user of a GPU, its whole initialization.
     fn retain_gpu(
@@ -4181,7 +4187,16 @@ impl<const R: usize, const C: usize> File<R, C> {
                 va_space.r615_uvm_free = r615_uvm_free;
                 va_space.init_flags_mask = init_flags_mask;
                 if va_space.mm_enabled(environment) {
-                    va_space.mm = backend.mm_grab_current();
+                    let mm = backend.mm_grab_current();
+                    va_space.mm = mm;
+                    if va_space.pageable_access(environment)
+                        && (mm == 0 || !backend.mm_register_notifiers(mm))
+                    {
+                        if mm != 0 {
+                            backend.mm_drop(mm);
+                        }
+                        return status::NO_MEMORY;
+                    }
                 }
                 *self = Self::VaSpace(va_space);
                 status::OK
@@ -4427,12 +4442,27 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                             if flags & !self.init_flags_mask() != 0 {
                                 status::INVALID_ARGUMENT
                             } else {
-                                self.va_space.flags = flags;
-                                self.kind = 1;
                                 if self.va_space.mm_enabled(environment) {
-                                    self.va_space.mm = backend.mm_grab_current();
+                                    let mm = backend.mm_grab_current();
+                                    self.va_space.mm = mm;
+                                    if self.va_space.pageable_access(environment)
+                                        && (mm == 0 || !backend.mm_register_notifiers(mm))
+                                    {
+                                        if mm != 0 {
+                                            backend.mm_drop(mm);
+                                        }
+                                        self.va_space.mm = 0;
+                                        status::NO_MEMORY
+                                    } else {
+                                        self.va_space.flags = flags;
+                                        self.kind = 1;
+                                        status::OK
+                                    }
+                                } else {
+                                    self.va_space.flags = flags;
+                                    self.kind = 1;
+                                    status::OK
                                 }
-                                status::OK
                             }
                         }
                         1 if self.va_space.flags == flags => status::OK,

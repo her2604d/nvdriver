@@ -10,6 +10,7 @@
 #include <linux/version.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mmap_lock.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/swiotlb.h>
@@ -35,6 +36,7 @@ struct nv_rs_external_map_diagnostic {
 };
 
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
+#define NV_RS_UVM_INITIALIZE 0x30000001u
 
 extern size_t nv_rs_uvm_file_size(void);
 extern void nv_rs_uvm_set_module_config(u32 bits);
@@ -55,6 +57,7 @@ extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, bool exiting);
 extern void nv_rs_uvm_file_release(void *file);
 extern u64 nv_rs_uvm_file_mm_ptr(const void *file);
 extern void nv_rs_uvm_file_mm_release(void *file);
+extern int nv_rs_hmm_mm_register_notifiers(u64 mm);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
@@ -1029,7 +1032,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     struct file *target_file = NULL;
     void *mm_other = NULL;
     bool mm_same = false;
-    bool need_rm_lock;
+    bool need_rm_lock, mmap_locked;
     bool log_runtime, have_status = false;
     size_t size = 0, status_off = 0;
     u8 stack_buf[128];
@@ -1066,9 +1069,17 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                 mm_other = other->state;
         }
     }
+    /* uvm_va_space_create holds the mm's mmap_write_lock around registration of the
+     * mm's notifier object (uvm_va_space_mm_register); keep the same order before our
+     * own locks (mmap() enters with mmap_lock held and then takes nv_rs_uvm_lock). */
+    mmap_locked = (cmd == NV_RS_UVM_INITIALIZE && current->mm);
+    if (mmap_locked)
+        mmap_write_lock(current->mm);
     need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd);
     rc = need_rm_lock ? nv_rs_uvm_lock_with_node(true) : mutex_lock_interruptible(&nv_rs_uvm_lock);
     if (rc) {
+        if (mmap_locked)
+            mmap_write_unlock(current->mm);
         if (target_file)
             fput(target_file);
         if (buf != stack_buf)
@@ -1100,6 +1111,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     mutex_unlock(&nv_rs_uvm_lock);
     if (need_rm_lock)
         nv_rs_rmapi_node_unlock();
+    if (mmap_locked)
+        mmap_write_unlock(current->mm);
     if (target_file)
         fput(target_file);
     /* the tools commands that move data through user memory finish here, outside both locks */

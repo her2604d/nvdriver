@@ -35,9 +35,11 @@ const UUID_C: [u8; 16] = [0xc3; 16];
 struct Mock {
     log: Vec<String>,
     fail: Option<(&'static str, NvStatus)>,
-    /// When true the backend has no live mm: `mm_grab_current` reports 0 and
-    /// `mm_get_not_zero` refuses (a dead process mm).
+    /// When true the backend has no current mm: `mm_grab_current` reports 0 and
+    /// `mm_register_notifiers` refuses.
     mm_disabled: bool,
+    /// When true the mm has exited: `mm_get_not_zero` refuses.
+    mm_dead: bool,
     /// The operation that gives `Err(Unavailable)` instead of running.
     unavailable: Option<&'static str>,
     pool_free_failure: Option<NvStatus>,
@@ -184,13 +186,17 @@ impl Backend for Mock {
     }
     fn mm_get_not_zero(&mut self, mm: u64) -> bool {
         self.log.push(format!("mm_get_not_zero {mm:#x}"));
-        mm != 0 && !self.mm_disabled
+        mm != 0 && !self.mm_disabled && !self.mm_dead
     }
     fn mm_put(&mut self, mm: u64) {
         self.log.push(format!("mm_put {mm:#x}"));
     }
     fn mm_drop(&mut self, mm: u64) {
         self.log.push(format!("mm_drop {mm:#x}"));
+    }
+    fn mm_register_notifiers(&mut self, mm: u64) -> bool {
+        self.log.push(format!("mm_register_notifiers {mm:#x}"));
+        mm != 0 && !self.mm_disabled
     }
     fn retain_gpu(
         &mut self,
@@ -6647,6 +6653,7 @@ fn mm_file_holds_mm_users_ref_until_its_release() {
         mock.taken(),
         [
             "mm_grab_current",
+            "mm_register_notifiers 0x1000",
             "mm_get_not_zero 0x1000",
             "mm_put 0x1000",
             "mm_drop 0x1000",
@@ -6657,7 +6664,7 @@ fn mm_file_holds_mm_users_ref_until_its_release() {
 #[test]
 fn mm_initialize_without_a_live_mm_reports_page_table_unavailable() {
     let mut mock = Mock {
-        mm_disabled: true,
+        mm_dead: true,
         ..Mock::default()
     };
     let mut target = KernelFile::<64, 40>::new();
@@ -6674,7 +6681,7 @@ fn mm_initialize_without_a_live_mm_reports_page_table_unavailable() {
         ),
         Ok(0)
     );
-    assert_eq!(target.mm_ptr(), 0);
+    assert_eq!(target.mm_ptr(), 0x1000);
     let mut mm_init = [0u8; 8];
     mm_init[..4].copy_from_slice(&9u32.to_le_bytes());
     assert_eq!(
@@ -7057,6 +7064,9 @@ mod policy_tests {
         }
         fn mm_put(&mut self, _mm: u64) {}
         fn mm_drop(&mut self, _mm: u64) {}
+        fn mm_register_notifiers(&mut self, _mm: u64) -> bool {
+            true
+        }
         fn retain_gpu(
             &mut self,
             _uuid: &[u8; 16],
