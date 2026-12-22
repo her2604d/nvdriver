@@ -2110,9 +2110,12 @@ const GEN2_BRIDGE_KEY_DSN_VERIFIED: u64 = 1 << 62;
 /// first Gen2 latch write. Only cards with a non-zero PCIe DSN can hold a cross-removal
 /// record: a no-DSN card cannot be told apart from a same-model replacement at the same
 /// PCI address, so it is refused here (its snapshot stays instance-local and is never
-/// adopted across removal). Refuses without state change when the card has no DSN (zero
-/// owner, zero PCI address, zero `PMC_BOOT_0`, zero device ID, zero DSN), when the table
-/// is full, or when the module cannot be pinned. An idempotent call for an owner that
+/// adopted across removal). An upstream bridge without its own PCIe DSN is refused for
+/// the same reason: its target could not be replayed across removal, so the record would
+/// be an obligation that can never be adopted. Refuses without state change when the card
+/// has no DSN (zero owner, zero PCI address, zero `PMC_BOOT_0`, zero device ID, zero
+/// DSN), when an existing bridge key carries no bridge DSN, when the table is full, or
+/// when the module cannot be pinned. An idempotent call for an owner that
 /// already holds a reserved slot releases the extra reference and returns true.
 fn reserve_pcie_gen2_recovery_for_owner(
     owner_gen: u64,
@@ -2132,6 +2135,12 @@ fn reserve_pcie_gen2_recovery_for_owner(
     // composite (BDF + PMC_BOOT_0 + device ID + bridge key) identifies a location/model,
     // not a physical card, so no-DSN cards never reserve a slot.
     if dsn == 0 {
+        return false;
+    }
+    // A bridge target can be replayed across removal only into a bridge whose key carries
+    // its own DSN. Reserving behind a bridge without one would leave an obligation that
+    // can never be adopted (and no normal release path), so refuse before any write.
+    if upstream_key != 0 && (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0 {
         return false;
     }
     if !module_get() {
@@ -4807,6 +4816,12 @@ mod gen2_retention_tests {
             };
         };
 
+        // A reservation behind a bridge without a DSN is refused before any hardware
+        // write: such a record could never be adopted across removal.
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, DEVICE, unverified, hook_get, hook_put
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 0);
         // The waiting record carries a bridge target captured on a bridge without a DSN:
         // a replacement bridge at the same address would produce the same key, so the
         // record is not adopted across removal.
