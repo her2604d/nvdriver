@@ -873,12 +873,22 @@ impl BoardGroups {
         status: &[u8],
         boost3_ladder: bool,
     ) -> Result<OperatingPoint, NvStatus> {
-        let point = gp107_clock_transition::boost_operating_point_formode(
+        let mut stage = 0u32;
+        let point = match gp107_clock_transition::boost_operating_point_formode_diag(
             rom,
             fll,
             status,
             boost3_ladder,
-        )?;
+            &mut stage,
+        ) {
+            Ok(point) => point,
+            Err(status) => {
+                // Diagnostic: the step that refused the operating point and its status.
+                io.note(0x4c47_01c6, stage);
+                io.note(0x4c47_01c7, status.0);
+                return Err(status);
+            }
+        };
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);

@@ -75,7 +75,9 @@ fn serialize_group_inner(
         }
         // Stock _nv000184rm keeps the VBIOS entry index as the boardobj slot
         // even when an entry is skipped, so leave gaps in the group.
-        if single_gpc.is_some_and(|controller| record[2] != controller) {
+        // Only the GPC domain (index 0) has the single-GPC controller choice; the
+        // XBAR (controller 2) and SYS (controller 0) rows always stay.
+        if single_gpc.is_some_and(|controller| record[1] == 0 && record[2] != controller) {
             continue;
         }
         let id = record[2];
@@ -298,10 +300,13 @@ mod tests {
                 rom[off + 2] = 1;
             }
         }
-        rom[0x400..0x406].copy_from_slice(&[0x10, 6, 42, 2, 0x0a, 0x00]);
-        for (row, controller) in [(0usize, 3u8), (1, 4)] {
+        rom[0x400..0x406].copy_from_slice(&[0x10, 6, 42, 4, 0x0a, 0x00]);
+        // Rows: GPC controller 3, GPC controller 4, XBAR controller 2 (domain 1),
+        // SYS controller 0 (domain 3). Only the GPC row follows the single-GPC choice.
+        for (row, domain, controller) in [(0usize, 0u8, 3u8), (1, 0, 4), (2, 1, 2), (3, 3, 0)] {
             let rec = 0x406 + row * 42;
             rom[rec] = 1;
+            rom[rec + 1] = domain;
             rom[rec + 2] = controller;
             rom[rec + 3] = 1;
             rom[rec + 5] = 1;
@@ -313,10 +318,12 @@ mod tests {
         let domains = ClockDomains::from_rom(&rom).unwrap();
         let mut out = [0u8; GROUP_BYTES];
         assert_eq!(serialize_group_gp106(&rom, &domains, &mut out, 4), Ok(()));
-        assert_eq!(out[4], 2); // slots 0..1 (slot 1 is the surviving row)
-        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 2);
+        assert_eq!(out[4], 4); // header: slot count up to the highest populated slot
+        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 0b1110); // slots 1..3
         assert_eq!(out[HEADER_BYTES + 5], 0); // slot 0 (controller 3) is empty
         assert_eq!(out[HEADER_BYTES + 0xe0 + 5], 4); // controller 4 at slot 1
+        assert_eq!(out[HEADER_BYTES + 2 * 0xe0 + 5], 2); // XBAR row kept
+        assert_eq!(out[HEADER_BYTES + 3 * 0xe0 + 5], 0); // SYS row kept
         assert_eq!(out[HEADER_BYTES + 0xe0 + 0x3a], 0xff);
         assert_eq!(out[HEADER_BYTES + 0xe0 + 0x3e], 0xff);
         assert_eq!(
@@ -327,8 +334,11 @@ mod tests {
         // The same VBIOS on a card whose single GPC is controller 3 keeps the other row.
         let mut out3 = [0u8; GROUP_BYTES];
         assert_eq!(serialize_group_gp106(&rom, &domains, &mut out3, 3), Ok(()));
-        assert_eq!(out3[4], 1); // only slot 0 is populated (its VBIOS entry index)
+        assert_eq!(out3[4], 4);
+        assert_eq!(u32::from_le_bytes(out3[8..12].try_into().unwrap()), 0b1101); // slots 0, 2, 3
         assert_eq!(out3[HEADER_BYTES + 5], 3); // controller 3 at slot 0
         assert_eq!(out3[HEADER_BYTES + 0xe0 + 5], 0); // slot 1 (controller 4) is empty
+        assert_eq!(out3[HEADER_BYTES + 2 * 0xe0 + 5], 2); // XBAR row kept
+        assert_eq!(out3[HEADER_BYTES + 3 * 0xe0 + 5], 0); // SYS row kept
     }
 }

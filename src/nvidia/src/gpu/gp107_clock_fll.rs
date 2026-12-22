@@ -240,7 +240,9 @@ fn serialize_group_inner(
         if !matches!(domain_index, 0 | 1 | 3) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        if single_gpc.is_some_and(|controller| record[2] != controller) {
+        // Only the GPC domain (index 0) has the single-GPC controller choice; the
+        // XBAR (controller 2) and SYS (controller 0) rows always stay.
+        if single_gpc.is_some_and(|controller| domain_index == 0 && record[2] != controller) {
             continue;
         }
         let index = next_index;
@@ -448,6 +450,42 @@ mod tests {
             u32::from_le_bytes([actual[0x20], actual[0x21], actual[0x22], actual[0x23]]),
             1
         );
+    }
+
+    #[test]
+    fn gp106_single_gpc_controller_choice_keeps_xbar_and_sys_rows() {
+        // GPC controller 3, GPC controller 4, XBAR (domain 1, controller 2) and
+        // SYS (domain 3, controller 0). Only the GPC row follows the single-GPC choice.
+        let header = [0x10, 0x06, 0x0f, 0x04, 0x00, 0x00];
+        let gpc3 = fll_entry([0xf0, 0x00]);
+        let mut gpc4 = fll_entry([0xf0, 0x00]);
+        gpc4[2] = 4;
+        let mut xbar = fll_entry([0xf0, 0x00]);
+        xbar[1] = 1;
+        xbar[2] = 2;
+        let mut sys = fll_entry([0xf0, 0x00]);
+        sys[1] = 3;
+        sys[2] = 0;
+        let rom = make_fll_rom(header, &[gpc3, gpc4, xbar, sys]);
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let ids = |out: &[u8; GROUP_BYTES]| -> std::vec::Vec<u8> {
+            (0..4)
+                .map(|slot| {
+                    let row = &out[HEADER_BYTES + slot * RECORD_BYTES..];
+                    if row[0] == 1 {
+                        row[4]
+                    } else {
+                        0
+                    }
+                })
+                .collect()
+        };
+        let mut with4 = [0u8; GROUP_BYTES];
+        assert_eq!(serialize_group_gp106(&rom, &domains, &mut with4, 4), Ok(()));
+        assert_eq!(ids(&with4), std::vec![4, 2, 0, 0]);
+        let mut with3 = [0u8; GROUP_BYTES];
+        assert_eq!(serialize_group_gp106(&rom, &domains, &mut with3, 3), Ok(()));
+        assert_eq!(ids(&with3), std::vec![3, 2, 0, 0]);
     }
 
     #[test]
