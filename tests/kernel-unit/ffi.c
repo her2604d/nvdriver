@@ -1130,3 +1130,13 @@ int nv_rs_pci_link_set_target_and_retrain(void *pci, u32 gpu_tls, u32 upstream_t
         return -EINVAL;
     return 0;
 }
+int nv_rs_pci_link_restore_target_and_retrain(void *pci, u32 gpu_tls, u32 upstream_tls)
+{
+    (void)pci;
+    fixture_gen2_link_tls_calls++;
+    if (!fixture_gen2_link_tls_readback_ok)
+        return -EIO;
+    if (gpu_tls < 1 || gpu_tls > 5 || upstream_tls > 5)
+        return -EINVAL;
+    return 0;
+}

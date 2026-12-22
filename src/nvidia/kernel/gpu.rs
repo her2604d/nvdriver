@@ -23,6 +23,7 @@ unsafe extern "C" {
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_upstream_bridge_key(pci: *mut c_void) -> u64;
     fn nv_rs_pci_link_set_target_and_retrain(pci: *mut c_void, gpu_tls: u32, upstream_tls: u32) -> i32;
+    fn nv_rs_pci_link_restore_target_and_retrain(pci: *mut c_void, gpu_tls: u32, upstream_tls: u32) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar0_info(
@@ -2655,6 +2656,11 @@ enum Gen2Adopt {
     Unresolved,
 }
 
+/// Bit 62 of `nv_rs_pci_upstream_bridge_key`: the bridge key carries the bridge's own
+/// PCIe DSN (bit 63 marks a present bridge). Cross-removal adoption replays a bridge
+/// target only for such a key.
+const GEN2_BRIDGE_KEY_DSN_VERIFIED: u64 = 1 << 62;
+
 /// Reserves a slot (capacity) and one `THIS_MODULE` reference for `owner_gen` before the
 /// first Gen2 latch write. Only cards with a non-zero PCIe DSN can hold a cross-removal
 /// record: a no-DSN card cannot be told apart from a same-model replacement at the same
@@ -2784,6 +2790,12 @@ fn adopt_retained_pcie_gen2_verified(
         // Only DSN-identified records may be replayed across removal. A slot without a
         // stored DSN (not created by current code) stays waiting and is never adopted.
         if slot.dsn == 0 {
+            continue;
+        }
+        // A bridge target captured on a bridge whose key carries no DSN (BDF and IDs
+        // only) is not replayed across removal: a replacement bridge at the same
+        // address would produce the same key. Instance-local recovery still restores it.
+        if slot.upstream_tls != 0 && (slot.upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0 {
             continue;
         }
         if dsn == 0 {
@@ -3935,7 +3947,7 @@ unsafe fn restore_gen2_snapshot_direct(
         if nv_rs_core::gpu::pcie_bif::restore_gen2_unlock(&mut io, &retained.backup).is_err() {
             return false;
         }
-        if nv_rs_pci_link_set_target_and_retrain(pci, retained.gpu_tls, retained.upstream_tls) != 0 {
+        if nv_rs_pci_link_restore_target_and_retrain(pci, retained.gpu_tls, retained.upstream_tls) != 0 {
             return false;
         }
         if !wait_gen2_link_settled_direct(&mut io, retained.orig_speed) {
@@ -5611,7 +5623,7 @@ mod gen2_retention_tests {
         let id_key = 0x8000_0000_0000_0000u64 | 0x9900;
         let dsn = 0x1122_3344_5566_7788u64;
         let boot0 = 0x0240_0400u32;
-        let bridge = 0x8000_0000_0001_0000u64;
+        let bridge = 0xc000_0000_0001_0000u64;
 
         // Refusal paths: zero owner, unpinnable module, or no recoverable identity
         // reserve nothing and take no module reference.
@@ -5745,7 +5757,7 @@ mod gen2_retention_tests {
         let owner = 0x2222_3333_4444_5555u64;
         let id_key = 0x8000_0000_0000_0000u64 | 0x9a00;
         let boot0 = 0x0240_0400u32;
-        let bridge = 0x8000_0000_0001_0000u64;
+        let bridge = 0xc000_0000_0001_0000u64;
 
         assert!(!reserve_pcie_gen2_recovery_for_owner(
             owner, id_key, 0, boot0, DEVICE, bridge, hook_get, hook_put
@@ -5784,6 +5796,67 @@ mod gen2_retention_tests {
     }
 
     #[test]
+    fn unverified_bridge_key_is_not_replayed_across_removal() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x5555_6666_7777_8888u64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0x9c00;
+        let dsn = 0x1122_3344_5566_7788u64;
+        let boot0 = 0x0240_0400u32;
+        // A bridge key without bit 62 carries no bridge DSN (BDF and IDs only).
+        let unverified = 0x8000_0000_0001_0000u64;
+        let verified = 0xc000_0000_0001_0000u64;
+
+        let install = |upstream_key: u64| {
+            let _guard = Gv100RetentionGuard::lock();
+            // SAFETY: the retention spinlock is held for the whole access.
+            let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+            let slot = slots.iter_mut().find(|s| !s.occupied).expect("free slot");
+            *slot = RetainedGen2Slot {
+                occupied: true,
+                reserved: false,
+                module_pinned: true,
+                owner_gen: owner,
+                bdf_key: id_key,
+                dsn,
+                boot0,
+                device: DEVICE,
+                upstream_key,
+                gpu_tls: 1,
+                upstream_tls: 4,
+                ..EMPTY_RETAINED_GEN2_SLOT
+            };
+        };
+
+        // The waiting record carries a bridge target captured on a bridge without a DSN:
+        // a replacement bridge at the same address would produce the same key, so the
+        // record is not adopted across removal.
+        install(unverified);
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, dsn, boot0, DEVICE, unverified),
+            Gen2Adopt::None
+        ));
+        // The same record with a DSN-verified bridge key adopts once.
+        {
+            let _guard = Gv100RetentionGuard::lock();
+            // SAFETY: the retention spinlock is held for the whole access.
+            let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+            let slot = slots
+                .iter_mut()
+                .find(|s| s.occupied && !s.reserved)
+                .expect("waiting slot");
+            slot.upstream_key = verified;
+        }
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, dsn, boot0, DEVICE, verified),
+            Gen2Adopt::Adopted(_)
+        ));
+        release_pcie_gen2_recovery_for_owner(9, hook_put);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn unreadable_dsn_on_rebind_stays_unresolved_until_reverified() {
         let _serial = serial();
         GETS.store(0, Ordering::SeqCst);
@@ -5792,7 +5865,7 @@ mod gen2_retention_tests {
         let id_key = 0x8000_0000_0000_0000u64 | 0x9b00;
         let dsn = 0x1122_3344_5566_7788u64;
         let boot0 = 0x0240_0400u32;
-        let bridge = 0x8000_0000_0001_0000u64;
+        let bridge = 0xc000_0000_0001_0000u64;
 
         assert!(reserve_pcie_gen2_recovery_for_owner(
             owner, id_key, dsn, boot0, DEVICE, bridge, hook_get, hook_put
