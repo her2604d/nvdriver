@@ -397,20 +397,21 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
             "and CUDA initialisation is expected to fail (error code not established)."
             % config.uvm_node, status=SKIPPED))
 
-    modeset = check_source(config.modeset_node, "modeset node", required=False)
     if not config.gpu_nodes:
         steps.append(Step(
             "note", "/dev/nvidia-modeset is not presented: no --gpu-node given "
             "(control-node-only run)", status=SKIPPED))
-    elif modeset.exists:
-        steps.extend(_bind_node(stage_dev, "nvidia-modeset", config.modeset_node, modeset,
-                                "Rust modeset node"))
     else:
-        steps.append(Step(
-            "note", "/dev/nvidia-modeset is not presented: %s does not exist. libcuda's Vulkan "
-            "path opens /dev/nvidia-modeset (stock `vulkaninfo --summary` issues 142 ioctls on "
-            "it, #172); without it vkEnumeratePhysicalDevices is expected to fail "
-            "(ERROR_INITIALIZATION_FAILED)." % config.modeset_node, status=SKIPPED))
+        modeset = check_source(config.modeset_node, "modeset node", required=False)
+        if modeset.exists:
+            steps.extend(_bind_node(stage_dev, "nvidia-modeset", config.modeset_node, modeset,
+                                    "Rust modeset node"))
+        else:
+            steps.append(Step(
+                "note", "/dev/nvidia-modeset is not presented: %s does not exist. libcuda's Vulkan "
+                "path opens /dev/nvidia-modeset (stock `vulkaninfo --summary` issues 142 ioctls on "
+                "it, #172); without it vkEnumeratePhysicalDevices is expected to fail "
+                "(ERROR_INITIALIZATION_FAILED)." % config.modeset_node, status=SKIPPED))
 
     steps.append(_mkdir(os.path.join(stage_dev, "char")))
     for name, minor in presented.items():
@@ -905,10 +906,13 @@ def self_check() -> None:
     assert work + "/dev/nvidia-modeset" in [m["target"] for m in mounts(plan)]
     assert not any(s.kind == "note" and "nvidia-modeset is not presented" in s.summary
                    for s in plan.steps)
-    # Control-node-only run (--allow-no-gpu): the modeset node is not presented even when present.
+    # Control-node-only run (--allow-no-gpu): the modeset node is not presented even when present,
+    # and its source is not validated (a root-only node must not block a --user run).
     plan = build_plan(config(gpu_nodes={}, bdfs={}), facts(nodes=with_modeset))
     assert work + "/dev/nvidia-modeset" not in [m["target"] for m in mounts(plan)]
     assert any(s.kind == "note" and "control-node-only run" in s.summary for s in plan.steps)
+    plan = build_plan(config(gpu_nodes={}, bdfs={}, user=(1000, 1000)), facts(nodes=with_modeset))
+    assert not any("modeset" in problem for problem in plan.problems), plan.problems
 
     # Guards and parsers.
     for bad in ("/dev/null", "/proc/driver/x", work, work + "/../etc", "/tmp/other/file"):
