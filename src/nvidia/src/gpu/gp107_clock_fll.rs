@@ -172,25 +172,28 @@ pub fn serialize_group(
     domains: &ClockDomains<'_>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
-    serialize_group_inner(rom, domains, out, false)
+    serialize_group_inner(rom, domains, out, None)
 }
 
-/// P106-090 (GP106, 5 SM) exposes only GPC FLL controller 4; the VBIOS table still
-/// lists the absent controller 3 as the GPC master. Drop that row and re-master the
-/// remaining controllers so the PMU group matches the silicon.
+/// P106-090 (GP106, 5 SM) exposes a single GPC FLL controller, and which one it is
+/// depends on the part: some cards read controller 3, others controller 4. The VBIOS
+/// table still lists both; drop the row of the absent controller (`controller` is the
+/// one probed on this card) and re-master the remaining controllers so the PMU group
+/// matches the silicon.
 pub fn serialize_group_gp106(
     rom: &[u8],
     domains: &ClockDomains<'_>,
     out: &mut [u8],
+    controller: u8,
 ) -> Result<(), NvStatus> {
-    serialize_group_inner(rom, domains, out, true)
+    serialize_group_inner(rom, domains, out, Some(controller))
 }
 
 fn serialize_group_inner(
     rom: &[u8],
     domains: &ClockDomains<'_>,
     out: &mut [u8],
-    single_gpc: bool,
+    single_gpc: Option<u8>,
 ) -> Result<(), NvStatus> {
     if out.len() != GROUP_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
@@ -237,7 +240,7 @@ fn serialize_group_inner(
         if !matches!(domain_index, 0 | 1 | 3) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        if single_gpc && record[2] == 3 {
+        if single_gpc.is_some_and(|controller| record[2] != controller) {
             continue;
         }
         let index = next_index;
