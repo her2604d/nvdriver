@@ -97,16 +97,26 @@ class TestMapVideoOwner(unittest.TestCase):
         for name in MAPS:
             with self.subTest(name=name):
                 body = c_body(self.src, name)
-                self.assertIn("nv_rs_pascal_userd_blocks_bar1_identity(context->gpu)", body)
-                self.assertIn("nv_rs_pascal_mark_bar1_identity_exposed(context->gpu)", body)
+                self.assertIn("nv_rs_pascal_begin_bar1_identity(context->gpu", body)
+                self.assertIn("nv_rs_pascal_end_bar1_identity(context->gpu", body)
 
-        guard_body = c_body(self.src, "nv_rs_pascal_userd_blocks_bar1_identity")
-        self.assertIn("pascal_userd_gpu", guard_body)
-        self.assertIn("!nv_rs_rmapi_gpu_nodes[gpu].userd_degraded_live", guard_body)
+        begin_body = c_body(self.src, "nv_rs_pascal_begin_bar1_identity")
+        self.assertIn("pascal_userd_gpu", begin_body)
+        self.assertIn("!nv_rs_rmapi_gpu_nodes[gpu].userd_degraded_live", begin_body)
+        self.assertIn("pascal_bar1_identity_inflight++", begin_body)
+
+        end_body = c_body(self.src, "nv_rs_pascal_end_bar1_identity")
+        self.assertIn("pascal_bar1_identity_exposed = true;", end_body)
+        self.assertIn("pascal_bar1_identity_inflight--", end_body)
+
+        exposed_body = c_body(self.src, "nv_rs_rmapi_pascal_bar1_identity_exposed")
+        self.assertIn("pascal_bar1_identity_exposed", exposed_body)
+        self.assertIn("pascal_bar1_identity_inflight", exposed_body)
 
         revoke_body = c_body(self.src, "nv_rs_rmapi_revoke_runtime_userd")
         self.assertIn("node->userd_degraded_live = false;", revoke_body)
         self.assertNotIn("pascal_bar1_identity_exposed", revoke_body)
+        self.assertNotIn("pascal_bar1_identity_inflight", revoke_body)
 
         rmapi_rs = (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8")
         self.assertIn("nv_rs_rmapi_pascal_bar1_identity_exposed(gpu_id)", rmapi_rs)
