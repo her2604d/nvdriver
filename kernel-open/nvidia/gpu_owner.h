@@ -164,6 +164,7 @@ u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
 int nv_rs_pci_link_get_target_gen(struct nv_rs_pci *pci, u32 *gpu_tls, u32 *upstream_tls);
 int nv_rs_pci_link_set_target_and_retrain(struct nv_rs_pci *pci, u32 gpu_tls, u32 upstream_tls);
+int nv_rs_pci_link_restore_target_and_retrain(struct nv_rs_pci *pci, u32 gpu_tls, u32 upstream_tls);
 u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *pci);
 u32 nv_rs_gddr5x_timing_profile(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
