@@ -126,13 +126,15 @@ class TestMapVideoOwner(unittest.TestCase):
             (ROOT / "kernel-open/nvidia/dmabuf_p2p.c").read_text(encoding="utf-8")
         )
         publish_body = c_body(dmabuf_c, "nv_rs_dmabuf_publish_fd")
+        delivered_branch, failed_branch = publish_body.split("} else {", 1)
+        self.assertIn("if (delivered)", delivered_branch)
         self.assertIn(
             "nv_rs_pascal_end_bar1_identity(pending->bar1_id_gpu, pending->bar1_id_gen, true)",
-            publish_body,
+            delivered_branch,
         )
         self.assertIn(
             "nv_rs_pascal_end_bar1_identity(pending->bar1_id_gpu, pending->bar1_id_gen, false)",
-            publish_body,
+            failed_branch,
         )
 
 
