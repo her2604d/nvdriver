@@ -166,6 +166,18 @@ pub fn unload<S: Io>(
     Ok(outcome)
 }
 
+/// Whether stopping the PMU after a start that was refused part-way uses the
+/// host engine reset instead of the detach command.
+///
+/// A running PMU does not take the host engine reset on GP104/GP106: measured
+/// on P106-090 (2026-12-22: after a start refused by a host check, the reset
+/// timed out with 0x65 and the device was quarantined until a reboot) and on
+/// P106-100 (#2191). Reset only when the PMU no longer answers its queues;
+/// otherwise detach, which a healthy PMU acknowledges.
+pub const fn stop_by_reset_after_refused_start(transport_failed: bool) -> bool {
+    transport_failed
+}
+
 #[cfg(test)]
 #[path = "pmu_unload_tests.rs"]
 mod tests;

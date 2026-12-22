@@ -5,6 +5,12 @@ use crate::gpu::pmu_irq_service::tests::{deliveries, field, number, oracle, Mode
 use std::{format, vec::Vec};
 
 #[test]
+fn refused_start_stops_by_reset_only_after_a_failed_transport() {
+    assert!(!stop_by_reset_after_refused_start(false));
+    assert!(stop_by_reset_after_refused_start(true));
+}
+
+#[test]
 fn detach_request_bytes() {
     let request = detach_request();
     assert_eq!(request.len(), 0x14);

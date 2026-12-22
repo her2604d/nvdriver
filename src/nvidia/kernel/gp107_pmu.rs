@@ -1361,10 +1361,13 @@ impl Session {
                     return Err(StartError::Stop(errno(status)));
                 }
                 // The clock registers were verified back at their baseline.
-                // Reset the Falcon rather than asking a halted/failed PMU to
-                // acknowledge detach, so restore() can release the WPR and
-                // fall back to the no-clock runtime in the same boot.
-                self.reset_on_stop = true;
+                // Stop the PMU by detach when it still answers its queues: a
+                // running PMU does not take the host engine reset (0x65, then
+                // the device is held until a reboot). Reset only a PMU whose
+                // transport has already failed, so restore() can release the
+                // WPR and fall back to the no-clock runtime in the same boot.
+                self.reset_on_stop =
+                    pmu_unload::stop_by_reset_after_refused_start(self.transport.has_failed());
                 io.note(0x4c47_01b5, error as u32);
                 Err(StartError::Init(error))
             }
