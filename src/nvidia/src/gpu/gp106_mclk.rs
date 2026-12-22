@@ -2205,11 +2205,11 @@ pub fn init_memory_clock_hardware<I: RegisterIo>(
     plan: &ClockTablePlan,
     io: &mut I,
 ) -> Result<(), NvStatus> {
+    if plan.op_count > MAX_SHADOW_OPS {
+        return Err(invalid());
+    }
     io.write_reg(FBPA_FBIO_IREF_BYTE_RX_CTRL, FBPA_GAIN_WAR)?;
     for index in 0..plan.op_count {
-        if index >= MAX_SHADOW_OPS {
-            return Err(invalid());
-        }
         run_shadow_op(rom, plan, plan.ops[index], io)?;
     }
     for &(reg, val) in TRAINING_PATTERN.iter() {
@@ -2450,5 +2450,32 @@ mod tests {
         assert_eq!(j, script.len());
         assert_eq!(script.iter().filter(|&&w| w == 0x080a_0000).count(), 2);
         assert!(!script.contains(&0x880a_0000));
+    }
+
+    struct CountingIo {
+        writes: usize,
+    }
+
+    impl super::RegisterIo for CountingIo {
+        fn read_reg(&mut self, _reg: u32) -> Result<u32, super::NvStatus> {
+            Ok(0)
+        }
+
+        fn write_reg(&mut self, _reg: u32, _val: u32) -> Result<(), super::NvStatus> {
+            self.writes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn oversized_plan_is_rejected_before_any_register_write() {
+        let mut plan = super::empty_plan();
+        plan.op_count = super::MAX_SHADOW_OPS + 1;
+        let mut io = CountingIo { writes: 0 };
+        assert_eq!(
+            super::init_memory_clock_hardware(&[], &plan, &mut io),
+            Err(super::NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(io.writes, 0);
     }
 }
