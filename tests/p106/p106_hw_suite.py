@@ -54,7 +54,7 @@ TAINT_BITS = {
 }
 FATAL_TAINT_BITS = frozenset({4, 5, 7, 14})
 
-P106_BDFS = ("0000:01:00.0", "0000:02:00.0", "0000:03:00.0")
+P106_BDFS = ("0000:01:00.0", "0000:02:00.0", "0000:04:00.0")
 
 STAGES = (
     {
@@ -462,8 +462,9 @@ def cmd_baseline(args) -> int:
                               "result": parsed}
             if not (bench["rc"] == 0 and not bench["timed_out"] and parsed and parsed.get("passed")):
                 passed = False
+        bench_passed = ((entry.get("bench") or {}).get("result") or {}).get("passed")
         print(f"{bdf}: smi_xml_ok={entry['smi_xml']['ok']} "
-              f"bench={entry.get('bench', {}).get('result', {}).get('passed')} uuid={smi['uuid']}")
+              f"bench={bench_passed} uuid={smi['uuid']}")
     report["passed"] = passed
     (out_dir / "baseline.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"BASELINE: {'PASS' if passed else 'FAIL'} ({out_dir / 'baseline.json'})")

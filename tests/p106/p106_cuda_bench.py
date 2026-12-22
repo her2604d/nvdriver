@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     d2d_samples = timed(lambda: ck(d2d(b, a, size), "d2d copy"))
     sample = (C.c_ubyte * 65536)()
     ck(d2h(sample, b, len(sample)), "d2h check")
-    ck(d2h(sample, b + size - len(sample), len(sample)), "d2h check tail")
+    ck(d2h(sample, b.value + size - len(sample), len(sample)), "d2h check tail")
     d2d_ok = all(v == 0x5A for v in sample)
     result["d2d_samples_gbps"] = [round(size / s / 1e9, 3) for s in d2d_samples]
     result["d2d_gbps"] = round(statistics.median(size / s for s in d2d_samples) / 1e9, 3)
