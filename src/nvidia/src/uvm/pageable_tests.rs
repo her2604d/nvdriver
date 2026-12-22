@@ -16,6 +16,7 @@ fn mapping(owner: u64, va: u64, dma: u64, notifier: u64, writable: bool) -> Page
         dma,
         page: PAGE,
         notifier,
+        tree: 0,
         writable,
     }
 }

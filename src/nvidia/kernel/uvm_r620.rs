@@ -40,9 +40,10 @@ use nv_rs_core::uvm::r620_faults::{
     self as rf, FaultHw, GmmuStaticInfo, ENTRY_BYTES, VF_FAULT_BUFFER_GET, VF_FAULT_BUFFER_PUT,
     VF_PAGE_FAULT_CTRL,
 };
+use nv_rs_core::uvm::r620_faults::{Access, Fault};
 use nv_rs_core::uvm::r620_service::{
     self as rs, BufferIo, CancelVaMode, Event, InstanceTable, Lock, Phys, PhysAperture,
-    RegisterFail, Replay, ServiceIo, ServiceLock, ServiceState, Unregistered, Work,
+    RegisterFail, Replay, ServiceIo, ServiceLock, ServiceState, Serviced, Unregistered, Work,
 };
 
 unsafe extern "C" {
@@ -289,6 +290,15 @@ impl ServiceIo for Hw<'_> {
         ga10x_gsp::now_ns()
     }
 
+    fn service_fault(&mut self, pdb: u64, f: &Fault) -> Serviced {
+        let write = matches!(f.access, Access::Write | Access::AtomicWeak | Access::AtomicStrong);
+        match crate::uvm_node::r620_pageable_fault(self.g.gpu_id, pdb, f.fault_address, write) {
+            crate::uvm_node::PageableFault::Mapped => Serviced::Mapped,
+            crate::uvm_node::PageableFault::NotPageable => Serviced::NotManaged,
+            crate::uvm_node::PageableFault::Failed => Serviced::NotManaged,
+        }
+    }
+
     fn event(&mut self, e: Event<'_>) {
         if let Event::Cancelled(f, how) = e {
             let (kind, at) = match how {
@@ -339,7 +349,7 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
     if m == 3 {
         ga10x_gsp::note(
             g.pci,
-            b"uvm r620: mode 3 not implemented, running cancel-only (mode 2)\0",
+            b"uvm r620: mode 3 pageable fault service\0",
             0,
             0,
             0,
@@ -408,6 +418,9 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
     // SAFETY: `svc` came from `into_raw` of the live `Heap<Service>` above and is not yet published (`r.svc`), so this
     // is its only user.
     unsafe { (*svc).st = ServiceState::new(geo.max_faults, ctx) };
+    if m == 3 {
+        unsafe { (*svc).st.servicing = true; }
+    }
     let r = &mut g.uvm_r620;
     r.gsp_holds = true;
     r.svc = svc;

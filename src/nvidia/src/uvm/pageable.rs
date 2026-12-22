@@ -25,6 +25,8 @@ pub struct PageableMapping {
     pub page: u64,
     /// Opaque `nv_rs_hmm_notifier_create` handle whose VMA contains `va`.
     pub notifier: u64,
+    /// Opaque `SysmemPageTree::token` the PTE is mapped in.
+    pub tree: u64,
     /// The VMA was writable when the page was faulted in (`HMM_PFN_REQ_WRITE`).
     pub writable: bool,
 }

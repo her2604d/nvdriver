@@ -165,3 +165,31 @@ u64 nv_rs_hmm_pfn_to_cpu(u64 pfn)
         return 0;
     return (u64)(unsigned long)page_address(hmm_pfn_to_page(flags));
 }
+
+/* H3 trial: pin the page at `va` of the mm's VMA in place (FOLL_WRITE when the fault writes)
+ * and return the struct page reference and its CPU address. The caller unpins with
+ * nv_rs_hmm_unpin_page() when the GPU PTE is removed. */
+int nv_rs_hmm_pin_mm_page(u64 mm_handle, u64 va, bool write, u64 *page_out, u64 *cpu_out)
+{
+    struct mm_struct *mm = (struct mm_struct *)(unsigned long)mm_handle;
+    struct page *page = NULL;
+    unsigned int flags = write ? FOLL_WRITE : 0;
+    long n;
+
+    if (!mm || !page_out || !cpu_out)
+        return -EINVAL;
+    n = pin_user_pages_remote(mm, (unsigned long)(va & PAGE_MASK), 1, flags, &page, NULL);
+    if (n != 1)
+        return n < 0 ? (int)n : -EFAULT;
+    *page_out = (u64)(unsigned long)page;
+    *cpu_out = (u64)(unsigned long)page_address(page);
+    return 0;
+}
+
+void nv_rs_hmm_unpin_page(u64 page)
+{
+    struct page *p = (struct page *)(unsigned long)page;
+
+    if (p)
+        unpin_user_page(p);
+}
