@@ -5345,7 +5345,10 @@ pub(crate) enum PageableFault {
     Mapped,
     Existing,
     NoTree,
-    NotPageable,
+    NoOwner,
+    /// `environment(file).pageable_memory` false: diagnostic word
+    /// `mask<<24 | module_config_bits<<16 | open_module<<12 | profile<<11 | va_space_mm<<8 | pageable_memory<<4 | mm_ptr!=0`.
+    EnvOff(u64),
     NoMm,
     PinFailed(i32),
     DmaFailed,
@@ -5359,7 +5362,8 @@ impl PageableFault {
             PageableFault::Mapped => 1,
             PageableFault::Existing => 2,
             PageableFault::NoTree => 3,
-            PageableFault::NotPageable => 4,
+            PageableFault::NoOwner => 9,
+            PageableFault::EnvOff(word) => 0x2000_0000 | (word & 0x0fff_ffff),
             PageableFault::NoMm => 5,
             PageableFault::PinFailed(e) => 0x1000_0000 | (e as u32 as u64),
             PageableFault::DmaFailed => 6,
@@ -5383,12 +5387,21 @@ pub(crate) fn r620_pageable_fault(gpu_id: u32, pdb: u64, va: u64, write: bool) -
     };
     let owner = tree.owner;
     if owner == 0 || owner == KEPT_OWNER {
-        return PageableFault::NotPageable;
+        return PageableFault::NoOwner;
     }
     // SAFETY: the page tree's owner is the live VA-space file state under nv_rs_uvm_lock.
     let file = unsafe { &*(owner as *const UvmFile) };
-    if !environment(file).pageable_memory {
-        return PageableFault::NotPageable;
+    let env = environment(file);
+    if !env.pageable_memory {
+        let bits = MODULE_CONFIG.load(core::sync::atomic::Ordering::Acquire);
+        let word = ((file.init_flags_mask() & 0xff) << 24)
+            | (u64::from(bits & 0xf) << 16)
+            | (u64::from(file.open_module()) << 12)
+            | (u64::from(nv_rs_core::profile::active().is_some()) << 11)
+            | (u64::from(env.va_space_mm) << 8)
+            | (u64::from(env.pageable_memory) << 4)
+            | u64::from(file.mm_ptr() != 0);
+        return PageableFault::EnvOff(word);
     }
     let mm = file.mm_ptr();
     if mm == 0 {
