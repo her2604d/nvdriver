@@ -1865,7 +1865,7 @@ impl ThermalEventRegs {
             0x0a => self.evt_ext_overt_2070c,
             0x0c => self.evt_thermal0_20714,
             0x0d => self.evt_thermal1_20718,
-            0x16 => self.shutdown_20054,
+            0x15 | 0x16 => self.shutdown_20054,
             _ => return None,
         };
         if !Self::is_programmed_word(reg) {
@@ -1877,7 +1877,7 @@ impl ThermalEventRegs {
         }
         let raw_flags = ((reg >> 20) & 0xf) as u8;
         let max_flag = if pre_gp106 { 3 } else { 8 };
-        let (factor_a, factor_b, mut flags) = if event_id == 0x16 {
+        let (factor_a, factor_b, mut flags) = if event_id == 0x15 || event_id == 0x16 {
             let flags = if pre_gp106 {
                 0
             } else if raw_flags <= max_flag {
@@ -1965,8 +1965,10 @@ fn thermal_event_temp_for_board(p106_090: bool, params: &mut [u8]) -> NvStatus {
         0x0c => (if p106_090 { 0x6200 } else { 0x5900 }, 0x20, 0x100, 0x7),
         0x0d => (if p106_090 { 0x6200 } else { 0x5700 }, 0x80, 0x100, 0x7),
         0x12 | 0x13 => (0xfff8, 0x100, 0x100, 0x0),
-        // GPU Shutdown Temp: P106-090 stock 101 C, GV100 table 90 C.
-        0x16 => (if p106_090 { 0x6500 } else { 0x5a00 }, 0x1, 0x1, 0x7),
+        // GPU Shutdown Temp: P106-090 stock 101 C, GV100 table 90 C. R610 NVML asks
+        // event 0x15 for the same threshold (stock 610 reply `0x5e00` = 94 C, factor 1/1,
+        // flags 7); R580 NVML asked 0x16.
+        0x15 | 0x16 => (if p106_090 { 0x6500 } else { 0x5a00 }, 0x1, 0x1, 0x7),
         _ => return status::NOT_SUPPORTED,
     };
     put(params, 0x04, temp_fxp);
@@ -1974,6 +1976,24 @@ fn thermal_event_temp_for_board(p106_090: bool, params: &mut [u8]) -> NvStatus {
     put(params, 0x10, factor_b);
     params[0x14] = flags;
     status::OK
+}
+
+/// Fills a `0x2080_8546` (`THERMAL_EVENT_TEMP`) reply for `event_id` with `temp_c` degrees
+/// Celsius in the layout stock answers (`temp << 8` at `+0x04`, factor 1/1, flags 7).
+/// Used when GSP-RM returns `NOT_SUPPORTED` for a threshold whose value is already known
+/// from the thermal policy reply (`0x2080_852a`/`0x2080_852c`), e.g. event `0x15` on R580
+/// GSP-RM for R610 userspace.
+pub fn fill_thermal_event_temp_reply(params: &mut [u8], event_id: u8, temp_c: u32) -> bool {
+    if params.len() < 24 || temp_c == 0 || temp_c > 150 {
+        return false;
+    }
+    zero_slice(&mut params[..24]);
+    params[0] = event_id;
+    put(params, 0x04, temp_c << 8);
+    put(params, 0x0c, 0x1);
+    put(params, 0x10, 0x1);
+    params[0x14] = 0x7;
+    true
 }
 
 /// 0x2080852a `_nv058653rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_INFO`, 1784 bytes):
@@ -5219,6 +5239,17 @@ mod tests {
         ev[0] = 0x16;
         put(&mut ev, 4, 100u32 << 8);
         assert_eq!(parse_thermal_event_temp_c(&ev), Some((0x16, 100)));
+        // R610 NVML asks event 0x15 for the shutdown threshold.
+        ev[0] = 0x15;
+        put(&mut ev, 4, 94u32 << 8);
+        assert_eq!(parse_thermal_event_temp_c(&ev), Some((0x15, 94)));
+        let mut filled = [0xffu8; 24];
+        assert!(fill_thermal_event_temp_reply(&mut filled, 0x15, 94));
+        assert_eq!(parse_thermal_event_temp_c(&filled), Some((0x15, 94)));
+        assert_eq!(get(&filled, 0x0c), 1);
+        assert_eq!(get(&filled, 0x10), 1);
+        assert_eq!(filled[0x14], 0x7);
+        assert!(!fill_thermal_event_temp_reply(&mut filled, 0x15, 0));
 
         // 0x2080_a613 power monitor (10.05 W = 10050 mW)
         let mut pwr = [0u8; 64];

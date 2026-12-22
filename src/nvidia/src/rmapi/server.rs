@@ -385,6 +385,8 @@ pub const fn r610_resized_control(cmd: u32) -> Option<u32> {
         0x2080_a613 => Some(79_936),
         0x2080_a618 => Some(20_000),
         0x2080_a61a => Some(13_840),
+        0x2080_8536 => Some(25_552),
+        0x2080_853a => Some(15_352),
         _ => None,
     }
 }

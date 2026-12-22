@@ -8201,6 +8201,8 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         (0x2080_a613, 79_936),
         (0x2080_a618, 20_000),
         (0x2080_a61a, 13_840),
+        (0x2080_8536, 25_552),
+        (0x2080_853a, 15_352),
     ] {
         assert!(crate::rmapi::server::resized_control_matches(
             cmd,
@@ -14999,13 +15001,15 @@ fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
     let p106 = GpuFacts::new(0x1360_00a1, 0x1c09_10de, 0, 0xa1);
     let mut params = [0u8; 24];
     for (facts, shutdown) in [(gv100, 90u32), (p106, 101)] {
-        params.fill(0);
-        params[0] = 0x16;
-        assert_eq!(
-            nvml_ctrl::thermal_event_temp_for_gpu(&facts, &mut params),
-            status::OK
-        );
-        assert_eq!(word(&params, 4), shutdown << 8);
+        for event in [0x15u8, 0x16] {
+            params.fill(0);
+            params[0] = event;
+            assert_eq!(
+                nvml_ctrl::thermal_event_temp_for_gpu(&facts, &mut params),
+                status::OK
+            );
+            assert_eq!(word(&params, 4), shutdown << 8, "event {event:#x}");
+        }
         for (event, expected) in if shutdown == 101 {
             [(0x0a, 98u32), (0x0c, 98), (0x0d, 98)]
         } else {
@@ -15046,6 +15050,7 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
         (0x0au8, 94u32 << 8, 0x20u32, 0x100u32),
         (0x0c, 93 << 8, 0x20, 0x100),
         (0x0d, 91 << 8, 0x80, 0x100),
+        (0x15, 94 << 8, 0x1, 0x1),
         (0x16, 94 << 8, 0x1, 0x1),
     ] {
         params.fill(0);
