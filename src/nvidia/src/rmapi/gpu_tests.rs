@@ -14999,29 +14999,52 @@ fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
     use crate::rmapi::nvml_ctrl;
     let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
     let p106 = GpuFacts::new(0x1360_00a1, 0x1c09_10de, 0, 0xa1);
+    let cmp50hx = GpuFacts::new(0x1620_00a1, 0x1e09_10de, 0, 0xa1);
     let mut params = [0u8; 24];
-    for (facts, shutdown) in [(gv100, 90u32), (p106, 101)] {
-        for event in [0x15u8, 0x16] {
+
+    // Event 0x16 (the R580 NVML shutdown query) keeps its board table unchanged:
+    // GV100/Turing 90 C, P106-090 101 C.
+    for (facts, shutdown) in [(gv100, 90u32), (p106, 101), (cmp50hx, 90)] {
+        params.fill(0);
+        params[0] = 0x16;
+        assert_eq!(
+            nvml_ctrl::thermal_event_temp_for_gpu(&facts, &mut params),
+            status::OK
+        );
+        assert_eq!(word(&params, 4), shutdown << 8);
+    }
+    // Event 0x15 (the R610 NVML shutdown query) has no GV100 table value: P106-090
+    // answers its stock 101 C, every other board stays NOT_SUPPORTED instead of
+    // fabricating 90 C (GSP-RM boards answer 0x15 from the 852a/852c policy first).
+    params.fill(0);
+    params[0] = 0x15;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&p106, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 101 << 8);
+    for facts in [gv100, cmp50hx] {
+        params.fill(0);
+        params[0] = 0x15;
+        assert_eq!(
+            nvml_ctrl::thermal_event_temp_for_gpu(&facts, &mut params),
+            status::NOT_SUPPORTED
+        );
+    }
+    // Slowdown thresholds (0x0a/0x0c/0x0d) are unchanged for every board.
+    for (facts, expected) in [
+        (gv100, [(0x0au8, 90u32), (0x0c, 89), (0x0d, 87)]),
+        (p106, [(0x0a, 98), (0x0c, 98), (0x0d, 98)]),
+        (cmp50hx, [(0x0a, 90), (0x0c, 89), (0x0d, 87)]),
+    ] {
+        for (event, temp) in expected {
             params.fill(0);
             params[0] = event;
             assert_eq!(
                 nvml_ctrl::thermal_event_temp_for_gpu(&facts, &mut params),
                 status::OK
             );
-            assert_eq!(word(&params, 4), shutdown << 8, "event {event:#x}");
-        }
-        for (event, expected) in if shutdown == 101 {
-            [(0x0a, 98u32), (0x0c, 98), (0x0d, 98)]
-        } else {
-            [(0x0a, 90u32), (0x0c, 89), (0x0d, 87)]
-        } {
-            params.fill(0);
-            params[0] = event;
-            assert_eq!(
-                nvml_ctrl::thermal_event_temp_for_gpu(&facts, &mut params),
-                status::OK
-            );
-            assert_eq!(word(&params, 4), expected << 8);
+            assert_eq!(word(&params, 4), temp << 8);
         }
     }
 }

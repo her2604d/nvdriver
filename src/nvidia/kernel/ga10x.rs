@@ -3332,16 +3332,18 @@ impl Ga10xGpu {
     }
 
     /// Shutdown temperature in degrees Celsius from the cached thermal limits, running the
-    /// lazy hwmon probe once when the limits are still pending. On R580 GSP-RM
+    /// lazy hwmon probe when the limits are still pending. On R580 GSP-RM
     /// `0x2080_8546` answers the shutdown event with `NOT_SUPPORTED`; the
     /// `0x2080_852a`/`0x2080_852c` policy fallback supplies the threshold (94 C on a
-    /// CMP 50HX).
+    /// CMP 50HX). The probe honours the shared `HwmonDiscovery::should_probe()` retry
+    /// schedule so a transient failure backs off instead of repeating discovery RPCs on
+    /// every query; the first request (no backoff yet) probes immediately.
     pub(crate) fn thermal_shutdown_c(&mut self) -> Option<u32> {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
-        if self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING
+        let pending = self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING
             || (self.hwmon_disc.temp_crit_state != ht::PROBE_READY
-                && self.hwmon_disc.therm_pol_state == ht::PROBE_PENDING)
-        {
+                && self.hwmon_disc.therm_pol_state == ht::PROBE_PENDING);
+        if pending && self.hwmon_disc.should_probe() {
             self.probe_hwmon_static();
         }
         if self.hwmon_disc.temp_crit_state == ht::PROBE_READY

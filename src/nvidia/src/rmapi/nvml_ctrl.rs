@@ -1967,8 +1967,12 @@ fn thermal_event_temp_for_board(p106_090: bool, params: &mut [u8]) -> NvStatus {
         0x12 | 0x13 => (0xfff8, 0x100, 0x100, 0x0),
         // GPU Shutdown Temp: P106-090 stock 101 C, GV100 table 90 C. R610 NVML asks
         // event 0x15 for the same threshold (stock 610 reply `0x5e00` = 94 C, factor 1/1,
-        // flags 7); R580 NVML asked 0x16.
-        0x15 | 0x16 => (if p106_090 { 0x6500 } else { 0x5a00 }, 0x1, 0x1, 0x7),
+        // flags 7); R580 NVML asked 0x16. Event 0x15 has no GV100 table value, so on every
+        // other board it stays NOT_SUPPORTED instead of fabricating 90 C; GSP-RM boards
+        // answer 0x15 from the `0x2080_852a`/`0x2080_852c` policy before this arm runs.
+        0x15 if p106_090 => (0x6500, 0x1, 0x1, 0x7),
+        0x15 => return status::NOT_SUPPORTED,
+        0x16 => (if p106_090 { 0x6500 } else { 0x5a00 }, 0x1, 0x1, 0x7),
         _ => return status::NOT_SUPPORTED,
     };
     put(params, 0x04, temp_fxp);
