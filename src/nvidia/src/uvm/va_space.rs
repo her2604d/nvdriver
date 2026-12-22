@@ -186,6 +186,18 @@ impl HmmSupport {
         va_space_mm: false,
         pageable_faults: false,
     };
+    /// H2 only: the VA space owns the process mm reference (and its notifier backing) and
+    /// `UVM_MM_INITIALIZE` takes an mm_users reference; GPU faults on pageable addresses and
+    /// `UVM_PAGEABLE_MEM_ACCESS` stay off until H3.
+    pub const VA_SPACE_MM: Self = Self {
+        va_space_mm: true,
+        pageable_faults: false,
+    };
+    /// H2 and H3: pageable memory access and GPU faults on pageable addresses.
+    pub const PAGEABLE_FAULTS: Self = Self {
+        va_space_mm: true,
+        pageable_faults: true,
+    };
 }
 
 /// `uvm_rm_user_object_t`: an RM object named by the caller.
@@ -455,6 +467,22 @@ pub trait Backend {
     fn table<T: 'static>(&mut self, len: usize, fill: impl Fn() -> T) -> Option<&'static mut [T]>;
     /// Frees a table that [`Backend::table`] gave; the caller keeps no reference to it.
     fn free_table<T: 'static>(&mut self, table: &'static mut [T]);
+    /// `uvm_va_space_mm_register`: `mmgrab(current->mm)` for the process the VA space belongs
+    /// to, as an opaque handle (`0` when there is no mm or no MM support in this backend).
+    /// [`Self::mm_drop`] releases it when the VA space is destroyed.
+    fn mm_grab_current(&mut self) -> u64 {
+        0
+    }
+    /// `uvm_api_mm_initialize`: `mmget_not_zero(mm)`, the mm_users reference the mm file owns.
+    /// False when the mm has already exited.
+    fn mm_get_not_zero(&mut self, _mm: u64) -> bool {
+        false
+    }
+    /// `uvm_release_mm`: `mmput(mm)`, dropping the mm_users reference of `mm_get_not_zero`.
+    fn mm_put(&mut self, _mm: u64) {}
+    /// `uvm_va_space_mm_unregister`: `mmdrop(mm)`, dropping the mm_count reference of
+    /// `mm_grab_current`.
+    fn mm_drop(&mut self, _mm: u64) {}
     /// `uvm_gpu_retain_by_uuid`: `nvUvmInterfaceRegisterGpu`, `GetGpuInfo` and, for the
     /// first user of a GPU, its whole initialization.
     fn retain_gpu(
@@ -1007,6 +1035,9 @@ pub enum MmState {
 pub struct VaSpace<const R: usize, const C: usize> {
     flags: u64,
     mm_state: MmState,
+    /// Opaque backend handle of the process mm (`uvm_va_space_mm_t::mm`), from
+    /// [`Backend::mm_grab_current`]; 0 when the VA space has no mm association.
+    mm: u64,
     /// The ranges in `ranges[..range_count]`, all `Some`, sorted by start; they do not
     /// overlap, so their ends are sorted too. Stock keeps them in a `uvm_range_tree_t`.
     ranges: Table<Option<Range>, R>,
@@ -1262,6 +1293,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Self {
             flags,
             mm_state: MmState::Uninitialized,
+            mm: 0,
             ranges: Table::new(),
             range_count: 0,
             maps: Table::new(),
@@ -3895,6 +3927,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         self.flags = 0;
         self.unstopped_gpus = 0;
+        if self.mm != 0 {
+            backend.mm_drop(self.mm);
+            self.mm = 0;
+        }
         self.mm_state = MmState::Uninitialized;
         self.range_group_counter = 0;
         self.mps_server_id = 0;
@@ -4092,6 +4128,14 @@ impl<const R: usize, const C: usize> File<R, C> {
         }
     }
 
+    /// nvidia_rs: whether this file's userspace expects the open module's behavior. A file
+    /// opened by a process that negotiated RM major >= 610 carries [`ioctl::INIT_FLAGS_MASK_R610`]
+    /// (stock 610+ ships the open nvidia-uvm with HMM); older userspace uses the proprietary
+    /// module without it.
+    pub fn open_module(&self) -> bool {
+        self.init_flags_mask() == ioctl::INIT_FLAGS_MASK_R610
+    }
+
     /// The `UVM_INIT_FLAGS_MASK` that `UVM_INITIALIZE` checks on this file.
     pub fn init_flags_mask(&self) -> u64 {
         match self {
@@ -4117,7 +4161,12 @@ impl<const R: usize, const C: usize> File<R, C> {
     }
 
     /// `uvm_api_initialize`.
-    fn initialize(&mut self, flags: u64) -> NvStatus {
+    fn initialize(
+        &mut self,
+        environment: &Environment,
+        backend: &mut impl Backend,
+        flags: u64,
+    ) -> NvStatus {
         match self {
             Self::Uninitialized {
                 r615_uvm_free,
@@ -4131,6 +4180,9 @@ impl<const R: usize, const C: usize> File<R, C> {
                 let mut va_space = VaSpace::new(flags);
                 va_space.r615_uvm_free = r615_uvm_free;
                 va_space.init_flags_mask = init_flags_mask;
+                if va_space.mm_enabled(environment) {
+                    va_space.mm = backend.mm_grab_current();
+                }
                 *self = Self::VaSpace(va_space);
                 status::OK
             }
@@ -4140,7 +4192,12 @@ impl<const R: usize, const C: usize> File<R, C> {
     }
 
     /// `uvm_api_mm_initialize`.
-    fn mm_initialize(&mut self, environment: &Environment, target: MmTarget<'_, R, C>) -> NvStatus {
+    fn mm_initialize(
+        &mut self,
+        environment: &Environment,
+        backend: &mut impl Backend,
+        target: MmTarget<'_, R, C>,
+    ) -> NvStatus {
         // uvm_fd_type_init fails on a file that already has a type (NV_ERR_IN_USE).
         const IN_USE: NvStatus = NvStatus(0x17);
         let va_space = match target {
@@ -4166,6 +4223,9 @@ impl<const R: usize, const C: usize> File<R, C> {
             MmState::Alive => status::INVALID_STATE,
             MmState::Released => status::PAGE_TABLE_NOT_AVAIL,
             MmState::Uninitialized => {
+                if va_space.mm == 0 || !backend.mm_get_not_zero(va_space.mm) {
+                    return status::PAGE_TABLE_NOT_AVAIL;
+                }
                 va_space.mm_state = MmState::Alive;
                 *self = Self::Mm;
                 status::OK
@@ -4203,8 +4263,8 @@ impl<const R: usize, const C: usize> File<R, C> {
         }
         if result == status::OK {
             result = match command {
-                ioctl::UVM_INITIALIZE => self.initialize(get64(block, 0)),
-                ioctl::UVM_MM_INITIALIZE => self.mm_initialize(environment, mm_target),
+                ioctl::UVM_INITIALIZE => self.initialize(environment, backend, get64(block, 0)),
+                ioctl::UVM_MM_INITIALIZE => self.mm_initialize(environment, backend, mm_target),
                 _ => {
                     let Self::VaSpace(va_space) = self else {
                         return Err(Unavailable("handler without a VA space"));
@@ -4369,6 +4429,9 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                             } else {
                                 self.va_space.flags = flags;
                                 self.kind = 1;
+                                if self.va_space.mm_enabled(environment) {
+                                    self.va_space.mm = backend.mm_grab_current();
+                                }
                                 status::OK
                             }
                         }
@@ -4400,9 +4463,15 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                                 MmState::Alive => status::INVALID_STATE,
                                 MmState::Released => status::PAGE_TABLE_NOT_AVAIL,
                                 MmState::Uninitialized => {
-                                    other.va_space.mm_state = MmState::Alive;
-                                    self.kind = 2;
-                                    status::OK
+                                    if other.va_space.mm == 0
+                                        || !backend.mm_get_not_zero(other.va_space.mm)
+                                    {
+                                        status::PAGE_TABLE_NOT_AVAIL
+                                    } else {
+                                        other.va_space.mm_state = MmState::Alive;
+                                        self.kind = 2;
+                                        status::OK
+                                    }
                                 }
                             }
                         }
@@ -4467,6 +4536,33 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         }
         self.kind = 0;
         Ok(())
+    }
+
+    /// The opaque mm handle of this VA space file (0 when this is not a VA space or it has
+    /// no mm association); the kernel adapter compares it with `vma->vm_mm`.
+    pub fn mm_ptr(&self) -> u64 {
+        if self.kind == 1 {
+            self.va_space.mm
+        } else {
+            0
+        }
+    }
+
+    /// nvidia_rs: [`Self::open_module`] for the environment of this file.
+    pub fn open_module(&self) -> bool {
+        self.init_flags_mask() == ioctl::INIT_FLAGS_MASK_R610
+    }
+
+    /// `uvm_release_mm`: releases the mm_users reference of a live mm file and moves the VA
+    /// space's mm state to Released. The mm_count reference stays until [`Self::release`]
+    /// (`UVM_FREE` / file release) destroys the VA space.
+    pub fn mm_release(&mut self, backend: &mut impl Backend) {
+        if self.kind == 1 && self.va_space.mm_state == MmState::Alive {
+            self.va_space.mm_state = MmState::Released;
+            if self.va_space.mm != 0 {
+                backend.mm_put(self.va_space.mm);
+            }
+        }
     }
 }
 

@@ -35,6 +35,9 @@ const UUID_C: [u8; 16] = [0xc3; 16];
 struct Mock {
     log: Vec<String>,
     fail: Option<(&'static str, NvStatus)>,
+    /// When true the backend has no live mm: `mm_grab_current` reports 0 and
+    /// `mm_get_not_zero` refuses (a dead process mm).
+    mm_disabled: bool,
     /// The operation that gives `Err(Unavailable)` instead of running.
     unavailable: Option<&'static str>,
     pool_free_failure: Option<NvStatus>,
@@ -170,6 +173,24 @@ impl Backend for Mock {
     // This crate forbids unsafe code, so a test table stays leaked.
     fn free_table<T: 'static>(&mut self, _table: &'static mut [T]) {
         self.tables -= 1;
+    }
+    fn mm_grab_current(&mut self) -> u64 {
+        self.log.push("mm_grab_current".into());
+        if self.mm_disabled {
+            0
+        } else {
+            0x1000
+        }
+    }
+    fn mm_get_not_zero(&mut self, mm: u64) -> bool {
+        self.log.push(format!("mm_get_not_zero {mm:#x}"));
+        mm != 0 && !self.mm_disabled
+    }
+    fn mm_put(&mut self, mm: u64) {
+        self.log.push(format!("mm_put {mm:#x}"));
+    }
+    fn mm_drop(&mut self, mm: u64) {
+        self.log.push(format!("mm_drop {mm:#x}"));
     }
     fn retain_gpu(
         &mut self,
@@ -1082,7 +1103,7 @@ fn mm_initialize_follows_uvm_api_mm_initialize() {
     );
     assert_eq!(mm(&mut caller, &ENV, MmTarget::Caller), ARGUMENT);
     assert_eq!(
-        call(&mut target, &mut mock, ioctl::UVM_INITIALIZE, &[]).0,
+        call_in(&MM_ENV, &mut target, &mut mock, ioctl::UVM_INITIALIZE, &[]).0,
         0
     );
     // Without an mm association the mm file is not needed: NV_WARN_NOTHING_TO_DO, the
@@ -6532,6 +6553,21 @@ fn r595_layout_latched_file_refuses_disable_pageable_access() {
 }
 
 #[test]
+fn open_module_follows_negotiated_rm_major() {
+    // 610+ userspace ships the open nvidia-uvm (HMM); older userspace uses the proprietary one.
+    let mut file = TestFile::open();
+    assert!(!file.open_module());
+    file.latch_init_flags_mask(Some(609));
+    assert!(!file.open_module());
+    file.latch_init_flags_mask(Some(610));
+    assert!(file.open_module());
+    let mut kernel = KernelFile::<64, 40>::new();
+    assert!(!kernel.open_module());
+    kernel.latch_init_flags_mask(Some(620));
+    assert!(kernel.open_module());
+}
+
+#[test]
 fn r610_disable_pageable_access_turns_pageable_mem_access_off() {
     // 620.73.04 uvm_va_space.c:198-199: the flag leaves pageable.access_enabled false, which
     // UVM_PAGEABLE_MEM_ACCESS (uvm.c:1007) and UVM_PAGEABLE_MEM_ACCESS_ON_GPU (uvm_gpu.c:4241)
@@ -6568,6 +6604,91 @@ fn r610_disable_pageable_access_turns_pageable_mem_access_off() {
         );
         assert_eq!((result, block[16]), (0, expected), "{flags:#x}");
     }
+}
+
+#[test]
+fn mm_file_holds_mm_users_ref_until_its_release() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<64, 40>::new();
+    let mut caller = KernelFile::<64, 40>::new();
+    let mut init = [0u8; 16];
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &mut init,
+            false,
+            None
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&init, 8), 0);
+    assert_eq!(target.mm_ptr(), 0x1000);
+    let mut mm_init = [0u8; 8];
+    mm_init[..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut mm_init,
+            false,
+            Some(&mut target)
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&mm_init, 4), 0);
+    // mmget_not_zero(mm) at UVM_MM_INITIALIZE; mmput(mm) at the mm file's release; mmdrop(mm)
+    // when the VA space itself is destroyed.
+    target.mm_release(&mut mock);
+    assert_eq!(target.release(&mut mock), Ok(()));
+    assert_eq!(
+        mock.taken(),
+        [
+            "mm_grab_current",
+            "mm_get_not_zero 0x1000",
+            "mm_put 0x1000",
+            "mm_drop 0x1000",
+        ]
+    );
+}
+
+#[test]
+fn mm_initialize_without_a_live_mm_reports_page_table_unavailable() {
+    let mut mock = Mock {
+        mm_disabled: true,
+        ..Mock::default()
+    };
+    let mut target = KernelFile::<64, 40>::new();
+    let mut caller = KernelFile::<64, 40>::new();
+    let mut init = [0u8; 16];
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &mut init,
+            false,
+            None
+        ),
+        Ok(0)
+    );
+    assert_eq!(target.mm_ptr(), 0);
+    let mut mm_init = [0u8; 8];
+    mm_init[..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut mm_init,
+            false,
+            Some(&mut target)
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&mm_init, 4), status::PAGE_TABLE_NOT_AVAIL.0);
 }
 
 /// `KernelFile::mmap` uses the same VMA rules as `File::mmap`; only the
@@ -6928,6 +7049,14 @@ mod policy_tests {
             Some((0..len).map(|_| fill()).collect::<Vec<_>>().leak())
         }
         fn free_table<T: 'static>(&mut self, _table: &'static mut [T]) {}
+        fn mm_grab_current(&mut self) -> u64 {
+            0x1000
+        }
+        fn mm_get_not_zero(&mut self, mm: u64) -> bool {
+            mm != 0
+        }
+        fn mm_put(&mut self, _mm: u64) {}
+        fn mm_drop(&mut self, _mm: u64) {}
         fn retain_gpu(
             &mut self,
             _uuid: &[u8; 16],

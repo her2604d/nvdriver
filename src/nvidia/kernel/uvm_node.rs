@@ -48,6 +48,14 @@ unsafe extern "C" {
         first_dma: u64,
         count: u32,
     ) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_hmm_grab_current_mm() -> u64;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_hmm_mm_get_not_zero(mm: u64) -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_hmm_mm_put(mm: u64);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_hmm_mm_drop(mm: u64);
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_r620(on: bool);
     fn nv_rs_uvm_schedule_deferred_drain();
@@ -3573,6 +3581,18 @@ impl Backend for KernelUvmBackend {
         unsafe { nv_rs_uvm_kvfree(table.as_mut_ptr().cast()) };
     }
 
+    fn mm_grab_current(&mut self) -> u64 {
+        hmm_mm_grab_current()
+    }
+    fn mm_get_not_zero(&mut self, mm: u64) -> bool {
+        hmm_mm_get_not_zero(mm)
+    }
+    fn mm_put(&mut self, mm: u64) {
+        hmm_mm_put(mm)
+    }
+    fn mm_drop(&mut self, mm: u64) {
+        hmm_mm_drop(mm)
+    }
     fn retain_gpu(
         &mut self,
         uuid: &[u8; 16],
@@ -5595,13 +5615,10 @@ mod r620_table {
 /// ([`ModuleConfig::from_bits`]); 0 until then.
 static MODULE_CONFIG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// The HMM steps of `reports/hmm-rea/README.md` §6 this kernel side implements. Neither H2 (the VA
-/// space's mm) nor H3 (GPU faults on pageable addresses) is here yet, so every VA space keeps the
-/// 580.178.04 behaviour (`UVM_PAGEABLE_MEM_ACCESS` 0, `UVM_MM_INITIALIZE` `NV_WARN_NOTHING_TO_DO`)
-/// whatever the profile and kernel would give stock; each step switches its half on here. Until then the stock
-/// switches `uvm_enable_va_space_mm` and `uvm_disable_hmm` are accepted (a modprobe.d line written for stock loads)
-/// and have no effect, which `uvm_node.c` reports for a non-default value.
-const HMM_SUPPORT: HmmSupport = HmmSupport::NONE;
+/// The HMM steps of `reports/hmm-rea/README.md` §6 this kernel side implements. H2 (the VA space's
+/// mm association and `UVM_MM_INITIALIZE`) is on; H3 (GPU faults on pageable addresses) is not yet,
+/// so `UVM_PAGEABLE_MEM_ACCESS` stays 0 even though a 6xx/open-module environment has the mm.
+const HMM_SUPPORT: HmmSupport = HmmSupport::VA_SPACE_MM;
 
 /// Called once by `nv_rs_uvm_node_init` before the device node exists: the `ModuleConfig` bits.
 #[unsafe(no_mangle)]
@@ -5609,16 +5626,52 @@ pub extern "C" fn nv_rs_uvm_set_module_config(bits: u32) {
     MODULE_CONFIG.store(bits, core::sync::atomic::Ordering::Release);
 }
 
-/// The environment of every UVM request: what the stock module of the active release has on this
-/// kernel with these parameters ([`Environment::stock`]; 580.178.04 without a driver profile),
-/// limited to [`HMM_SUPPORT`].
-fn environment() -> Environment {
+/// The environment of a UVM request on `file`: what the stock module of the release this file's
+/// process expects has on this kernel with these parameters ([`Environment::stock`]). The release
+/// is open-module when a 6xx driver profile is active, or when the process negotiated RM major
+/// >= 610 (stock 610+ ships the open nvidia-uvm with HMM) - the latter covers Turing's 580 GSP-RM
+/// path with 610 userspace. No major negotiated yet: 580.178.04 (proprietary) behaviour.
+/// Limited to [`HMM_SUPPORT`].
+fn environment(file: &UvmFile) -> Environment {
     let config = ModuleConfig::from_bits(
         MODULE_CONFIG.load(core::sync::atomic::Ordering::Acquire),
-        nv_rs_core::profile::active().is_some(),
+        nv_rs_core::profile::active().is_some() || file.open_module(),
     );
     Environment::stock(config).limited_to(HMM_SUPPORT)
 }
+
+#[cfg(not(nv_rs_edu_guest))]
+fn hmm_mm_grab_current() -> u64 {
+    unsafe { nv_rs_hmm_grab_current_mm() }
+}
+#[cfg(nv_rs_edu_guest)]
+fn hmm_mm_grab_current() -> u64 {
+    0
+}
+#[cfg(not(nv_rs_edu_guest))]
+fn hmm_mm_get_not_zero(mm: u64) -> bool {
+    unsafe { nv_rs_hmm_mm_get_not_zero(mm) }
+}
+#[cfg(nv_rs_edu_guest)]
+fn hmm_mm_get_not_zero(_mm: u64) -> bool {
+    false
+}
+#[cfg(not(nv_rs_edu_guest))]
+fn hmm_mm_put(mm: u64) {
+    if mm != 0 {
+        unsafe { nv_rs_hmm_mm_put(mm) }
+    }
+}
+#[cfg(nv_rs_edu_guest)]
+fn hmm_mm_put(_mm: u64) {}
+#[cfg(not(nv_rs_edu_guest))]
+fn hmm_mm_drop(mm: u64) {
+    if mm != 0 {
+        unsafe { nv_rs_hmm_mm_drop(mm) }
+    }
+}
+#[cfg(nv_rs_edu_guest)]
+fn hmm_mm_drop(_mm: u64) {}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_file_size() -> usize {
@@ -5777,7 +5830,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let rc = with_rmapi_lock(|| {
             match (&mut *file).ioctl(
-                &environment(),
+                &environment(&*file),
                 &mut backend,
                 command,
                 slice,
@@ -5981,7 +6034,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let rc = match (&mut *file).mmap(&environment(), &mut backend, &desc) {
+        let rc = match (&mut *file).mmap(&environment(&*file), &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
@@ -6015,6 +6068,36 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
             return;
         }
         with_rmapi_lock(|| release_file(file));
+    }
+}
+
+/// The opaque mm handle of a VA-space file (0 when it is not a VA space or its mm association
+/// is absent); the kernel adapter compares it with `vma->vm_mm` for the `same_mm` argument of
+/// `nv_rs_uvm_file_mmap`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_mm_ptr(file: *const UvmFile) -> u64 {
+    unsafe {
+        if !valid(file as *mut UvmFile) {
+            return 0;
+        }
+        (*file).mm_ptr()
+    }
+}
+
+/// `uvm_release_mm` of the mm file whose `uvmFd` named this VA-space file: drops the mm_users
+/// reference `UVM_MM_INITIALIZE` took and moves the VA space's mm state to Released.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_mm_release(file: *mut UvmFile) {
+    unsafe {
+        if !valid(file) {
+            return;
+        }
+        let mut backend = KernelUvmBackend::default();
+        with_rmapi_lock(|| {
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+            (*file).mm_release(&mut backend);
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+        });
     }
 }
 

@@ -53,6 +53,8 @@ extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, bool exiting);
 extern void nv_rs_uvm_file_release(void *file);
+extern u64 nv_rs_uvm_file_mm_ptr(const void *file);
+extern void nv_rs_uvm_file_mm_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
@@ -855,6 +857,10 @@ int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 co
 
 struct nv_rs_uvm_handle {
     void *state;
+    /* An mm file (UVM_MM_INITIALIZE) keeps the VA-space file whose `uvmFd` it named alive
+     * (the reference stock's uvm_fd_type_set stores in uvm_file); released in
+     * nv_rs_uvm_release(), outside the node lock. */
+    struct file *mm_va_space;
 };
 
 static int nv_rs_uvm_open(struct inode *inode, struct file *file)
@@ -889,13 +895,24 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 static int nv_rs_uvm_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
+    struct file *mm_va_space;
     (void)inode;
     if (!handle)
         return 0;
     nv_rs_uvm_lock_with_node(false);
+    mm_va_space = handle->mm_va_space;
+    handle->mm_va_space = NULL;
+    if (mm_va_space) {
+        struct nv_rs_uvm_handle *target = mm_va_space->private_data;
+        if (target)
+            nv_rs_uvm_file_mm_release(target->state);
+    }
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
+    /* fput() may run the VA-space file's own release(), which takes the node lock. */
+    if (mm_va_space)
+        fput(mm_va_space);
     kvfree(handle->state);
     kfree(handle);
     return 0;
@@ -1060,6 +1077,21 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     }
     rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
                               &diagnostic, need_rm_lock);
+    /* A successful UVM_MM_INITIALIZE keeps the target VA-space file alive until this mm
+     * file is released (stock's uvm_fd_type_set stores uvm_file); the reply status is at the
+     * route's status offset, still inside buf under the lock. */
+    if (rc == 0 && cmd == NV_RS_UVM_MM_INITIALIZE && target_file &&
+        handle->mm_va_space == NULL && target_file != file) {
+        size_t so = 0;
+        u32 st = 0xffffffffu;
+        if (nv_rs_uvm_file_route_status_offset(handle->state, cmd, &so) == 0 &&
+            so + sizeof(u32) <= size)
+            memcpy(&st, buf + so, sizeof(st));
+        if (st == 0) {
+            handle->mm_va_space = target_file;
+            target_file = NULL;
+        }
+    }
     /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
     log_runtime = nv_rs_runtime_engines();
     if (log_runtime)
@@ -1153,10 +1185,15 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 
     if (mutex_lock_interruptible(&nv_rs_uvm_lock))
         return -ERESTARTSYS;
-    rc = nv_rs_uvm_file_mmap(handle->state, vma, (u64)vma->vm_start,
-                             (u64)vma->vm_end,
-                             (u64)vma->vm_pgoff << PAGE_SHIFT,
-                             shared_rw, true);
+    {
+        /* With an mm association only the creating mm may map (uvm_va_space_mm_enabled). */
+        u64 mm = nv_rs_uvm_file_mm_ptr(handle->state);
+        bool same_mm = mm == 0 || vma->vm_mm == (struct mm_struct *)(unsigned long)mm;
+        rc = nv_rs_uvm_file_mmap(handle->state, vma, (u64)vma->vm_start,
+                                 (u64)vma->vm_end,
+                                 (u64)vma->vm_pgoff << PAGE_SHIFT,
+                                 shared_rw, same_mm);
+    }
     mutex_unlock(&nv_rs_uvm_lock);
     if (nv_rs_runtime_engines() && rc != 0)
         pr_info("nvidia_rs: rt UVM mmap [0x%lx, 0x%lx) off=0x%lx rc=%d\n",
