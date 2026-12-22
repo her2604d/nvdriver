@@ -4170,6 +4170,7 @@ mod gen2_restore_tests {
         fn fixture_gen2_link_reset();
         fn fixture_gen2_link_fail_tls_readback(fail: i32);
         fn fixture_gen2_link_calls() -> i32;
+        fn fixture_gen2_link_restore_calls_get() -> i32;
     }
 
     const LINK_GEN1: u32 = (1 << 16) | (4 << 20);
@@ -4271,6 +4272,10 @@ mod gen2_restore_tests {
         // SAFETY: fixture stub reads a test-local counter and takes no pointers.
         unsafe { fixture_gen2_link_calls() }
     }
+    fn restore_calls() -> i32 {
+        // SAFETY: fixture stub reads a test-local counter and takes no pointers.
+        unsafe { fixture_gen2_link_restore_calls_get() }
+    }
 
     #[test]
     fn restore_confirms_only_after_bar0_and_tls_readback_even_at_saved_speed() {
@@ -4286,6 +4291,10 @@ mod gen2_restore_tests {
             retained
         ));
         assert_eq!(link_calls(), 1);
+        // The captured pair is written through the restore helper, not the clamped
+        // new-request helper (a saved endpoint target above the bridge LnkCap must
+        // still be restored).
+        assert_eq!(restore_calls(), 1);
 
         // Fault injection A (BAR0): the write to PRIV_MISC_1 is acknowledged but leaves
         // the latch bit set. The link already reports the saved Gen1 speed; the restore
