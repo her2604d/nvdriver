@@ -84,6 +84,7 @@ void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 void nv_rs_rmapi_runtime_userd_degraded(u32 gpu_id);
 bool nv_rs_rmapi_pascal_bar1_identity_exposed(u32 gpu_id);
+void nv_rs_pascal_end_bar1_identity(int gpu, unsigned int generation, bool succeeded);
 bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
 bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out);
 void nv_rs_rmapi_drop_revoked_dmabuf_pins(u32 gpu_id);

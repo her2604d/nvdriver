@@ -9985,7 +9985,7 @@ static int nv_rs_pascal_begin_bar1_identity(int gpu, unsigned int *generation_ou
     return tok;
 }
 
-static void nv_rs_pascal_end_bar1_identity(int gpu, unsigned int generation, bool succeeded)
+void nv_rs_pascal_end_bar1_identity(int gpu, unsigned int generation, bool succeeded)
 {
     unsigned long flags;
 
@@ -10000,6 +10000,25 @@ static void nv_rs_pascal_end_bar1_identity(int gpu, unsigned int generation, boo
             nv_rs_rmapi_gpu_nodes[gpu].pascal_bar1_identity_inflight--;
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+/* Transfers an active Pascal BAR1 identity token onto a pending dma-buf fd so
+ * exposure commits only when nv_rs_dmabuf_publish_fd() actually delivers the fd;
+ * aborts (or immediate append updates to an already-visible fd) end immediately. */
+static void nv_rs_pascal_finish_pending_bar1_identity(struct nv_rs_dmabuf_pending *pending,
+                                                      int gpu, unsigned int gen, int tok,
+                                                      bool transfer_to_pending,
+                                                      bool succeeded)
+{
+    if (tok <= 0)
+        return;
+    if (transfer_to_pending && succeeded) {
+        pending->bar1_id_gpu = gpu;
+        pending->bar1_id_gen = gen;
+        pending->bar1_id_tok = tok;
+    } else {
+        nv_rs_pascal_end_bar1_identity(gpu, gen, succeeded);
+    }
 }
 
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
@@ -11658,8 +11677,8 @@ unlocked:
         return -EINVAL;
     }
     fd = nv_rs_dmabuf_reserve_fd(pending, dmabuf);
-    if (bar1_id_tok > 0)
-        nv_rs_pascal_end_bar1_identity(bar1_id_gpu, bar1_id_gen, fd >= 0);
+    nv_rs_pascal_finish_pending_bar1_identity(pending, bar1_id_gpu, bar1_id_gen, bar1_id_tok,
+                                              true, fd >= 0);
     *status_out = fd >= 0 ? 0 : nv_rs_errno_to_nv_status(fd);
     return fd;
 }
@@ -11760,8 +11779,8 @@ static noinline int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t
         }
         if (owner)
             nv_rs_rmapi_start_done(&nv_rs_rmapi_gpu_nodes[gpu]);
-        if (bar1_id_tok > 0)
-            nv_rs_pascal_end_bar1_identity(bar1_id_gpu, bar1_id_gen, status == 0);
+        nv_rs_pascal_finish_pending_bar1_identity(pending, bar1_id_gpu, bar1_id_gen, bar1_id_tok,
+                                                  true, status == 0);
         if (pdev)
             pci_dev_put(pdev);
         goto reply;
@@ -11867,8 +11886,8 @@ unlocked:
         else
             status = nv_rs_errno_to_nv_status(res_fd);
     }
-    if (bar1_id_tok > 0)
-        nv_rs_pascal_end_bar1_identity(bar1_id_gpu, bar1_id_gen, status == 0);
+    nv_rs_pascal_finish_pending_bar1_identity(pending, bar1_id_gpu, bar1_id_gen, bar1_id_tok,
+                                              new_buf != NULL, status == 0);
     kfree(pins);
     nv_rs_dmabuf_extents_free(&ext);
 

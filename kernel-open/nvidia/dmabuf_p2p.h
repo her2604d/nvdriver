@@ -81,6 +81,9 @@ struct dma_buf *nv_rs_dmabuf_export_create(struct pci_dev *pdev,
 struct nv_rs_dmabuf_pending {
     struct dma_buf *dmabuf; /* NULL: nothing pending */
     int fd;
+    int bar1_id_gpu;
+    unsigned int bar1_id_gen;
+    int bar1_id_tok;
 };
 
 /* Reserve an O_CLOEXEC fd of the caller for `dmabuf` (from nv_rs_dmabuf_export_create() or

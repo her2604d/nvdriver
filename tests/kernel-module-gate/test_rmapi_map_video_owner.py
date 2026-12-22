@@ -122,6 +122,19 @@ class TestMapVideoOwner(unittest.TestCase):
         self.assertIn("nv_rs_rmapi_pascal_bar1_identity_exposed(gpu_id)", rmapi_rs)
         self.assertIn("nv_rs_rmapi_runtime_userd_degraded(gpu_id)", rmapi_rs)
 
+        dmabuf_c = strip_comments(
+            (ROOT / "kernel-open/nvidia/dmabuf_p2p.c").read_text(encoding="utf-8")
+        )
+        publish_body = c_body(dmabuf_c, "nv_rs_dmabuf_publish_fd")
+        self.assertIn(
+            "nv_rs_pascal_end_bar1_identity(pending->bar1_id_gpu, pending->bar1_id_gen, true)",
+            publish_body,
+        )
+        self.assertIn(
+            "nv_rs_pascal_end_bar1_identity(pending->bar1_id_gpu, pending->bar1_id_gen, false)",
+            publish_body,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
