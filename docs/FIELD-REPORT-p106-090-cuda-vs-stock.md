@@ -124,32 +124,46 @@ timeout 60 python3 tools/cuda_perf.py
 
 Run three times; the stock row is the median of the three runs.
 
-**`nvidia_rs` arm** (`p106-090-gp106-mclk-sync` @ `bea3b187`, base #1483 `914ab2bc`; run as root):
+**`nvidia_rs` arm** (`p106-090-gp106-mclk-sync` @ `bea3b187`, base #1483 `914ab2bc`; run as root,
+in bash):
 
 ```sh
-# 0. record the initial stock state (persistenced active? which companion modules loaded?)
-systemctl is-active nvidia-persistenced.service || true
-lsmod | grep -E '^nvidia_(modeset|drm|uvm)\b' || true
+# 0. record the initial stock state (persistenced active? which companion modules loaded,
+#    in load order so the swap can unload them in reverse and reload them in this order)
+persistenced_active=0
+systemctl is-active --quiet nvidia-persistenced.service && persistenced_active=1
+companions=()
+for m in nvidia_modeset nvidia_drm nvidia_uvm; do
+  grep -q "^$m " /proc/modules && companions+=("$m")
+done
 
 # 1. build the development-branch module (output: kernel-open/nvidia_rs.ko) and install the
 #    pre-GSP firmware pack under /lib/firmware/nvidia-rs/580.178.04/
 #    (gp10x.fw, gp107-acr.fw, gp107-pmu.fw from the 580.178.04 package) before touching
-#    the loaded stock driver
+#    the loaded stock driver. Abort here if the build fails or a firmware file is missing:
+#    the stock driver is still loaded and working at this point.
 make modules            # or: LLVM=1 make modules
+test -s kernel-open/nvidia_rs.ko || { echo "build failed: kernel-open/nvidia_rs.ko" >&2; exit 1; }
+for fw in gp10x.fw gp107-acr.fw gp107-pmu.fw; do
+  test -s "/lib/firmware/nvidia-rs/580.178.04/$fw" || { echo "missing firmware: $fw" >&2; exit 1; }
+done
 
 # 2. stop persistenced if it was active, then settle pending device events
-systemctl stop nvidia-persistenced.service
+[ "$persistenced_active" = 1 ] && systemctl stop nvidia-persistenced.service
 udevadm settle --timeout=10
 
 # 3. swap the drivers in one root shell. udev's exec queue is stopped only around the
 #    rmmod/insmod pair (so its PCI modalias rule cannot reload stock nvidia before insmod)
 #    and a trap always restarts it, including when a step fails or the session is
 #    interrupted, so an aborted run never leaves device-event execution paused system-wide.
+#    Only the companion modules recorded in step 0 are removed (reverse load order), so an
+#    absent companion does not fail the swap; a genuine unload failure still stops it.
 (
   set -e
   trap 'udevadm control --start-exec-queue' EXIT
   udevadm control --stop-exec-queue
-  rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia
+  for ((i = ${#companions[@]} - 1; i >= 0; i--)); do rmmod "${companions[$i]}"; done
+  rmmod nvidia
   insmod kernel-open/nvidia_rs.ko pci_target=0000:01:00.0 driver_version=580.178.04 \
       runtime_engines=1 gp107_pmu_runtime_clock_control=1 gp10x_boost3=0 gp10x_fan_pmu=0
 )
@@ -166,22 +180,25 @@ for i in 1 2 3; do
   sleep 3
 done
 
-# 6. restore stock: reload nvidia and only the companion modules recorded in step 0,
-#    then restart persistenced only if step 0 showed it active. The same udev guard
-#    restarts the exec queue on an aborted restore.
+# 6. restore stock: unbind nvidia_rs, reload nvidia and the companion modules recorded in
+#    step 0 (load order). Every reload is attempted and every failure is reported; the
+#    block exits nonzero when any of them failed, and the udev guard restarts the exec
+#    queue on an aborted restore as well.
 (
-  set -e
+  rc=0
   trap 'udevadm control --start-exec-queue' EXIT
   udevadm control --stop-exec-queue
-  echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind
-  rmmod nvidia_rs
-  modprobe nvidia
-  # reload the companion modules that were loaded in step 0, e.g.:
-  modprobe nvidia_modeset
-  modprobe nvidia_drm
-  modprobe nvidia_uvm
+  echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind || rc=1
+  rmmod nvidia_rs || rc=1
+  modprobe nvidia || { echo "restore failed: nvidia" >&2; rc=1; }
+  for m in "${companions[@]}"; do
+    modprobe "$m" || { echo "restore failed: $m" >&2; rc=1; }
+  done
+  exit "$rc"
 )
-systemctl start nvidia-persistenced.service   # only if active in step 0
+rc=$?
+[ "$persistenced_active" = 1 ] && systemctl start nvidia-persistenced.service
+exit "$rc"
 ```
 
 - The boost/restore register evidence is from the driver's bring-up notes (`4c4701a1/a4/b3`) and
