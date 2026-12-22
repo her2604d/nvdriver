@@ -187,7 +187,9 @@ done
 (
   rc=0
   trap 'udevadm control --start-exec-queue' EXIT
-  udevadm control --stop-exec-queue
+  # No device rebind while the exec queue runs: stop it before unbinding, or abort
+  # the restore here without touching the loaded nvidia_rs.
+  udevadm control --stop-exec-queue || exit 1
   echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind || rc=1
   rmmod nvidia_rs || rc=1
   modprobe nvidia || { echo "restore failed: nvidia" >&2; rc=1; }
@@ -197,7 +199,9 @@ done
   exit "$rc"
 )
 rc=$?
-[ "$persistenced_active" = 1 ] && systemctl start nvidia-persistenced.service
+if [ "$persistenced_active" = 1 ]; then
+  systemctl start nvidia-persistenced.service || { echo "restore failed: nvidia-persistenced" >&2; rc=1; }
+fi
 exit "$rc"
 ```
 
