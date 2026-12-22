@@ -82,6 +82,10 @@ pub enum UnmapReason {
     Upgrade,
 }
 
+/// [`PageableTable::insert`] had no free slot for a new mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageableTableFull;
+
 /// Fixed-capacity table of pageable mappings (`PageableTable::N` entries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageableTable<const N: usize> {
@@ -115,8 +119,11 @@ impl<const N: usize> PageableTable<N> {
 
     /// Adds a mapping. An existing mapping for the same `(owner, gpu_id, va)` is replaced and
     /// returned, so the caller can put its page reference before the new mapping is used.
-    /// `Err(())` when the table is full.
-    pub fn insert(&mut self, mapping: PageableMapping) -> Result<Option<PageableMapping>, ()> {
+    /// `Err(PageableTableFull)` when the table is full.
+    pub fn insert(
+        &mut self,
+        mapping: PageableMapping,
+    ) -> Result<Option<PageableMapping>, PageableTableFull> {
         for slot in self.entries.iter_mut() {
             if let Some(existing) = slot.as_mut() {
                 if existing.owner == mapping.owner
@@ -133,7 +140,7 @@ impl<const N: usize> PageableTable<N> {
                 return Ok(None);
             }
         }
-        Err(())
+        Err(PageableTableFull)
     }
 
     /// Removes the mapping for `(owner, gpu_id, va)`.

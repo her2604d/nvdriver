@@ -76,7 +76,7 @@ fn table_insert_find_and_replace() {
     );
     assert_eq!(
         table.insert(mapping(OWNER, 0x3000, 0x44, TOKEN, false)),
-        Err(())
+        Err(PageableTableFull)
     );
     assert_eq!(table.len(), 2);
     let found = table.find_mut(OWNER, 0, 0x2000).unwrap();
@@ -168,5 +168,5 @@ fn overlap_and_page_range_boundaries() {
     assert_eq!(page_range(0x1_0000, 3), Some((0x1_0000, 0x1_3000)));
     assert_eq!(page_range(0x1_0010, 1), None);
     assert_eq!(page_range(0x1_0000, 0), None);
-    assert_eq!(page_range(u64::MAX & !0xfff, 1), None);
+    assert_eq!(page_range(!0xfff, 1), None);
 }
