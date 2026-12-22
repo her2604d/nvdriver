@@ -8,7 +8,10 @@ namespace the command sees:
   /dev                       a read-only, nodev tmpfs holding only generic nodes
                              (null, zero, ...), /dev/nvidiactl and /dev/nvidia<N>
                              bind-mounted from the Rust nodes, and the
-                             /dev/char/195:<minor> symlinks
+                             /dev/char/195:<minor> symlinks; /dev/nvidia-uvm and
+                             /dev/nvidia-modeset are bind-mounted from the Rust
+                             UVM and modeset nodes (--uvm-node / --modeset-node)
+                             when those nodes exist
   /proc/driver/nvidia        a staged directory: params (ModifyDeviceFiles: 0)
                              and gpus/<bdf>/
   /sys/module/<m>/initstate  left alone when the host has it, otherwise staged
