@@ -16,6 +16,10 @@ namespace the command sees:
                              and gpus/<bdf>/
   /sys/module/<m>/initstate  left alone when the host has it, otherwise staged
 
+The bind mounts are a snapshot taken when the namespace starts: if the Rust
+modeset or UVM module is reloaded while the command runs, the node inside the
+namespace is stale — restart the launcher after a module reload.
+
 Why this shape (libcuda.so.580.178.04, addresses are file virtual addresses):
 
   * With ModifyDeviceFiles != 1 the node helper 0x4457a0 only calls 0x4394b0,
@@ -394,7 +398,11 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
             % config.uvm_node, status=SKIPPED))
 
     modeset = check_source(config.modeset_node, "modeset node", required=False)
-    if modeset.exists:
+    if not config.gpu_nodes:
+        steps.append(Step(
+            "note", "/dev/nvidia-modeset is not presented: no --gpu-node given "
+            "(control-node-only run)", status=SKIPPED))
+    elif modeset.exists:
         steps.extend(_bind_node(stage_dev, "nvidia-modeset", config.modeset_node, modeset,
                                 "Rust modeset node"))
     else:
@@ -729,13 +737,15 @@ def make_config(args: argparse.Namespace) -> Config:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run a command in a private mount namespace that presents the Rust driver's "
-                    "nodes as /dev/nvidiactl, /dev/nvidia<N> and /dev/nvidia-uvm.")
+                    "nodes as /dev/nvidiactl, /dev/nvidia<N>, /dev/nvidia-uvm and "
+                    "/dev/nvidia-modeset.")
     parser.add_argument("--ctl-node", default=DEFAULT_CTL_NODE,
                         help="Rust control node (default %(default)s)")
     parser.add_argument("--gpu-node", action="append", default=[], metavar="N=PATH",
                         help="Rust per-GPU node presented as /dev/nvidia<N>; repeatable")
     parser.add_argument("--allow-no-gpu", action="store_true",
-                        help="allow running with no --gpu-node (control-node-only testing)")
+                        help="allow running with no --gpu-node (control-node-only testing; the "
+                             "modeset node is then not presented)")
     parser.add_argument("--uvm-node", default=DEFAULT_UVM_NODE,
                         help="Rust UVM node; optional, skipped when absent (default %(default)s)")
     parser.add_argument("--modeset-node", default=DEFAULT_MODESET_NODE,
@@ -895,6 +905,10 @@ def self_check() -> None:
     assert work + "/dev/nvidia-modeset" in [m["target"] for m in mounts(plan)]
     assert not any(s.kind == "note" and "nvidia-modeset is not presented" in s.summary
                    for s in plan.steps)
+    # Control-node-only run (--allow-no-gpu): the modeset node is not presented even when present.
+    plan = build_plan(config(gpu_nodes={}, bdfs={}), facts(nodes=with_modeset))
+    assert work + "/dev/nvidia-modeset" not in [m["target"] for m in mounts(plan)]
+    assert any(s.kind == "note" and "control-node-only run" in s.summary for s in plan.steps)
 
     # Guards and parsers.
     for bad in ("/dev/null", "/proc/driver/x", work, work + "/../etc", "/tmp/other/file"):

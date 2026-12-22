@@ -388,7 +388,7 @@ When it does not own those nodes, `/sys/module/nvidia` does not exist unless pre
      --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 \
      --bdf 0=0000:01:00.0 -- nvidia-smi
    ```
-   When `nvidia_rs_modeset` is loaded, the launcher also stages `/dev/nvidia-modeset` from `/dev/nvidia-rs-modeset` (override with `--modeset-node PATH`); libcuda's Vulkan path opens `/dev/nvidia-modeset`, so a `vulkaninfo` run needs that node (`--dry-run` prints a note when the node is absent).
+   When `nvidia_rs_modeset` is loaded, the launcher also stages `/dev/nvidia-modeset` from `/dev/nvidia-rs-modeset` (override with `--modeset-node PATH`); libcuda's Vulkan path opens `/dev/nvidia-modeset`, so a `vulkaninfo` run needs that node (`--dry-run` prints a note when the node is absent). The binds are taken when the namespace starts: restart the launcher after reloading `nvidia_rs_modeset` (or `nvidia_rs`), otherwise the node inside the namespace is stale. A `--allow-no-gpu` (control-node-only) run does not present the modeset node.
 
 ### `cuInit` returns 999 (CUDA_ERROR_UNKNOWN) in a VFIO guest
 
