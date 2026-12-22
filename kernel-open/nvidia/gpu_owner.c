@@ -733,8 +733,16 @@ int nv_rs_pci_link_get_target_gen(struct nv_rs_pci *pci, u32 *gpu_tls, u32 *upst
 
 /* Program LnkCtl2.TLS on the endpoint (and an existing PCIe bridge, when upstream_tls is
  * non-zero) and strobe retrain. Configuration-access errors propagate; the caller keeps
- * its retained snapshot so a retry can restore both targets. */
-int nv_rs_pci_link_set_target_and_retrain(struct nv_rs_pci *pci, u32 gpu_tls, u32 upstream_tls)
+ * its retained snapshot so a retry can restore both targets.
+ *
+ * `bridge_cap_clamp` keeps the independent bridge capability check for new Gen2
+ * requests: a bridge that advertises only a slower maximum (e.g. Gen1 LnkCap) must not
+ * be asked for a higher target even if the endpoint declaration was relaxed. A captured
+ * target pair being restored is not a new request: the endpoint may declare more than
+ * the bridge advertises (e.g. saved endpoint TLS 3 behind a Gen2 bridge), so recovery
+ * passes the pair without that clamp. */
+static int nv_rs_pci_link_program_target(struct nv_rs_pci *pci, u32 gpu_tls,
+                                         u32 upstream_tls, bool bridge_cap_clamp)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
@@ -748,10 +756,8 @@ int nv_rs_pci_link_set_target_and_retrain(struct nv_rs_pci *pci, u32 gpu_tls, u3
     has_bridge = bridge && pci_is_pcie(bridge);
     if (has_bridge && upstream_tls == 0)
         return -EINVAL;
-    /* Keep the independent bridge capability clamp: a bridge that advertises only a
-     * slower maximum (e.g. Gen1 LnkCap) must not be asked for a higher target even if
-     * the endpoint declaration was relaxed. Propagate read errors instead of guessing. */
-    if (has_bridge) {
+    /* Propagate read errors instead of guessing. */
+    if (bridge_cap_clamp && has_bridge) {
         u32 lnkcap = 0;
 
         err = pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap);
@@ -777,15 +783,42 @@ int nv_rs_pci_link_set_target_and_retrain(struct nv_rs_pci *pci, u32 gpu_tls, u3
     return err;
 }
 
+int nv_rs_pci_link_set_target_and_retrain(struct nv_rs_pci *pci, u32 gpu_tls, u32 upstream_tls)
+{
+    return nv_rs_pci_link_program_target(pci, gpu_tls, upstream_tls, true);
+}
+
+/* Puts a captured target pair back: same checks as the new-request helper, without the
+ * bridge capability clamp (see nv_rs_pci_link_program_target). */
+int nv_rs_pci_link_restore_target_and_retrain(struct nv_rs_pci *pci, u32 gpu_tls, u32 upstream_tls)
+{
+    return nv_rs_pci_link_program_target(pci, gpu_tls, upstream_tls, false);
+}
+
+static u64 nv_rs_mix64(u64 value)
+{
+    value ^= value >> 33;
+    value *= 0xff51afd7ed558ccdULL;
+    value ^= value >> 33;
+    value *= 0xc4ceb9fe1a85ec53ULL;
+    value ^= value >> 33;
+    return value;
+}
+
 /* Stable identity of the upstream PCIe bridge currently parenting the endpoint, or 0 when
  * the endpoint has no PCIe bridge. Bit 63 marks a present bridge so a root-port bus 0
- * never collides with the absent sentinel. A retained Gen2 recovery record stores this
- * key with the bridge LnkCtl2 target captured at latch time; adoption and restore refuse
- * to replay that target into a different bridge. */
+ * never collides with the absent sentinel; bit 62 marks a key that carries the bridge's
+ * own PCIe DSN. The key folds the bridge BDF, its vendor/device/subsystem IDs and, when
+ * the bridge exposes one, its DSN, so a replacement bridge at the same address is a
+ * different key. A retained Gen2 recovery record stores this key with the bridge LnkCtl2
+ * target captured at latch time; adoption and restore refuse to replay that target into a
+ * different bridge, and cross-removal adoption requires bit 62 (see
+ * gpu.rs::adopt_retained_pcie_gen2_verified). */
 u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
+    u64 bdf, ids, dsn, key;
 
     if (!device)
         return 0;
@@ -793,9 +826,17 @@ u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *pci)
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
         return 0;
-    return (1ULL << 63) | ((u64)pci_domain_nr(bridge->bus) << 40) |
-           ((u64)bridge->bus->number << 24) |
-           ((u64)PCI_SLOT(bridge->devfn) << 16) | (u64)PCI_FUNC(bridge->devfn);
+    bdf = ((u64)pci_domain_nr(bridge->bus) << 32) | ((u64)bridge->bus->number << 16) |
+          ((u64)PCI_SLOT(bridge->devfn) << 8) | (u64)PCI_FUNC(bridge->devfn);
+    ids = ((u64)bridge->vendor << 48) | ((u64)bridge->device << 32) |
+          ((u64)bridge->subsystem_vendor << 16) | (u64)bridge->subsystem_device;
+    dsn = pci_get_dsn(bridge);
+    key = nv_rs_mix64(bdf ^ nv_rs_mix64(ids) ^ nv_rs_mix64(dsn));
+    key &= ~(3ULL << 62);
+    key |= (1ULL << 63);
+    if (dsn)
+        key |= (1ULL << 62);
+    return key;
 }
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);

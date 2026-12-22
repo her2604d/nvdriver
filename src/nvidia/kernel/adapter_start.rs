@@ -76,6 +76,11 @@ unsafe extern "C" {
         gpu_tls: u32,
         upstream_tls: u32,
     ) -> i32;
+    fn nv_rs_pci_link_restore_target_and_retrain(
+        pci: *mut core::ffi::c_void,
+        gpu_tls: u32,
+        upstream_tls: u32,
+    ) -> i32;
     fn nv_rs_pci_upstream_bridge_key(pci: *mut core::ffi::c_void) -> u64;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
@@ -2130,7 +2135,7 @@ fn apply_opt_in_pcie_gen2_unlock(
     let bar0_ok = restore_gen2_unlock(&mut *guard, &backup).is_ok();
     // SAFETY: `pci` is the lease's live PCI token; the helper only writes the PCIe capability/TLS words it validates.
     let tls_ok =
-        unsafe { nv_rs_pci_link_set_target_and_retrain(pci, gpu_tls, upstream_tls) } == 0;
+        unsafe { nv_rs_pci_link_restore_target_and_retrain(pci, gpu_tls, upstream_tls) } == 0;
     // Effective speed alone does not prove BAR0 or both targets were restored:
     // clear the record only when both rollback operations succeeded and settled.
     if bar0_ok && tls_ok && wait_gen2_link_settled(guard, orig_speed).is_some() {
@@ -2178,8 +2183,9 @@ pub(crate) fn restore_gen2_record_with_io<R: nv_rs_core::gpu::registers::Registe
         return false;
     }
     // SAFETY: `pci` is the lease's live PCI token; the helper only writes the PCIe capability/TLS words it validates.
+    // The captured pair is restored as it was captured (no new-request bridge cap clamp).
     if unsafe {
-        nv_rs_pci_link_set_target_and_retrain(pci, retained.gpu_tls, retained.upstream_tls)
+        nv_rs_pci_link_restore_target_and_retrain(pci, retained.gpu_tls, retained.upstream_tls)
     } != 0
     {
         return false;
