@@ -22,13 +22,26 @@ case "${1:-}" in
             echo "SKIP: reference 580.178.04 object not found at ${binary:-<unresolved>} (set NV_RS_580_BINARY to run)" >&2
             exit 2
         fi
+        missing=""
         for area in $AREAS; do
             echo "== gp106 $area"
-            if ! bash tools/gp106/check.sh "$area"; then
+            status=0
+            bash tools/gp106/check.sh "$area" || status=$?
+            if [ "$status" -eq 2 ]; then
+                # Child exit 2 means an oracle prerequisite is absent (SKIP in validate_all).
+                echo "SKIP: gp106 $area prerequisites missing" >&2
+                missing="$missing $area"
+                continue
+            fi
+            if [ "$status" -ne 0 ]; then
                 echo "FAIL: gp106 $area" >&2
                 exit 1
             fi
         done
+        if [ -n "$missing" ]; then
+            echo "SKIP: gp106 prerequisites missing for:$missing" >&2
+            exit 2
+        fi
         ;;
     memory)
         cargo test -p nv-rs-core --lib mmu::vram::

@@ -20,7 +20,18 @@ import sys
 import warnings
 
 warnings.filterwarnings("ignore", category=UserWarning)
+
+
+class MissingPrerequisite(Exception):
+    """The reference asset cannot be used; the oracle reports SKIP (exit 2)."""
+
+
+class OracleMismatch(Exception):
+    """The emulated original diverges from the expected sequence (exit 1)."""
+
+
 try:
+    from elftools.common.exceptions import ELFError  # noqa: E402
     from elftools.elf.elffile import ELFFile  # noqa: E402
     from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_64, Uc, UcError  # noqa: E402
     from unicorn.x86_const import (  # noqa: E402
@@ -31,6 +42,7 @@ try:
         UC_X86_REG_R15,
     )
 except ImportError as _import_error:  # handled as SKIP in main
+    ELFError = None
     ELFFile = None
     Uc = None
     _MISSING_IMPORT = str(_import_error)
@@ -63,19 +75,32 @@ def find_binary():
 
 def load_elf(path):
     raw = path.read_bytes()
-    with path.open("rb") as stream:
-        elf = ELFFile(stream)
-        index = {section.name: number for number, section in enumerate(elf.iter_sections())}
-        sections = {}
-        for name in BASES:
-            sec = elf.get_section_by_name(name)
-            sections[name] = (bytearray(sec.data()) if name != ".bss" else bytearray(sec["sh_size"]))
-        symbol_bytes = elf.get_section_by_name(".symtab").data()
-        strings = elf.get_section_by_name(".strtab").data()
-        relocations = {}
-        for name in (".text", ".data", ".rodata"):
-            sec = elf.get_section_by_name(".rela" + name)
-            relocations[name] = sec.data() if sec is not None else b""
+    try:
+        with path.open("rb") as stream:
+            elf = ELFFile(stream)
+            index = {section.name: number for number, section in enumerate(elf.iter_sections())}
+            sections = {}
+            for name in BASES:
+                sec = elf.get_section_by_name(name)
+                if sec is None:
+                    raise MissingPrerequisite(f"{path}: missing ELF section {name}")
+                sections[name] = (bytearray(sec.data()) if name != ".bss" else bytearray(sec["sh_size"]))
+            symbol_bytes = None
+            strings = None
+            for name in (".symtab", ".strtab"):
+                sec = elf.get_section_by_name(name)
+                if sec is None:
+                    raise MissingPrerequisite(f"{path}: missing ELF section {name}")
+                if name == ".symtab":
+                    symbol_bytes = sec.data()
+                else:
+                    strings = sec.data()
+            relocations = {}
+            for name in (".text", ".data", ".rodata"):
+                sec = elf.get_section_by_name(".rela" + name)
+                relocations[name] = sec.data() if sec is not None else b""
+    except ELFError as error:
+        raise MissingPrerequisite(f"{path}: {error}") from error
     section_base = {index[name]: base for name, base in BASES.items()}
     symbols, by_name, externals, functions = [], {}, {}, []
     for name_offset, info, other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
@@ -210,8 +235,9 @@ class Oracle:
             self.cpu.emu_start(self.by_name[name], STOP)
         except UcError as error:
             pc = self.cpu.reg_read(UC_X86_REG_RIP)
-            raise AssertionError((str(error), hex(pc), name)) from error
-        assert self.cpu.reg_read(UC_X86_REG_RIP) == STOP
+            raise OracleMismatch((str(error), hex(pc), name)) from error
+        if self.cpu.reg_read(UC_X86_REG_RIP) != STOP:
+            raise OracleMismatch(f"{name}: emulation did not reach the stop sentinel")
         return self.cpu.reg_read(UC_X86_REG_RAX) & MASK64
 
     def run_case(self, name, regs, call, *, platform=True, poll_clear=True,
@@ -247,17 +273,16 @@ def witness_from_trace(path):
             continue
         rw, ts, addr, value = m.groups()
         address = int(addr, 16)
-        if 0x81000000 <= address < 0x82000000:
-            offset = address - 0x81000000
-            if offset in offsets:
-                rows.append([rw, offset, int(value, 16)])
-    # Keep only the first contiguous latch block before the first SEQ trigger.
-    end = len(rows)
-    for i, row in enumerate(rows):
-        if row[0] == "W" and row[1] == 0x137300:
-            end = i
+        if not 0x81000000 <= address < 0x82000000:
+            continue
+        offset = address - 0x81000000
+        # The first SEQ trigger (0x137300) closes the latch block; check it
+        # before the latch-offset filter, which does not include that register.
+        if rw == "W" and offset == 0x137300:
             break
-    return rows[:end]
+        if offset in offsets:
+            rows.append([rw, offset, int(value, 16)])
+    return rows
 
 
 def main():
@@ -271,50 +296,57 @@ def main():
         return 2
     try:
         oracle = Oracle(binary)
-    except (ImportError, OSError) as error:
+    except (ImportError, OSError, MissingPrerequisite) as error:
         print(f"SKIP: {error}", file=sys.stderr)
         return 2
     cases = []
 
-    def case(name, regs, call, expected_return, expected_writes, **options):
+    def case(name, regs, call, expected_return, expected_accesses, **options):
         result, trace, logs = oracle.run_case(name, regs, call, **options)
-        writes = [[op, off, val] for op, off, val in trace if op == "W"]
-        ok = result == expected_return and writes == expected_writes
-        cases.append({"name": name, "result": result, "writes": writes, "ok": ok,
-                      "logs": logs})
-        assert ok, (name, hex(result), [[op, hex(off), hex(val)] for op, off, val in writes])
+        accesses = [[op, off, val] for op, off, val in trace]
+        ok = result == expected_return and accesses == expected_accesses
+        cases.append({"name": name, "result": result, "accesses": accesses,
+                      "writes": [[op, off, val] for op, off, val in accesses if op == "W"],
+                      "ok": ok, "logs": logs})
+        if not ok:
+            raise OracleMismatch(
+                (name, hex(result), [[op, hex(off), hex(val)] for op, off, val in accesses]))
 
     # _nv017311rm(..., edx=0) clears bits 25-26 in 0x88150 (stock P8->P0).
     case("88150_clear_transition_gate",
          {0x88150: 0xE0000195},
          lambda: oracle.call("_nv017311rm", oracle.gpu, 0, 0),
-         0, [["W", 0x88150, 0xE0000195]])
+         0, [["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195]])
     # _nv017076rm(..., edx!=0) clears bits 16..23 in 0x8b980 (stock writes same).
     case("8b980_keep_enabled_gate",
          {0x8B980: 0x0200A043},
          lambda: oracle.call("_nv017076rm", oracle.gpu, 0, 1),
-         0, [["W", 0x8B980, 0x0200A043]])
+         0, [["R", 0x8B980, 0x0200A043], ["W", 0x8B980, 0x0200A043]])
     # _nv017076rm(..., edx=0) clears bits 16..23 and sets bit 17.
     case("8b980_set_link_gate",
          {0x8B980: 0x0200A043},
          lambda: oracle.call("_nv017076rm", oracle.gpu, 0, 0),
-         0, [["W", 0x8B980, 0x0202A043]])
+         0, [["R", 0x8B980, 0x0200A043], ["W", 0x8B980, 0x0202A043]])
     # _nv017835rm fallback (mode byte +0xa42 clear) programs bits 26..31 of 0x8b900.
     case("8b900_latch_mode",
          {0x8B900: 0x53FF0000},
          lambda: oracle.call("_nv017835rm", oracle.gpu, OBJ + 0x8000, 0xA, 2, 0),
-         0, [["W", 0x8B900, 0xABFF0000]])
+         0, [["R", 0x8B900, 0x53FF0000], ["W", 0x8B900, 0xABFF0000]])
     # _nv017821rm programs substate timing 30/2/30/2 and polls bit 0 of 0x88a20.
     case("88a10_timing_and_88a20_poll",
          {0x88A10: 0x08640864, 0x88A20: 0x00000600},
          lambda: oracle.call("_nv017821rm", oracle.gpu, 0, 30, 2, 30, 2),
-         0, [["W", 0x88A10, 0x081E081E], ["W", 0x88A20, 0x00000601]],
+         0, [["R", 0x88A10, 0x08640864], ["W", 0x88A10, 0x081E081E],
+             ["R", 0x88A20, 0x00000600], ["W", 0x88A20, 0x00000601],
+             ["R", 0x88A20, 0x00000600]],
          )
     # Timeout of the substate poll returns the original 0x65 and logs line 0x2a3.
     case("88a20_poll_timeout",
          {0x88A10: 0x08640864, 0x88A20: 0x00000600},
          lambda: oracle.call("_nv017821rm", oracle.gpu, 0, 30, 2, 30, 2),
-         0x65, [["W", 0x88A10, 0x081E081E], ["W", 0x88A20, 0x00000601]],
+         0x65, [["R", 0x88A10, 0x08640864], ["W", 0x88A10, 0x081E081E],
+                ["R", 0x88A20, 0x00000600], ["W", 0x88A20, 0x00000601],
+                ["R", 0x88A20, 0x00000601]],
          poll_clear=False, timer_status=0x65)
 
     # Stock trace witness, when the P106-090 capture is present beside the repo.
@@ -333,7 +365,8 @@ def main():
             ["R", 0x88A20, 0x00000600],
         ]
         witness["matches"] = rows == expected
-        assert witness["matches"], rows
+        if not witness["matches"]:
+            raise OracleMismatch(("trace witness", rows))
 
     output = ROOT / "target/gp106-mclk"
     output.mkdir(parents=True, exist_ok=True)
@@ -354,6 +387,6 @@ def main():
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except AssertionError as error:
+    except OracleMismatch as error:
         print(f"FAIL: gp106 mclk oracle: {error}", file=sys.stderr)
-        raise
+        raise SystemExit(1)
