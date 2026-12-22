@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""P106 (GP106) hardware test kit — orchestration, health gate and static plan.
+
+Subcommands:
+  plan       Print the full 3-card P106 test matrix (no hardware touched).
+  health     Pre-flight safety gate: tainted bits, D-state NVIDIA tasks,
+             /dev/nvidia* holders. Exit 3 on STOP. Never opens a GPU node.
+  inventory  Read-only sysfs inventory of the NVIDIA GPUs (calls p106_inventory.py).
+  offline    Pre-hardware offline gate: `tools/validate_all.sh --offline`, build
+             cuda-parity-suite, check the sm_61 PTX, build the RMAPI probe.
+  baseline   Stock-driver baseline on P106 cards: nvidia-smi -q -x per card and
+             p106_cuda_bench.py (3 runs) via the stock driver, saved as JSON.
+  self-test  Fixture checks for the parsers, taint decoder and plan; no hardware.
+
+The live bring-up (VFIO guests, bare-metal swap, CUDA/clocks/3-card stress) is
+deliberately operator-driven: the exact commands are in `plan` and
+tests/p106/README.md, and every command that opens /dev/nvidia* carries its own
+`timeout` and follows docs/GPU_BRINGUP_GUIDE.md.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import p106_inventory as inv  # noqa: E402  (same directory, stdlib-only helper)
+
+BENCH = HERE / "p106_cuda_bench.py"
+NATIVE_PTX = HERE / "native_hello.sm61.ptx"
+PARITY_SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
+PARITY_SUITE_BIN = ROOT / "target/hardware-hello/cuda-parity-suite"
+PROBE_MANIFEST = ROOT / "src/tools/nv-rs-rmapi-probe/Cargo.toml"
+PROBE_BIN = ROOT / "target/debug/nv-rs-rmapi-probe"
+REPORT_ROOT = ROOT / "target/p106-hw"
+
+# Linux taint flags (kernel.h). OOT/UNSIGNED are expected while nvidia modules
+# are loaded; DIE/MACHINE_CHECK/BAD_PAGE/SOFTLOCKUP are stop conditions.
+TAINT_BITS = {
+    0: "PROPRIETARY_MODULE", 1: "FORCED_MODULE", 2: "CPU_OUT_OF_SPEC",
+    3: "FORCED_RMMOD", 4: "MACHINE_CHECK", 5: "BAD_PAGE", 6: "USER",
+    7: "DIE", 8: "OVERRIDDEN_ACPI_TABLE", 9: "WARN", 10: "CRAP",
+    11: "FIRMWARE_WORKAROUND", 12: "OOT_MODULE", 13: "UNSIGNED_MODULE",
+    14: "SOFTLOCKUP", 15: "LIVEPATCH", 16: "AUX", 17: "RANDSTRUCT", 18: "TEST",
+}
+FATAL_TAINT_BITS = frozenset({4, 5, 7, 14})
+
+P106_BDFS = ("0000:01:00.0", "0000:02:00.0", "0000:03:00.0")
+
+STAGES = (
+    {
+        "id": "0-offline",
+        "title": "Offline gate — no GPU, quiet tree",
+        "when": "before any hardware run, and after every code change",
+        "commands": [
+            "sh tools/validate_all.sh --offline",
+            "python3 tests/p106/p106_hw_suite.py offline --no-gate",
+            "python3 tests/p106/p106_hw_suite.py self-test",
+        ],
+    },
+    {
+        "id": "1-health+inventory",
+        "title": "Health gate and read-only inventory of all three P106 cards",
+        "when": "on arrival, stock nvidia bound and healthy",
+        "commands": [
+            "python3 tests/p106/p106_hw_suite.py health --out target/p106-hw/arrival/health.json",
+            "python3 tests/p106/p106_inventory.py --with-smi --out target/p106-hw/arrival/inventory.json",
+        ],
+    },
+    {
+        "id": "2-stock-baseline",
+        "title": "Stock 580 baseline per card (nvidia-smi XML + 3-run CUDA micro-bench)",
+        "when": "stock nvidia bound, all P106 idle, no /dev/nvidia* holders",
+        "commands": [
+            "python3 tests/p106/p106_hw_suite.py baseline --out-dir target/p106-hw/arrival/stock --runs 3",
+        ],
+    },
+    {
+        "id": "3-vfio-guest",
+        "title": "Per-card disposable VFIO guest: stock arm and nvidia_rs arm",
+        "when": "IOMMU groups are isolated; preferred first live bring-up",
+        "commands": [
+            "sudo python3 tools/vm/run_vfio_guest.py --bdf <BDF> --driver stock --timeout 180 "
+            "--cmd 'timeout 15 nvidia-smi; timeout 180 /repo/target/hardware-hello/cuda-parity-suite "
+            "/repo/target/hardware-hello/native_hello.sm61.ptx \"$GPU_BDF\"'",
+            "sudo python3 tools/vm/run_vfio_guest.py --bdf <BDF> --driver rust --timeout 240 "
+            "--modparams 'driver_version=580.178.04' "
+            "--cmd 'timeout 15 nvidia-smi; timeout 180 /repo/target/hardware-hello/cuda-parity-suite "
+            "/repo/target/hardware-hello/native_hello.sm61.ptx \"$GPU_BDF\"'",
+            "sudo python3 tools/vm/run_vfio_guest.py --bdf " + " --bdf ".join(P106_BDFS) +
+            " --driver rust --timeout 600 --modparams 'driver_version=580.178.04' "
+            "--cmd 'timeout 15 nvidia-smi'",
+        ],
+    },
+    {
+        "id": "4-bare-metal-bringup",
+        "title": "Bare-metal single-card bring-up and clean unload",
+        "when": "only after the VFIO arm passes (or when no IOMMU); one card at a time",
+        "commands": [
+            "# health gate first: python3 tests/p106/p106_hw_suite.py health (exit 3 = STOP)",
+            "# per card BDF: stop nvidia-persistenced, udevadm settle, guard udev exec queue with a"
+            " trap that always restarts it, rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia, then:",
+            "sudo insmod kernel-open/nvidia_rs.ko pci_target=<BDF> driver_version=580.178.04 "
+            "runtime_engines=1",
+            "timeout 15 target/debug/nv-rs-rmapi-probe",
+            "grep -c 'nv_rs_gpu_owner\\|bringup note' <(dmesg)  # inspect this run's notes, no oops",
+            "# session node from /proc/driver/nvidia/gpus/<BDF>/information 'Device Minor', then:",
+            "timeout 90 python3 tools/rmapi_namespace_launcher.py "
+            "--gpu-node 0=/dev/nvidia-rs-rmapi-gpu<MINOR> --bdf 0=<BDF> -- "
+            "python3 tests/p106/p106_cuda_bench.py --runs 3",
+            "timeout 120 python3 tools/rmapi_namespace_launcher.py "
+            "--gpu-node 0=/dev/nvidia-rs-rmapi-gpu<MINOR> --bdf 0=<BDF> -- "
+            "target/hardware-hello/cuda-parity-suite target/hardware-hello/native_hello.sm61.ptx <BDF>",
+            "echo <BDF> | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind; sudo rmmod nvidia_rs",
+        ],
+    },
+    {
+        "id": "5-clocks+telemetry",
+        "title": "Clock / telemetry parity (P8 idle, P0 boost, MCLK P8<->P0)",
+        "when": "nvidia_rs bound with the P106 runtime stack (gp107_pmu_runtime_clock_control=1)",
+        "commands": [
+            "for f in pstate gpc_clock_mhz mem_clock_mhz in0_input power1_average power1_cap "
+            "temp1_input temp1_max temp1_crit temp1_crit_hyst; do "
+            "cat /sys/class/hwmon/hwmon*/$f 2>/dev/null; done",
+            "# compare against stage 2 stock XML and the P106-090 reference "
+            "(P8 405 MHz, P0 ~1874 MHz SM / ~4007 MHz MEM, power cap 75 W)",
+            "REA_PYTHON=${REA_PYTHON:-python3} bash tools/gp106/check.sh mclk  # SKIP without oracle",
+            "cargo test -p nv-rs-core --lib gp106_mclk",
+        ],
+    },
+    {
+        "id": "6-three-card",
+        "title": "Three-card matrix: simultaneous load, isolation, stress",
+        "when": "all three cards individually pass stages 3-5",
+        "commands": [
+            "# guest: all three BDFs passed at once (see stage 3 last command)",
+            "# bare metal: per-card namespace launchers concurrently, each 60-90 s:",
+            "for i in 0 1 2; do timeout 90 python3 tools/rmapi_namespace_launcher.py "
+            "--gpu-node 0=/dev/nvidia-rs-rmapi-gpu$i --bdf 0=<BDF$i> -- "
+            "python3 tests/p106/p106_cuda_bench.py --runs 3 > target/p106-hw/card$i.log 2>&1 & done; wait",
+            "# per-card boot/teardown cycles and host health after each cycle:",
+            "python3 tests/p106/p106_hw_suite.py health",
+        ],
+    },
+    {
+        "id": "7-evidence+acceptance",
+        "title": "Evidence bundle and acceptance verdict",
+        "when": "after all runs; reports keep stock and rust arms separate",
+        "commands": [
+            "# save logs under reports/p106-hw-<date>/: inventory.json, health.json, stock baseline.json,"
+            " VFIO report.json + serial.log per arm, bench logs, hwmon snapshot, dmesg slice",
+            "# mark every statement [O] (live P106) / [A] / [D] / [E]; a stock pass is a baseline only",
+        ],
+    },
+)
+
+
+def sha256_file(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def now_stamp() -> str:
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
+
+def decode_taint(value: int) -> dict:
+    bits = [name for bit, name in TAINT_BITS.items() if value & (1 << bit)]
+    fatal = [name for bit, name in TAINT_BITS.items() if bit in FATAL_TAINT_BITS and value & (1 << bit)]
+    return {"raw": value, "bits": bits, "fatal": fatal, "ok": not fatal}
+
+
+def read_taint() -> tuple[int | None, str | None]:
+    try:
+        return int(Path("/proc/sys/kernel/tainted").read_text().strip()), None
+    except (OSError, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def d_state_tasks() -> dict:
+    """NVIDIA kernel tasks in uninterruptible sleep, exactly as gpu_binding.py checks them."""
+    try:
+        result = subprocess.run(["ps", "-eo", "stat,comm"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "tasks": []}
+    if result.returncode != 0:
+        return {"ok": False, "error": result.stderr.strip() or f"ps exit {result.returncode}", "tasks": []}
+    tasks = []
+    for line in result.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].startswith("D") and ("nv_open_q" in parts[1] or "nvidia" in parts[1]):
+            tasks.append(line.strip())
+    return {"ok": True, "tasks": tasks}
+
+
+def holders_check(dev_root: Path = Path("/dev"), euid: int | None = None) -> dict:
+    euid = os.geteuid() if euid is None else euid
+    paths = sorted(set(
+        glob.glob(str(dev_root / "nvidia*")) + glob.glob(str(dev_root / "dri/card*"))
+        + glob.glob(str(dev_root / "dri/renderD*"))
+        + glob.glob(str(dev_root / "nvidia-caps/*"))
+    ))
+    if not paths:
+        return {"verified": True, "has_holders": False, "paths": [], "rc": None, "detail": "no device nodes"}
+    if euid != 0:
+        return {"verified": False, "has_holders": None, "paths": paths, "rc": None,
+                "detail": "root required: sudo fuser -v /dev/nvidia* /dev/dri/card* /dev/dri/renderD*"}
+    try:
+        result = subprocess.run(["fuser", *paths], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"verified": False, "has_holders": None, "paths": paths, "rc": None,
+                "detail": f"{type(exc).__name__}: {exc}"}
+    detail = (result.stdout + result.stderr).strip()[:2000]
+    if result.returncode in (0, 1):
+        return {"verified": True, "has_holders": result.returncode == 0, "paths": paths,
+                "rc": result.returncode, "detail": detail}
+    return {"verified": False, "has_holders": None, "paths": paths, "rc": result.returncode,
+            "detail": detail or f"fuser exit {result.returncode}"}
+
+
+def health_report() -> dict:
+    taint_raw, taint_err = read_taint()
+    taint = decode_taint(taint_raw) if taint_raw is not None else {
+        "raw": None, "bits": [], "fatal": [], "ok": False}
+    if taint_err:
+        taint["error"] = taint_err
+    d_state = d_state_tasks()
+    holders = holders_check()
+    ok = bool(taint.get("ok") and d_state.get("ok") and not d_state.get("tasks"))
+    safe_to_swap = bool(ok and holders.get("verified") and not holders.get("has_holders")
+                        and not Path("/sys/module/nvidia_rs").exists())
+    return {
+        "schema": "p106-hw-health-v1",
+        "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "taint": taint,
+        "d_state": d_state,
+        "holders": holders,
+        "nvidia_rs_loaded": Path("/sys/module/nvidia_rs").exists(),
+        "ok": ok,
+        "safe_to_swap": safe_to_swap,
+    }
+
+
+def parse_validate_all_output(text: str) -> dict:
+    passed, failed, skipped = [], [], []
+    for line in text.splitlines():
+        m = re.match(r"^(PASS|FAIL|SKIP) (\S+)", line)
+        if not m:
+            continue
+        (passed if m.group(1) == "PASS" else failed if m.group(1) == "FAIL" else skipped).append(m.group(2))
+    return {"passed": passed, "failed": failed, "skipped": skipped}
+
+
+def parse_last_json(stdout: str) -> dict | None:
+    for line in reversed(stdout.strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                return value
+    return None
+
+
+def run_cmd(cmd: list[str], timeout: int, cwd: Path = ROOT, env: dict | None = None) -> dict:
+    started = time.time()
+    try:
+        result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                                timeout=timeout, env=env)
+        return {"command": cmd, "rc": result.returncode, "stdout": result.stdout,
+                "stderr": result.stderr, "timed_out": False, "seconds": round(time.time() - started, 1)}
+    except subprocess.TimeoutExpired as exc:
+        return {"command": cmd, "rc": None, "stdout": exc.stdout or "", "stderr": exc.stderr or "",
+                "timed_out": True, "seconds": round(time.time() - started, 1)}
+    except OSError as exc:
+        return {"command": cmd, "rc": None, "stdout": "", "stderr": f"{type(exc).__name__}: {exc}",
+                "timed_out": False, "seconds": round(time.time() - started, 1)}
+
+
+def cmd_plan(args) -> int:
+    if args.json:
+        print(json.dumps({"stages": STAGES, "root": str(ROOT)}, indent=2))
+        return 0
+    print(f"P106 hardware test plan ({ROOT})")
+    for stage in STAGES:
+        print(f"\n== {stage['id']}: {stage['title']}")
+        print(f"   when: {stage['when']}")
+        for command in stage["commands"]:
+            print(f"   $ {command}")
+    print("\nFull notes and stop conditions: tests/p106/README.md")
+    return 0
+
+
+def cmd_health(args) -> int:
+    report = health_report()
+    out = Path(args.out) if args.out else REPORT_ROOT / "latest/health.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        t = report["taint"]
+        print(f"taint: {t['raw']} {', '.join(t['bits']) or '(none)'} fatal={t['fatal'] or 'none'}")
+        print(f"D-state NVIDIA tasks: {report['d_state'].get('tasks') or 'none'}")
+        h = report["holders"]
+        print(f"/dev/nvidia* holders: verified={h['verified']} has_holders={h['has_holders']} "
+              f"({h.get('detail') or 'ok'})")
+        print(f"nvidia_rs loaded: {report['nvidia_rs_loaded']}")
+        print(f"HEALTH: {'OK' if report['ok'] else 'STOP'}  safe_to_swap={report['safe_to_swap']}")
+    return 0 if report["ok"] else 3
+
+
+def cmd_inventory(args) -> int:
+    report = inv.collect(with_smi=args.with_smi, lspci=not args.no_lspci)
+    out = Path(args.out) if args.out else REPORT_ROOT / now_stamp() / "inventory.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(inv.format_summary(report))
+        print(f"inventory written: {out}")
+    return 0
+
+
+def cmd_offline(args) -> int:
+    stamp = args.stamp or now_stamp()
+    out_dir = REPORT_ROOT / stamp
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report: dict = {"schema": "p106-hw-offline-v1", "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    ok = True
+
+    if not args.no_gate:
+        gate = run_cmd(["bash", "tools/validate_all.sh", "--offline"], timeout=args.gate_timeout)
+        (out_dir / "validate_all_offline.log").write_text(
+            gate["stdout"] + "\n--- stderr ---\n" + gate["stderr"], encoding="utf-8")
+        parsed = parse_validate_all_output(gate["stdout"])
+        gate_ok = gate["rc"] == 0 and not gate["timed_out"]
+        report["gate"] = {"rc": gate["rc"], "timed_out": gate["timed_out"],
+                          "seconds": gate["seconds"], "counts": {k: len(v) for k, v in parsed.items()},
+                          "failed": parsed["failed"], "skipped": parsed["skipped"], "ok": gate_ok}
+        ok &= gate_ok
+        print(f"validate_all --offline: rc={gate['rc']} pass={len(parsed['passed'])} "
+              f"fail={len(parsed['failed'])} skip={len(parsed['skipped'])}")
+    else:
+        report["gate"] = {"skipped_by_flag": True, "ok": True}
+
+    suite = {"src": str(PARITY_SUITE_SRC), "bin": str(PARITY_SUITE_BIN), "ok": False}
+    if args.no_build:
+        suite["skipped_by_flag"] = True
+        suite["ok"] = PARITY_SUITE_BIN.is_file()
+    elif PARITY_SUITE_SRC.is_file():
+        PARITY_SUITE_BIN.parent.mkdir(parents=True, exist_ok=True)
+        build = run_cmd(["cc", "-O2", "-Wall", "-Wextra", str(PARITY_SUITE_SRC), "-ldl",
+                         "-o", str(PARITY_SUITE_BIN)], timeout=120)
+        suite.update({"rc": build["rc"], "stderr": build["stderr"][-2000:], "ok": build["rc"] == 0})
+    else:
+        suite["error"] = "missing tools/cuda_parity_suite.c"
+    suite["sha256"] = sha256_file(PARITY_SUITE_BIN)
+    report["parity_suite"] = suite
+    ok &= suite["ok"]
+    print(f"cuda-parity-suite build: ok={suite['ok']} sha256={suite.get('sha256')}")
+
+    ptx = {"path": str(NATIVE_PTX), "ok": False}
+    ptx_text = inv.read_text(NATIVE_PTX) or ""
+    ptx["ok"] = bool(ptx_text) and ".target sm_61" in ptx_text and ".entry native_hello" in ptx_text
+    ptx["sha256"] = sha256_file(NATIVE_PTX)
+    report["native_ptx"] = ptx
+    ok &= ptx["ok"]
+    print(f"native_hello.sm61.ptx: ok={ptx['ok']} sha256={ptx.get('sha256')}")
+
+    probe = {"manifest": str(PROBE_MANIFEST), "ok": None}
+    if PROBE_MANIFEST.is_file():
+        build = run_cmd(["cargo", "build", "-p", "nv-rs-rmapi-probe"], timeout=args.probe_timeout)
+        probe.update({"rc": build["rc"], "timed_out": build["timed_out"],
+                      "stderr": build["stderr"][-2000:], "binary": str(PROBE_BIN),
+                      "ok": build["rc"] == 0 and PROBE_BIN.is_file()})
+        if probe["ok"] is False:
+            ok = False
+    else:
+        probe["status"] = "absent (probe crate not in this tree)"
+    report["rmapi_probe"] = probe
+    print(f"nv-rs-rmapi-probe: {probe.get('status') or ('ok=' + str(probe['ok']))}")
+
+    report["passed"] = bool(ok)
+    (out_dir / "offline.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"OFFLINE: {'PASS' if ok else 'FAIL'} ({out_dir / 'offline.json'})")
+    return 0 if ok else 1
+
+
+def cmd_baseline(args) -> int:
+    health = health_report()
+    if not health["ok"]:
+        print("STOP: health gate failed (run `p106_hw_suite.py health`)", file=sys.stderr)
+        return 3
+    if Path("/sys/module/nvidia_rs").exists():
+        print("STOP: nvidia_rs is loaded; baseline needs the stock nvidia driver", file=sys.stderr)
+        return 3
+    inventory = inv.collect(with_smi=True, lspci=False)
+    by_bdf = {g["bdf"]: g for g in inventory["gpus"]}
+    bdfs = [inv.normalize_bdf(b) for b in args.bdf] if args.bdf else list(inventory["p106_cards"])
+    if any(b is None for b in bdfs):
+        print("STOP: invalid --bdf", file=sys.stderr)
+        return 2
+    if not bdfs:
+        print("STOP: no P106 cards found (10de:1c09 / 10de:1c07)", file=sys.stderr)
+        return 2
+    out_dir = Path(args.out_dir) if args.out_dir else REPORT_ROOT / now_stamp() / "baseline-stock"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    smi_rows = inventory.get("smi", {}).get("by_bdf", {})
+    report: dict = {
+        "schema": "p106-hw-stock-baseline-v1",
+        "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "health": health,
+        "cards": {},
+    }
+    passed = True
+    for bdf in bdfs:
+        card = by_bdf.get(bdf)
+        entry: dict = {"bdf": bdf}
+        report["cards"][bdf] = entry
+        if card is None or card.get("driver") != "nvidia":
+            entry["error"] = f"card not bound to stock nvidia (driver={card.get('driver') if card else 'absent'})"
+            passed = False
+            print(f"{bdf}: STOP {entry['error']}")
+            continue
+        smi = smi_rows.get(bdf)
+        if not smi or not smi.get("uuid"):
+            entry["error"] = "nvidia-smi did not list this card with a UUID"
+            passed = False
+            print(f"{bdf}: STOP {entry['error']}")
+            continue
+        entry["smi"] = smi
+        xml = run_cmd(["nvidia-smi", "-i", smi["uuid"], "-q", "-x"], timeout=30)
+        (out_dir / f"{bdf}-smi.xml").write_text(xml["stdout"] or xml["stderr"], encoding="utf-8")
+        entry["smi_xml"] = {"rc": xml["rc"], "timed_out": xml["timed_out"],
+                            "bytes": len(xml["stdout"] or ""), "ok": xml["rc"] == 0 and not xml["timed_out"]}
+        if not entry["smi_xml"]["ok"]:
+            passed = False
+        bench = None
+        if not args.no_bench:
+            bench = run_cmd([sys.executable, str(BENCH), "--bdf", bdf, "--runs", str(args.runs)],
+                            timeout=args.bench_timeout)
+            (out_dir / f"{bdf}-bench.log").write_text(
+                bench["stdout"] + "\n--- stderr ---\n" + bench["stderr"], encoding="utf-8")
+            parsed = parse_last_json(bench["stdout"])
+            entry["bench"] = {"rc": bench["rc"], "timed_out": bench["timed_out"],
+                              "seconds": bench["seconds"], "passed": bool(parsed and parsed.get("passed")),
+                              "result": parsed}
+            if not (bench["rc"] == 0 and not bench["timed_out"] and parsed and parsed.get("passed")):
+                passed = False
+        print(f"{bdf}: smi_xml_ok={entry['smi_xml']['ok']} "
+              f"bench={entry.get('bench', {}).get('result', {}).get('passed')} uuid={smi['uuid']}")
+    report["passed"] = passed
+    (out_dir / "baseline.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"BASELINE: {'PASS' if passed else 'FAIL'} ({out_dir / 'baseline.json'})")
+    return 0 if passed else 1
+
+
+def self_test() -> int:
+    checks = 0
+
+    def check(cond: bool, message: str) -> None:
+        nonlocal checks
+        checks += 1
+        if not cond:
+            raise AssertionError(message)
+
+    t = decode_taint(12288)
+    check(t["bits"] == ["OOT_MODULE", "UNSIGNED_MODULE"], t)
+    check(t["ok"] and not t["fatal"], "OOT+UNSIGNED must not be fatal")
+    die = decode_taint(1 << 7)
+    check(die["ok"] is False and die["fatal"] == ["DIE"], die)
+    mce = decode_taint((1 << 4) | (1 << 12))
+    check(mce["fatal"] == ["MACHINE_CHECK"], mce)
+    check(decode_taint(0)["ok"], "clean taint")
+
+    text = ("PASS fmt\nPASS clippy\nFAIL modules\ntest result: 1 failed\nSKIP gp106_oracles\n"
+            "PASS test\n")
+    parsed = parse_validate_all_output(text)
+    check(parsed == {"passed": ["fmt", "clippy", "test"], "failed": ["modules"],
+                     "skipped": ["gp106_oracles"]}, parsed)
+
+    b = parse_last_json('progress\n{"passed": true, "d2d_gbps": 79.53}\n')
+    check(b == {"passed": True, "d2d_gbps": 79.53}, b)
+    check(parse_last_json("no json here") is None, "missing json")
+    check(parse_last_json('{"passed": false}\n') == {"passed": False}, "failed json")
+
+    ids = {s["id"] for s in STAGES}
+    check({"0-offline", "1-health+inventory", "2-stock-baseline", "3-vfio-guest",
+           "4-bare-metal-bringup", "5-clocks+telemetry", "6-three-card", "7-evidence+acceptance"} <= ids, ids)
+    all_cmds = "\n".join(c for s in STAGES for c in s["commands"])
+    for needle in ("p106_inventory.py", "run_vfio_guest.py", "p106_cuda_bench.py",
+                   "native_hello.sm61.ptx", "nv-rs-rmapi-probe", "--bdf " + P106_BDFS[0]):
+        check(needle in all_cmds, f"plan is missing {needle!r}")
+    check(NATIVE_PTX.is_file() and (inv.read_text(NATIVE_PTX) or "").count(".target sm_61") == 1, "ptx file")
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        empty_dev = Path(tmp) / "dev"
+        empty_dev.mkdir()
+        h = holders_check(dev_root=empty_dev, euid=1000)
+        check(h["verified"] and h["has_holders"] is False, h)
+    print(f"PASS p106_hw_suite self-test ({checks} checks)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("plan", help="print the P106 test matrix")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_plan)
+
+    p = sub.add_parser("health", help="pre-flight health gate (read-only, no GPU open)")
+    p.add_argument("--out")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_health)
+
+    p = sub.add_parser("inventory", help="read-only sysfs NVIDIA GPU inventory")
+    p.add_argument("--with-smi", action="store_true")
+    p.add_argument("--no-lspci", action="store_true")
+    p.add_argument("--out")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_inventory)
+
+    p = sub.add_parser("offline", help="offline gate: validate_all, workloads, probe")
+    p.add_argument("--no-gate", action="store_true", help="skip tools/validate_all.sh --offline")
+    p.add_argument("--no-build", action="store_true", help="do not compile cuda-parity-suite")
+    p.add_argument("--gate-timeout", type=int, default=3600)
+    p.add_argument("--probe-timeout", type=int, default=900)
+    p.add_argument("--stamp", help="report directory name under target/p106-hw/")
+    p.set_defaults(func=cmd_offline)
+
+    p = sub.add_parser("baseline", help="stock nvidia baseline per P106 card")
+    p.add_argument("--bdf", action="append", default=[], help="restrict to a card (repeatable)")
+    p.add_argument("--out-dir")
+    p.add_argument("--runs", type=int, default=3)
+    p.add_argument("--bench-timeout", type=int, default=240)
+    p.add_argument("--no-bench", action="store_true")
+    p.set_defaults(func=cmd_baseline)
+
+    p = sub.add_parser("self-test", help="fixture checks; no hardware")
+    p.set_defaults(func=lambda args: self_test())
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

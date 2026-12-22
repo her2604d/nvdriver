@@ -94,6 +94,9 @@ check:
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench
+	cd $(ROOT) && python3 tests/p106/p106_inventory.py --self-test
+	cd $(ROOT) && python3 tests/p106/p106_hw_suite.py self-test
+	cd $(ROOT) && python3 tests/p106/p106_cuda_bench.py --self-test
 	@if [ -d "$(NV_RS_ANALYSIS_ROOT)/extracted/kernel" ]; then \
 		$(MAKE) check-maintainer; \
 	else \
