@@ -540,6 +540,12 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_runtime_userd_degraded(gpu_id: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_pascal_bar1_identity_exposed(gpu_id: u32) -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_acquire_kms_pages(
         token: u64,
         expected_bytes: u64,
@@ -4393,13 +4399,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
             raw_vram,
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
+        let effective_vram_probed =
+            vram_probed && !nv_rs_rmapi_pascal_bar1_identity_exposed(gpu_id);
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
             gpu_id,
             pci,
             profile,
             main_ctx_size,
             total_vram,
-            vram_probed,
+            effective_vram_probed,
         )?;
         let (_legacy_cursor, legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
@@ -4776,6 +4784,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if has_pascal_userd_bar1 {
             nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
+        } else if (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|engine| engine.is_pascal_driver_userd_degraded())
+        {
+            nv_rs_rmapi_runtime_userd_degraded(gpu_id);
         }
     }
     Ok(())
