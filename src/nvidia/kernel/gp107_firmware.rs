@@ -2206,13 +2206,23 @@ pub(crate) fn prepare_runtime_clock(
         sec2_hwcfg: guard.read(SEC2 + 0x108)?,
         dpu_hwcfg: guard.read(0x62_7108)?,
     };
+    // GP106: which GPC FLL controller the part exposes (3 or 4) is probed before the
+    // board groups are serialized, so the FLL/clock-control tables keep the row of
+    // the controller that is actually present.
+    let gpc_controller = if gp106 {
+        pmu::gp106_gpc_fll_controller(&mut guard)
+            .map_err(|status| pmu::errno(status))?
+            .0
+    } else {
+        0
+    };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
-    let board = match unsafe { pmu::BoardGroups::from_acpi(pci, &fuses, gp102, gp106) } {
+    let board = match unsafe { pmu::BoardGroups::from_acpi(pci, &fuses, gp102, gp106, gpc_controller) } {
         Ok(board) => board,
         Err(_) if gp102 || chip == ChipId::Gp106 => {
             let mut guard = unsafe { lease.lock_register_io()? };
-            pmu::BoardGroups::from_prom(&mut guard, &fuses, gp102, gp106)?
+            pmu::BoardGroups::from_prom(&mut guard, &fuses, gp102, gp106, gpc_controller)?
         }
         Err(error) => return Err(error),
     };
@@ -2344,7 +2354,18 @@ impl PreparedFirmware {
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
         let mut guard = unsafe { lease.lock_register_io() }.map_err(Fatal)?;
         let pmu_baseline = if board.is_some() {
-            Some(pmu::read_clock_state(&mut guard, board.is_some_and(|board| board.0.is_gp102()), board.is_some_and(|board| board.0.is_gp106())).map_err(|error| Fallback(pmu::errno(error)))?)
+            Some(
+                pmu::read_clock_state(
+                    &mut guard,
+                    board.is_some_and(|board| board.0.is_gp102()),
+                    board.is_some_and(|board| board.0.is_gp106()),
+                )
+                .map_err(|error| {
+                    // Diagnostic: 1 = pmu baseline read failed.
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_01c2, 1) };
+                    Fallback(pmu::errno(error))
+                })?,
+            )
         } else {
             None
         };
@@ -2360,6 +2381,8 @@ impl PreparedFirmware {
                 pmu_baseline,
             )
         } {
+            // Diagnostic: 2 = prepare failed.
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01c2, 2) };
             return aperture.close().map_err(Fatal).and(Err(error));
         }
         let cycle = unsafe { &mut *owner };
@@ -2367,12 +2390,14 @@ impl PreparedFirmware {
         let started = cycle.start(&mut aperture, graphics, board);
         let early_failure = match started {
             Ok(()) => None,
-            Err(pmu::StartError::Init(error)) => Some(
+            Err(pmu::StartError::Init(error)) => Some({
+                // Diagnostic: 3 = PMU session start failed.
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c2, 3) };
                 cycle
                     .restore(&mut aperture)
                     .map_err(Fatal)
-                    .and(Err(Fallback(error))),
-            ),
+                    .and(Err(Fallback(error)))
+            }),
             Err(pmu::StartError::Stop(error)) => Some(Err(Fatal(error))),
         };
         if let Err(error) = aperture.close() {

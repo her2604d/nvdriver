@@ -37,8 +37,25 @@ const BUS_FLUSH: u32 = 0x7_0000;
 const LTC_FLUSH: u32 = 0x7_0010;
 // Controller IDs 3 and 4 (GPC), 2 (XBAR), and 0 (SYS).
 const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
-// P106-090 (GP106, 5 SM) has a single GPC: controller 4 is present, controller 3 is absent.
-const GP106_FLL_BASES: [u32; 3] = [0x1e0600, 0x136400, 0x136e00];
+// P106-090 (GP106, 5 SM) has a single GPC; which FLL controller serves it depends on
+// the part: some cards read controller 3 (0x1e0200), others controller 4 (0x1e0600).
+// The absent base reads 0xbadfXXXX or all-ones.
+const GP106_GPC_CONTROLLERS: [(u8, u32); 2] = [(3, 0x1e0200), (4, 0x1e0600)];
+
+/// Which GPC FLL controller this GP106 part exposes: `(id, base)`.
+#[inline(never)]
+pub(super) fn gp106_gpc_fll_controller(
+    guard: &mut LockedGpuRegisters,
+) -> Result<(u8, u32), NvStatus> {
+    for (id, base) in GP106_GPC_CONTROLLERS {
+        if let Ok(value) = guard.read(base) {
+            if value != u32::MAX && value & 0xfff0_0000 != 0xbad0_0000 {
+                return Ok((id, base));
+            }
+        }
+    }
+    Err(IO_ERROR)
+}
 const FLL_LOCK_ENABLED: u32 = gp107_clock_fll::FLL_LOCK_ENABLED;
 const LIVE_ROLLBACK_RETRIES: u8 = 2;
 
@@ -62,9 +79,31 @@ pub(super) struct ClockState {
 /// controller has not been initialized by the PMU yet.
 #[inline(never)]
 pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool, gp106: bool) -> Result<ClockState, NvStatus> {
+    let pci = guard.pci_token();
     let read = |guard: &mut LockedGpuRegisters, register| {
-        let value = guard.read(register).map_err(|_| IO_ERROR)?;
+        let value = match guard.read(register) {
+            Ok(value) => value,
+            Err(error) => {
+                // Diagnostic: which register read failed and with what errno.
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c0, register) };
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c1, error as u32) };
+                return Err(IO_ERROR);
+            }
+        };
         if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
+            // Diagnostic: which register returned the unusable value, plus the
+            // chip id and both GPC FLL controller bases (3 and 4).
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01c0, register) };
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01c1, value) };
+            if let Ok(boot0) = guard.read(0) {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c3, boot0) };
+            }
+            if let Ok(other) = guard.read(if register == 0x1e0600 { 0x1e0200 } else { 0x1e0600 }) {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c4, other) };
+            }
+            if let Ok(request) = guard.read(register + 0x58) {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c5, request) };
+            }
             return Err(IO_ERROR);
         }
         Ok(value)
@@ -72,7 +111,15 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool, gp10
     let mut state = [0; 18];
     state[0] = read(guard, gp107_voltage::VID_PERIOD_REGISTER)?;
     state[1] = read(guard, gp107_voltage::VID_DUTY_REGISTER)?;
-    let bases: &[u32] = if gp106 { &GP106_FLL_BASES } else { &FLL_BASES };
+    let gp106_bases = if gp106 {
+        Some([gp106_gpc_fll_controller(guard)?.1, 0x136400, 0x136e00])
+    } else {
+        None
+    };
+    let bases: &[u32] = match &gp106_bases {
+        Some(bases) => bases,
+        None => &FLL_BASES,
+    };
     for (pair, &base) in state[2..].chunks_exact_mut(2).zip(bases) {
         pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
         pair[1] = read(guard, base + 0x58)?;
@@ -452,10 +499,10 @@ const THERMAL_GROUPS: [ClockGroup; 2] = [
 ];
 
 impl BoardGroups {
-    fn from_image(image: ImageBuffer, fuses: &gp107_clock_vin::Fuses, gp102: bool, gp106: bool, boost3_delta_khz: i32) -> Result<Self, i32> {
+    fn from_image(image: ImageBuffer, fuses: &gp107_clock_vin::Fuses, gp102: bool, gp106: bool, boost3_delta_khz: i32, gpc_controller: u8) -> Result<Self, i32> {
         let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
         gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
-        let clock = ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses, gp106, boost3_delta_khz)?, rom: image };
+        let clock = ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses, gp106, boost3_delta_khz, gpc_controller)?, rom: image };
         Ok(Self { voltage, clock, gp102, gp106 })
     }
 
@@ -469,6 +516,7 @@ impl BoardGroups {
         fuses: &gp107_clock_vin::Fuses,
         gp102: bool,
         gp106: bool,
+        gpc_controller: u8,
     ) -> Result<Self, i32> {
         unsafe {
             let mut header = ImageBuffer::allocate(PAGE as usize)?;
@@ -496,7 +544,7 @@ impl BoardGroups {
             let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
             gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
             let clock = ClockBoard {
-                groups: Self::make_clock_groups(image.bytes(), fuses, gp106, 0)?,
+                groups: Self::make_clock_groups(image.bytes(), fuses, gp106, 0, gpc_controller)?,
                 rom: image,
             };
             Ok(Self { voltage, clock, gp102, gp106 })
@@ -508,6 +556,7 @@ impl BoardGroups {
     #[inline(never)]
     pub(super) fn from_prom(
         guard: &mut LockedGpuRegisters, fuses: &gp107_clock_vin::Fuses, gp102: bool, gp106: bool,
+        gpc_controller: u8,
     ) -> Result<Self, i32> {
         let mut raw = ImageBuffer::allocate(PROM_BYTES)?;
         for (index, chunk) in raw.bytes_mut().chunks_exact_mut(4).enumerate() {
@@ -536,12 +585,13 @@ impl BoardGroups {
         } else {
             0
         };
-        Self::from_image(image, fuses, gp102, gp106, boost3_delta_khz)
+        Self::from_image(image, fuses, gp102, gp106, boost3_delta_khz, gpc_controller)
     }
 
     #[inline(never)]
     fn make_clock_groups(
         rom: &[u8], fuses: &gp107_clock_vin::Fuses, gp106: bool, boost3_delta_khz: i32,
+        gpc_controller: u8,
     ) -> Result<ImageBuffer, i32> {
         let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
         let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
@@ -560,10 +610,10 @@ impl BoardGroups {
                 1 => domains.serialize_group_with_gpc_delta(payload, boost3_delta_khz),
                 2 => programs.serialize_group(&domains, gp107_clock_fll::LUT_POINTS, payload),
                 3 => gp107_clock_vin::serialize_group(rom, fuses, payload),
-                4 if gp106 => gp107_clock_fll::serialize_group_gp106(rom, &domains, payload),
+                4 if gp106 => gp107_clock_fll::serialize_group_gp106(rom, &domains, payload, gpc_controller),
                 4 => gp107_clock_fll::serialize_group(rom, &domains, payload),
                 5 => gp107_clock_points::serialize_group(&programs, &domains, payload),
-                6 if gp106 => gp107_clock_control::serialize_group_gp106(rom, &domains, payload),
+                6 if gp106 => gp107_clock_control::serialize_group_gp106(rom, &domains, payload, gpc_controller),
                 6 => gp107_clock_control::serialize_group(rom, &domains, payload),
                 _ => Err(INVALID_STATE),
             }
@@ -959,11 +1009,16 @@ impl BoardGroups {
             0
         };
         let gp104 = gp102 && nv_rs_core::gpu::gp107_clock_fll::gpc_fll_count(boot0) == 4;
+        let gp106_controller = if gp106 {
+            Some(gp106_gpc_fll_controller(io.aperture.guard)?.0)
+        } else {
+            None
+        };
         let mut gpc_khz = None;
         let mut gpc_read = 0usize;
         for &(domain, id, base) in &FLL_CONTROLLERS[..6] {
             if !gp102 && id > 4 { continue; }
-            if gp106 && id != 4 { continue; }
+            if gp106 && Some(id) != gp106_controller { continue; }
             let scale = match gp107_clock_fll::frequency_scale(fll, domain, Some(id)) {
                 Ok(scale) => scale,
                 Err(_) if gp104 => continue,
@@ -1537,6 +1592,11 @@ impl Session {
                 0x4c47_0276,
                 u32::from(request[5]) | (u32::from(request[4]) << 8),
             );
+            // Diagnostic: the PMU falcon value and the Low queue head after the failure.
+            io.note(0x4c47_0277, u32::from(transport.falcon_value()));
+            if let Ok(head) = io.read32(transport.command_head(Queue::Low)) {
+                io.note(0x4c47_0278, head);
+            }
             return Err(status);
         }
         io.surface_read(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_OFFSET, status_buf.bytes_mut())?;

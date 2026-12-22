@@ -18,19 +18,21 @@ pub fn serialize_group(
     domains: &ClockDomains<'_>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
-    serialize_group_inner(rom, domains, out, false)
+    serialize_group_inner(rom, domains, out, None)
 }
 
-/// P106-090 (GP106, 5 SM) has a single GPC: controller 3 is absent and the
-/// VBIOS frequency-controller table still lists it. Drop that record while
-/// keeping the remaining rows at their VBIOS entry indices, matching
+/// P106-090 (GP106, 5 SM) has a single GPC, and the controller that serves it is 3 on
+/// some cards and 4 on others; the VBIOS frequency-controller table still lists both.
+/// Drop the record of the absent controller (`controller` is the one probed on this
+/// card) while keeping the remaining rows at their VBIOS entry indices, matching
 /// _nv000184rm's slot assignment.
 pub fn serialize_group_gp106(
     rom: &[u8],
     domains: &ClockDomains<'_>,
     out: &mut [u8],
+    controller: u8,
 ) -> Result<(), NvStatus> {
-    serialize_group_inner(rom, domains, out, true)
+    serialize_group_inner(rom, domains, out, Some(controller))
 }
 
 fn write(out: &mut [u8], offset: usize, bytes: &[u8]) {
@@ -43,7 +45,7 @@ fn serialize_group_inner(
     rom: &[u8],
     domains: &ClockDomains<'_>,
     out: &mut [u8],
-    single_gpc: bool,
+    single_gpc: Option<u8>,
 ) -> Result<(), NvStatus> {
     if out.len() != GROUP_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
@@ -73,7 +75,7 @@ fn serialize_group_inner(
         }
         // Stock _nv000184rm keeps the VBIOS entry index as the boardobj slot
         // even when an entry is skipped, so leave gaps in the group.
-        if single_gpc && record[2] == 3 {
+        if single_gpc.is_some_and(|controller| record[2] != controller) {
             continue;
         }
         let id = record[2];
@@ -265,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn gp106_frequency_controllers_drop_absent_gpc_controller_3() {
+    fn gp106_frequency_controllers_keep_only_the_present_gpc_controller() {
         // Two 42-byte records: controller 3 (absent on single-GPC GP106) and
         // controller 4 (present). Slot indices follow the VBIOS entry index.
         let mut rom = std::vec![0u8; 0x600];
@@ -310,7 +312,7 @@ mod tests {
         }
         let domains = ClockDomains::from_rom(&rom).unwrap();
         let mut out = [0u8; GROUP_BYTES];
-        assert_eq!(serialize_group_gp106(&rom, &domains, &mut out), Ok(()));
+        assert_eq!(serialize_group_gp106(&rom, &domains, &mut out, 4), Ok(()));
         assert_eq!(out[4], 2); // slots 0..1 (slot 1 is the surviving row)
         assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 2);
         assert_eq!(out[HEADER_BYTES + 5], 0); // slot 0 (controller 3) is empty
@@ -321,5 +323,12 @@ mod tests {
             &out[HEADER_BYTES + 0xe0 + 0x40..HEADER_BYTES + 0xe0 + 0x42],
             &[0xff, 0xff]
         );
+
+        // The same VBIOS on a card whose single GPC is controller 3 keeps the other row.
+        let mut out3 = [0u8; GROUP_BYTES];
+        assert_eq!(serialize_group_gp106(&rom, &domains, &mut out3, 3), Ok(()));
+        assert_eq!(out3[4], 1); // only slot 0 is populated (its VBIOS entry index)
+        assert_eq!(out3[HEADER_BYTES + 5], 3); // controller 3 at slot 0
+        assert_eq!(out3[HEADER_BYTES + 0xe0 + 5], 0); // slot 1 (controller 4) is empty
     }
 }
