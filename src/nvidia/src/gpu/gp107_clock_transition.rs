@@ -239,14 +239,42 @@ pub fn boost_operating_point_formode(
     status: &[u8],
     boost3_ladder: bool,
 ) -> Result<OperatingPoint, NvStatus> {
+    let mut stage = 0;
+    boost_operating_point_inner(rom, fll, status, boost3_ladder, &mut stage)
+}
+
+/// Diagnostic twin of `boost_operating_point_formode`: on failure `stage` names the
+/// step that returned NOT_SUPPORTED (1 boost row, 2 active state, 3 GPC point,
+/// 4 GPC range, 5 memory point, 6 video point, 7 slave master, 8 slave ratio,
+/// 9 slave frequency).
+pub fn boost_operating_point_formode_diag(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    boost3_ladder: bool,
+    stage: &mut u32,
+) -> Result<OperatingPoint, NvStatus> {
+    boost_operating_point_inner(rom, fll, status, boost3_ladder, stage)
+}
+
+fn boost_operating_point_inner(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    boost3_ladder: bool,
+    stage: &mut u32,
+) -> Result<OperatingPoint, NvStatus> {
+    *stage = 1;
     let pstates = ClockPstates::from_rom(rom)?;
     let boost = pstates
         .turbo_boost_clock(0)
         .or_else(|| pstates.boost_clock(0))
         .ok_or(NvStatus::NOT_SUPPORTED)?;
+    *stage = 2;
     let active = pstates
         .state_by_id(boost.pstate_id)
         .ok_or(NvStatus::NOT_SUPPORTED)?;
+    *stage = 3;
     let domains = ClockDomains::from_rom(rom)?;
     let programs = ClockPrograms::from_rom(rom)?;
     let gpc = active.clocks[usize::from(GPC_DOMAIN)];
@@ -264,23 +292,29 @@ pub fn boost_operating_point_formode(
             1_068_750,
         )?
     } else {
+        *stage = 4;
         let requested_mhz =
             u16::try_from(boost.frequency_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?;
         if !(gpc.min_mhz..=gpc.max_mhz).contains(&requested_mhz) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        *stage = 3;
         point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?
     };
     if gpc_point.1.frequency_mhz > gpc.max_mhz {
+        *stage = 4;
         return Err(NvStatus::NOT_SUPPORTED);
     }
     // The logic-rail floor also covers the independent video and memory
     // clock programs in NVIDIA's GP107 active descriptor.
     let memory = active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz;
     let video = active.clocks[usize::from(VIDEO_DOMAIN)].max_mhz;
+    *stage = 5;
     let memory_point = point_at_or_above(&domains, &programs, status, MEMORY_DOMAIN, memory)?;
+    *stage = 6;
     let video_point = point_at_or_above(&domains, &programs, status, VIDEO_DOMAIN, video)?;
-    let slave = |domain, mask| {
+    let slave = |domain, mask, stage: &mut u32| {
+        *stage = 7;
         let master_index = domains
             .domains()
             .find(|entry| entry.index == domain)
@@ -292,9 +326,11 @@ pub fn boost_operating_point_formode(
             VIDEO_DOMAIN => video_point,
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
+        *stage = 8;
         let ratio = programs
             .slave_ratio(master, domain)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
+        *stage = 9;
         slave_frequency(
             fll,
             mask,
@@ -305,8 +341,8 @@ pub fn boost_operating_point_formode(
     };
     let clocks = FllClocks {
         gpc_khz: u32::from(gpc_point.1.frequency_mhz) * 1000,
-        xbar_khz: slave(XBAR_DOMAIN, XBAR2CLK)?,
-        sys_khz: slave(SYS_DOMAIN, SYS2CLK)?,
+        xbar_khz: slave(XBAR_DOMAIN, XBAR2CLK, stage)?,
+        sys_khz: slave(SYS_DOMAIN, SYS2CLK, stage)?,
     };
     let minimum_uv = memory_point.1.voltage_uv.max(video_point.1.voltage_uv);
     let rail = LogicRail {
