@@ -1692,9 +1692,31 @@ impl Session {
         vid.expected_duty(point.rail.target_uv)?;
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
         let initial = BoardGroups::read_fll_requests(io, tables.fll, board.gp102, board.gp106)?;
-        // GP102 boots in P8 at 0.700 V below the P0 MCLK/video VFE floor (observed on GP102 only).
-        if initial_uv != BoardGroups::read_logic_voltage(io, transport)?
-            || (!board.is_gp102() && initial_uv < point.rail.minimum_uv)
+        let logic_uv = BoardGroups::read_logic_voltage(io, transport)?;
+        io.note(
+            0x4c47_08a0,
+            u32::from(boost3_requested) | (u32::from(board.gp106) << 8) | (u32::from(board.gp102) << 16),
+        );
+        io.note(0x4c47_08a1, duty);
+        io.note(0x4c47_08a2, initial_uv);
+        io.note(0x4c47_08a3, logic_uv);
+        io.note(0x4c47_08a4, initial.gpc_khz);
+        io.note(0x4c47_08a5, initial.xbar_khz);
+        io.note(0x4c47_08a6, initial.sys_khz);
+        io.note(0x4c47_08a7, point.clocks.gpc_khz);
+        io.note(0x4c47_08a8, point.clocks.xbar_khz);
+        io.note(0x4c47_08a9, point.clocks.sys_khz);
+        io.note(0x4c47_08aa, point.rail.target_uv);
+        io.note(0x4c47_08ab, point.rail.minimum_uv);
+        // The VF curve is temperature-compensated, so its memory/video floor can sit
+        // one VID step above the idle rail stock leaves behind (P106-090: stock idle
+        // 687.5 mV, floor 693.75 mV on a cold die, 687.5 mV warm). The baseline only
+        // has to be a valid VID level below the target: the raise moves the rail to
+        // the target, which is above the floor, and the restore returns to the rail
+        // recorded here (which the teardown verifies against the open snapshot).
+        // GP102 boots in P8 at 0.700 V below the P0 MCLK/video VFE floor (observed on
+        // GP102 only).
+        if initial_uv != logic_uv
             || initial_uv >= point.rail.target_uv
             || initial.gpc_khz >= point.clocks.gpc_khz
             || initial.xbar_khz > point.clocks.xbar_khz
@@ -2117,9 +2139,12 @@ impl ClockHardware {
             self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
         let clocks = BoardGroups::read_fll_requests(io, self.fll.bytes(), self.gp102, self.gp106)?;
+        let logic_uv = BoardGroups::read_logic_voltage(io, transport)?;
+        // Same rule as apply_runtime_clock: the idle rail may sit below the
+        // temperature-compensated VF floor of the boost point; it only has to be a
+        // valid VID level below the target.
         if self.vid.expected_duty(actual_uv)? != duty
-            || actual_uv != BoardGroups::read_logic_voltage(io, transport)?
-            || (!self.gp102 && actual_uv < self.peak.rail.minimum_uv)
+            || actual_uv != logic_uv
             || actual_uv >= self.peak.rail.target_uv
             || clocks.gpc_khz >= self.peak.clocks.gpc_khz
             || clocks.xbar_khz > self.peak.clocks.xbar_khz
@@ -3076,7 +3101,10 @@ impl ClockHardware {
         io.surface_write(gp10x_mclk_p0::SEQ_SURFACE_OFFSET, bytes)?;
         let mut rpc = gp10x_mclk_p0::build_seq_rpc(byte_len as u32);
         io.note(0x4c47_0205, (sequence << 16) | byte_len as u32);
+        let started = io.clock.monotonic_ns();
         let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut rpc);
+        let elapsed_ms = (io.clock.monotonic_ns().wrapping_sub(started) / 1_000_000) as u32;
+        io.note(0x4c47_0880, (sequence << 16) | (elapsed_ms & 0xffff));
         io.note(0x4c47_0206, (sequence << 16) | res.unwrap_or_else(|status| status).0);
         let packed = u32::from(rpc[5]) | (u32::from(rpc[4]) << 8) | ((byte_len as u32) << 16);
         io.note(0x4c47_01dc, packed);
