@@ -71,6 +71,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `system_wq` / `system_unbound_wq` → `system_percpu_wq` / `system_dfl_wq` | declarations in `linux/workqueue.h` (**6.19+ / 7.x**, where direct uses of the old symbols warn at runtime) | `nvidia/nv_rs_wq.h` (`NV_RS_SYSTEM_PERCPU_WQ` / `NV_RS_SYSTEM_DFL_WQ` via `NV_RS_HAVE_SYSTEM_PERCPU_WQ` / `NV_RS_HAVE_SYSTEM_DFL_WQ` from `kernel-open/compat_probes.mk`), used by `rmapi_node.c`, `uvm_node.c`, `acpi_power_adapter.c` |
 | `mm->mmap` / `vma->vm_next` → `VMA_ITERATOR` / `for_each_vma` | **6.1** (`maple_tree` VMA iterator) | `nvidia/rmapi_node.c` (`nv_rs_rmapi_detect_caller_lib_version`) |
 | `set_pages_array_wc` + `pat_enabled` (`<asm/set_memory.h>`, `<asm/memtype.h>`) | x86 declarations + `Module.symvers` exports (5.6+ `<asm/memtype.h>`) | `nvidia/rmapi_node.c`, `tests/vm/edu_adapter_test.c` (via `NV_RS_HAVE_PAT_WC_POOL` from `kernel-open/compat_probes.mk`) |
+| `NR_KERNEL_MISC_RECLAIMABLE` + `mod_node_page_state` (`<linux/mmzone.h>`, `<linux/vmstat.h>`) | enum + declaration + `Module.symvers` export (Stock 620.73.04/620.85.02 `nv-vm.c:410-418`) | `nvidia/rmapi_node.c` (`nv_rs_ho_pool_mod_reclaimable`, via `NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE` from `kernel-open/compat_probes.mk`) |
 
 - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.
 

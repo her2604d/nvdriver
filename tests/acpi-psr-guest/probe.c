@@ -27,6 +27,12 @@ void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediat
     (void)force_rollback;
 }
 
+void nv_rs_ga10x_nvpcf_event(void);
+
+void nv_rs_ga10x_nvpcf_event(void)
+{
+}
+
 void nv_rs_rmapi_node_lock(void)
 {
     mutex_lock(&rm_lock);

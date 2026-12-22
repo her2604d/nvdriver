@@ -29,6 +29,7 @@ extern int nv_rs_ga10x_set_aux_power_state(u32 gpu_id,
                                            bool *out_has_aux);
 extern void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
                                                  bool force_rollback);
+extern void nv_rs_ga10x_nvpcf_event(void);
 
 #define NV_RS_ACPI_MAX_GPUS 32
 #define NV_RS_PSR_RETRY_MS  250u
@@ -558,6 +559,10 @@ static void nv_rs_acpi_nvpcf_notify(acpi_handle handle, u32 event_type, void *da
     if (event_type == NV_RS_ACPI_NVPCF_EVENT_CHANGE) {
         atomic_inc(&nvpcf_event_count);
         pr_info_ratelimited("nvidia_rs: ACPI NVPCF power-mode change event (0x%x)\n", event_type);
+        /* rm_acpi_nvpcf_notify: one NVPCF_EVENTS post per notify, under the RM API lock. */
+        nv_rs_rmapi_node_lock();
+        nv_rs_ga10x_nvpcf_event();
+        nv_rs_rmapi_node_unlock();
     }
 }
 

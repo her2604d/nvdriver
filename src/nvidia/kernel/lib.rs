@@ -458,6 +458,16 @@ pub extern "C" fn nv_rs_ga10x_hwmon_session(gpu_id: u32) -> u32 {
     }
 }
 
+/// ACPI NVPCF power-mode notify (`0xc0`): posts `NV2080_NOTIFIERS_NVPCF_EVENTS`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_nvpcf_event() {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        rmapi_node::ga10x_nvpcf_event();
+    }
+}
+
 /// Applies AC/battery power-source state (`0x2080_205b`) on an active GA10x+ GPU.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[unsafe(no_mangle)]

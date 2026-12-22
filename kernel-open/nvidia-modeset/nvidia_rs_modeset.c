@@ -464,6 +464,11 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_RM_OP_DUP_OBJECT 0x37U
 
 /* Exact NV0073 control IDs (580.178.04 & 620.73.04 SDK headers). */
+/* Hotplug event of a subdevice, as nvkms-rm.c registers it (nvRmRegisterCallback, AllocDisplays). */
+#define NV01_EVENT_KERNEL_CALLBACK_EX         0x0000007eU
+#define NV2080_NOTIFIERS_HOTPLUG              1U
+#define NV2080_CMD_EVENT_SET_NOTIFICATION     0x20800301U
+#define NV2080_EVENT_SET_NOTIFICATION_REPEAT  2U
 #define NV0073_CMD_SYSTEM_GET_NUM_HEADS       0x00730102U
 #define NV0073_CMD_SYSTEM_GET_SUPPORTED       0x00730107U
 #define NV0073_CMD_SYSTEM_GET_CONNECT_STATE   0x00730108U
@@ -638,6 +643,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_KMS_H_DISP_COMMON     0x00080003U
 #define NV_KMS_H_NVDISPLAY       0x00080004U
 #define NV_KMS_H_SF_USER         0x00080005U
+#define NV_KMS_H_HOTPLUG_EVENT   0x00080006U
 #define NV_KMS_H_CORE_PB_MEM     0x00080008U
 #define NV_KMS_H_CORE_PB_CTX     0x00080009U
 #define NV_KMS_H_WIN_PB_MEM_BASE 0x00080010U
@@ -1573,6 +1579,52 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
 	up_read(&nv_rs_drm_cbs_rwsem);
 }
 
+/* Kernel callback of the NV2080_NOTIFIERS_HOTPLUG event. It has nothing to do: nvidia_rs.ko reads the plug
+ * and unplug masks from the same GSP-RM post and delivers them through the hotplug IRQ slot, which runs
+ * kms_hotplug_irq_trampoline(). The event exists because GSP-RM posts hotplugs only to a registered one. */
+static void kms_rm_hotplug_event(void *arg, void *data, u32 h_event, u32 data_val, u32 status)
+{
+}
+
+static struct nv_rs_rm_kernel_cb_ex kms_rm_hotplug_kcb = { .func = kms_rm_hotplug_event };
+
+/* NV0005_ALLOC_PARAMETERS (24 bytes). */
+struct nv_rs_kms_event_alloc_params {
+	u32 h_parent_client;
+	u32 h_src_resource;
+	u32 h_class;
+	u32 notify_index;
+	u64 data;
+};
+
+/* Ask GSP-RM for hotplug events of the subdevice: the event object, then EVENT_SET_NOTIFICATION with
+ * ACTION_REPEAT (nvkms-rm.c AllocDisplays). Without both, GSP-RM posts nothing when a monitor is plugged
+ * in or pulled. A failure is logged and the session goes on without hotplug, as stock does. */
+static void kms_register_hotplug_event(u32 h_client)
+{
+	struct nv_rs_kms_event_alloc_params ev = {
+		.h_parent_client = h_client,
+		.h_class = NV01_EVENT_KERNEL_CALLBACK_EX,
+		.notify_index = NV2080_NOTIFIERS_HOTPLUG,
+		.data = (u64)(uintptr_t)&kms_rm_hotplug_kcb,
+	};
+	/* NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS (20 bytes): event, action, bNotifyState, info32, info16. */
+	u32 set[5] = { NV2080_NOTIFIERS_HOTPLUG, NV2080_EVENT_SET_NOTIFICATION_REPEAT, 0, 0, 0 };
+	u32 st;
+
+	BUILD_BUG_ON(sizeof(ev) != 24);
+	st = kms_rm_alloc_sized(h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_HOTPLUG_EVENT,
+				NV01_EVENT_KERNEL_CALLBACK_EX, &ev, sizeof(ev));
+	if (st != 0) {
+		pr_warn("nvidia_rs_modeset: failed to register the display hotplug event: 0x%x\n", st);
+		return;
+	}
+	st = kms_rm_control(h_client, NV_KMS_H_SUBDEVICE, NV2080_CMD_EVENT_SET_NOTIFICATION,
+			    set, sizeof(set));
+	if (st != 0)
+		pr_warn("nvidia_rs_modeset: failed to enable display hotplug notifications: 0x%x\n", st);
+}
+
 /* ---- Callbacks from nvidia_rs.ko ---- */
 
 static void nv_rs_modeset_revoke_gpu_devices(u32 gpu_id);
@@ -1885,6 +1937,8 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			  0x0073U, NULL);
 	if (st != 0)
 		goto done;
+
+	kms_register_hotplug_event(h_client);
 
 	/* Arch NvDisplay object (e.g. 0xc570/0xc670/0xc770/0xc970/0xca70/0xcb70; 0-byte params). */
 	if (dev->caps.disp_class != 0) {

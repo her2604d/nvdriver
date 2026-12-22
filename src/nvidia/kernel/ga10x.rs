@@ -2286,8 +2286,32 @@ impl Ga10xGpu {
         }
     }
 
-    /// The channel with `chid` and instance block `inst` is freed, or a new channel takes them: the RCs still queued
-    /// for them are dropped ([`crate::ga10x_gsp::Ga10xGsp::purge_rc_notify`]).
+    /// The channel with `chid` and instance block `inst` is freed or retired on the host: the RCs still queued for it
+    /// keep what their handler needs of it and name no channel any more
+    /// ([`crate::ga10x_gsp::Ga10xGsp::release_rc_notify`]).
+    pub(crate) fn release_rc_notify(&mut self, chid: u32, inst: u64, gone: crate::ga10x_gsp::GoneChannel) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).release_rc_notify(chid, inst, gone) };
+        }
+    }
+
+    /// A member of `client`'s TSG `tsg` with `alloc_seq` `seq` and no notifier backing is freed or retired on the
+    /// host: the waiting RCs that reach that TSG ([`crate::ga10x_objects::rc_reaches_tsg`]) stop there
+    /// (`Ga10xGsp::gate_rc_notify`).
+    pub(crate) fn gate_rc_notify(&mut self, client: u32, tsg: u32, seq: u64) {
+        let gsp = self.gsp;
+        if gsp.is_null() {
+            return;
+        }
+        let objs = &self.objs;
+        // SAFETY: as in `pop_rc_notify`. The `Ga10xGsp` is a heap allocation of its own, not part of `self`, so the
+        // shared borrow of `self.objs` the matcher holds does not alias it.
+        unsafe { (*gsp).gate_rc_notify(seq, |rc| crate::ga10x_objects::rc_reaches_tsg(objs, rc, client, tsg)) };
+    }
+
+    /// A new channel takes `chid` and instance block `inst`: the RCs still queued for them are dropped
+    /// ([`crate::ga10x_gsp::Ga10xGsp::purge_rc_notify`]).
     pub(crate) fn purge_rc_notify(&mut self, chid: u32, inst: u64) {
         if !self.gsp.is_null() {
             // SAFETY: as in `pop_rc_notify`.
@@ -5834,6 +5858,15 @@ impl Ga10xGpu {
 }
 
 // ---- the slot table ----
+
+/// The published GA10x GPU with the lowest PCI address: stock's `gpumgrGetGpu(0)` when one GPU is attached.
+pub(crate) fn first_gpu_id() -> Option<u32> {
+    SLOTS
+        .iter()
+        .filter(|s| s.state.load(Ordering::Acquire) == ACTIVE)
+        .map(|s| s.gpu_id.load(Ordering::Relaxed))
+        .min()
+}
 
 /// The GA10x GPU `gpu_id`, once published.
 pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {

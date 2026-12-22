@@ -789,9 +789,9 @@ pub(crate) struct PostedEvent {
 
 const POSTED_EVENT_RING: usize = 256;
 
-/// An `RC_TRIGGERED` whose PF channel CPU-RM notifies (615.71.09 and later, `_kgspRpcRCTriggered`): taken by the GPU
-/// level ([`crate::ga10x_objects::rc_set_error_notifier`]) in the event pass. Plain fields: lives in zero-initialised
-/// memory.
+/// An `RC_TRIGGERED` whose CPU-RM half (`_kgspRpcRCTriggered`: error notifier from 615.71.09, client notifications
+/// in every release) runs at the GPU level ([`crate::ga10x_objects::rc_triggered`]) in the event pass. Plain fields:
+/// lives in zero-initialised memory.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RcNotify {
     /// `NV2080_ENGINE_TYPE_*` of the record (`nv2080EngineType`), written to the notifier's `info16`.
@@ -812,8 +812,33 @@ pub(crate) struct RcNotify {
     /// TSG scope: the highest `alloc_seq` a member may have, the last channel allocated before the record was queued
     /// (`u64::MAX` until a channel is allocated after it).
     pub tsg_limit: u64,
-    /// TSG scope: the first listener failure of a member an earlier pass finished; the record ends with it.
-    pub notify_err: u32,
+    /// TSG scope: the lowest `alloc_seq` of a member freed (or retired on the host) without notifier backing while
+    /// the record waited, one the record had not passed yet; 0 for none ([`Ga10xGsp::gate_rc_notify`]). Stock handled
+    /// the record with that member still there, and its writer stopped at it with `NV_ERR_OBJECT_NOT_FOUND`: the walk
+    /// stops there.
+    pub tsg_gate: u64,
+    /// `partitionAttributionId`, the `info16` of `NV2080_NOTIFIERS_RC_ERROR`.
+    pub partition: u16,
+    /// The record has `rcChannelInfoType`: the release's handler is the 615.71.09 one (CPU-RM writes the PF channel's
+    /// error notifier, a VF record notifies nobody, a channel without an error context DMA gets its own RC event).
+    pub handler_615: bool,
+    /// The PF channel the record named was freed (or retired on the host) while the record waited
+    /// ([`Ga10xGsp::release_rc_notify`]): it names no channel any more, and `gone` keeps what the handler needs of it.
+    pub channel_gone: bool,
+    pub gone: GoneChannel,
+}
+
+/// What an `RC_TRIGGERED` handler needs of the channel its record named once the channel is freed
+/// ([`Ga10xGsp::release_rc_notify`]). Plain fields: lives in zero-initialised memory.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct GoneChannel {
+    pub client: u32,
+    /// Its TSG handle, 0 without one: a TSG-scope record still reaches the surviving members (where the walk stops
+    /// is [`RcNotify::tsg_gate`]).
+    pub tsg: u32,
+    /// Slot 0 of its error notifier had backing: `krcErrorSetNotifier` would have written it rather than stopping
+    /// with `NV_ERR_OBJECT_NOT_FOUND`.
+    pub backed: bool,
 }
 
 /// How long a GPU's Xid lines have waited for a busy RC notifier ([`Ga10xGsp::rc_busy_holds_xids`]): the first pass
@@ -848,10 +873,14 @@ impl RcXidHold {
 impl RcNotify {
     /// The record names the channel with `chid` and instance block `inst`: by `chid`
     /// (`RC_CHANNEL_INFO_TYPE_CHANNEL_INFO`), else by its instance block in video memory
-    /// (`INST_BLOCK_APERTURE_VIDEO_MEMORY`, 0, where nvidia_rs puts every channel's instance block).
+    /// (`INST_BLOCK_APERTURE_VIDEO_MEMORY`, 0, where nvidia_rs puts every channel's instance block). Only a PF record
+    /// (`gfid` 0) names one of nvidia_rs's channels: a VF's CHIDs and instance blocks are the VF's own
+    /// (`_kgspRpcRCTriggered` looks a channel up only under `IS_GFID_PF`).
     pub(crate) fn names(&self, chid: u32, inst: u64) -> bool {
         const INST_BLOCK_APERTURE_VIDEO_MEMORY: u32 = 0;
-        if self.info_type == nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO {
+        if self.gfid != 0 || self.channel_gone {
+            false
+        } else if self.info_type == nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO {
             self.chid == chid
         } else {
             self.instblk_aperture == INST_BLOCK_APERTURE_VIDEO_MEMORY && self.instblk != 0 && self.instblk == inst
@@ -2843,25 +2872,25 @@ impl Ga10xGsp {
                 if report.chid != 0 && report.chid == self.scrub_watch_chid {
                     self.scrub_rc = true;
                 }
-                // 615.71.09 and later: CPU-RM writes the error notifier of a PF channel itself, since GSP-RM may skip it
-                // (`_kgspRpcRCTriggered`). Those releases' record names how the channel is found
-                // (`rcChannelInfoType`); 580.178.04's has no such field, and there GSP-RM writes the notifier (CPU-RM only
-                // with Confidential Computing, which nvidia_rs does not run).
-                if let Some(info_type) = rc.channel_info_type {
-                    self.push_rc_notify(RcNotify {
-                        engine: rc.nv2080_engine,
-                        chid: rc.chid,
-                        gfid: rc.gfid,
-                        except_type: rc.except_type,
-                        scope: rc.scope,
-                        info_type,
-                        instblk: rc.instblk_addr.unwrap_or(0),
-                        instblk_aperture: rc.instblk_aperture.unwrap_or(0),
-                        tsg_done: 0,
-                        tsg_limit: u64::MAX,
-                        notify_err: 0,
-                    });
-                }
+                // the CPU-RM half of `_kgspRpcRCTriggered` needs the GPU's channels: queued for the event pass. Which
+                // handler applies follows the release's record (`rcChannelInfoType` from 615.71.09)
+                self.push_rc_notify(RcNotify {
+                    engine: rc.nv2080_engine,
+                    chid: rc.chid,
+                    gfid: rc.gfid,
+                    except_type: rc.except_type,
+                    scope: rc.scope,
+                    info_type: rc.channel_info_type.unwrap_or(0),
+                    instblk: rc.instblk_addr.unwrap_or(0),
+                    instblk_aperture: rc.instblk_aperture.unwrap_or(0),
+                    partition: rc.partition_attribution_id,
+                    handler_615: rc.channel_info_type.is_some(),
+                    tsg_done: 0,
+                    tsg_limit: u64::MAX,
+                    tsg_gate: 0,
+                    channel_gone: false,
+                    gone: GoneChannel::default(),
+                });
             }
             Event::MmuFaultQueued => self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0),
             Event::PostEvent(pe) => {
@@ -3018,8 +3047,8 @@ impl Ga10xGsp {
         }
     }
 
-    /// Queues an RC for [`crate::ga10x_objects::rc_set_error_notifier`] and asks for an event pass. Only a failed
-    /// allocation loses the record.
+    /// Queues an RC for [`crate::ga10x_objects::rc_triggered`] and asks for an event pass. Only a failed allocation
+    /// loses the record.
     fn push_rc_notify(&mut self, rc: RcNotify) {
         let q = &mut self.rc_notify.0;
         if q.len() == q.cap() && self.rc_notify_head > 0 {
@@ -3027,7 +3056,7 @@ impl Ga10xGsp {
         }
         if !q.reserve_one() || q.push(rc).is_none() {
             self.error(
-                b"GSP-RM: RC not queued (no memory), error notifier not written (engine, chid, type)\0",
+                b"GSP-RM: RC not queued (no memory), record not handled (engine, chid, type)\0",
                 u64::from(rc.engine),
                 u64::from(rc.chid),
                 u64::from(rc.except_type),
@@ -3048,6 +3077,26 @@ impl Ga10xGsp {
             .as_slice()
             .get(self.rc_notify_head)
             .copied()
+    }
+
+    /// A TSG member with `alloc_seq` `seq` and no notifier backing is freed or retired on the host: the walk of each
+    /// waiting RC that `reaches` (the member's TSG) stops there where the record had not passed it yet
+    /// ([`RcNotify::tsg_gate`]; the lowest such member, since the walk stops at the first). The records are matched
+    /// in place.
+    pub(crate) fn gate_rc_notify(&mut self, seq: u64, mut reaches: impl FnMut(&RcNotify) -> bool) {
+        let head = self.rc_notify_head;
+        if let Some(waiting) = self.rc_notify.0.as_mut_slice().get_mut(head..) {
+            for rc in waiting.iter_mut() {
+                if seq > rc.tsg_done && seq <= rc.tsg_limit && (rc.tsg_gate == 0 || seq < rc.tsg_gate) && reaches(rc) {
+                    rc.tsg_gate = seq;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_push_rc_notify(&mut self, rc: RcNotify) {
+        self.push_rc_notify(rc);
     }
 
     /// A pass found the head of the RC queue busy at `now_ns`: whether the Xid lines still wait ([`RcXidHold::busy`]).
@@ -3096,8 +3145,25 @@ impl Ga10xGsp {
         self.rc_notify_head < self.rc_notify.0.len()
     }
 
-    /// The channel with `chid` and instance block `inst` is freed, or a new channel takes them: the queued RCs
-    /// naming them were of the earlier channel, and none is written to another channel's notifier.
+    /// The channel with `chid` and instance block `inst` is freed, or retired on the host after a free GSP-RM did not
+    /// confirm. Stock handles an `RC_TRIGGERED` that arrives while it waits for the free's reply right away
+    /// (`_kgspRpcDrainOneEvent` -> `_kgspProcessRpcEvent`, kernel_gsp.c of 615.71.09), with the channel still there;
+    /// nvidia_rs queues it for the event pass, which may come after the channel's memory is released. The queued RCs
+    /// naming the channel are kept ([`RcNotify::channel_gone`], with `gone`) and name no channel any more, so none
+    /// reaches a channel that takes the ChID or the instance block next. The handler then makes everything but the
+    /// freed channel's own write and wakes ([`crate::ga10x_objects::rc_triggered`]).
+    pub(crate) fn release_rc_notify(&mut self, chid: u32, inst: u64, gone: GoneChannel) {
+        let head = self.rc_notify_head;
+        if let Some(waiting) = self.rc_notify.0.as_mut_slice().get_mut(head..) {
+            for rc in waiting.iter_mut().filter(|rc| rc.names(chid, inst)) {
+                rc.channel_gone = true;
+                rc.gone = gone;
+            }
+        }
+    }
+
+    /// A new channel takes `chid` and instance block `inst`: the queued RCs naming them arrived before it existed
+    /// and were of no live channel (stock finds none: `NV_ERR_INVALID_CHANNEL`), and none is written to its notifier.
     pub(crate) fn purge_rc_notify(&mut self, chid: u32, inst: u64) {
         if self.has_rc_notify() {
             retain_untaken(&mut self.rc_notify.0, &mut self.rc_notify_head, |rc| {
@@ -7107,6 +7173,46 @@ fn a_busy_rc_notifier_holds_the_xid_lines_for_a_bounded_time() {
     assert!(!hold.busy(gsp_xid::EMPTY_LOG_HOLD_NS + 1));
 }
 
+/// A freed channel's queued RCs stay queued for their subdevice notification and name no channel any more, so a
+/// channel that takes the ChID or the instance block next is not purged of them and is not reached by them.
+#[test]
+fn rc_notify_of_a_freed_channel_keeps_its_records_without_a_channel() {
+    use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    let by_chid = |chid| RcNotify {
+        chid,
+        info_type: RC_CHANNEL_INFO_TYPE_CHANNEL_INFO,
+        ..RcNotify::default()
+    };
+    gsp.push_rc_notify(by_chid(3));
+    gsp.push_rc_notify(by_chid(4));
+    gsp.push_rc_notify(RcNotify {
+        info_type: 1,
+        chid: 9,
+        instblk: 0x7_0000_4000,
+        ..RcNotify::default()
+    });
+    // a VF's record with the same ChID is the VF's channel's
+    gsp.push_rc_notify(RcNotify { gfid: 1, ..by_chid(4) });
+    let a = GoneChannel { client: 0xc1d0_0001, tsg: 0xa06c_0001, backed: true };
+    let b = GoneChannel { client: 0xc1d0_0002, ..GoneChannel::default() };
+    gsp.release_rc_notify(4, 0x7_0000_9000, a);
+    gsp.release_rc_notify(5, 0x7_0000_4000, b);
+    // released twice (retired on the host, then freed): the first release's channel stays the record's
+    gsp.release_rc_notify(4, 0x7_0000_9000, b);
+    // a new channel takes ChID 4 and the instance block: nothing left names them
+    gsp.purge_rc_notify(4, 0x7_0000_4000);
+    let mut got = std::vec::Vec::new();
+    while let Some(rc) = gsp.peek_rc_notify() {
+        assert!(!rc.names(4, 0x7_0000_4000) || rc.gfid != 0);
+        got.push((rc.chid, rc.gfid, rc.channel_gone, rc.gone));
+        gsp.pop_rc_notify();
+    }
+    let none = GoneChannel::default();
+    assert_eq!(got, [(3, 0, false, none), (4, 0, true, a), (9, 0, true, b), (4, 1, false, none)]);
+}
+
 #[test]
 fn rc_notify_keeps_every_record_in_order_until_popped_and_purges_by_channel() {
     use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
@@ -7141,6 +7247,11 @@ fn rc_notify_keeps_every_record_in_order_until_popped_and_purges_by_channel() {
         instblk: 0x7_0000_3000,
         ..RcNotify::default()
     });
+    // a VF's record with the same ChID names the VF's channel, not the freed one
+    gsp.push_rc_notify(RcNotify {
+        gfid: 1,
+        ..by_chid(50)
+    });
     gsp.purge_rc_notify(50, 0x7_0000_2000);
     let mut got = std::vec::Vec::new();
     while let Some(rc) = gsp.peek_rc_notify() {
@@ -7151,6 +7262,7 @@ fn rc_notify_keeps_every_record_in_order_until_popped_and_purges_by_channel() {
         (40..100u32).filter(|&c| c != 50).map(|c| (c, 0)).collect();
     // the record naming its channel by instance block 0x7_0000_3000 is of another channel: kept
     want.push((51, 0x7_0000_3000));
+    want.push((50, 0));
     assert_eq!(got, want);
     assert!(!gsp.has_rc_notify());
     assert_eq!(gsp.rc_notify_head, 0);

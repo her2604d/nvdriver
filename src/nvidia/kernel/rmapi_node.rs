@@ -287,6 +287,15 @@ pub(crate) unsafe fn ga10x_facts(
     }
 }
 
+/// ACPI NVPCF notify `0xc0` (`rm_acpi_nvpcf_notify`). The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_nvpcf_event() {
+    let node_ptr = unsafe { RMAPI_NODE_PTR };
+    if !node_ptr.is_null() {
+        crate::gsp_route::post_nvpcf_events(unsafe { &*node_ptr });
+    }
+}
+
 /// True when the RM API node exists. The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_memory_ready() -> bool {

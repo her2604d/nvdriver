@@ -69,6 +69,9 @@ typedef u64 dma_addr_t;
 #define CONFIG_X86 1
 #define NV_RS_HAVE_PAT_WC_POOL 1
 #endif
+#ifndef TEST_NO_MISC_RECLAIMABLE
+#define NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE 1
+#endif
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 #ifndef TEST_KERNEL_MAJOR
 #define TEST_KERNEL_MAJOR 6
@@ -329,20 +332,47 @@ static int param_set_int(const char *val, const struct kernel_param *kp)
     *(int *)kp->arg = (int)parsed;
     return 0;
 }
+static spinlock_t *g_held_spinlocks[8];
+static spinlock_t *g_reclaimable_asserted_lock;
+static bool spinlock_is_held(const spinlock_t *s)
+{
+    int i;
+    if (!s || !s->locked)
+        return false;
+    for (i = 0; i < g_spin_depth && i < 8; i++) {
+        if (g_held_spinlocks[i] == s)
+            return true;
+    }
+    return false;
+}
 static void spin_lock(spinlock_t *s)
 {
-    if (s->locked)
+    if (s->locked || g_spin_depth >= 8)
         g_lock_order_violation = true;
     s->locked = true;
+    if (g_spin_depth < 8)
+        g_held_spinlocks[g_spin_depth] = s;
     g_spin_depth++;
 }
 static void (*g_on_spin_unlock)(spinlock_t *s);
 static void spin_unlock(spinlock_t *s)
 {
     void (*hook)(spinlock_t *) = g_on_spin_unlock;
+    int i;
     if (!s->locked || g_spin_depth <= 0)
         g_lock_order_violation = true;
     s->locked = false;
+    for (i = g_spin_depth - 1; i >= 0; i--) {
+        if (i < 8 && g_held_spinlocks[i] == s) {
+            for (; i + 1 < g_spin_depth && i + 1 < 8; i++)
+                g_held_spinlocks[i] = g_held_spinlocks[i + 1];
+            if (g_spin_depth - 1 < 8)
+                g_held_spinlocks[g_spin_depth - 1] = NULL;
+            break;
+        }
+    }
+    if (g_reclaimable_asserted_lock == s)
+        g_reclaimable_asserted_lock = NULL;
     g_spin_depth--;
     if (hook) {
         g_on_spin_unlock = NULL;
@@ -350,9 +380,32 @@ static void spin_unlock(spinlock_t *s)
     }
 }
 
+struct pglist_data {
+    int node_id;
+};
+enum node_stat_item {
+    NR_KERNEL_MISC_RECLAIMABLE = 1,
+};
+static struct pglist_data g_nodes[2] = { { 0 }, { 1 } };
+static long g_misc_reclaimable[2];
+static unsigned int g_misc_reclaimable_calls __attribute__((unused));
+static bool g_misc_reclaimable_violation;
+
+static void lockdep_assert_held(spinlock_t *s)
+{
+    if (!spinlock_is_held(s)) {
+        g_lock_order_violation = true;
+        g_misc_reclaimable_violation = true;
+        g_reclaimable_asserted_lock = NULL;
+        return;
+    }
+    g_reclaimable_asserted_lock = s;
+}
+
 struct page {
     unsigned long pfn;
     int refcount;
+    int node;
     bool highmem;
     bool compound;
     u8 *vaddr;
@@ -366,6 +419,29 @@ static bool PageHighMem(const struct page *p) { return p->highmem; }
 static bool PageCompound(const struct page *p) { return p->compound; }
 static int page_count(const struct page *p) { return p->refcount; }
 static unsigned long page_to_pfn(const struct page *p) { return p->pfn; }
+static __attribute__((unused)) struct pglist_data *page_pgdat(const struct page *p)
+{
+    if (!p || p->node < 0 || p->node >= 2)
+        return NULL;
+    return &g_nodes[p->node];
+}
+static void __attribute__((unused)) mod_node_page_state(struct pglist_data *pgdat,
+                                                        enum node_stat_item item,
+                                                        long delta)
+{
+    spinlock_t *expected = g_reclaimable_asserted_lock;
+    g_reclaimable_asserted_lock = NULL;
+    if (!pgdat || pgdat->node_id < 0 || pgdat->node_id >= 2 ||
+        item != NR_KERNEL_MISC_RECLAIMABLE || delta == 0 || g_spin_depth <= 0 ||
+        !spinlock_is_held(expected)) {
+        g_misc_reclaimable_violation = true;
+        return;
+    }
+    g_misc_reclaimable[pgdat->node_id] += delta;
+    if (g_misc_reclaimable[pgdat->node_id] < 0)
+        g_misc_reclaimable_violation = true;
+    g_misc_reclaimable_calls++;
+}
 
 static unsigned int g_clear_page_calls;
 static unsigned int g_wc_mb_calls __attribute__((unused));
@@ -486,6 +562,7 @@ static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t base_gfp)
     for (size_t i = 0; i < span; i++) {
         g_fresh_pages[aligned + i].pfn = 0x20000UL + (unsigned long)(aligned + i);
         g_fresh_pages[aligned + i].refcount = 1;
+        g_fresh_pages[aligned + i].node = 0;
         g_fresh_pages[aligned + i].highmem = false;
         g_fresh_pages[aligned + i].compound = false;
         g_fresh_pages[aligned + i].vaddr = &g_fresh_mem[(aligned + i) * PAGE_SIZE];
@@ -830,6 +907,20 @@ static int check_invariants(const char *where)
         fprintf(stderr, "FAIL (%s): PAT credit exceeds min(claim, avail)\n", where);
         return 1;
     }
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+    if (g_misc_reclaimable_violation) {
+        fprintf(stderr, "FAIL (%s): NR_KERNEL_MISC_RECLAIMABLE accounting violation\n", where);
+        return 1;
+    }
+    if (g_misc_reclaimable[0] + g_misc_reclaimable[1] !=
+        (long)(nv_rs_wb_ho_pool.pages + nv_rs_pat_pool.pages)) {
+        fprintf(stderr, "FAIL (%s): NR_KERNEL_MISC_RECLAIMABLE=%ld != pooled=%llu\n",
+                where,
+                g_misc_reclaimable[0] + g_misc_reclaimable[1],
+                (unsigned long long)(nv_rs_wb_ho_pool.pages + nv_rs_pat_pool.pages));
+        return 1;
+    }
+#endif
     return 0;
 }
 
@@ -869,11 +960,19 @@ static void reset_all(void)
 {
     nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
     nv_rs_ho_pool_exit(&nv_rs_pat_pool);
+    if (g_misc_reclaimable_violation || g_misc_reclaimable[0] != 0 || g_misc_reclaimable[1] != 0) {
+        fprintf(stderr, "FAIL (reset_all): leaked NR_KERNEL_MISC_RECLAIMABLE [%ld, %ld] violation=%d\n",
+                g_misc_reclaimable[0], g_misc_reclaimable[1], (int)g_misc_reclaimable_violation);
+        exit(1);
+    }
+    g_misc_reclaimable_calls = 0;
     memset(nv_rs_pool_claims, 0, sizeof(nv_rs_pool_claims));
     memset(nv_rs_pool_credit, 0, sizeof(nv_rs_pool_credit));
     nv_rs_rmapi_alloc_lock.locked = false;
     nv_rs_sysmem_pool_lock.locked = false;
     g_spin_depth = 0;
+    memset(g_held_spinlocks, 0, sizeof(g_held_spinlocks));
+    g_reclaimable_asserted_lock = NULL;
     g_lock_order_violation = false;
     g_warn_count = 0;
     g_trace_len = 0;
@@ -919,6 +1018,7 @@ static void reset_all(void)
     for (size_t i = 0; i < 1024; i++) {
         g_pages[i].pfn = 512UL + i;
         g_pages[i].refcount = 1;
+        g_pages[i].node = 0;
         g_pages[i].highmem = false;
         g_pages[i].compound = false;
         g_pages[i].vaddr = &g_backing_mem[i * PAGE_SIZE];
@@ -1797,8 +1897,158 @@ int main(void)
 #endif
     }
 
+    /* =========================================================================
+     * Scenario 12: NR_KERNEL_MISC_RECLAIMABLE per-node accounting symmetry
+     * across push, failed push, background scrub, clean pop, dirty pop,
+     * bad-scrub pop (zero double-decrement), shrinker scan, cap-0 trim,
+     * exit, and WC set_pages_wb leak path.
+     * ========================================================================= */
+    reset_all();
+    {
+        struct shrinker *shr = pool_shrinker_ptr(&nv_rs_wb_ho_pool);
+        struct shrink_control sc_partial = { .gfp_mask = GFP_KERNEL, .nr_to_scan = 16 };
+        struct kernel_param kp = { .arg = &wb_highorder_pool_mb };
+        struct nv_rs_ho_chunk *scrubbing;
+        u64 local_claim = 0;
+        u8 *saved_vaddr;
+
+        /* Tag pages [128..255] as NUMA node 1 to verify per-node balance. */
+        for (size_t i = 128; i < 256; i++)
+            g_pages[i].node = 1;
+
+        /* 12a. Push node-0 (16p) + node-1 (32p) into WB_HO. */
+        push_chunk(&nv_rs_wb_ho_pool, 0, 16);
+        push_chunk(&nv_rs_wb_ho_pool, 128, 32);
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+        CHECK(g_misc_reclaimable[0] == 16 && g_misc_reclaimable[1] == 32 &&
+              !g_misc_reclaimable_violation,
+              "sc12a: push accounted +16 on node 0 and +32 on node 1");
+#else
+        CHECK(g_misc_reclaimable_calls == 0 && g_misc_reclaimable[0] == 0 &&
+              g_misc_reclaimable[1] == 0,
+              "sc12a: disabled compat probe makes mod_reclaimable a no-op");
+#endif
+
+        /* 12b. Background scrub keeps chunk accounted while in-scrub (matches Stock nv-vm.c). */
+        scrubbing = nv_rs_ho_pool_scrub_take(&nv_rs_wb_ho_pool);
+        CHECK(scrubbing != NULL && scrubbing->nr_pages == 32, "sc12b: took 32p node-1 chunk for scrub");
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+        CHECK(g_misc_reclaimable[0] == 16 && g_misc_reclaimable[1] == 32,
+              "sc12b: in-scrub chunk stays accounted in NR_KERNEL_MISC_RECLAIMABLE");
+#endif
+        CHECK(nv_rs_ho_pool_scrub_chunk(&nv_rs_wb_ho_pool, scrubbing, true), "sc12b: scrub ok");
+        CHECK(nv_rs_ho_pool_scrub_finish(&nv_rs_wb_ho_pool, scrubbing, true), "sc12b: scrub finish ok");
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+        CHECK(g_misc_reclaimable[0] == 16 && g_misc_reclaimable[1] == 32,
+              "sc12b: clean transition preserves exact per-node accounting");
+#endif
+
+        /* 12c. Clean pop (node-1 32p from clean_list) decrements node 1 cleanly. */
+        CHECK(nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool, out, 32, NV_RS_POOL_NONE, &local_claim) == 32,
+              "sc12c: clean pop returned 32p from node 1");
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+        CHECK(g_misc_reclaimable[0] == 16 && g_misc_reclaimable[1] == 0,
+              "sc12c: clean pop decremented node 1 to 0, leaving node 0 at 16");
+#endif
+
+        /* 12d. Dirty pop (node-0 16p from dirty_list) decrements node 0 cleanly. */
+        CHECK(nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool, out, 16, NV_RS_POOL_NONE, &local_claim) == 16,
+              "sc12d: dirty pop returned 16p from node 0");
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+        CHECK(g_misc_reclaimable[0] == 0 && g_misc_reclaimable[1] == 0,
+              "sc12d: dirty pop decremented node 0 to 0");
+#endif
+
+        /* 12e. Bad-scrub pop: dirty chunk fails scrub -> routed to bad_chunks ->
+         * nv_rs_ho_chunk_free_list() MUST NOT double-decrement NR_KERNEL_MISC_RECLAIMABLE! */
+        push_chunk(&nv_rs_wb_ho_pool, 0, 16);
+        saved_vaddr = g_pages[0].vaddr;
+        g_pages[0].vaddr = NULL;
+        g_warn_count = 0;
+        g_free_page_calls = 0;
+        CHECK(nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool, out, 16, NV_RS_POOL_NONE, &local_claim) == 0,
+              "sc12e: bad-scrub dirty pop returned 0 pages to caller");
+        g_pages[0].vaddr = saved_vaddr;
+        CHECK(g_warn_count == 1 && g_free_page_calls == 16 &&
+              nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
+              "sc12e: bad-scrub chunk warned once and freed all 16 pages");
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+        CHECK(g_misc_reclaimable[0] == 0 && g_misc_reclaimable[1] == 0 &&
+              !g_misc_reclaimable_violation,
+              "sc12e: bad-scrub pop decremented once with zero double-decrement");
+#endif
+
+        /* 12f. Shrinker scan + cap-0 trim + failed push + exit balance per-node counters. */
+        push_chunk(&nv_rs_wb_ho_pool, 0, 16);
+        push_chunk(&nv_rs_wb_ho_pool, 128, 16);
+        CHECK(shr->scan_objects(shr, &sc_partial) == 16,
+              "sc12f: shrinker scan reclaimed 16p");
+        CHECK(check_invariants("sc12f after shrinker") == 0, "sc12f shrinker invariants");
+        CHECK(nv_rs_wb_ho_pool_cap_set("0", &kp) == 0, "sc12f: cap_set(\"0\") drains remaining 16p");
+        CHECK(!nv_rs_ho_pool_try_push_chunk(&nv_rs_wb_ho_pool, 0, &g_pages[0], 16),
+              "sc12f: push rejected when cap==0");
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+        CHECK(g_misc_reclaimable[0] == 0 && g_misc_reclaimable[1] == 0 &&
+              !g_misc_reclaimable_violation,
+              "sc12f: shrinker + cap=0 + rejected push balanced both nodes to 0");
+#endif
+
+#ifdef CONFIG_X86
+        /* 12g. WC PAT chunk whose set_pages_wb() fails on exit must NOT stay counted
+         * in NR_KERNEL_MISC_RECLAIMABLE once detached and leaked. */
+        push_chunk(&nv_rs_pat_pool, 160, 32);
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+        CHECK(g_misc_reclaimable[1] == 32, "sc12g: PAT push accounted +32 on node 1");
+#endif
+        g_set_pages_wb_rc = -EINVAL;
+        nv_rs_ho_pool_exit(&nv_rs_pat_pool);
+        g_set_pages_wb_rc = 0;
+        CHECK(atomic64_read(&nv_rs_pat_pool.leaked_total) == 32,
+              "sc12g: PAT exit recorded 32p leaked");
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+        CHECK(g_misc_reclaimable[0] == 0 && g_misc_reclaimable[1] == 0 &&
+              !g_misc_reclaimable_violation,
+              "sc12g: leaked PAT chunk removed from NR_KERNEL_MISC_RECLAIMABLE");
+#endif
+#endif
+        CHECK(check_invariants("sc12 done") == 0, "sc12 done invariants");
+
+        /* 12h. Wrong-lock regression check: holding WB pool->lock during a PAT
+         * reclaimable update (or holding an unrelated spinlock directly around
+         * mod_node_page_state) must trigger g_misc_reclaimable_violation. */
+        {
+            spinlock_t unrelated_lock = { false };
+
+            spin_lock(&nv_rs_wb_ho_pool.lock);
+            nv_rs_ho_pool_mod_reclaimable(&nv_rs_pat_pool, &g_pages[0], 1);
+            spin_unlock(&nv_rs_wb_ho_pool.lock);
+            CHECK(g_misc_reclaimable_violation && g_lock_order_violation,
+                  "sc12h: wrong pool lock rejected by nv_rs_ho_pool_mod_reclaimable");
+            CHECK(g_misc_reclaimable[0] == 0 && g_misc_reclaimable[1] == 0,
+                  "sc12h: wrong pool lock did not mutate accounting");
+            g_misc_reclaimable_violation = false;
+            g_lock_order_violation = false;
+
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+            spin_lock(&unrelated_lock);
+            mod_node_page_state(&g_nodes[0], NR_KERNEL_MISC_RECLAIMABLE, 1);
+            spin_unlock(&unrelated_lock);
+            CHECK(g_misc_reclaimable_violation,
+                  "sc12h: unrelated spinlock rejected by mod_node_page_state");
+            CHECK(g_misc_reclaimable[0] == 0 && g_misc_reclaimable[1] == 0,
+                  "sc12h: unrelated spinlock did not mutate accounting");
+            g_misc_reclaimable_violation = false;
+#else
+            (void)unrelated_lock;
+#endif
+        }
+    }
+
     nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
     nv_rs_ho_pool_exit(&nv_rs_pat_pool);
+    CHECK(g_misc_reclaimable[0] == 0 && g_misc_reclaimable[1] == 0 &&
+          !g_misc_reclaimable_violation,
+          "final: NR_KERNEL_MISC_RECLAIMABLE drained cleanly to 0");
     return 0;
 }
 """
@@ -1812,6 +2062,11 @@ class RmapiWbHoPoolTests(unittest.TestCase):
 
     def _build_harness(self) -> str:
         text = SOURCE.read_text(encoding="utf-8")
+        probes = (ROOT / "kernel-open/compat_probes.mk").read_text(encoding="utf-8")
+        self.assertIn("NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE", probes)
+        self.assertIn("NR_KERNEL_MISC_RECLAIMABLE", probes)
+        self.assertIn("mod_node_page_state", probes)
+        self.assertIn("#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE\n#include <linux/vmstat.h>\n#endif", text)
         self.assertIn("#define NV_RS_WB_HO_POOL_R620_AUTO_MB 256U", text)
         self.assertIn("static int wb_highorder_pool_mb = -1;", text)
         cap_ops = self._extract(
@@ -1894,6 +2149,9 @@ class RmapiWbHoPoolTests(unittest.TestCase):
 
     def test_wb_ho_pool_pre60_non_x86_compat(self):
         self._compile_and_run(("-DTEST_KERNEL_MAJOR=5", "-DTEST_KERNEL_MINOR=15", "-DTEST_NON_X86=1"))
+
+    def test_wb_ho_pool_without_misc_reclaimable_compat(self):
+        self._compile_and_run(("-DTEST_NO_MISC_RECLAIMABLE=1",))
 
 
 if __name__ == "__main__":

@@ -61,6 +61,9 @@
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <linux/vmalloc.h>
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+#include <linux/vmstat.h>
+#endif
 #ifdef CONFIG_X86
 #include <asm/cpufeature.h>
 #ifdef NV_RS_HAVE_PAT_WC_POOL
@@ -2501,9 +2504,10 @@ struct nv_rs_ho_pool_cfg {
 
 /* Parameterized shrinker-backed high-order page pool shared by WC PAT
  * (`NV_RS_POOL_PAT`, orders 5..9) and WB (`NV_RS_POOL_WB_HO`, orders 4..9).
- * `NR_KERNEL_MISC_RECLAIMABLE` accounting is intentionally omitted here because
- * it is an enum rather than a preprocessor macro, keeping this single-file and
- * portable across older kernel headers without adding a compat probe. */
+ * Pooled pages are accounted via `NR_KERNEL_MISC_RECLAIMABLE` when probed
+ * (`NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE`), matching Stock 620.73.04/620.85.02
+ * `nv-vm.c:410-418` so `si_mem_available()` includes shrinkable pool memory
+ * in `MemAvailable`. */
 struct nv_rs_ho_pool {
     const struct nv_rs_ho_pool_cfg *cfg;
     spinlock_t lock;
@@ -2642,6 +2646,25 @@ static inline u64 nv_rs_ho_pool_total_pages(const struct nv_rs_ho_pool *pool)
 {
     s64 n = atomic64_read(&pool->total);
     return n > 0 ? (u64)n : 0ULL;
+}
+
+/* Accounts pooled high-order pages in `NR_KERNEL_MISC_RECLAIMABLE` so
+ * `si_mem_available()` includes them in `/proc/meminfo` `MemAvailable`,
+ * matching Stock 620.73.04/620.85.02 `nv_mem_pool_mod_misc_reclaimable`
+ * (`nv-vm.c:410-418`). Called under `pool->lock` at every `pool->pages`
+ * transition (push, detach, pop) while `head` is still owned by the pool so
+ * per-node accounting balances 1:1 with `pool->pages` and never races release. */
+static inline void nv_rs_ho_pool_mod_reclaimable(struct nv_rs_ho_pool *pool,
+                                                 struct page *head, long delta_pages)
+{
+    lockdep_assert_held(&pool->lock);
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+    if (delta_pages != 0 && head)
+        mod_node_page_state(page_pgdat(head), NR_KERNEL_MISC_RECLAIMABLE, delta_pages);
+#else
+    (void)head;
+    (void)delta_pages;
+#endif
 }
 
 static inline u64 nv_rs_rmapi_total_pool_pages(void)
@@ -2825,6 +2848,7 @@ static u64 nv_rs_ho_pool_detach_locked(struct nv_rs_ho_pool *pool,
                 list_move_tail(&c->node, reclaim);
                 pool->order_pages[oi] -= c->nr_pages;
                 pool->pages -= c->nr_pages;
+                nv_rs_ho_pool_mod_reclaimable(pool, c->head, -(long)c->nr_pages);
                 avail_after = nv_rs_ho_pool_ready_pages_locked(pool);
                 detached += c->nr_pages;
             }
@@ -2968,6 +2992,7 @@ static bool nv_rs_ho_pool_try_push_chunk(struct nv_rs_ho_pool *pool, u8 order_id
         pool->order_pages[order_idx] += span;
         pool->pages += span;
         atomic64_add((s64)span, &pool->total);
+        nv_rs_ho_pool_mod_reclaimable(pool, head, (long)span);
         pushed = true;
     }
     spin_unlock(&pool->lock);
@@ -3079,6 +3104,7 @@ static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out
             }
             pool->order_pages[oi] -= span;
             pool->pages -= span;
+            nv_rs_ho_pool_mod_reclaimable(pool, chunk->head, -(long)span);
             remain -= span;
             popped += span;
             got = true;

@@ -289,6 +289,8 @@ const MSI_REARM: u32 = 0x0008_8704;
 const GSP_IRQSCLR: u32 = 0x11_0004;
 const GSP_IRQSTAT: u32 = 0x11_0008;
 const GSP_INTR_RETRIGGER: u32 = 0x11_03e8;
+/// The `NV_PFALCON_FALCON_IRQSTAT` bits of the GSP that the host services: SWGEN0 (0x40) | HALT (0x10).
+const GSP_IRQ_HOST_BITS: u32 = 0x50;
 /// NVDisplay v04_01..v05_04 low-latency interrupt registers (verified in `ogkm-620.85.02`
 /// `v03_00`/`v04_01`/`v05_01`/`v05_02` `dev_disp.h` and `kern_disp*.c`/`kernel_head*.c`):
 /// - `0x611800 + 4*head`: `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (W1C clear; `kheadResetPendingLastData_v03_00`,
@@ -1350,7 +1352,7 @@ impl Ga10xTopBus for EventsTopBus<'_> {
         // `kflcnIntrRetrigger_GA100` on Ampere+, no-op on Turing per `g_kernel_falcon_nvoc.c:645-649`).
         let stat = rd(self.e.pci, GSP_IRQSTAT);
         if stat != u32::MAX {
-            let ack = stat & 0x50; // SWGEN0 (0x40) | HALT (0x10)
+            let ack = stat & GSP_IRQ_HOST_BITS;
             if ack != 0 {
                 self.e.unhandled_gsp.store(0, Ordering::Relaxed);
                 wr(self.e.pci, GSP_IRQSCLR, ack);
@@ -1684,6 +1686,19 @@ pub(crate) fn arm(g: &mut Ga10xGpu) -> bool {
     let rc = unsafe { nv_rs_irq_arm(irq) };
     if rc == 0 {
         e.armed.store(true, Ordering::Release);
+        // The interrupts go on at the first event, long after GSP-RM booted, and by then the Falcon's SWGEN0
+        // is already set (seen as IRQSTAT 0x40 on GA106). The source is edge triggered
+        // (`kgspService_TU102`: "Clear edge triggered interrupt BEFORE ... servicing it"), so a bit that is
+        // already set sends nothing more: no GSP interrupt arrives, and what GSP-RM posts waits in its
+        // queue for the next RPC. Have the engine send it again, as the service routine does after an
+        // acknowledge (`kflcnIntrRetrigger_GA100`); the handler then acknowledges and drains.
+        let stat = rd(g.pci, GSP_IRQSTAT);
+        if e.vec[SLOT_GSP] != u32::MAX
+            && stat != u32::MAX
+            && e.msi_policy.should_retrigger_gsp(stat & GSP_IRQ_HOST_BITS)
+        {
+            wr(g.pci, GSP_INTR_RETRIGGER, 1);
+        }
     } else {
         e.on.store(false, Ordering::Release);
     }
