@@ -330,7 +330,7 @@ pub const CMD_NVLINK_SYNC_LINKS: u32 = 0x2080_303a;
 pub const CMD_GRMGR_FS_INFO: u32 = 0x2080_3801;
 
 /// Commands on GPU-bound objects that have a body here.
-pub const IMPLEMENTED: [u32; 2077] = [
+pub const IMPLEMENTED: [u32; 2076] = [
     CMD_DEBUG_SET_EXCEPTION_MASK,
     CMD_DEBUG_READ_ALL_SM_ERROR_STATES,
     CMD_NUM_SUBDEVICES,
@@ -1543,7 +1543,6 @@ pub const IMPLEMENTED: [u32; 2077] = [
     ctrl_ext7::CMD_ROOT_0A03,
     ctrl_ext7::CMD_ROOT_0B01,
     ctrl_ext7::CMD_ROOT_0B03,
-    ctrl_ext7::CMD_ROOT_0B04,
     ctrl_ext7::CMD_ROOT_0B05,
     ctrl_ext7::CMD_ROOT_0C02,
     ctrl_ext7::CMD_ROOT_0C03,
@@ -4251,10 +4250,11 @@ fn fb_info_index_val(
 fn fb_topology_for_gpu(gpu: &GpuFacts, fb_geo: Option<FbGeometry>) -> Option<FbTopology> {
     if let Some(topo) = gpu.fb_topology {
         Some(topo)
-    } else if gpu.is_ga10x() {
+    } else if gpu.uses_gsp_rm() {
         // Without board-specific GPU/GSP topology (`gpu.fb_topology`), return `None`
         // (so topology queries return `NOT_SUPPORTED`) rather than guessing full-die defaults
-        // for cut-down GA102/GA103/GA104/GA106/GA107 boards.
+        // for cut-down GA102/GA103/GA104/GA106/GA107 boards or GV100 HBM2 geometry for
+        // Turing and newer GSP-RM GPUs (whose live framebuffer geometry is GDDR6/other).
         None
     } else {
         let geo = fb_geo.unwrap_or_else(FbGeometry::gv100_default);

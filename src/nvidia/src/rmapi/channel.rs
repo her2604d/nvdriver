@@ -556,6 +556,20 @@ pub trait Engine {
         false
     }
 
+    /// Context-aware variant of [`Self::rc_recover_preempt_timeout`]: supplies a predicate
+    /// identifying instance addresses belonging to the faulting/tearing-down TSG so a shared
+    /// GR0 (`allow_shared_gr_reset == false`) can still be reset when hardware proves
+    /// `FECS_CURRENT_CTX` is physically stuck on that TSG (never another client's context).
+    fn rc_recover_preempt_timeout_for_context(
+        &mut self,
+        gpu: u32,
+        runlist: u32,
+        allow_shared_gr_reset: bool,
+        _is_faulting_context: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        self.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
+    }
+
     /// Returns `true` while an asynchronous runtime GR0 reset is prepared, queued, or in flight
     /// for `gpu`. New GR0 group admissions are fenced off (`BUSY_RETRY`) until the reset finishes
     /// so a timed-out teardown reset can never disrupt a subsequently admitted GR0 group.
@@ -758,6 +772,11 @@ pub trait Engine {
     /// Build a new scrub channel after a clean stop. False: the caller leaves the gpu
     /// on the synchronous alloc path. An engine whose client is still live returns false.
     fn video_scrub_rearm(&mut self, _gpu: u32) -> bool {
+        false
+    }
+    /// Whether re-arm was deferred solely because `SCRUB_VAS` invalidation is still pending,
+    /// so RMAPI can keep allocations on checked CPU zeroing without permanently closing CE scrub.
+    fn video_scrub_rearm_pending(&mut self, _gpu: u32) -> bool {
         false
     }
 
@@ -1311,6 +1330,11 @@ fn finish_stopped_scrubber<A: RmAlloc>(
     }
     if !memory.scrub_closed(gpu) && engine.video_scrub_rearm(gpu) {
         let _ = memory.arm_scrub(gpu);
+        memory.clear_video_hold(gpu);
+    } else if !memory.scrub_closed(gpu) && engine.video_scrub_rearm_pending(gpu) {
+        // Temporary VAS-retirement cooldown: keep video grants on checked CPU zeroing without
+        // permanently closing CE scrubbing so recovery can re-arm once SCRUB_VAS retires.
+        memory.drop_scrub_channel(gpu);
         memory.clear_video_hold(gpu);
     } else {
         memory.disarm_scrub(gpu);
@@ -2353,6 +2377,28 @@ impl<A: RmAlloc> Table<A> {
             (Some(a), Some(b)) => a == b && a.1 != 0,
             _ => false,
         }
+    }
+
+    /// Returns `true` when `inst` is the instance block of any channel in `(client, group)`
+    /// on `gpu`, or equals `fallback_inst` (non-zero).
+    pub fn group_owns_instance(
+        &self,
+        gpu: u32,
+        client: u32,
+        group: u32,
+        fallback_inst: u64,
+        inst: u64,
+    ) -> bool {
+        if fallback_inst != 0 && inst == fallback_inst {
+            return true;
+        }
+        group != 0
+            && self.channels.iter().flatten().any(|ch| {
+                ch.gpu == gpu
+                    && ch.client == client
+                    && ch.group == group
+                    && ch.instance.address == inst
+            })
     }
 
     #[inline(always)]
@@ -4834,9 +4880,14 @@ impl<A: RmAlloc> Table<A> {
         // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
         let mut preempt_confirmed = engine.preempt_group(gpu, group_id, true, None) == status::OK;
         if !preempt_confirmed {
+            let recovered = engine.rc_recover_preempt_timeout_for_context(
+                gpu,
+                runlist,
+                allow_shared_gr_reset,
+                &|inst| self.group_owns_instance(gpu, client, group_handle, instance_address, inst),
+            );
             preempt_confirmed =
-                engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
-                    && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+                recovered && engine.preempt_group(gpu, group_id, true, None) == status::OK;
         }
         engine.bus_flush(gpu);
 
@@ -5450,8 +5501,12 @@ impl<A: RmAlloc> Table<A> {
                 });
                 if let Some(group_id) = group_id {
                     if engine.preempt_group(gpu, group_id, true, None) != status::OK {
-                        let _ =
-                            engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset);
+                        let _ = engine.rc_recover_preempt_timeout_for_context(
+                            gpu,
+                            runlist,
+                            allow_shared_gr_reset,
+                            &|inst| self.group_owns_instance(gpu, client, group_handle, 0, inst),
+                        );
                     }
                     engine.bus_flush(gpu);
                 }
@@ -5468,9 +5523,14 @@ impl<A: RmAlloc> Table<A> {
             let mut preempt_confirmed = true;
             if let Some(group_id) = group_id {
                 if engine.preempt_group(gpu, group_id, true, None) != status::OK {
+                    let recovered = engine.rc_recover_preempt_timeout_for_context(
+                        gpu,
+                        runlist,
+                        allow_shared_gr_reset,
+                        &|inst| self.group_owns_instance(gpu, client, group_handle, 0, inst),
+                    );
                     preempt_confirmed =
-                        engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
-                            && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+                        recovered && engine.preempt_group(gpu, group_id, true, None) == status::OK;
                 }
                 engine.bus_flush(gpu);
             }

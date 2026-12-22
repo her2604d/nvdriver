@@ -150,6 +150,9 @@ struct nv_rs_hwmon_slot {
     bool in_use;
     bool removing;
     u32 gpu_id;
+    /* Monotonic registration instance ID assigned under nv_rs_hwmon_lock and
+     * published under sample_lock; distinguishes same-ID re-registrations (ABA). */
+    u64 reg_seq;
     struct device *dev;
     struct device *hwmon_dev;
     nv_rs_hwmon_poll_fn poll_fn;
@@ -213,7 +216,108 @@ struct nv_rs_hwmon_slot {
 };
 
 static DEFINE_MUTEX(nv_rs_hwmon_lock);
-static struct nv_rs_hwmon_slot nv_rs_hwmon_slots[NV_RS_HWMON_MAX_GPUS];
+/*
+ * Initialize sample_lock statically once at load time rather than in
+ * nv_rs_hwmon_register_dev_poll(): direct publishers look up slots without
+ * nv_rs_hwmon_lock and may still contend on sample_lock across an
+ * unregister/re-register cycle, so re-initializing the lock on slot reuse
+ * would race with an in-flight acquirer.
+ */
+static struct nv_rs_hwmon_slot nv_rs_hwmon_slots[NV_RS_HWMON_MAX_GPUS] = {
+    [0 ... NV_RS_HWMON_MAX_GPUS - 1] = {
+        .sample_lock = __SPIN_LOCK_UNLOCKED(nv_rs_hwmon_slots.sample_lock),
+    },
+};
+
+/*
+ * Monotonic registration instance sequence (written only under
+ * nv_rs_hwmon_lock, read locklessly by direct lookup callers). Every
+ * registration receives a strictly greater positive ID, and a slot never
+ * changes index during a registration's lifetime.
+ */
+static atomic64_t nv_rs_hwmon_reg_seq = ATOMIC64_INIT(0);
+
+/*
+ * Shared ownership-release helper for both registration-failure rollback and
+ * final unregister teardown. Caller holds nv_rs_hwmon_lock.
+ */
+static void nv_rs_hwmon_release_slot(struct nv_rs_hwmon_slot *slot,
+                                     bool mark_removing)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    if (mark_removing)
+        WRITE_ONCE(slot->removing, true);
+    WRITE_ONCE(slot->gpu_id, 0);
+    WRITE_ONCE(slot->reg_seq, 0);
+    WRITE_ONCE(slot->in_use, false);
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
+/*
+ * Single ownership predicate shared by the unlocked candidate scan and the
+ * under-lock validation in nv_rs_hwmon_lock_slot(): pairs with the smp_wmb()
+ * before publishing slot->reg_seq in nv_rs_hwmon_register_dev_poll(). Rejecting
+ * reg_seq > max_reg_seq guarantees that any registration created after the
+ * caller entered nv_rs_hwmon_lock_slot() (whether in the same slot or a
+ * different slot) is never matched by a stale in-flight operation.
+ */
+static bool nv_rs_hwmon_slot_serves(const struct nv_rs_hwmon_slot *slot,
+                                    u32 gpu_id, u64 max_reg_seq)
+{
+    u64 reg_seq = READ_ONCE(slot->reg_seq);
+
+    if (reg_seq == 0 || reg_seq > max_reg_seq)
+        return false;
+    smp_rmb();
+    return READ_ONCE(slot->in_use) &&
+           !READ_ONCE(slot->removing) &&
+           READ_ONCE(slot->gpu_id) == gpu_id;
+}
+
+/*
+ * Locate the active slot serving gpu_id as of call entry and return it with
+ * slot->sample_lock held (IRQ state saved in *flags), or NULL if none matches.
+ *
+ * Because a registered slot never moves indices while active and any new
+ * registration receives a strictly greater reg_seq than max_reg_seq, a single
+ * scan plus under-lock recheck prevents both same-slot and cross-slot ABA
+ * overwrites regardless of where the caller is preempted.
+ */
+static u64 nv_rs_hwmon_capture_reg_seq(void)
+{
+    return (u64)atomic64_read(&nv_rs_hwmon_reg_seq);
+}
+
+static struct nv_rs_hwmon_slot *nv_rs_hwmon_lock_slot_at(u32 gpu_id,
+                                                         u64 max_reg_seq,
+                                                         unsigned long *flags)
+{
+    int i;
+
+    if (max_reg_seq == 0)
+        return NULL;
+    smp_rmb();
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+
+        if (!nv_rs_hwmon_slot_serves(slot, gpu_id, max_reg_seq))
+            continue;
+        spin_lock_irqsave(&slot->sample_lock, *flags);
+        if (nv_rs_hwmon_slot_serves(slot, gpu_id, max_reg_seq))
+            return slot;
+        spin_unlock_irqrestore(&slot->sample_lock, *flags);
+        return NULL;
+    }
+    return NULL;
+}
+
+static struct nv_rs_hwmon_slot *nv_rs_hwmon_lock_slot(u32 gpu_id,
+                                                      unsigned long *flags)
+{
+    return nv_rs_hwmon_lock_slot_at(gpu_id, nv_rs_hwmon_capture_reg_seq(), flags);
+}
 
 static u32 nv_rs_hwmon_gpu_id(struct pci_dev *pdev)
 {
@@ -1242,60 +1346,76 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     }
 
     mutex_init(&slot->poll_lock);
-    spin_lock_init(&slot->sample_lock);
-    slot->removing = false;
-    slot->mirror_seq = 0;
-    slot->gpu_id = gpu_id;
     slot->dev = dev;
     slot->poll_fn = poll_fn;
     slot->poll_cookie = cookie;
     slot->label = nv_rs_hwmon_label(dev);
-    /* Start with valid_mask = 0 (-ENODATA for every sensor) until live telemetry
-     * arrives; never publish fabricated placeholder readings (#141). */
-    slot->has_poll = false;
-    slot->attempted = false;
-    slot->last_poll_jiffies = 0;
-    memset(slot->live_stamps, 0, sizeof(slot->live_stamps));
-    memset(slot->live_src_deadline_ns, 0, sizeof(slot->live_src_deadline_ns));
-    memset(slot->live_session, 0, sizeof(slot->live_session));
-    memset(slot->pub_seq, 0, sizeof(slot->pub_seq));
-    atomic_set(&slot->valid_mask, 0);
-    atomic_set(&slot->temp_mc, 0);
-    atomic_set(&slot->temp_hotspot_mc, 0);
-    atomic_set(&slot->temp_mem_mc, 0);
-    atomic_set(&slot->temp_max_mc, 0);
-    atomic_set(&slot->temp_crit_mc, 0);
-    atomic64_set(&slot->power_uw, 0);
-    atomic64_set(&slot->power_cap_uw, 0);
-    atomic_set(&slot->volt_mv, 0);
-    atomic_set(&slot->gpc_mhz, 0);
-    atomic_set(&slot->mem_mhz, 0);
-    atomic_set(&slot->gpu_util_pct, 0);
-    atomic_set(&slot->mem_util_pct, 0);
-    atomic_set(&slot->pstate, 0);
-    slot->limits_live = false;
-    slot->limits_live_bits = 0;
-    slot->limits_stamp = 0;
-    slot->limits_src_deadline_ns = 0;
-    slot->limits_session = 0;
     slot->observing = false;
     INIT_DELAYED_WORK(&slot->observe_work, nv_rs_hwmon_observe_fn);
-    slot->pin_valid_mask = 0;
-    slot->pin_source = NV_RS_HWMON_PIN_SRC_NONE;
-    slot->pin_guard_flags = 0;
-    memset(slot->pin_stamps, 0, sizeof(slot->pin_stamps));
-    memset(slot->curr_pin_ma, 0, sizeof(slot->curr_pin_ma));
-    memset(slot->in_pin_mv, 0, sizeof(slot->in_pin_mv));
 
-    slot->in_use = true;
+    /*
+     * Reset all telemetry state and publish slot ownership under sample_lock
+     * (never re-initializing sample_lock itself) so an in-flight direct
+     * publisher from an earlier registration cannot race reset or stamp a
+     * freshly registered GPU.
+     */
+    {
+        unsigned long flags;
+        spin_lock_irqsave(&slot->sample_lock, flags);
+        slot->mirror_seq = 0;
+        /* Start with valid_mask = 0 (-ENODATA for every sensor) until live telemetry
+         * arrives; never publish fabricated placeholder readings (#141). */
+        slot->has_poll = false;
+        slot->attempted = false;
+        slot->last_poll_jiffies = 0;
+        memset(slot->live_stamps, 0, sizeof(slot->live_stamps));
+        memset(slot->live_src_deadline_ns, 0, sizeof(slot->live_src_deadline_ns));
+        memset(slot->live_session, 0, sizeof(slot->live_session));
+        memset(slot->pub_seq, 0, sizeof(slot->pub_seq));
+        atomic_set(&slot->valid_mask, 0);
+        atomic_set(&slot->temp_mc, 0);
+        atomic_set(&slot->temp_hotspot_mc, 0);
+        atomic_set(&slot->temp_mem_mc, 0);
+        atomic_set(&slot->temp_max_mc, 0);
+        atomic_set(&slot->temp_crit_mc, 0);
+        atomic64_set(&slot->power_uw, 0);
+        atomic64_set(&slot->power_cap_uw, 0);
+        atomic_set(&slot->volt_mv, 0);
+        atomic_set(&slot->gpc_mhz, 0);
+        atomic_set(&slot->mem_mhz, 0);
+        atomic_set(&slot->gpu_util_pct, 0);
+        atomic_set(&slot->mem_util_pct, 0);
+        atomic_set(&slot->pstate, 0);
+        slot->limits_live = false;
+        slot->limits_live_bits = 0;
+        slot->limits_stamp = 0;
+        slot->limits_src_deadline_ns = 0;
+        slot->limits_session = 0;
+        slot->pin_valid_mask = 0;
+        slot->pin_source = NV_RS_HWMON_PIN_SRC_NONE;
+        slot->pin_guard_flags = 0;
+        memset(slot->pin_stamps, 0, sizeof(slot->pin_stamps));
+        memset(slot->curr_pin_ma, 0, sizeof(slot->curr_pin_ma));
+        memset(slot->in_pin_mv, 0, sizeof(slot->in_pin_mv));
+        u64 reg_seq = (u64)atomic64_read(&nv_rs_hwmon_reg_seq) + 1;
+
+        WRITE_ONCE(slot->removing, false);
+        WRITE_ONCE(slot->gpu_id, gpu_id);
+        WRITE_ONCE(slot->in_use, true);
+        smp_wmb();
+        WRITE_ONCE(slot->reg_seq, reg_seq);
+        smp_wmb();
+        atomic64_set(&nv_rs_hwmon_reg_seq, (s64)reg_seq);
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+    }
+
     hwmon = hwmon_device_register_with_info(dev, "nvdriver", slot,
                                             &nv_rs_hwmon_chip_info,
                                             nv_rs_hwmon_extra_groups);
     if (IS_ERR(hwmon)) {
         int err = PTR_ERR(hwmon);
-        slot->in_use = false;
+        nv_rs_hwmon_release_slot(slot, true);
         slot->dev = NULL;
-        slot->gpu_id = 0;
         slot->poll_fn = NULL;
         slot->poll_cookie = NULL;
         mutex_unlock(&nv_rs_hwmon_lock);
@@ -1303,8 +1423,6 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     }
 
     slot->hwmon_dev = hwmon;
-    smp_wmb();
-    WRITE_ONCE(slot->in_use, true);
     mutex_unlock(&nv_rs_hwmon_lock);
     return 0;
 }
@@ -1325,10 +1443,15 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
         if (nv_rs_hwmon_slots[i].in_use && nv_rs_hwmon_slots[i].dev == dev) {
             struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
             struct device *hwmon = slot->hwmon_dev;
+            unsigned long flags;
             /* Keep gpu_id and in_use intact while hwmon_device_unregister()
              * drains sysfs readers; in-flight polls see removing (never
-             * gpu_id == 0) and register() cannot reuse this slot prematurely. */
+             * gpu_id == 0) and register() cannot reuse this slot prematurely.
+             * Flip removing under sample_lock so any direct publisher already
+             * holding sample_lock completes before teardown proceeds. */
+            spin_lock_irqsave(&slot->sample_lock, flags);
             WRITE_ONCE(slot->removing, true);
+            spin_unlock_irqrestore(&slot->sample_lock, flags);
             slot->hwmon_dev = NULL;
             slot->dev = NULL;
             mutex_unlock(&nv_rs_hwmon_lock);
@@ -1344,8 +1467,7 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
             slot->poll_cookie = NULL;
             mutex_unlock(&slot->poll_lock);
             mutex_lock(&nv_rs_hwmon_lock);
-            WRITE_ONCE(slot->gpu_id, 0);
-            WRITE_ONCE(slot->in_use, false);
+            nv_rs_hwmon_release_slot(slot, false);
             mutex_unlock(&nv_rs_hwmon_lock);
             return;
         }
@@ -1406,35 +1528,34 @@ void nv_rs_hwmon_update(u32 gpu_id,
 
 void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
 {
-    int i;
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_slot(gpu_id, &flags);
 
-    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
-        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
-        if (READ_ONCE(slot->in_use)) {
-            smp_rmb();
-            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
-                unsigned long flags;
-                spin_lock_irqsave(&slot->sample_lock, flags);
-                atomic_andnot(NV_RS_HWMON_VALID_MEM_CLK, &slot->valid_mask);
-                atomic_set(&slot->mem_mhz, 0);
-                slot->pub_seq[NV_RS_HWMON_LIVE_MEM_CLK]++;
-                slot->mirror_seq++;
-                spin_unlock_irqrestore(&slot->sample_lock, flags);
-                return;
-            }
-        }
-    }
+    if (!slot)
+        return;
+    atomic_andnot(NV_RS_HWMON_VALID_MEM_CLK, &slot->valid_mask);
+    atomic_set(&slot->mem_mhz, 0);
+    slot->pub_seq[NV_RS_HWMON_LIVE_MEM_CLK]++;
+    slot->mirror_seq++;
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
 }
 
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample)
 {
+    /* Snapshot the registration cutoff at function entry, before sample
+     * preparation, so preemption between preparing eff and starting the slot
+     * scan cannot match a newer same-ID registration. (The C ABI takes only
+     * gpu_id; callers that outlive an unregister before calling here are
+     * serialized by teardown drain.) */
+    u64 max_reg_seq = nv_rs_hwmon_capture_reg_seq();
     struct nv_rs_hwmon_sample eff;
+    struct nv_rs_hwmon_slot *slot;
+    unsigned long flags;
     unsigned long now;
     unsigned long pin_stamp = 0;
-    int i;
     int c;
 
-    if (!sample || !sample->valid_mask)
+    if (!sample || !sample->valid_mask || max_reg_seq == 0)
         return;
     eff = *sample;
     now = jiffies;
@@ -1444,85 +1565,64 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
         if (!eff.valid_mask)
             return;
     }
-    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
-        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
-        if (READ_ONCE(slot->in_use)) {
-            smp_rmb();
-            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
-                unsigned long flags;
-                spin_lock_irqsave(&slot->sample_lock, flags);
-                if ((eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) &&
-                    (!(eff.pin_valid_mask & 0x3fu) ||
-                     !nv_rs_hwmon_pin_source_compatible(slot, eff.pin_source)))
-                    eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
-                if (!eff.valid_mask) {
-                    spin_unlock_irqrestore(&slot->sample_lock, flags);
-                    return;
-                }
-                /* Mirror snapshots are incremental: they set the
-                 * channels they carry and stamp those channels only;
-                 * they never invalidate channels they do not carry,
-                 * so an unrelated field update cannot age out a fresh
-                 * temperature or an omitted PMGR rail. */
-                for (c = 0; c < NV_RS_HWMON_LIVE_COUNT; c++)
-                    if (eff.valid_mask & nv_rs_hwmon_live_bits[c]) {
-                        slot->live_stamps[c] =
-                            (c == NV_RS_HWMON_LIVE_PIN_TELEMETRY) ? pin_stamp : now;
-                        slot->live_src_deadline_ns[c] = 0;
-                        slot->pub_seq[c]++;
-                    }
-                slot->mirror_seq++;
-                if (eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY)
-                    nv_rs_hwmon_apply_pin_sample(slot, &eff, pin_stamp, false);
-                nv_rs_hwmon_apply_sample(slot, &eff);
-                spin_unlock_irqrestore(&slot->sample_lock, flags);
-                nv_rs_hwmon_warn_pin_guard(gpu_id, &eff);
-                return;
-            }
-        }
+    slot = nv_rs_hwmon_lock_slot_at(gpu_id, max_reg_seq, &flags);
+    if (!slot)
+        return;
+    if ((eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) &&
+        (!(eff.pin_valid_mask & 0x3fu) ||
+         !nv_rs_hwmon_pin_source_compatible(slot, eff.pin_source)))
+        eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    if (!eff.valid_mask) {
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        return;
     }
+    /* Mirror snapshots are incremental: they set the
+     * channels they carry and stamp those channels only;
+     * they never invalidate channels they do not carry,
+     * so an unrelated field update cannot age out a fresh
+     * temperature or an omitted PMGR rail. */
+    for (c = 0; c < NV_RS_HWMON_LIVE_COUNT; c++)
+        if (eff.valid_mask & nv_rs_hwmon_live_bits[c]) {
+            slot->live_stamps[c] =
+                (c == NV_RS_HWMON_LIVE_PIN_TELEMETRY) ? pin_stamp : now;
+            slot->live_src_deadline_ns[c] = 0;
+            slot->pub_seq[c]++;
+        }
+    slot->mirror_seq++;
+    if (eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY)
+        nv_rs_hwmon_apply_pin_sample(slot, &eff, pin_stamp, false);
+    nv_rs_hwmon_apply_sample(slot, &eff);
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    nv_rs_hwmon_warn_pin_guard(gpu_id, &eff);
 }
 
 void nv_rs_hwmon_mark_polled(u32 gpu_id)
 {
-    int i;
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_slot(gpu_id, &flags);
 
-    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
-        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
-        if (READ_ONCE(slot->in_use)) {
-            smp_rmb();
-            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
-                /* Rate-limit only: a poll completion does not claim a
-                 * fresh temperature. Temperature validity and age come
-                 * exclusively from a publication that carries
-                 * VALID_TEMP. */
-                WRITE_ONCE(slot->last_poll_jiffies, jiffies);
-                WRITE_ONCE(slot->attempted, true);
-                return;
-            }
-        }
-    }
+    if (!slot)
+        return;
+    /* Rate-limit only: a poll completion does not claim a
+     * fresh temperature. Temperature validity and age come
+     * exclusively from a publication that carries
+     * VALID_TEMP. */
+    WRITE_ONCE(slot->last_poll_jiffies, jiffies);
+    WRITE_ONCE(slot->attempted, true);
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
 }
 
 u8 nv_rs_hwmon_bound_pin_source(u32 gpu_id)
 {
-    int i;
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_slot(gpu_id, &flags);
+    u8 src;
 
-    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
-        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
-        if (READ_ONCE(slot->in_use)) {
-            smp_rmb();
-            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
-                unsigned long flags;
-                u8 src;
-                spin_lock_irqsave(&slot->sample_lock, flags);
-                src = slot->pin_source;
-                spin_unlock_irqrestore(&slot->sample_lock, flags);
-                return src;
-            }
-        }
-    }
-    return NV_RS_HWMON_PIN_SRC_NONE;
+    if (!slot)
+        return NV_RS_HWMON_PIN_SRC_NONE;
+    src = slot->pin_source;
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    return src;
 }
 
 void nv_rs_hwmon_set_limits(u32 gpu_id,

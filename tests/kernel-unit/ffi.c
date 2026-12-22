@@ -102,6 +102,7 @@ void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 void nv_rs_acpi_invalidate_gpu(u32) {}
 void nv_rs_uvm_vid_area_ending(u32) {}
 void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
+bool nv_rs_ga10x_gsp_enabled(void) { return true; }
 bool nv_rs_ga10x_events_enabled(void) { return false; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
 u32 nv_rs_uvm_r620_faults_param(void) { return 0; }
@@ -442,7 +443,6 @@ CURRENT_TASK_STUB(u32, nv_rs_current_uid, uid)
 CURRENT_TASK_STUB(int, nv_rs_current_nice, nice)
 CURRENT_TASK_STUB(bool, nv_rs_current_has_desktop_cap, has_desktop_cap)
 void nv_rs_current_comm(uint8_t *out, size_t len) { if (len) out[0] = 0; }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_radix3_alloc, void *, const uint8_t *, size_t, u64 *, void **)
@@ -457,7 +457,31 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_pci_info, void *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_read_vbios, void *, uint8_t *, size_t, size_t *)
 void nv_rs_gsp_log(void *, u32, u32, u32) {}
-UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
+static bool test_gr_reset_armed = false;
+static int test_gr_reset_rc = 0;
+static u32 test_gr_reset_calls = 0;
+static bool test_gr_reset_in_flight = false;
+void nv_rs_test_gr_reset_arm(bool armed, int rc)
+{
+    test_gr_reset_armed = armed;
+    test_gr_reset_rc = rc;
+    test_gr_reset_calls = 0;
+}
+void nv_rs_test_gr_reset_set_in_flight(bool in_flight)
+{
+    test_gr_reset_in_flight = in_flight;
+}
+u32 nv_rs_test_gr_reset_calls(void) { return test_gr_reset_calls; }
+int nv_rs_runtime_request_gr_reset(void *pci)
+{
+    (void)pci;
+    if (!test_gr_reset_armed) {
+        fprintf(stderr, "unexpected kernel call: nv_rs_runtime_request_gr_reset\n");
+        abort();
+    }
+    test_gr_reset_calls++;
+    return test_gr_reset_rc;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *)
@@ -615,15 +639,27 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
-#define NV_RS_TEST_GSP_REGS 8u
+#define NV_RS_TEST_GSP_REGS 64u
 static bool gsp_regs_on;
+static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
 static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
 void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
+    tlb_inv_stuck = false;
     gsp_reg_count = 0;
+}
+void fixture_tlb_invalidate_stuck(bool stuck)
+{
+    tlb_inv_stuck = stuck;
+    if (!stuck && gsp_regs_on) {
+        for (unsigned i = 0; i < gsp_reg_count; i++) {
+            if (gsp_reg_offsets[i] == 0x00b830b0u)
+                gsp_reg_values[i] &= ~(1u << 31);
+        }
+    }
 }
 static u32 *gsp_reg(u64 offset)
 {
@@ -635,6 +671,17 @@ static u32 *gsp_reg(u64 offset)
     gsp_reg_offsets[gsp_reg_count] = offset;
     gsp_reg_values[gsp_reg_count] = 0;
     return &gsp_reg_values[gsp_reg_count++];
+}
+int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
+{
+    (void)offset;
+    (void)value;
+    (void)count;
+    if (pci || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_ga10x_bar0_fill32\n", stderr);
+        abort();
+    }
+    return 0;
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
@@ -650,6 +697,10 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     if (pci)
         abort();
     if (gsp_regs_on) {
+        if (offset == 0x00070000u)
+            value = 0;
+        else if (offset == 0x00b830b0u && !tlb_inv_stuck)
+            value &= ~(1u << 31);
         *gsp_reg(offset) = value;
         return 0;
     }
@@ -691,6 +742,7 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_scatter, u32, u64, const st
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_revoke_bar1_cookie, u32, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_dyn_bar1_ready, u32, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_ready, u32, u64)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_clear, u32)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_drop_revoked_dmabuf_pins, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u64 *)
@@ -708,7 +760,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
-bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
+bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
 static u32 test_fault_ring_free_calls;
 
 void nv_rs_test_fault_ring_free_reset(void)

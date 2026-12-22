@@ -429,7 +429,8 @@ impl InternalVramPlan {
 ///   initial alignment padding from a `pool_align`-aligned `int_floor` otherwise)
 /// - `fixed = align_up(gr_global_bytes, 4 KiB) + floor_pad + align_up(bar1_pt_bytes, 4 KiB)`
 ///   `+ (64 KiB if has_display else 0) + 64 KiB /* CE scrub + boot margin */`
-/// - `headroom = (40 * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)` (heuristic sizing
+/// - `headroom = (slots * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)`, `slots` = 128 with a
+///   display and the whole heap behind BAR1, else 40 (heuristic sizing
 ///   target for GR context sets and kernel VAS page tables, not a capacity guarantee or admission
 ///   limit: clamping to `[24 MiB, 256 MiB]` means larger context sets or denser 4 KiB page-table
 ///   workloads can still exhaust the pool earlier)
@@ -456,6 +457,7 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
     const DISP_INSTMEM_BYTES: u64 = 0x1_0000;
     const SCRUB_AND_MARGIN_BYTES: u64 = 0x1_0000;
     const GR_CTX_HEADROOM_SLOTS: u64 = 40;
+    const GR_CTX_DESKTOP_SLOTS: u64 = 128;
     const MIN_HEADROOM_BYTES: u64 = 24 * MIB;
     const MAX_HEADROOM_BYTES: u64 = 256 * MIB;
     const MAX_POOL_ALIGN: u64 = 64 * MIB;
@@ -510,9 +512,15 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
         return None;
     };
 
+    // A desktop's parallel shader workers hold 3 contexts each; a small BAR1 has no room for the larger pool.
+    let ctx_slots = if spec.has_display && spec.bar1_usable >= align_down(heap_end, PAGE_2M) {
+        GR_CTX_DESKTOP_SLOTS
+    } else {
+        GR_CTX_HEADROOM_SLOTS
+    };
     let raw_headroom = spec
         .gr_ctx_bytes
-        .saturating_mul(GR_CTX_HEADROOM_SLOTS)
+        .saturating_mul(ctx_slots)
         .saturating_add(heap / 512);
     let headroom = if raw_headroom < MIN_HEADROOM_BYTES {
         MIN_HEADROOM_BYTES
@@ -660,7 +668,14 @@ pub struct GspDynamicBar1Plan {
 /// Returns `None` on:
 /// - MMU v3 GPUs (`v3 == true`, Hopper/Blackwell),
 /// - ReBAR GPUs whose PCI BAR1 already covers `[0, client_last]` 1:1 (AD102 32 GiB, GA100 64 GiB),
-/// - degenerate layouts that cannot leave at least 16 MiB of dynamic BAR1 VA above `static_end`.
+/// - degenerate layouts that cannot leave at least 16 MiB of dynamic BAR1 VA above `static_end`,
+/// - hybrid layouts whose static prefix contains no probeable client 4 KiB page
+///   (`bar1_plan_has_static_client_probe`) when BAR1 still reaches the client heap. When the
+///   aperture stops below the client heap (`client_base >= bar1_usable`, e.g. a 64 MiB BAR1
+///   with a 74.375 MiB GSP-RM heap base), there is no static client page at all: the plan is
+///   accepted with `static_end` holding only the minimum static prefix (2 MiB) below the
+///   dynamic VA range, and boot verification moves to the dynamic BAR1 round-trip check
+///   (`Ga10xMem::bar1_dyn_check`) after the root switch.
 pub const fn plan_gsp_dynamic_bar1(
     bar1_usable: u64,
     int_top: u64,
@@ -742,7 +757,9 @@ pub const fn plan_gsp_dynamic_bar1(
     {
         return None;
     }
-    if bar1_probe_va(client_base, client_last, static_end).is_none() {
+    if client_base < bar1_usable
+        && !bar1_plan_has_static_client_probe(bar1_usable, static_end, client_base, client_last)
+    {
         return None;
     }
     Some(GspDynamicBar1Plan {
@@ -751,6 +768,20 @@ pub const fn plan_gsp_dynamic_bar1(
         dynamic_va_end,
         force_64k: force_64k_for_aperture(bar1_usable),
     })
+}
+
+/// Whether a hybrid dynamic BAR1 plan has a client 4 KiB page inside its permanent static 1:1
+/// prefix, so `bar1_identity` can verify the root switch with the static BAR1 round-trip probe
+/// (`bar1_check`). False on the small-BAR1 geometry (`client_base >= bar1_usable`, e.g. a 64 MiB
+/// BAR1 below a 74.375 MiB GSP-RM heap base): the client heap lies wholly above the static
+/// prefix, so the plan is verified through the dynamic BAR1 round-trip check instead.
+pub const fn bar1_plan_has_static_client_probe(
+    bar1_usable: u64,
+    static_end: u64,
+    client_base: u64,
+    client_last: u64,
+) -> bool {
+    client_base < bar1_usable && bar1_probe_va(client_base, client_last, static_end).is_some()
 }
 
 /// Chooses a 64 KiB-aligned VRAM physical page inside `[client_base, client_last]` above
@@ -1213,6 +1244,22 @@ impl Bar1Invalidate {
             return Err((e, self.update_bar1_root(io, root, old, fb_len)));
         }
         Ok(())
+    }
+
+    /// Puts a previously saved root entry back into service and invalidates BAR1 translations.
+    ///
+    /// Used when verification of a replacement root was deferred past
+    /// [`Self::replace_bar1_root`] (dynamic BAR1 activation) and that verification failed: the
+    /// caller restores `old` before failing the open, and retains its page tables when this
+    /// returns an error because the GPU may still walk them.
+    pub fn restore_bar1_root(
+        self,
+        io: &impl Bar1RootIo,
+        root: u64,
+        old: u64,
+        fb_len: u64,
+    ) -> Bar1Result {
+        self.update_bar1_root(io, root, old, fb_len)
     }
 }
 
@@ -6390,6 +6437,49 @@ mod tests {
     }
 
     #[test]
+    fn plan_gsp_dynamic_bar1_accepts_a_bar1_below_the_client_heap() {
+        const MIB: u64 = 1 << 20;
+
+        // CMP 50HX (TU102-100, 10 GiB, BAR1 64 MiB, GSP-RM heap base 0x4a6_0000 = 74.375 MiB,
+        // kernel-side pool above the aperture): the client heap starts above BAR1, so the plan
+        // keeps only the minimum 2 MiB static prefix and hands [2 MiB, 64 MiB - 4 KiB) to dynamic
+        // BAR1, with no static client page to probe.
+        let cmp50hx = plan_gsp_dynamic_bar1(64 * MIB, 0x273e00000, 0x4a6_0000, 0x26eb_fffff, false)
+            .expect("64 MiB BAR1 below the client heap must enable hybrid dynamic BAR1");
+        assert_eq!(cmp50hx.static_end, 2 * MIB);
+        assert_eq!(cmp50hx.dynamic_va_start, 2 * MIB);
+        assert_eq!(cmp50hx.dynamic_va_end, 0x03ff_0000);
+        assert!(cmp50hx.force_64k);
+        assert!(!bar1_plan_has_static_client_probe(
+            64 * MIB,
+            cmp50hx.static_end,
+            0x4a6_0000,
+            0x26eb_fffff
+        ));
+        assert_eq!(
+            bar1_dyn_probe_phys(0x4a6_0000, 0x26eb_fffff, cmp50hx.static_end, 64 * MIB),
+            Some(0x4a6_0000)
+        );
+
+        // A 10 MiB BAR1 leaves only 7.9375 MiB of dynamic VA above the 2 MiB static prefix
+        // (< 16 MiB minimum): still rejected.
+        assert_eq!(
+            plan_gsp_dynamic_bar1(10 * MIB, 0x273e00000, 0x4a6_0000, 0x26eb_fffff, false),
+            None
+        );
+
+        // The 256 MiB non-ReBAR case keeps its static client prefix and static probe page.
+        let tu106 = plan_gsp_dynamic_bar1(256 * MIB, 98 * MIB, 98 * MIB, 0x1_f3d6_ffff, false)
+            .expect("TU106 keeps the hybrid plan");
+        assert!(bar1_plan_has_static_client_probe(
+            256 * MIB,
+            tu106.static_end,
+            98 * MIB,
+            0x1_f3d6_ffff
+        ));
+    }
+
+    #[test]
     fn tu106_plan_accommodates_33_live_gr_tsgs_plus_globals_and_bar1_pts() {
         const KIB: u64 = 1 << 10;
         const MIB: u64 = 1 << 20;
@@ -6516,7 +6606,7 @@ mod tests {
         .expect("GB205 ReBAR plan");
 
         assert_eq!(rebar.int_floor % (64 * MIB), 0);
-        assert!(rebar.internal_bytes >= 160 * MIB && rebar.internal_bytes <= 192 * MIB);
+        assert!(rebar.internal_bytes >= 312 * MIB && rebar.internal_bytes <= 384 * MIB);
         assert_eq!(rebar.int_top - rebar.int_floor, rebar.internal_bytes);
         assert_eq!(rebar.client_base, heap_base);
         assert_eq!(rebar.client_last, rebar.int_floor - 1);
@@ -6572,13 +6662,45 @@ mod tests {
         })
         .expect("AD102 plan");
 
-        assert_eq!(plan.internal_bytes, 174 * MIB);
+        assert_eq!(plan.internal_bytes, 288 * MIB);
         assert_eq!(plan.int_top, 0x5_ed00_0000);
-        assert_eq!(plan.int_floor, plan.int_top - 174 * MIB);
+        assert_eq!(plan.int_floor, plan.int_top - 288 * MIB);
         assert_eq!(plan.client_base, heap_base);
         assert_eq!(plan.client_last, plan.int_floor - 1);
         assert!(plan.pt_wc_eligible(bar1_usable));
-        assert_eq!(512 * MIB - plan.internal_bytes, 338 * MIB);
+        assert_eq!(512 * MIB - plan.internal_bytes, 224 * MIB);
+    }
+
+    #[test]
+    fn plan_internal_vram_split_ad107_8g_holds_parallel_shader_workers() {
+        const GIB: u64 = 1 << 30;
+
+        // RTX 4060 Laptop (AD107, 8 GiB, ReBAR): static info and GR0 buffer sizes from its boot log.
+        let (bar1_usable, bar1_pt_bytes) =
+            bar1_usable_and_pt_bytes(8 * GIB, 0x1_ffc0_0000, false).unwrap();
+        let gr_ctx_bytes = 0xd_e000 + 0x8000 + 0x4000;
+        let gr_global_bytes = 0x3000 + 0x2_0000 + 0x25e_9000 + 0x8_0000;
+        let plan = plan_internal_vram_split(InternalVramSpec {
+            heap_base: 0x204_0000,
+            heap_limit: 0x1_eda4_ffff,
+            bar1_usable,
+            vram_limit_mb: 0,
+            gr_global_bytes,
+            gr_global_max_align: 0x10000,
+            gr_ctx_bytes,
+            bar1_pt_bytes,
+            has_display: true,
+        })
+        .expect("AD107 plan");
+
+        // A Vulkan device holds 3 GR contexts: 24 shader workers beside 7 desktop processes.
+        let free = plan.internal_bytes - gr_global_bytes - bar1_pt_bytes - 0x2_0000;
+        assert!(
+            free / gr_ctx_bytes >= (24 + 7) * 3,
+            "{}",
+            free / gr_ctx_bytes
+        );
+        assert!(plan.pt_wc_eligible(bar1_usable));
     }
 
     #[test]

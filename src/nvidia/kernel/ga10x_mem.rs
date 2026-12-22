@@ -364,7 +364,7 @@ impl Ga10xMem {
     }
 
     #[inline(never)]
-    fn init_zero_fb_sized(
+    pub(crate) fn init_zero_fb_sized(
         &mut self,
         pci: *mut c_void,
         info: fw::StaticInfo,
@@ -1200,6 +1200,10 @@ impl Ga10xMem {
     /// On non-ReBAR MMU v2 GPUs (`fw::plan_gsp_dynamic_bar1`), keeps `[0, static_end)` permanently 1:1
     /// (covering GSP-RM reserved low VRAM, `pt_wc`, and a static client prefix) and activates `dyn_bar1`
     /// over `[static_end, vram - 4 KiB)` to map arbitrary physical VRAM addresses across the full VRAM heap.
+    /// When BAR1 stops below the client heap (`client_base >= vram`) the static prefix holds only the
+    /// minimum 2 MiB and there is no static client page: the root switch is then verified by the dynamic
+    /// BAR1 round-trip check (`bar1_dyn_check`) inside `activate_dynamic_bar1`, and a failed activation
+    /// fails this open instead of continuing without a client mapping.
     /// The extent is published (`bar1_mapped`) only once the invalidate and the check succeeded; on any failure
     /// the tables go back (and dynamic BAR1 falls back cleanly to static 1:1 if its probe fails).
     #[inline(never)]
@@ -1249,6 +1253,13 @@ impl Ga10xMem {
             self.v3,
         );
         let static_end = dyn_plan.map_or(vram, |p| p.static_end);
+        // `bar1_check(static_end)` needs a client page inside the static prefix. A BAR1 that stops
+        // below the client heap (`client_base >= vram`) has none: the plan is accepted for exactly
+        // that geometry and its root switch is verified by `bar1_dyn_check` in
+        // `activate_dynamic_bar1` instead.
+        let static_verify =
+            fw::bar1_plan_has_static_client_probe(vram, static_end, self.client_base, self.client_last);
+        let dyn_verified = dyn_plan.is_some() && !static_verify;
         // the directories between the root and PD0, a page each: PD1, PD2 and, in version 3, PD3.
         // Place them at the top of the internal pool so `int_floor + 0` stays free for aligned GR globals.
         let uppers: u64 = if self.v3 { 3 } else { 2 };
@@ -1309,7 +1320,13 @@ impl Ga10xMem {
             unsafe { crate::rmapi_node::mark_bar1_static_ready(gpu_id, static_end) };
         }
         let r = kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
-            self.bar1_check(static_end)
+            if static_verify {
+                self.bar1_check(static_end)
+            } else if dyn_verified {
+                Ok(())
+            } else {
+                Err(EINVAL)
+            }
         });
         if let Err((e, rollback)) = r {
             // without the invalidate the GPU may still walk these tables: then they stay allocated
@@ -1318,6 +1335,13 @@ impl Ga10xMem {
                 self.free(pd1, uppers << 12);
                 if let Some(pt) = small {
                     self.free(pt, 0x1000);
+                }
+                if dyn_plan.is_some() {
+                    // `old` is back in the root and BAR1 was invalidated: withdraw the static
+                    // ceiling published before the root switch so a failed open leaves no
+                    // stale limit behind. If the rollback failed the ceiling stays (fail closed).
+                    // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`.
+                    unsafe { crate::rmapi_node::clear_bar1_static_state(gpu_id) };
                 }
             }
             crate::ga10x_gsp::error(
@@ -1350,11 +1374,54 @@ impl Ga10xMem {
         }
         if let Some(plan) = dyn_plan {
             if let Err(e) = self.activate_dynamic_bar1(dyn_bar1, root, pd1, vram, plan) {
-                if !dyn_bar1.teardown_if_restored(self) {
+                let dyn_torn = dyn_bar1.teardown_if_restored(self);
+                if !dyn_torn {
                     // Owned PDE0 / PT pages may still be linked from PD1/PDE0 until
                     // `restore_hw_tables` succeeds; mark dynamic BAR1 inactive while keeping
                     // page ownership tracked so GPU teardown can retry unlinking and reclaim.
                     dyn_bar1.deactivate_retaining_pt_pages();
+                }
+                if !static_verify {
+                    // No static client page exists to carry the boot round-trip probe: fail the
+                    // open closed instead of continuing with an unverified client mapping. The
+                    // root switch was deferred to this activation, so put the saved `old` root
+                    // back before returning; free our tables and withdraw the early static BAR1
+                    // ceiling only once that restore + BAR1 invalidate succeeded. If either fails,
+                    // the tables stay allocated and the ceiling stays published (fail closed),
+                    // since the GPU may still walk the replacement root.
+                    if kind
+                        .restore_bar1_root(self, root, old, self.info.fb_length)
+                        .is_ok()
+                    {
+                        if dyn_torn {
+                            self.free(pd0, (n_pd0 as u64) << 12);
+                            self.free(pd1, uppers << 12);
+                            if let Some(pt) = small {
+                                self.free(pt, 0x1000);
+                            }
+                        }
+                        // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`;
+                        // the previous static 1:1 root is active and BAR1 was invalidated.
+                        unsafe { crate::rmapi_node::clear_bar1_static_state(gpu_id) };
+                        crate::ga10x_gsp::error(
+                            self.regs.0,
+                            b"BAR1 dynamic init failed below the client heap; restored previous root (err, dyn_torn)\0",
+                            e as u64,
+                            dyn_torn as u64,
+                            0,
+                            0,
+                        );
+                    } else {
+                        crate::ga10x_gsp::error(
+                            self.regs.0,
+                            b"BAR1 dynamic init failed below the client heap; root restore failed, keeping tables and static limit (err, static_mapped)\0",
+                            e as u64,
+                            self.bar1_mapped,
+                            0,
+                            0,
+                        );
+                    }
+                    return Err(EINVAL);
                 }
                 let mut writes_ok = true;
                 let mut fb = static_end;
@@ -1895,6 +1962,71 @@ impl Ga10xMem {
         kind: u8,
     ) -> Result<(), i32> {
         self.map4k_flags(root, va, pa, sys, kind, false, false)
+    }
+
+    /// Batched context-buffer mapper: maps `bytes` (4 KiB pages) from `pa` at `va` with explicit
+    /// `sys` / `priv_only` / `read_only` flags, caching PD0/PT lookups across 512-entry chunks and
+    /// writing MMU v2 PTEs via BAR1 WC burst writes.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn map4k_range_ctx(
+        &mut self,
+        root: u64,
+        va: u64,
+        pa: u64,
+        bytes: u64,
+        sys: bool,
+        priv_only: bool,
+        read_only: bool,
+    ) -> Result<(), i32> {
+        let pages_n = bytes.div_ceil(0x1000);
+        if pages_n == 0 || pa == 0 {
+            return Ok(());
+        }
+        let last_off = (pages_n - 1).checked_mul(0x1000).ok_or(EINVAL)?;
+        va.checked_add(bytes - 1).ok_or(EINVAL)?;
+        va.checked_add(last_off).ok_or(EINVAL)?;
+        pa.checked_add(bytes - 1).ok_or(EINVAL)?;
+        pa.checked_add(last_off).ok_or(EINVAL)?;
+        let flags = if self.v3 {
+            0
+        } else {
+            self.pte(0, sys, 0, priv_only, read_only)
+        };
+        let mut done = 0u64;
+        let mut cached_pd0_key = u64::MAX;
+        let mut cached_pd0 = 0u64;
+        while done < pages_n {
+            let cur_va = va + (done << 12);
+            let cur_pa = pa + (done << 12);
+            let pt_idx = (cur_va >> 12) & 0x1ff;
+            let chunk = (pages_n - done).min(512 - pt_idx);
+            if self.v3 {
+                let (dirs, n) = self.dirs(cur_va);
+                let mut pt = root;
+                for &off in &dirs[..n] {
+                    pt = self.pde_child_v3(pt, off).ok_or(ENOMEM)?;
+                }
+                for j in 0..chunk {
+                    let pte = self.pte(cur_pa + (j << 12), sys, 0, priv_only, read_only);
+                    self.wr64(pt + (pt_idx + j) * 8, pte);
+                }
+            } else {
+                let pd0_key = cur_va >> 29;
+                let pd0 = if pd0_key == cached_pd0_key {
+                    cached_pd0
+                } else {
+                    let p = self.ensure_pd0(root, cur_va)?;
+                    cached_pd0_key = pd0_key;
+                    cached_pd0 = p;
+                    p
+                };
+                let pt = self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)?;
+                self.write_vram_ptes(pt, pt_idx, cur_pa, 0x1000, flags, chunk)?;
+            }
+            done += chunk;
+        }
+        Ok(())
     }
 
     /// Maps `pages_n` contiguous 4 KiB VRAM pages starting at `(va, phys_start)` using MMU v2
@@ -2670,6 +2802,198 @@ mod tests {
         mem.free_sys_pool_after_gsp_stop(&mut sys);
         assert!(!mem.sys_pool.live);
         assert!(sys.close());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn map4k_range_ctx_matches_scalar_v2_and_v3_across_2m_boundary() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null,
+        // checked below) paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        let info = fw::StaticInfo {
+            fb_length: 0,
+            heap_base: 0,
+            heap_limit: 0,
+            ..Default::default()
+        };
+        // Cross the 2 MiB boundary (pt_idx = 508..512, then 0..6) with a partial tail length.
+        let va = 0x0000_7ff8_001f_c000u64;
+        let pa = 0x0000_0002_0000_0000u64;
+        let bytes = 9u64 * 0x1000 + 0x123;
+        let pages_n = bytes.div_ceil(0x1000);
+
+        for (v3, sys_flag, priv_only, read_only) in [
+            (false, false, true, false),
+            (false, false, true, true),
+            (false, true, true, true),
+            (false, false, false, false),
+            (true, true, true, true),
+        ] {
+            // SAFETY: `SysPool` consists solely of raw pointers, integers, booleans, and
+            // zero-valid POD structs/arrays (`LinuxDma`, `[DmaBuf; _]`, `[[u64; _]; _]`) where
+            // all-zeros represents a closed empty pool before `SysPool::open`.
+            let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+            sys_pool.open(pci, 0x10000).expect("open test syspool");
+            // SAFETY: `Ga10xMem` consists solely of raw pointers, integers, booleans, arrays,
+            // zero-valid POD structs (`Regs`, `StaticInfo`, `DmaBuf`), and `#[repr(u8)]` enums
+            // with valid 0 discriminants (`SysmembarFlush`, `Bar1Invalidate`), initialized via
+            // `init_zero_fb_sized` immediately below.
+            let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+            mem.init_zero_fb_sized(pci, info, v3, false, &mut sys_pool, 1 << 20)
+                .expect("init_zero_fb");
+            let root_s = mem.alloc(0x1000, 0x1000).unwrap();
+            let root_b = mem.alloc(0x1000, 0x1000).unwrap();
+
+            let mut off = 0u64;
+            while off < bytes {
+                mem.map4k_flags(
+                    root_s,
+                    va + off,
+                    pa + off,
+                    sys_flag,
+                    0,
+                    priv_only,
+                    read_only,
+                )
+                .unwrap();
+                off += 0x1000;
+            }
+            mem.map4k_range_ctx(root_b, va, pa, bytes, sys_flag, priv_only, read_only)
+                .unwrap();
+
+            for i in 0..pages_n {
+                let cur_va = va + (i << 12);
+                let (ls, ps, _) = mem.probe4k(root_s, cur_va);
+                let (lb, pb, _) = mem.probe4k(root_b, cur_va);
+                assert_eq!(lb, ls, "v3={v3} page {i} level mismatch");
+                assert_eq!(pb, ps, "v3={v3} page {i} PTE mismatch");
+            }
+            // Cross a 512 MiB PD0 boundary (`cur_va >> 29` changes mid-call) so cached PD0
+            // refresh is exercised against scalar `map4k_flags`.
+            let va_512m = 0x0000_7ff8_1fff_c000u64;
+            let pa_512m = 0x0000_0002_1000_0000u64;
+            let bytes_512m = 8u64 * 0x1000;
+            assert_ne!(va_512m >> 29, (va_512m + bytes_512m - 1) >> 29);
+            for i in 0..8u64 {
+                mem.map4k_flags(
+                    root_s,
+                    va_512m + (i << 12),
+                    pa_512m + (i << 12),
+                    sys_flag,
+                    0,
+                    priv_only,
+                    read_only,
+                )
+                .unwrap();
+            }
+            mem.map4k_range_ctx(
+                root_b, va_512m, pa_512m, bytes_512m, sys_flag, priv_only, read_only,
+            )
+            .unwrap();
+            for i in 0..8u64 {
+                let cur_va = va_512m + (i << 12);
+                let (ls, ps, _) = mem.probe4k(root_s, cur_va);
+                let (lb, pb, _) = mem.probe4k(root_b, cur_va);
+                assert_eq!(lb, ls, "v3={v3} 512M-crossing page {i} level mismatch");
+                assert_eq!(pb, ps, "v3={v3} 512M-crossing page {i} PTE mismatch");
+            }
+            // Exercise a full 512-entry (2 MiB aligned) burst plus a 5-page partial following
+            // chunk and verify adjacent unmapped entries on both sides remain untouched.
+            let va_2m = 0x0000_7ff8_4000_0000u64;
+            let pa_2m = 0x0000_0002_2000_0000u64;
+            let pages_2m = 517u64;
+            let bytes_2m = pages_2m * 0x1000;
+            for i in 0..pages_2m {
+                mem.map4k_flags(
+                    root_s,
+                    va_2m + (i << 12),
+                    pa_2m + (i << 12),
+                    sys_flag,
+                    0,
+                    priv_only,
+                    read_only,
+                )
+                .unwrap();
+            }
+            mem.map4k_range_ctx(
+                root_b, va_2m, pa_2m, bytes_2m, sys_flag, priv_only, read_only,
+            )
+            .unwrap();
+            for i in 0..pages_2m {
+                let cur_va = va_2m + (i << 12);
+                let (ls, ps, _) = mem.probe4k(root_s, cur_va);
+                let (lb, pb, _) = mem.probe4k(root_b, cur_va);
+                assert_eq!(lb, ls, "v3={v3} 2M+tail page {i} level mismatch");
+                assert_eq!(pb, ps, "v3={v3} 2M+tail page {i} PTE mismatch");
+            }
+            let (_, before_pte, _) = mem.probe4k(root_b, va_2m - 0x1000);
+            let (_, after_pte, _) = mem.probe4k(root_b, va_2m + (pages_2m << 12));
+            assert_eq!(before_pte, 0, "v3={v3} entry before 2M burst must stay unmapped");
+            assert_eq!(after_pte, 0, "v3={v3} entry after 2M+tail burst must stay unmapped");
+            // No-op on zero bytes or zero pa; EINVAL on aligned or unaligned va/pa overflow
+            // with zero partial table allocations.
+            let used = mem.int_used;
+            assert_eq!(
+                mem.map4k_range_ctx(root_b, 0x2000, 0x4000, 0, false, true, false),
+                Ok(())
+            );
+            assert_eq!(
+                mem.map4k_range_ctx(root_b, 0x2000, 0, 0x4000, false, true, false),
+                Ok(())
+            );
+            assert_eq!(
+                mem.map4k_range_ctx(root_b, 0x2000, u64::MAX - 0x0fff, 0x2000, false, true, false),
+                Err(EINVAL)
+            );
+            assert_eq!(
+                mem.map4k_range_ctx(root_b, u64::MAX - 0x0fff, 0x4000, 0x2000, false, true, false),
+                Err(EINVAL)
+            );
+            assert_eq!(
+                mem.map4k_range_ctx(
+                    root_b,
+                    0xffff_ffff_ffff_e800,
+                    0x4000,
+                    0x2000,
+                    false,
+                    true,
+                    false
+                ),
+                Err(EINVAL)
+            );
+            assert_eq!(
+                mem.map4k_range_ctx(
+                    root_b,
+                    0x2000,
+                    0xffff_ffff_ffff_f800,
+                    0x1000,
+                    false,
+                    true,
+                    false
+                ),
+                Err(EINVAL)
+            );
+            assert_eq!(
+                mem.map4k_range_ctx(
+                    root_b,
+                    0x2000,
+                    0xffff_ffff_ffff_e800,
+                    0x2000,
+                    false,
+                    true,
+                    false
+                ),
+                Err(EINVAL)
+            );
+            assert_eq!(mem.int_used, used);
+
+            mem.fini();
+            mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+            assert!(sys_pool.close());
+        }
+        // SAFETY: `pci` is the live fixture handle created above and all pools/mappings using it
+        // have been torn down.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 }

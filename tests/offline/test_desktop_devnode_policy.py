@@ -825,7 +825,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
         parts = installer.split("\n{\n    cat <<'EOF'\n#!/usr/bin/env bash\n", 1)
         self.assertEqual(len(parts), 2)
         renderer = "{\n    cat <<'EOF'\n#!/usr/bin/env bash\n" + parts[1]
-        renderer = renderer.split("\n} > /usr/local/sbin/nvidia-rs-boot.sh\n", 1)[0] + "\n}\n"
+        renderer = renderer.split('\n} > "$(nv_rs_staged /usr/local/sbin/nvidia-rs-boot.sh)"\n', 1)[0] + "\n}\n"
         render_script = f'. {shlex.quote(str(DESKTOP_RELEASE))}\nPCI_BDF=0000:01:00.0\nNV_RS_FORM=580\n' + renderer
         rendered = subprocess.run(
             ["bash", "-c", render_script],

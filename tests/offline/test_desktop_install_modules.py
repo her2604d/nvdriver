@@ -51,7 +51,7 @@ class DesktopInstallModules(unittest.TestCase):
                 [shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",
                  "--die-with-parent", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr",
                  "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-                 "--symlink", "usr/lib64", "/lib64", "--dev", "/dev",
+                 "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
                  "--bind", tmp, "/work", "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--bind", str(work / "boot"), "/boot",
                  # systemd (tools/desktop_release.sh, nv_rs_init_system); /run also holds the install lock

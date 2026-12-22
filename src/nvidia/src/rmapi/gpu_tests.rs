@@ -4167,6 +4167,43 @@ fn nvml_complete_parity_controls() {
         status::OK
     );
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
+
+    // 10. Accounting PIDs (0x00000b04): exact 16012-byte buffer, count at +16008.
+    let mut pids = [0xa5u8; 16012];
+    pids[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+    assert_eq!(
+        super::client::get_accounting_pids(&OneGpu, &mut pids),
+        status::OK
+    );
+    assert_eq!(&pids[0..4], &0x0000_0100u32.to_le_bytes());
+    assert!(pids[4..16008].iter().all(|&b| b == 0xa5));
+    assert_eq!(
+        u32::from_le_bytes(pids[16008..16012].try_into().unwrap()),
+        0
+    );
+
+    let mut unknown = [0xa5u8; 16012];
+    unknown[0..4].copy_from_slice(&0x0000_9999u32.to_le_bytes());
+    let unknown_before = unknown;
+    assert_eq!(
+        super::client::get_accounting_pids(&OneGpu, &mut unknown),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(unknown, unknown_before);
+
+    for len in [0usize, 4, 8, 16008, 16016] {
+        let mut short = [0xa5u8; 16016];
+        if len >= 4 {
+            short[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+        }
+        let before = short;
+        assert_eq!(
+            super::client::get_accounting_pids(&OneGpu, &mut short[..len]),
+            status::INVALID_ARGUMENT,
+            "len {len}"
+        );
+        assert_eq!(short, before, "len {len}");
+    }
 }
 
 /// Stock 580.178.04 on the Quadro RTX 6000 (`10de:1e30`) answers `GPU_GET_INFOROM_OBJECT_VERSION`
@@ -5379,7 +5416,7 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     use std::collections::BTreeSet;
 
     // 1. Verify 100.0% coverage of all 2,096 unique control IDs in 580.178.04 control_table::METHODS
-    //    across gpu::IMPLEMENTED (2,077) + client::IMPLEMENTED (19 in table) with 0 duplicates.
+    //    across gpu::IMPLEMENTED (2,076) + client::IMPLEMENTED (20 in table) with 0 duplicates.
     let table_ids: BTreeSet<u32> = control_table::METHODS.iter().map(|m| m.id).collect();
     assert_eq!(table_ids.len(), 2096);
 
@@ -5401,8 +5438,8 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
             client_in_table += 1;
         }
     }
-    assert_eq!(gpu::IMPLEMENTED.len(), 2077);
-    assert_eq!(client_in_table, 19);
+    assert_eq!(gpu::IMPLEMENTED.len(), 2076);
+    assert_eq!(client_in_table, 20);
     assert_eq!(seen.len(), 2096);
     assert_eq!(seen, table_ids);
 
@@ -27094,4 +27131,78 @@ fn passthru_virtualization_mode_matches_580_rm() {
     assert_eq!(word(&params, 0), 1); // NV0080_CTRL_GPU_VIRTUALIZATION_MODE_PASSTHROUGH
     assert_eq!(params[4], 0); // isGridBuild = false
     assert_eq!(&params[5..8], &[0xff, 0xff, 0xff]);
+}
+
+#[test]
+fn fb_info_v2_gsp_gpu_without_topology_does_not_guess_gv100_hbm2() {
+    let bars = PciBars {
+        bar0: 0xde00_0000,
+        bar0_size: 0x100_0000,
+        bar1: 0x40_0000_0000,
+        bar1_size: 0x1000_0000,
+        bar2: 0,
+        bar2_size: 0,
+    };
+    // TU102 Quadro RTX 6000 (10de:1e30), 24 GiB, no board topology recorded: bus width and
+    // RAM type must be NOT_SUPPORTED, not GV100 HBM2's 0x1000 / 0xf defaults.
+    let tu102 = GpuFacts::new(0x1620_00a1, 0x1e30_10de, 0x12ba_10de, 0xa1);
+    assert!(!tu102.is_ga10x());
+    assert!(tu102.uses_gsp_rm());
+    assert!(tu102.fb_topology.is_none());
+    for idx in [0x0bu32, 0x0du32, 0x14, 0x1b, 0x22, 0x23, 0x2b] {
+        let mut params = [0u8; 4 + 4 + 8];
+        params[0..4].copy_from_slice(&1u32.to_le_bytes());
+        params[4..8].copy_from_slice(&idx.to_le_bytes());
+        assert_eq!(
+            fb_info_v2_for_gpu(&tu102, &bars, 0x6_0000_0000, 0, &mut params),
+            status::NOT_SUPPORTED,
+            "index {idx:#x}"
+        );
+        assert_eq!(u32::from_le_bytes(params[8..12].try_into().unwrap()), 0);
+    }
+    // HBM2 tip index 0xd is not synthesized either.
+    let mut hbm = [0u8; 16];
+    hbm[0..4].copy_from_slice(&1u32.to_le_bytes());
+    hbm[4..8].copy_from_slice(&0xdu32.to_le_bytes());
+    assert_eq!(
+        fb_info_v2_for_gpu(&tu102, &bars, 0x6_0000_0000, 0, &mut hbm),
+        status::NOT_SUPPORTED
+    );
+
+    // A recorded board topology is still answered on the same Turing facts.
+    let mut with_topo = tu102;
+    with_topo.fb_topology = Some(FbTopology {
+        bus_width: 384,
+        ram_type: 0x09,
+        fbp_count: 12,
+        fbp_mask: 0xfff,
+        ltc_count: 12,
+        ltc_mask: 0xfff,
+        lts_count: 96,
+        l2_size: 0x60_0000,
+        bank_swizzle_alignment: None,
+    });
+    let mut bus = [0u8; 16];
+    bus[0..4].copy_from_slice(&1u32.to_le_bytes());
+    bus[4..8].copy_from_slice(&0xbu32.to_le_bytes());
+    assert_eq!(
+        fb_info_v2_for_gpu(&with_topo, &bars, 0x6_0000_0000, 0, &mut bus),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(bus[8..12].try_into().unwrap()), 384);
+
+    // Pre-GSP GP102 keeps its register/GV100-fallback geometry path.
+    let p40 = GpuFacts::new(0x1320_00a1, 0x1b38_10de, 0x11a2_10de, 0xa1);
+    assert!(!p40.uses_gsp_rm());
+    let mut legacy = [0u8; 16];
+    legacy[0..4].copy_from_slice(&1u32.to_le_bytes());
+    legacy[4..8].copy_from_slice(&0xbu32.to_le_bytes());
+    assert_eq!(
+        fb_info_v2_for_gpu(&p40, &bars, 0x6_0000_0000, 0, &mut legacy),
+        status::OK
+    );
+    assert_eq!(
+        u32::from_le_bytes(legacy[8..12].try_into().unwrap()),
+        0x1000
+    );
 }

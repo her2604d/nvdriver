@@ -59,10 +59,11 @@ pub const CMD_GSYNC_ATTACHED_IDS: u32 = 0x301;
 pub const CMD_GSYNC_GET_ATTACHED_IDS: u32 = CMD_GSYNC_ATTACHED_IDS;
 pub const CMD_BOOST_GROUP_INFO: u32 = 0xa04;
 pub const CMD_GET_ACCOUNTING_STATE: u32 = 0xb02;
+pub const CMD_GET_ACCOUNTING_PIDS: u32 = 0xb04;
 pub const CMD_SET_INHERITED_SHARE_POLICY: u32 = 0xd04;
 
 /// Client-object commands with a body in this module.
-pub const IMPLEMENTED: [u32; 20] = [
+pub const IMPLEMENTED: [u32; 21] = [
     CMD_FABRIC_STATUS,
     CMD_P2P_GET_CAPS_V2,
     CMD_P2P_CAPS_MATRIX,
@@ -82,6 +83,7 @@ pub const IMPLEMENTED: [u32; 20] = [
     CMD_WAIT_ATTACH_NODES,
     CMD_BOOST_GROUP_INFO,
     CMD_GET_ACCOUNTING_STATE,
+    CMD_GET_ACCOUNTING_PIDS,
     CMD_SET_INHERITED_SHARE_POLICY,
 ];
 
@@ -1375,6 +1377,25 @@ pub fn get_accounting_state(system: &dyn SystemView, params: &mut [u8]) -> NvSta
         return status::INVALID_ARGUMENT;
     }
     put(params, 8, 1); // Disabled
+    status::OK
+}
+
+/// 0x0b04 `_nv019612rm` (`NV0000_CTRL_CMD_GPU_GET_ACCOUNTING_PIDS`, 16012 bytes):
+/// `gpuId` (+0), caller-owned payload through +16004, and the PID count at +16008. The
+/// original requires this exact size; an attached GPU returns OK and writes only the
+/// zero count (accounting is disabled), leaving the rest of the buffer untouched.
+pub fn get_accounting_pids(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
+    if params.len() != 16012 {
+        return status::INVALID_ARGUMENT;
+    }
+    let gpu_id = get(params, 0);
+    let attached = (0..MAX_GPUS)
+        .filter_map(|i| system.attached(i))
+        .any(|g| g.gpu_id == gpu_id);
+    if !attached {
+        return status::INVALID_ARGUMENT;
+    }
+    put(params, 16008, 0);
     status::OK
 }
 

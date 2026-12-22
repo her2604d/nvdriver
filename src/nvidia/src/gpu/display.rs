@@ -505,6 +505,9 @@ pub enum MediaLayout {
     Gp10x,
     Gv100,
     Tu10x,
+    /// TU117 (`PMC_BOOT_42` implementation 7): the 580.178.04 class descriptor list uses
+    /// `0xb4b7` (`MsencContext`), while TU102/TU104/TU106/TU116 use `0xc4b7`.
+    Tu117,
     Ga100,
     Ga10x,
     Ad10x,
@@ -523,6 +526,7 @@ impl MediaLayout {
             (ArchFamily::Pascal, 0) => Self::Gp100,
             (ArchFamily::Pascal, _) => Self::Gp10x,
             (ArchFamily::Volta, _) => Self::Gv100,
+            (ArchFamily::Turing, 7) => Self::Tu117,
             (ArchFamily::Turing, _) => Self::Tu10x,
             (ArchFamily::Ampere, 0) => Self::Ga100,
             (ArchFamily::Ampere, _) => Self::Ga10x,
@@ -590,6 +594,13 @@ impl MediaEngineProfile {
                 family,
                 nvdec_class: 0xc4b0,
                 nvenc_class: Some(0xc4b7),
+                nvjpg_class: Some(0xc4d1),
+                ofa_class: Some(0xc6fa),
+            },
+            MediaLayout::Tu117 => Self {
+                family,
+                nvdec_class: 0xc4b0,
+                nvenc_class: Some(0xb4b7),
                 nvjpg_class: Some(0xc4d1),
                 ofa_class: Some(0xc6fa),
             },
@@ -1185,6 +1196,16 @@ mod tests {
         let v_media = MediaEngineProfile::for_chip(ArchFamily::Volta, 0);
         assert_eq!(v_media.nvdec_class, 0xc3b0);
         assert_eq!(v_media.nvenc_class, Some(0xc3b7));
+        // 580.178.04 gpuGetEngClassDescriptorList_TU102 / _TU116 list NVENC 0xc4b7;
+        // gpuGetEngClassDescriptorList_TU117 lists NVENC 0xb4b7, both with NVDEC 0xc4b0.
+        for impl_id in [2, 4, 6, 8] {
+            let turing = MediaEngineProfile::for_chip(ArchFamily::Turing, impl_id);
+            assert_eq!(turing.nvdec_class, 0xc4b0);
+            assert_eq!(turing.nvenc_class, Some(0xc4b7), "impl {impl_id}");
+        }
+        let tu117 = MediaEngineProfile::for_chip(ArchFamily::Turing, 7);
+        assert_eq!(tu117.nvdec_class, 0xc4b0);
+        assert_eq!(tu117.nvenc_class, Some(0xb4b7));
         let h_media = MediaEngineProfile::for_chip(ArchFamily::Hopper, 0);
         assert_eq!(h_media.nvdec_class, 0xcdb0);
         assert_eq!(h_media.nvenc_class, None);

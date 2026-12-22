@@ -382,6 +382,9 @@ struct SysmemPageTree {
     has_pending_splits: bool,
     /// An external-map rollback TLB invalidate failed: block further GPU use until an invalidate succeeds.
     tlb_rollback_pending: bool,
+    /// True after one or more `map_channel_resource` PTE writes until the batched
+    /// `flush_channel_resources` (or another confirmed full-tree TLB invalidate) succeeds.
+    channel_tlb_dirty: bool,
     /// Quarantine detached the RM/GSP-RM page directory (`UNSET` confirmed): require a confirmed
     /// `set_page_directory` rebind (or VA space replacement) even after TLB invalidation succeeds.
     pdb_detached: bool,
@@ -420,6 +423,7 @@ impl SysmemPageTree {
             unmapped_lost: false,
             has_pending_splits: false,
             tlb_rollback_pending: false,
+            channel_tlb_dirty: false,
             pdb_detached: false,
             quarantine_unset_pending: false,
             closed_owner: 0,
@@ -751,6 +755,7 @@ impl SysmemPageTree {
         self.ga10x_leaf = ga10x_leaf(gpu_id);
         self.vid = None;
         self.vid_lost = false;
+        self.channel_tlb_dirty = false;
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.rm_space_id = rm_space_id;
@@ -879,6 +884,7 @@ impl SysmemPageTree {
         self.unmapped_lost = false;
         self.has_pending_splits = false;
         self.tlb_rollback_pending = false;
+        self.channel_tlb_dirty = false;
         self.pdb_detached = false;
         self.quarantine_unset_pending = false;
         if !dev.is_null() {
@@ -2258,6 +2264,7 @@ impl SysmemPageTree {
         if ok {
             self.clear_all_pending_splits();
             self.tlb_rollback_pending = false;
+            self.channel_tlb_dirty = false;
         }
         ok
     }
@@ -2270,6 +2277,7 @@ impl SysmemPageTree {
         if self.gpu_id == 0 {
             self.clear_all_pending_splits();
             self.tlb_rollback_pending = false;
+            self.channel_tlb_dirty = false;
             return Ok(());
         }
         self.flush_tlb_checked()
@@ -2290,6 +2298,7 @@ impl SysmemPageTree {
         if res.is_ok() {
             self.clear_all_pending_splits();
             self.tlb_rollback_pending = false;
+            self.channel_tlb_dirty = false;
         }
         res
     }
@@ -4207,6 +4216,20 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::NO_MEMORY);
             }
         }
+        if pages > 0 {
+            tree.channel_tlb_dirty = true;
+        }
+        Ok(status::OK)
+    }
+
+    #[inline(never)]
+    fn flush_channel_resources(&mut self, gpu_va_space: u64) -> Result<NvStatus, Unavailable> {
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(status::OK);
+        };
+        if !tree.channel_tlb_dirty {
+            return Ok(status::OK);
+        }
         if let Err(st) = tree.flush_tlb_checked() {
             return Ok(st);
         }
@@ -4938,6 +4961,13 @@ static TLB_FLUSH_PENDING: core::sync::atomic::AtomicBool =
 const MANAGED_FLUSH_WORKER_TRIES: u32 = 32;
 static MANAGED_FLUSH_TRIES_LEFT: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(MANAGED_FLUSH_WORKER_TRIES);
+
+/// Schedules the deferred reclaim worker to retry pending RC `SCHED_DISABLE` restores
+/// on the existing 100 ms retry cadence until hardware confirms restoration.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn queue_rc_sched_restore_reclaim() {
+    crate::uvm_interface_ffi::queue_backing_reclaim();
+}
 
 fn arm_managed_flush_worker() {
     MANAGED_FLUSH_TRIES_LEFT.store(
@@ -5888,7 +5918,11 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
                 // the managed flush retry budget was exhausted on the first pass above.
                 drain_deferred_tlb_and_frees(true);
             }
-            removal_pending || pending_unset || flush_retry
+            #[cfg(not(nv_rs_edu_guest))]
+            let sched_retry = rmapi_node::retry_pending_rc_sched_restores();
+            #[cfg(nv_rs_edu_guest)]
+            let sched_retry = false;
+            removal_pending || pending_unset || flush_retry || sched_retry
         })
     }
 }
@@ -11583,5 +11617,99 @@ mod tests {
         assert_eq!(tree.deferred_external_pins.len(), 32);
         assert_eq!(tree.deferred_external_pins.cap(), cap);
         tree.deferred_external_pins.clear_and_free();
+    }
+
+    #[test]
+    fn channel_resource_maps_batch_one_tlb_flush_before_bind() {
+        const TOKEN: u64 = 0x55a0_0001;
+        let _tlb_ok = TlbInvalidateGuard::completes();
+        let page_trees = PageTreesTestGuard::lock();
+        let flushes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let flushes_hook = flushes.clone();
+        let _hook = TlbInvalidateHookGuard::install(move || {
+            flushes_hook.set(flushes_hook.get() + 1);
+        });
+
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = TOKEN;
+        tree.gpu_id = 1;
+        tree.owner = 1;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        page_trees.push(tree);
+
+        let mut backend = KernelUvmBackend::default();
+        let resources = [
+            ChannelResource {
+                id: 1,
+                descriptor: 0x1000_0000,
+                size: 4 * PAGE_4K,
+                alignment: PAGE_4K,
+                page_size: PAGE_4K,
+            },
+            ChannelResource {
+                id: 2,
+                descriptor: 0x2000_0000,
+                size: 8 * PAGE_4K,
+                alignment: PAGE_4K,
+                page_size: PAGE_4K,
+            },
+            ChannelResource {
+                id: 3,
+                descriptor: 0x3000_0000,
+                size: 2 * PAGE_4K,
+                alignment: PAGE_4K,
+                page_size: PAGE_4K,
+            },
+        ];
+        // Mapping 3 channel resources performs ZERO per-resource TLB flushes and marks dirty.
+        for (idx, res) in resources.iter().enumerate() {
+            let va = 0x4_0000_0000u64 + (idx as u64) * 0x10_0000;
+            assert_eq!(backend.map_channel_resource(TOKEN, res, va), Ok(status::OK));
+        }
+        assert_eq!(
+            flushes.get(),
+            0,
+            "map_channel_resource must defer TLB flush"
+        );
+        assert!(find_tree_mut(TOKEN).unwrap().channel_tlb_dirty);
+
+        // Failed batched flush leaves channel_tlb_dirty set (fail-closed) and returns TIMEOUT.
+        {
+            let _tlb_fail = TlbInvalidateGuard::fails();
+            assert_eq!(
+                backend.flush_channel_resources(TOKEN),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+            assert_eq!(flushes.get(), 1);
+        }
+        assert!(find_tree_mut(TOKEN).unwrap().channel_tlb_dirty);
+
+        // Subsequent flush succeeds once and clears channel_tlb_dirty; redundant flush is a no-op.
+        assert_eq!(backend.flush_channel_resources(TOKEN), Ok(status::OK));
+        assert_eq!(flushes.get(), 2);
+        assert!(!find_tree_mut(TOKEN).unwrap().channel_tlb_dirty);
+        assert_eq!(backend.flush_channel_resources(TOKEN), Ok(status::OK));
+        assert_eq!(
+            flushes.get(),
+            2,
+            "clean tree must skip redundant channel flush"
+        );
+
+        // Zero-descriptor / zero-size mappings leave channel_tlb_dirty clear and skip flushing.
+        let empty = ChannelResource {
+            id: 4,
+            descriptor: 0,
+            size: PAGE_4K,
+            alignment: PAGE_4K,
+            page_size: PAGE_4K,
+        };
+        assert_eq!(
+            backend.map_channel_resource(TOKEN, &empty, 0x4_0040_0000),
+            Ok(status::OK)
+        );
+        assert!(!find_tree_mut(TOKEN).unwrap().channel_tlb_dirty);
+        assert_eq!(backend.flush_channel_resources(TOKEN), Ok(status::OK));
+        assert_eq!(flushes.get(), 2);
     }
 }

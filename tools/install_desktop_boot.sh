@@ -85,7 +85,7 @@ done
 # desktop lock keeps the other desktop scripts out, not a build, and a module rebuilt after this point must change
 # neither what was checked (the bridge's release) nor what is signed and installed.
 STAGE="$(mktemp -d /run/nvidia-rs-install.XXXXXX)"
-trap 'rm -rf -- "${STAGE}"' EXIT
+trap 'rm -rf -- "${STAGE}"; nv_rs_show_log' EXIT
 staged_modules=()
 for module in "${desktop_modules[@]}"; do
     if ! cp -- "$module" "${STAGE}/$(basename -- "$module")"; then
@@ -206,11 +206,14 @@ nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"
 # menu (written to a non-executable temporary file first, which grub-mkconfig skips).
 withdraw_entries() { # withdraw_entries AWK_TITLE_PATTERN
     awk "/^menuentry '$1/ { skip = 1 } !skip { print } skip && /^}/ { skip = 0 }" \
-        /etc/grub.d/42_nvidia_rs > /etc/grub.d/.42_nvidia_rs.new
-    chmod 0755 /etc/grub.d/.42_nvidia_rs.new
-    mv -f /etc/grub.d/.42_nvidia_rs.new /etc/grub.d/42_nvidia_rs
+        /etc/grub.d/42_nvidia_rs > "$(nv_rs_staged /etc/grub.d/42_nvidia_rs)"
+    nv_rs_publish /etc/grub.d/42_nvidia_rs 0755
     nv_rs_grub_update
 }
+# Nothing above changed boot state. From the withdrawal below to the published entries (step 5) the menu offers no
+# nvidia_rs entry, and an interruption there would leave it so (the stock entry 0 still boots): the install runs to its
+# end from here.
+nv_rs_finish_uninterrupted /run/nvidia-rs-install.log || exit 1
 # Signing above changes no boot state, so a missing signing key stops the install before this point.
 # Entries an earlier install published keep running its boot hook until this install replaces it, and that hook
 # refuses what this install puts in place of a module it shares (it checks the bridge's release; a driver profile's
@@ -514,21 +517,21 @@ fi
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm settle --timeout=10 || true
 EOF
-} > /usr/local/sbin/nvidia-rs-boot.sh
-chmod 0755 /usr/local/sbin/nvidia-rs-boot.sh
+} > "$(nv_rs_staged /usr/local/sbin/nvidia-rs-boot.sh)"
+nv_rs_publish /usr/local/sbin/nvidia-rs-boot.sh 0755
 
 if [ "${INIT_SYSTEM}" = runit ]; then
     # A core service of its own (tools/desktop_release.sh, NV_RS_RUNIT_HOOK), sourced by runit stage 1 before stage 2
     # starts the display manager. The hook does nothing without nv_rs_desktop= on the kernel command line; a refusal
     # is reported on the console, and this boot then has no NVIDIA driver (the stock modules are blacklisted).
-    cat > "${NV_RS_RUNIT_HOOK}" <<'EOF'
+    cat > "$(nv_rs_staged "${NV_RS_RUNIT_HOOK}")" <<'EOF'
 # nvidia-rs-boot (tools/install_desktop_boot.sh): sourced by runit stage 1 (/etc/runit/1).
 if [ -x /usr/local/sbin/nvidia-rs-boot.sh ]; then
     /usr/local/sbin/nvidia-rs-boot.sh ||
         echo "nvidia-rs-boot: failed (status $?); no NVIDIA driver in this boot, start the stock entry" >&2
 fi
 EOF
-    chmod 0644 "${NV_RS_RUNIT_HOOK}"
+    nv_rs_publish "${NV_RS_RUNIT_HOOK}" 0644
 else
 cat > /etc/systemd/system/nvidia-rs-boot.service <<'EOF'
 [Unit]
@@ -626,8 +629,8 @@ EOF
         echo ""
         grub_entry 2
     fi
-} > /etc/grub.d/42_nvidia_rs
-chmod 0755 /etc/grub.d/42_nvidia_rs
+} > "$(nv_rs_staged /etc/grub.d/42_nvidia_rs)"
+nv_rs_publish /etc/grub.d/42_nvidia_rs 0755
 
 nv_rs_grub_update
 if [ "${GRUB_STYLE}" = debian ]; then

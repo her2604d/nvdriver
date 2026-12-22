@@ -2695,12 +2695,27 @@ pub const TU102_QUADRO_RTX_6000_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 260_000,
 };
 
+/// GeForce GTX 1080 Ti (`GP102`, `10de:1b06`) fallback board envelope: min 125 W,
+/// default 250 W, max 300 W, observed via stock 580.178.04 `nvidia-smi -q -d POWER`
+/// (`Min Power Limit: 125.00 W`, `Default Power Limit: 250.00 W`,
+/// `Max Power Limit: 300.00 W`, EVGA GTX 1080 Ti VBIOS `86.02.39.00.90`,
+/// Power Policy v3.0 `tgpPolicyIdx = 2`) [O].
+/// Used only when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read);
+/// live hardware loads VBIOS limits via `read_prom_vbios_pwr_limits`, matching stock behavior.
+pub const GP102_GTX_1080_TI_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 125_000,
+    default_mw: 250_000,
+    max_mw: 300_000,
+};
+
 /// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
 /// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
     let dev = pci_device_id >> 16;
     if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
         GP100_PCIE_16GB_PWR_LIMITS
+    } else if arch[0] == 0x130 && arch[1] == 2 && dev == 0x1b06 {
+        GP102_GTX_1080_TI_PWR_LIMITS
     } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
         GV100_PCIE_PWR_LIMITS
     } else if arch[0] == 0x160 && dev == 0x1e30 {
@@ -7084,5 +7099,131 @@ mod tests {
         // None fallback keeps GV100 table intact.
         assert_eq!(thermal_device_info_with_vbios(None, &mut out), status::OK);
         assert_eq!(get(&out, 0x004), 0xfa7f);
+    }
+
+    fn assert_pwr_arb_cases(facts: &mut crate::rmapi::gpu::GpuFacts, cases: &[(u32, bool, u32)]) {
+        let mut req = [0u8; 12];
+        for &(mw, ok, expected_slot) in cases {
+            put(&mut req, 4, mw);
+            let st = pmgr_pwr_policy_limit_arb_input_set_for_limits(
+                facts.pwr_limits(),
+                &mut facts.power_limit_mw,
+                &mut req,
+            );
+            assert_eq!(
+                st,
+                if ok {
+                    status::OK
+                } else {
+                    status::INVALID_ARGUMENT
+                }
+            );
+            assert_eq!(facts.power_limit_mw, expected_slot);
+        }
+    }
+
+    #[test]
+    fn gp102_1080_ti_pwr_limits_fallback_and_vbios_precedence() {
+        use crate::rmapi::gpu::GpuFacts;
+
+        const GP102_ARCH: [u32; 3] = [0x130, 0x2, 0x1];
+        const GP102_1080TI_PCI: u32 = 0x1b06_10de;
+        const GP102_P40_PCI: u32 = 0x1b38_10de;
+        const DISTINCT_VBIOS_LIMITS: PwrLimits = PwrLimits {
+            min_mw: 130_000,
+            default_mw: 260_000,
+            max_mw: 320_000,
+        };
+
+        let fallback = pwr_limits_for_board(GP102_ARCH, GP102_1080TI_PCI);
+        assert_eq!(fallback, GP102_GTX_1080_TI_PWR_LIMITS);
+        assert_eq!(
+            (fallback.min_mw, fallback.default_mw, fallback.max_mw),
+            (125_000, 250_000, 300_000)
+        );
+        // Other GP102 boards (e.g. Tesla P40) keep the generic fallback until observed.
+        assert_eq!(
+            pwr_limits_for_board(GP102_ARCH, GP102_P40_PCI),
+            pwr_limits_for_arch(GP102_ARCH)
+        );
+
+        // Before VBIOS limits are loaded, GpuFacts uses the 125..=300 W GTX 1080 Ti fallback
+        // (default 250 W) and arbitration preserves the current cap on rejected requests.
+        let mut facts = GpuFacts::new(0x1320_00a1, GP102_1080TI_PCI, 0, 0xa1);
+        assert_eq!(facts.pwr_limits(), GP102_GTX_1080_TI_PWR_LIMITS);
+        assert_eq!(facts.power_limit_mw, 250_000);
+        assert_pwr_arb_cases(
+            &mut facts,
+            &[
+                (300_000, true, 300_000),
+                (301_000, false, 300_000),
+                (124_000, false, 300_000),
+                (125_000, true, 125_000),
+            ],
+        );
+
+        // Synthetic expansion-ROM-shifted Power Policy v3.0 parser fixture (unit test only,
+        // not captured VBIOS evidence) encoding a distinct SKU envelope (130 W / 260 W / 320 W)
+        // at tgpPolicyIdx = 2 so we verify both PROM parsing and VBIOS-over-fallback precedence.
+        let mut rom = [0u8; 0x3000];
+        rom[0..2].copy_from_slice(&[0x55, 0xaa]);
+        rom[0x18..0x1a].copy_from_slice(&0x100u16.to_le_bytes());
+        rom[0x100..0x104].copy_from_slice(b"PCIR");
+        rom[0x110..0x112].copy_from_slice(&8u16.to_le_bytes()); // image0_end = 0x1000
+        rom[0x1000..0x1002].copy_from_slice(&[0x55, 0xaa]);
+        rom[0x1018..0x101a].copy_from_slice(&0x20u16.to_le_bytes());
+        rom[0x1020..0x1024].copy_from_slice(b"PCIR");
+        rom[0x1030..0x1032].copy_from_slice(&4u16.to_le_bytes()); // delta = 0x0800
+        rom[0x1034] = 0x03; // EFI
+        rom[0x1035] = 0x80; // last image
+
+        let bit = 0x200usize;
+        rom[bit..bit + 6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 1;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = sum.wrapping_neg();
+        rom[bit + 12..bit + 18].copy_from_slice(&[b'P', 0x02, 0x40, 0x00, 0x00, 0x03]);
+        rom[0x32c..0x330].copy_from_slice(&0x1200u32.to_le_bytes()); // +0x0800 -> 0x1a00
+
+        let tbl = 0x1a00usize;
+        rom[tbl] = 0x30;
+        rom[tbl + 1] = 38;
+        rom[tbl + 2] = 46;
+        rom[tbl + 3] = 3;
+        rom[tbl + 0x0a] = 2; // tgpPolicyIdx = 2
+        let e2 = tbl + 38 + 2 * 46;
+        rom[e2] = 0x21; // TOTAL_GPU
+        rom[e2 + 2..e2 + 6].copy_from_slice(&DISTINCT_VBIOS_LIMITS.min_mw.to_le_bytes());
+        rom[e2 + 6..e2 + 10].copy_from_slice(&DISTINCT_VBIOS_LIMITS.default_mw.to_le_bytes());
+        rom[e2 + 10..e2 + 14].copy_from_slice(&DISTINCT_VBIOS_LIMITS.max_mw.to_le_bytes());
+
+        let parsed = read_prom_vbios_pwr_limits(prom_reader(&rom))
+            .expect("synthetic Power Policy v3.0 fixture should decode");
+        assert_eq!(parsed, DISTINCT_VBIOS_LIMITS);
+
+        // Loading VBIOS limits overrides the GP102 fallback through GpuFacts::pwr_limits()
+        // and arbitration follows the distinct 130..=320 W envelope rather than 125..=300 W.
+        facts.set_vbios_pwr_limits(parsed);
+        assert_eq!(facts.pwr_limits(), DISTINCT_VBIOS_LIMITS);
+        assert_eq!(facts.power_limit_mw, 260_000);
+        assert_pwr_arb_cases(
+            &mut facts,
+            &[
+                (130_000, true, 130_000),
+                (125_000, false, 130_000),
+                (321_000, false, 130_000),
+                (320_000, true, 320_000),
+            ],
+        );
+
+        // Clearing VBIOS limits while the cap is 320 W (above the 300 W fallback max)
+        // restores the 125..=300 W fallback envelope and resets the active cap to 250 W.
+        facts.clear_vbios_pwr_limits();
+        assert_eq!(facts.pwr_limits(), GP102_GTX_1080_TI_PWR_LIMITS);
+        assert_eq!(facts.power_limit_mw, 250_000);
     }
 }

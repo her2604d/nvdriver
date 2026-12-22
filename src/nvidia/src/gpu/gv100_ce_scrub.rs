@@ -995,7 +995,49 @@ const fn is_invalid_pri_word(v: u32) -> bool {
     v == u32::MAX || (v >> 20) == 0xbad
 }
 
-fn restore_or_release_sched_bit<H: ScrubCeHw>(
+/// Journals `runlist` in `pending_sched_restore_masks_mut()` BEFORE disabling it in
+/// `REG_PFIFO_SCHED_DISABLE` (`0x2630`), performs a checked write, and verifies via
+/// readback that the disable bit latched cleanly. Returns `Some(orig_disabled)` on a
+/// confirmed pause, or `None` on PRI fault / write error / unconfirmed readback while
+/// retaining any journaled restoration obligation if a write was attempted.
+pub fn pause_runlist_sched_disable<H: ScrubCeHw>(hw: &mut H, runlist: u32) -> Option<bool> {
+    let rl_bit = 1u32 << (runlist & 31);
+    let sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+    if is_invalid_pri_word(sched) {
+        return None;
+    }
+    let hbm_owned = hw.hbm_owns_sched_disable(runlist);
+    let orig_disabled =
+        if let Some((pending_mask, orig_mask)) = hw.pending_sched_restore_masks_mut() {
+            if (*pending_mask & rl_bit) != 0 {
+                (*orig_mask & rl_bit) != 0
+            } else {
+                let disabled = (sched & rl_bit) != 0 && !hbm_owned;
+                *pending_mask |= rl_bit;
+                if disabled {
+                    *orig_mask |= rl_bit;
+                } else {
+                    *orig_mask &= !rl_bit;
+                }
+                disabled
+            }
+        } else {
+            (sched & rl_bit) != 0 && !hbm_owned
+        };
+    if !hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, sched | rl_bit) {
+        return None;
+    }
+    let disabled_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+    if is_invalid_pri_word(disabled_sched) || (disabled_sched & rl_bit) == 0 {
+        return None;
+    }
+    Some(orig_disabled)
+}
+
+/// Restores `runlist` in `REG_PFIFO_SCHED_DISABLE` (`0x2630`) to `orig_disabled` (or hands
+/// off when dirty topology / HBM owns keeping it disabled) using checked I/O + readback,
+/// clearing its journal bit in `pending_sched_restore_masks_mut()` only after confirmation.
+pub fn restore_or_release_sched_bit<H: ScrubCeHw>(
     hw: &mut H,
     runlist: u32,
     orig_disabled: bool,
@@ -1029,6 +1071,25 @@ fn restore_or_release_sched_bit<H: ScrubCeHw>(
         }
     }
     restored
+}
+
+/// Retries restoring a previously journaled `REG_PFIFO_SCHED_DISABLE` hold on `runlist`.
+/// Returns `true` when no hold is pending for `runlist` or restoration is now confirmed.
+pub fn retry_pending_sched_restore<H: ScrubCeHw>(hw: &mut H, runlist: u32) -> bool {
+    let rl_bit = 1u32 << (runlist & 31);
+    let pending_orig =
+        hw.pending_sched_restore_masks_mut()
+            .and_then(|(pending_mask, orig_mask)| {
+                if (*pending_mask & rl_bit) != 0 {
+                    Some((*orig_mask & rl_bit) != 0)
+                } else {
+                    None
+                }
+            });
+    match pending_orig {
+        Some(orig_disabled) => restore_or_release_sched_bit(hw, runlist, orig_disabled),
+        None => true,
+    }
 }
 
 /// Result of [`stop_scrub_ce_with_rc`].
@@ -1115,35 +1176,9 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
         return false;
     }
     let rl_bit = 1u32 << (runlist & 31);
-    let sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-    if is_invalid_pri_word(sched) {
+    let Some(orig_disabled) = pause_runlist_sched_disable(hw, runlist) else {
         return false;
-    }
-    let hbm_owned = hw.hbm_owns_sched_disable(runlist);
-    let orig_disabled =
-        if let Some((pending_mask, orig_mask)) = hw.pending_sched_restore_masks_mut() {
-            if (*pending_mask & rl_bit) != 0 {
-                (*orig_mask & rl_bit) != 0
-            } else {
-                let disabled = (sched & rl_bit) != 0 && !hbm_owned;
-                *pending_mask |= rl_bit;
-                if disabled {
-                    *orig_mask |= rl_bit;
-                } else {
-                    *orig_mask &= !rl_bit;
-                }
-                disabled
-            }
-        } else {
-            (sched & rl_bit) != 0 && !hbm_owned
-        };
-    if !hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, sched | rl_bit) {
-        return false;
-    }
-    let disabled_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
-    if is_invalid_pri_word(disabled_sched) || (disabled_sched & rl_bit) == 0 {
-        return false;
-    }
+    };
 
     // 1. If a replayable MMU fault (NV_PMC_INTR_0 bit 9) is pending, cancel globally so
     //    stalled CE/PBDMA/PFIFO pipelines can drain.

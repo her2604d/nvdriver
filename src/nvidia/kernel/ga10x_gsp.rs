@@ -299,12 +299,56 @@ fn gmc_family_check(pci: *mut c_void, gmc: bool, family: GspFirmwareChipFamily, 
     Err(EOPNOTSUPP)
 }
 
+/// Log label for the GSP-RM `.fwimage` copy, named for the container the family loads.
+pub(crate) fn gsprm_image_note(
+    family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
+) -> &'static [u8] {
+    match nv_rs_core::gpu::gsp_image::FirmwareContainer::for_family(family) {
+        Some(nv_rs_core::gpu::gsp_image::FirmwareContainer::Tu10x) => {
+            b"gsp_tu10x.bin: .fwimage bytes, pages, table pages, signature bytes\0"
+        }
+        _ => b"gsp_ga10x.bin: .fwimage bytes, pages, table pages, signature bytes\0",
+    }
+}
+
 /// Prints one `NVRM: Xid` line ([`gsp_xid::format_line`]); the caller rate-limits per GPU ([`gsp_xid::XidQueue::admit`]).
 pub(crate) fn xid_line(line: &[u8]) {
     unsafe { nv_rs_ga10x_xid(line.as_ptr(), line.len() as u32) };
 }
 
+#[cfg(test)]
+static TEST_CLOCK_OVERRIDE_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) struct TestClockGuard;
+
+#[cfg(test)]
+impl TestClockGuard {
+    pub(crate) fn set(ns: u64) -> Self {
+        TEST_CLOCK_OVERRIDE_NS.store(ns, core::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+
+    pub(crate) fn advance_to(&self, ns: u64) {
+        TEST_CLOCK_OVERRIDE_NS.store(ns, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestClockGuard {
+    fn drop(&mut self) {
+        TEST_CLOCK_OVERRIDE_NS.store(0, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub(crate) fn now_ns() -> u64 {
+    #[cfg(test)]
+    {
+        let v = TEST_CLOCK_OVERRIDE_NS.load(core::sync::atomic::Ordering::SeqCst);
+        if v != 0 {
+            return v;
+        }
+    }
     unsafe { nv_rs_clock_monotonic_ns() }
 }
 
@@ -313,6 +357,11 @@ pub(crate) fn sleep_us(us: u32) {
 }
 
 pub(crate) fn busy_us(us: u32) {
+    #[cfg(test)]
+    if TEST_CLOCK_OVERRIDE_NS.load(core::sync::atomic::Ordering::SeqCst) != 0 {
+        TEST_CLOCK_OVERRIDE_NS.fetch_add(u64::from(us).max(1) * 1_000, core::sync::atomic::Ordering::SeqCst);
+        return;
+    }
     unsafe { nv_rs_os_busy_us(us) };
 }
 
@@ -2032,7 +2081,7 @@ impl Ga10xGsp {
         self.sig.alloc_into(&mut self.dma, self.sig_len)?;
         self.sig.write(&mut self.dma, 0, sig)?;
         self.note(
-            b"gsp_ga10x.bin: .fwimage bytes, pages, table pages, signature bytes\0",
+            gsprm_image_note(self.fw_family),
             self.image_len,
             radix3.pages(),
             radix3.table_pages(),
@@ -7473,7 +7522,36 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
 
 #[cfg(test)]
 mod tests {
-    use super::rpc_spin_should_continue;
+    use super::{gsprm_image_note, rpc_spin_should_continue};
+    use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+
+    #[test]
+    fn gsprm_image_note_names_the_container_the_family_loads() {
+        for family in [
+            GspFirmwareChipFamily::Tu10x,
+            GspFirmwareChipFamily::Tu11x,
+            GspFirmwareChipFamily::Ga100,
+        ] {
+            assert!(
+                gsprm_image_note(family).starts_with(b"gsp_tu10x.bin: "),
+                "{family:?}"
+            );
+        }
+        for family in [
+            GspFirmwareChipFamily::Ga10x,
+            GspFirmwareChipFamily::Ad10x,
+            GspFirmwareChipFamily::Gh100,
+            GspFirmwareChipFamily::Gb10x,
+            GspFirmwareChipFamily::Gb20x,
+            GspFirmwareChipFamily::Gb10y,
+            GspFirmwareChipFamily::Gb20y,
+        ] {
+            assert!(
+                gsprm_image_note(family).starts_with(b"gsp_ga10x.bin: "),
+                "{family:?}"
+            );
+        }
+    }
 
     #[test]
     fn rpc_spin_policy_respects_50us_contended_and_200us_uncontended_ceilings() {

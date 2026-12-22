@@ -426,6 +426,103 @@ nv_rs_desktop_lock() {
     fi
 }
 
+# From here on the script runs to its own end: Ctrl+C, a closed SSH session or terminal (which a stopped display
+# manager may take along), and SIGTERM no longer stop it half way, where it has withdrawn the boot entries without
+# publishing new ones, or torn the stack down with the display manager stopped. INT, TERM and HUP are ignored by the
+# script and by the commands it starts (an ignored signal stays ignored across exec); every failure path the script
+# has restores what it changed.
+#
+# Writes to a terminal that has gone fail, and under `set -e` such a failed echo would stop the script, so its
+# standard output and standard error go, in order, through one pipe to a reader of its own that appends them to this
+# run's log, PREFIX.XXXXXX (mktemp: a file of its own per run, which no later run truncates). The reader writes a
+# regular file, so it neither stalls the script nor goes away with the terminal; it does not hold the lock (fd 9). It
+# writes at most NV_RS_RUN_LOG_MAX bytes (the run writes a few KiB), and the logs of earlier runs of the same script
+# are removed first (under the lock; one still being shown stays readable to that run), so the logs take little of
+# /run. Should the log stop taking writes (the limit, or a full /run), the reader drains the rest, the script still
+# runs to its end, and nv_rs_show_log says that the log is incomplete. The log is created and written once before the
+# script changes anything: if that fails, this returns 1 and the caller stops with nothing changed. The operator can
+# follow the log with tail -f; nv_rs_show_log, from the script's EXIT trap, shows it on the original standard error
+# when the run ends. The last run's log stays in /run until the next run or boot.
+NV_RS_RUN_LOG_MAX="${NV_RS_RUN_LOG_MAX:-262144}"
+nv_rs_finish_uninterrupted() { # nv_rs_finish_uninterrupted PREFIX
+    local log note
+    rm -f -- "$1".??????
+    if ! log="$(mktemp -- "$1.XXXXXX" 2>/dev/null)"; then
+        echo "error: cannot create a log $1.XXXXXX; stopping before any change" >&2
+        return 1
+    fi
+    note="note: from here on this run ignores Ctrl+C and a closed terminal and finishes on its own; its output goes to ${log} (follow it with: tail -f ${log}) and is shown here when the run ends"
+    if ! printf '%s\n' "${note}" >> "${log}"; then
+        echo "error: cannot write ${log}; stopping before any change" >&2
+        return 1
+    fi
+    (echo "${note}" >&2) || true # a subshell: a reader that has gone may end it with SIGPIPE, not the script
+    trap '' INT TERM HUP
+    # the original standard error for nv_rs_show_log; /dev/null when the caller closed it (the failed dup's message
+    # goes to that closed descriptor)
+    exec 7>&2 || exec 7>/dev/null
+    NV_RS_FINISH_LOG="${log}"
+    # the reader's status: 0 when everything the script wrote is in the log
+    exec > >(
+        exec 9>&- 7>&-
+        st=0
+        head -c "${NV_RS_RUN_LOG_MAX}" >> "${log}" 2>/dev/null || st=$?
+        [ "$(wc -c)" -eq 0 ] && [ "${st}" -eq 0 ]
+    ) 2>&1
+    NV_RS_FINISH_PID=$!
+}
+
+# The EXIT trap of a script that called nv_rs_finish_uninterrupted: waits until the log's reader is done, opens the log
+# (fd 6) while the lock still keeps the next run from removing it, releases the lock, and copies the log through fd 6,
+# past the note already shown, to the original standard error, followed by a note if the log is incomplete. All work is
+# done by then: each of these writes is a process of its own that Ctrl+C, SIGTERM or a hangup ends (the script catches
+# them for that, skips what is left of the report and stays to exit), so a stalled terminal or a caller's timeout cuts
+# the report short but never changes the script's exit status. A terminal that has gone is ignored, and no diagnostic
+# of this trap goes to it (a reader that has gone would end the shell with SIGPIPE). Nothing before that call.
+nv_rs_show_log() {
+    [ -n "${NV_RS_FINISH_LOG:-}" ] || return 0
+    local complete=1 copy="" cut=0
+    exec >&7 2>&7
+    wait "${NV_RS_FINISH_PID}" 2>/dev/null || complete=0
+    { exec 6< "${NV_RS_FINISH_LOG}"; } 2>/dev/null || { complete=0; exec 6< /dev/null; }
+    exec 9>&-
+    # caught, not ignored, before a write starts: the write gets the default action, and the script ends only it
+    trap 'cut=1; [ -z "${copy}" ] || kill -TERM "${copy}" 2>/dev/null || true' INT TERM HUP
+    tail -n +2 <&6 >&7 2>/dev/null &
+    nv_rs_wait_report $!
+    exec 6<&-
+    if [ "${complete}" -eq 0 ] && [ "${cut}" -eq 0 ]; then
+        printf '%s\n' "note: ${NV_RS_FINISH_LOG} is incomplete: it took no more writes (${NV_RS_RUN_LOG_MAX} bytes, or /run is full); the exit status is the run's" >&7 2>/dev/null &
+        nv_rs_wait_report $!
+    fi
+}
+nv_rs_wait_report() { # nv_rs_wait_report PID: waits for one write of nv_rs_show_log (its `copy`)
+    copy="$1"
+    # a signal that came before `copy` named the write found none to end: it ends the write now
+    if [ "${cut}" -ne 0 ]; then
+        kill -TERM "${copy}" 2>/dev/null || true
+    fi
+    while kill -0 "${copy}" 2>/dev/null; do
+        wait "${copy}" 2>/dev/null || true
+    done
+    copy=""
+}
+
+# A file that GRUB, runit or a boot runs is replaced in one step, so a crash or a concurrent grub-mkconfig never sees
+# part of it: the script writes the new content to the hidden copy beside FILE that nv_rs_staged prints (.NAME.new,
+# which none of the globs of GRUB's /etc/grub.d or runit's core-services matches), as a command of its own under
+# `set -e`, and nv_rs_publish then renames the copy over FILE. A write that fails stops the script before
+# nv_rs_publish, with FILE unchanged; a later run overwrites the stale copy. A FILE that is a directory fails the rename
+# (mv -T) rather than taking the copy inside it.
+nv_rs_staged() { # nv_rs_staged FILE
+    printf '%s/.%s.new\n' "$(dirname -- "$1")" "$(basename -- "$1")"
+}
+nv_rs_publish() { # nv_rs_publish FILE MODE
+    local staged
+    staged="$(nv_rs_staged "$1")"
+    chmod "$2" "${staged}" && mv -fT -- "${staged}" "$1"
+}
+
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
 # Prints the form the installed boot hook loads and, for a driver profile's form, its release ("580 " or
 # "615 615.71.09"); nothing without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes

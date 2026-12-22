@@ -550,6 +550,12 @@ pub trait Backend {
         resource: &ChannelResource,
         va: u64,
     ) -> Result<NvStatus, Unavailable>;
+    /// Flushes GPU TLBs once after a batch of [`Self::map_channel_resource`] writes and
+    /// strictly before [`Self::add_user_channel`] / [`Self::bind_channel`], matching stock
+    /// `uvm_user_channel_map_resources`.
+    fn flush_channel_resources(&mut self, _gpu_va_space: u64) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
     /// Teardown of a channel resource mapping whose last user left.
     fn unmap_channel_resource(
         &mut self,
@@ -2937,12 +2943,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     ) -> Result<NvStatus, Unavailable> {
         let count = ranges.len();
         let mut result = status::OK;
+        let mut mapped_any = false;
         let mut bindings = [(0u32, 0u64); MAX_CHANNEL_RESOURCES];
         for (index, resource) in info.resources[..count].iter().enumerate() {
             bindings[index] = (resource.id, ranges[index]);
             if created[index] && result == status::OK {
                 result = backend.map_channel_resource(token, resource, ranges[index])?;
+                if result == status::OK {
+                    mapped_any = true;
+                }
             }
+        }
+        if result == status::OK && mapped_any {
+            result = backend.flush_channel_resources(token)?;
         }
         if result == status::OK {
             // uvm_register_channel: map, then uvm_parent_gpu_add_user_channel, then bind

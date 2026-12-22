@@ -163,6 +163,37 @@ pub fn rc_may_reset_gr(fecs_cur_ctx: u32, is_faulting_context: impl Fn(u64) -> b
         || is_faulting_context(u64::from(fecs_cur_ctx & 0x0fff_ffff) << 12)
 }
 
+/// Shared-GR0 RC reset policy covering both single-client (`allow_sole_gr0_reset == true`)
+/// and multi-client (`allow_sole_gr0_reset == false`, e.g. another idle CUDA context shares
+/// runlist 0) recovery. Callers must hold `SCHED_DISABLE` on runlist 0 before reading
+/// `fecs_cur_ctx` (`0x409b00`) so PFIFO cannot switch another client onto GR0 concurrently.
+///
+/// - Rejects PCI/PRI error words (`0xffff_ffff`, `0xbad*`) unconditionally.
+/// - When sole occupant (`allow_sole_gr0_reset == true`): resets whenever
+///   [`rc_may_reset_gr`] holds and either `gr_stuck` or a valid context is loaded.
+/// - When sharing runlist 0 (`allow_sole_gr0_reset == false`): resets ONLY when GR0 is
+///   physically stuck (`gr_stuck == true`) AND `fecs_cur_ctx` carries a valid resident
+///   context (`bit 31 == 1`) belonging to the faulting TSG (`is_faulting_context`), proving
+///   every unrelated TSG's context is already saved in VRAM and leaving GR0 unreset would
+///   wedge the entire GPU.
+pub fn rc_may_reset_shared_gr(
+    allow_sole_gr0_reset: bool,
+    fecs_cur_ctx: u32,
+    gr_stuck: bool,
+    is_faulting_context: impl Fn(u64) -> bool,
+) -> bool {
+    if crate::gpu::bar0_poll::is_pri_fault_word(fecs_cur_ctx) {
+        return false;
+    }
+    let valid = (fecs_cur_ctx & 0x8000_0000) != 0;
+    let inst = u64::from(fecs_cur_ctx & 0x0fff_ffff) << 12;
+    if allow_sole_gr0_reset {
+        (!valid || is_faulting_context(inst)) && (gr_stuck || valid)
+    } else {
+        gr_stuck && valid && is_faulting_context(inst)
+    }
+}
+
 /// `inst_block_word` for `ADDR_FBMEM` (VID_MEM, target = 0).
 #[inline]
 pub const fn inst_block_word_vidmem(phys_addr: u64) -> u32 {
@@ -1767,6 +1798,62 @@ mod tests {
         // The target bits 29:28 are not part of the pointer.
         assert!(super::rc_may_reset_gr(
             super::inst_block_word(0x7_fdb9_0000, Aperture::SystemCoherent),
+            faulting
+        ));
+
+        // Multi-client shared GR0 (`allow_sole_gr0_reset = false`):
+        // resets ONLY when GR is physically stuck AND FECS_CURRENT_CTX is valid and
+        // matches the faulting TSG (never on empty, unrelated, idle, or PRI-fault words).
+        let fault_word = super::inst_block_word_vidmem(0x7_fdb9_0000);
+        let other_word = super::inst_block_word_vidmem(0x7_fdb8_0000);
+        assert!(super::rc_may_reset_shared_gr(
+            false, fault_word, true, faulting
+        ));
+        assert!(!super::rc_may_reset_shared_gr(
+            false, fault_word, false, faulting
+        ));
+        assert!(!super::rc_may_reset_shared_gr(
+            false, other_word, true, faulting
+        ));
+        assert!(!super::rc_may_reset_shared_gr(
+            false,
+            0x007f_db80,
+            true,
+            faulting
+        ));
+        assert!(!super::rc_may_reset_shared_gr(
+            false,
+            u32::MAX,
+            true,
+            faulting
+        ));
+        assert!(!super::rc_may_reset_shared_gr(
+            false,
+            0xbadf_5040,
+            true,
+            faulting
+        ));
+        // Sole occupant (`allow_sole_gr0_reset = true`) keeps empty-ctx + stuck reset,
+        // still refusing another client's resident context or PRI faults.
+        assert!(super::rc_may_reset_shared_gr(
+            true,
+            0x007f_db80,
+            true,
+            faulting
+        ));
+        assert!(!super::rc_may_reset_shared_gr(
+            true,
+            0x007f_db80,
+            false,
+            faulting
+        ));
+        assert!(!super::rc_may_reset_shared_gr(
+            true, other_word, true, faulting
+        ));
+        assert!(!super::rc_may_reset_shared_gr(
+            true,
+            0xbadf_5040,
+            true,
             faulting
         ));
     }

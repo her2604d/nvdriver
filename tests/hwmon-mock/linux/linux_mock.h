@@ -19,7 +19,21 @@ typedef unsigned short umode_t;
 
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
-#define smp_rmb() do { } while (0)
+/* Optional one-shot hook fired at smp_rmb() (after skipping mock_smp_rmb_skip
+ * barriers): models preemption between unlocked slot-ownership reads. */
+static void (*mock_on_smp_rmb)(void) __attribute__((unused)); /* unused without CONFIG_HWMON */
+static unsigned int mock_smp_rmb_skip __attribute__((unused));
+#define smp_rmb() do { \
+        if (mock_on_smp_rmb) { \
+            if (mock_smp_rmb_skip) { \
+                mock_smp_rmb_skip--; \
+            } else { \
+                void (*rmb_hook_)(void) = mock_on_smp_rmb; \
+                mock_on_smp_rmb = NULL; \
+                rmb_hook_(); \
+            } \
+        } \
+    } while (0)
 #define smp_wmb() do { } while (0)
 
 #ifndef CONFIG_HWMON
@@ -29,7 +43,18 @@ typedef unsigned short umode_t;
 
 #define HZ 1000
 static unsigned long mock_jiffies __attribute__((unused)); /* unused without CONFIG_HWMON */
-#define jiffies mock_jiffies
+/* Optional one-shot hook fired when jiffies is read during sample preparation. */
+static void (*mock_on_jiffies)(void) __attribute__((unused));
+static inline unsigned long mock_read_jiffies(void)
+{
+    if (mock_on_jiffies) {
+        void (*hook_)(void) = mock_on_jiffies;
+        mock_on_jiffies = NULL;
+        hook_();
+    }
+    return mock_jiffies;
+}
+#define jiffies mock_read_jiffies()
 #define msecs_to_jiffies(ms) ((unsigned long)(ms) * HZ / 1000)
 #define NSEC_PER_MSEC 1000000ULL
 #define MSEC_PER_SEC 1000UL
@@ -41,6 +66,7 @@ static inline u64 div_u64(u64 dividend, u32 divisor) { return dividend / divisor
 
 typedef struct { int counter; } atomic_t;
 typedef struct { long long counter; } atomic64_t;
+#define ATOMIC64_INIT(i) { (i) }
 #define atomic_read(v) ((v)->counter)
 #define atomic_set(v, i) ((v)->counter = (i))
 #define atomic_or(i, v) ((v)->counter |= (i))
@@ -54,9 +80,22 @@ struct mutex { int locked; };
 #define mutex_lock(m) do { assert(!(m)->locked); (m)->locked = 1; } while (0)
 #define mutex_unlock(m) do { assert((m)->locked); (m)->locked = 0; } while (0)
 
-typedef struct { int locked; } spinlock_t;
-#define spin_lock_init(l) do { (l)->locked = 0; } while (0)
-#define spin_lock_irqsave(l, f) do { assert(!(l)->locked); (l)->locked = 1; (void)(f); } while (0)
+typedef struct { int locked; int initialized; } spinlock_t;
+/* Static spinlock initializer matching <linux/spinlock_types.h>. The non-zero
+ * initialized marker catches missing static/runtime initialization in tests. */
+#define __SPIN_LOCK_UNLOCKED(name) ((spinlock_t){ .locked = 0, .initialized = 1 })
+static unsigned int mock_spin_lock_inits __attribute__((unused)); /* unused without CONFIG_HWMON */
+#define spin_lock_init(l) do { mock_spin_lock_inits++; (l)->locked = 0; (l)->initialized = 1; } while (0)
+/* Runs just before a spin_lock_irqsave acquisition: models a caller preempted
+ * between finding its slot and acquiring sample_lock. One-shot. */
+static void (*mock_before_spin_lock)(void) __attribute__((unused)); /* unused without CONFIG_HWMON */
+#define spin_lock_irqsave(l, f) do { \
+        void (*hook_)(void) = mock_before_spin_lock; \
+        mock_before_spin_lock = NULL; \
+        if (hook_) hook_(); \
+        assert((l)->initialized == 1); \
+        assert(!(l)->locked); (l)->locked = 1; (void)(f); \
+    } while (0)
 #define spin_unlock_irqrestore(l, f) do { assert((l)->locked); (l)->locked = 0; (void)(f); } while (0)
 
 #define module_param(name, type, perm) \
@@ -167,6 +206,7 @@ struct device *hwmon_device_register_with_info(struct device *dev, const char *n
         const struct attribute_group *const *groups);
 void hwmon_device_unregister(struct device *hwmon);
 
+#define ERR_PTR(err) ((void *)(long)(err))
 #define IS_ERR(p) ((long)(p) < 0 && (long)(p) > -4095)
 #define PTR_ERR(p) ((int)(long)(p))
 
@@ -228,5 +268,6 @@ static inline void mock_run_delayed_work(struct delayed_work *w)
 #define EEXIST 17
 #define EOPNOTSUPP 95
 #define ENODEV 19
+#define ENOMEM 12
 
 #endif

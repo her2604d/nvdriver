@@ -1144,6 +1144,55 @@ mod tests {
     }
 
     #[test]
+    fn small_bar1_below_client_heap_maps_client_pages_above_the_static_prefix() {
+        const PDE3: u64 = 0x1_fc00_0000;
+        const PDE1: u64 = 0x061f_c000;
+        const PDE0: u64 = 0x061f_e000;
+        const STATIC_END: u64 = 2 << 20; // minimum static prefix only
+        const APERTURE: u64 = 64 << 20; // CMP 50HX 64 MiB PCI BAR1
+
+        let mut io = CellMockBar1Io::new(PDE1, PDE0, STATIC_END >> 21);
+        let mut hw = DynamicBar1Hw::new();
+        hw.init_range(PDE3, PDE1, STATIC_END, APERTURE, true)
+            .expect("init small-BAR1 dynamic BAR1");
+        assert!(hw.is_active());
+        assert_eq!(hw.va_start(), STATIC_END);
+        assert_eq!(hw.va_end(), 0x03ff_0000);
+
+        // First client page of the CMP 50HX heap (0x4a6_0000, above the 64 MiB BAR1): mapped
+        // into dynamic VA space directly above the static prefix.
+        let mut ext = KernelVec::new();
+        let c = hw
+            .map(&mut io, &[(0x4a6_0000, BAR1_PAGE_64K)], false, false, &mut ext)
+            .expect("map client page below BAR1");
+        assert_eq!(ext.len(), 1);
+        assert_eq!(ext.as_slice()[0].base, STATIC_END);
+        assert_eq!(ext.as_slice()[0].last, STATIC_END + BAR1_PAGE_64K - 1);
+
+        // Slot 0 (the single static 2 MiB PD0 entry) stays untouched 1:1; slot 1 holds PT64K.
+        let (want_lo, want_hi) = huge_pde_words(0, false);
+        assert_eq!(io.rd(PDE0), want_lo);
+        assert_eq!(io.rd(PDE0 + 8), want_hi);
+        let slot1 = hw.slots.as_slice()[0];
+        assert_eq!(slot1.slot_key, 1);
+        assert_ne!(slot1.pt64k_phys, 0);
+        assert_eq!(io.rd(slot1.pt64k_phys), leaf_pte(0x4a6_0000, false));
+        assert!(hw.has_pinned_vram());
+
+        hw.unmap(&io, c);
+        assert!(!hw.has_pinned_vram());
+        assert_eq!(io.rd(PDE0 + 16), BAR1_SPARSE_ENTRY);
+        assert_eq!(io.rd(PDE0 + 24), 0);
+        let mut want_freed = io.allocated_pages.clone();
+        want_freed.sort();
+        hw.teardown_and_free(&mut io, true);
+        let mut got_freed = io.freed_pages.clone();
+        got_freed.sort();
+        assert_eq!(got_freed, want_freed);
+        ext.clear_and_free();
+    }
+
+    #[test]
     fn teardown_if_restored_retains_owned_pde0_until_parent_links_removed() {
         const PDE3: u64 = 0x0100_0000;
         const PDE1: u64 = 0x0100_2000;
