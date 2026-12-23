@@ -2350,6 +2350,7 @@ pub const fn make_vid_pte(phys: u64, prot: Protection) -> u64 {
 }
 
 /// Encodes a managed remote SYS PTE (`SYS_COH`, `VOL=1` uncached, `PTE_KIND_PITCH`, `uvm_va_block.c:131-156`).
+/// Stock writes GENERIC_MEMORY from Turing on (stock divergence SD-52).
 pub const fn make_sys_pte(dma: u64, prot: Protection) -> u64 {
     super::mmu_v2::make_pte_4k_kind(dma, false, prot, false, super::mmu_v2::PTE_KIND_PITCH)
 }

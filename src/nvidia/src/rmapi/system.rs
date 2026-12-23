@@ -2,6 +2,7 @@
 //! escapes the original's open kernel interface layer answers itself
 //! (`kernel-open/nvidia/nv.c` of the matching public source, which is the code the original
 //! module is built from).
+use crate::gpu::vbios_devinit::{PblEntries, INFOROM_PBL_MAX_ENTRIES};
 use crate::inventory::{CardInventory, InventoryCard};
 use crate::rmapi::client::{
     AttachedGpu, HostCpuInfo, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS,
@@ -68,6 +69,10 @@ pub struct GpuTable {
     next_instance_gen: u32,
     /// Per-GPU `externalKernelClientCount` (see [`GpuTable::set_external_kernel_client`]).
     kernel_clients: [u32; MAX_GPUS],
+    /// Per-GPU retired-page entries parsed from the InfoROM `PBL`
+    /// (`apply_live_inforom_retired_pages`), which `0x2080_1322` serializes. Kept outside
+    /// `GpuFacts` (as `short_names` is) and dropped when the GPU is removed.
+    pbl_entries: [PblEntries; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -93,6 +98,7 @@ impl GpuTable {
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
             kernel_clients: [0; MAX_GPUS],
+            pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -125,6 +131,7 @@ impl GpuTable {
         self.next_instance_gen = if next == 0 { 1 } else { next };
         self.instance_gens[slot] = instance_gen;
         self.kernel_clients[slot] = 0;
+        self.pbl_entries[slot].count = 0;
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -149,6 +156,8 @@ impl GpuTable {
         self.translating_iommu[slot] = false;
         self.instance_gens[slot] = 0;
         self.kernel_clients[slot] = 0;
+        // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
+        self.pbl_entries[slot].count = 0;
         let position = self
             .order
             .iter()
@@ -449,6 +458,36 @@ impl GpuTable {
             .flatten()
             .find(|gpu| gpu.card.gpu_id == gpu_id)
             .and_then(|gpu| gpu.facts.as_mut())
+    }
+    /// Records the InfoROM `PBL` retired-page entries that the activation parsed for
+    /// `gpu_id`; an empty list clears what an earlier activation left. The entries are
+    /// copied field by field so the kernel object gets no `memcpy` call.
+    pub fn set_pbl_entries(&mut self, gpu_id: u32, entries: &PblEntries) {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return;
+        };
+        let dst = &mut self.pbl_entries[slot];
+        dst.count = entries.count;
+        let mut i = 0usize;
+        while i < INFOROM_PBL_MAX_ENTRIES {
+            dst.ecc_on[i] = core::hint::black_box(entries.ecc_on[i]);
+            dst.ecc_off[i] = core::hint::black_box(entries.ecc_off[i]);
+            dst.sources[i] = core::hint::black_box(entries.sources[i]);
+            dst.rbc[i] = core::hint::black_box(entries.rbc[i]);
+            dst.timestamps[i] = core::hint::black_box(entries.timestamps[i]);
+            i += 1;
+        }
+    }
+    /// The PBL retired-page entries of `gpu_id`, or `None` when it holds none (no PBL read,
+    /// or an empty one); the control then keeps its zero reply.
+    pub fn pbl_entries(&self, gpu_id: u32) -> Option<&PblEntries> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        (self.pbl_entries[slot].count != 0).then_some(&self.pbl_entries[slot])
+    }
+    fn slot_of_gpu(&self, gpu_id: u32) -> Option<usize> {
+        self.gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
     }
     pub fn set_facts(&mut self, gpu_id: u32, facts: GpuFacts) -> Result<(), i32> {
         let gpu = self

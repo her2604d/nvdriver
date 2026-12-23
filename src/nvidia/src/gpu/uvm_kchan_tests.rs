@@ -41,7 +41,7 @@ fn slots_follow_the_ring_and_wrap() {
 #[test]
 fn a_push_keeps_room_for_its_end() {
     let mut buf = [0u32; PUSH_DWORDS as usize];
-    let mut p = Push::new(&mut buf[..], PUSH_DWORDS - END_DWORDS);
+    let mut p = Push::new(&mut buf[..], PUSH_DWORDS - END_DWORDS, 0xc7b5);
     while p.replay_faults(uvm_push::Replay::Start).is_ok() {}
     p.set_limit(PUSH_DWORDS);
     let before = p.dwords();

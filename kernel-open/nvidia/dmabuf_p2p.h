@@ -46,12 +46,15 @@ struct nv_rs_dmabuf_pin {
 };
 
 /* Export a single GPU BAR1/VRAM window as a mainline Linux dma-buf for P2PDMA
- * (ConnectX RDMA NICs, NVMe GPUDirect Storage / io_uring, PCIe FPGAs). */
+ * (ConnectX RDMA NICs, NVMe GPUDirect Storage / io_uring, PCIe FPGAs).
+ * -EAGAIN: the GPU is runtime-suspended, or still recovering from a failed runtime resume
+ * (rtd3_enable=1). The export neither wakes it nor waits for it, because `pdev` may have been
+ * bound again; the caller resumes the binding it holds, which waits for a recovery, and retries. */
 struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
                                          u64 bar1_offset,
                                          u64 size);
 
-/* Export a single GPU BAR1/VRAM window directly as a userspace dma-buf fd. */
+/* Export a single GPU BAR1/VRAM window directly as a userspace dma-buf fd; -EAGAIN as above. */
 int nv_rs_dmabuf_export_bar1_fd(struct pci_dev *pdev,
                                 u64 bar1_offset,
                                 u64 size);

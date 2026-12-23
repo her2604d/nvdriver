@@ -38,6 +38,10 @@ Steps:
 3. Parsers. src/nvidia/tests/vbios_corpus.rs runs, on each view at offset 0: the PROM DCB
    reader (display_outputs::read_prom_dcb_board_info_checked_into), BoardOutputs::enumerate,
    rom_bit::locate_validated and the BIT token directory, and parse_bit_perf_ptrs.
+   It also calls parsers that have no reference here, among them the CPU-image path: prefix strip,
+   image list, chain validation and the GV100 PMU tables. A view's "chain" in the report says how
+   far that path got ("valid", number of "images", "pmu_groups" of 9 that were built): a parser that
+   refuses its input at once has not been exercised.
    --tree selects the source tree (default: this repository).
 4. References, which do not use nv-rs-core:
    - dcb:  envytools nvbios text (DCB entries and connector table), DIR/<sha256>.txt, named by
@@ -73,8 +77,9 @@ Steps:
    unsupported-format (no such structure, or a version the check does not compare), or
    no-reference. Different views of one image are reported separately.
 7. Malformed inputs (--fuzz N, default 3000 attempts per image and region, --seed, default
-   0x1426, non-zero): the harness changes 1-4 bytes or truncates after the DCB pointer and after
-   the BIT header of each "image" view, calls every parser and accessor, and counts panics.
+   0x1426, non-zero): the harness changes 1-4 bytes, sets one structure field to a boundary value
+   (with the BIT header checksum corrected) or truncates after the DCB pointer and after the BIT
+   header of each "image" view, calls every parser and accessor, and counts panics.
    The report gives attempts and distinct mutated inputs (attempts that left the input
    unchanged or repeated an earlier mutant of the same image and region are not counted).
    No panic is not semantic correctness: mutated inputs have no reference. A run repeats
@@ -867,6 +872,8 @@ def main(argv=None):
                 row[cat] += 1
             if p is not None and "PANIC" in json.dumps(p):
                 v["panic"] = True
+            if p is not None and "chain" in p:
+                v["chain"] = p["chain"]
         if a.no_paths:
             rec.pop("paths")
     # ---- report

@@ -31,6 +31,21 @@ fn fixture_program(rom: &[u8]) -> Option<ClkProgMasterRatio<'_>> {
 }
 
 #[test]
+fn vbios_selects_the_last_usable_raw_perf_token_per_slot() {
+    let mut rom = vec![0u8; 0x10100];
+    rom[8..11].copy_from_slice(&[12, 8, 5]);
+    // Earlier 16-bit, raw 32-bit, slot-0-only, truncated, null.
+    rom[12..52].copy_from_slice(&[
+        b'P', 2, 8, 0, 0x80, 0, 0, 0, b'P', 2, 8, 0, 0x10, 0, 1, 0, b'P', 2, 4, 0, 0x90, 0, 0, 0,
+        b'P', 2, 8, 0, 0xfc, 0, 1, 0, b'P', 2, 8, 0, 0, 0, 0, 0,
+    ]);
+    rom[0x90] = 0x41;
+    rom[0x10014] = 0x42;
+    let vb = Vbios::new(&rom, 0, 0x8000, 0x100).unwrap();
+    assert_eq!((vb.table(0), vb.table(4)), (Some(0x41), Some(0x42)));
+}
+
+#[test]
 fn gv100_program_four_reads_fll_and_slave_ratios_by_domain() {
     let mut rom = clk_prog_fixture();
     let program = fixture_program(&rom).unwrap();
@@ -260,6 +275,187 @@ fn random_rom(seed: u64) -> Vec<u8> {
     rom
 }
 
+const PMGR_DCB: usize = 0x80;
+const PMGR_CCB: usize = 0xc0;
+const PMGR_GPIO: usize = 0xe0;
+const PMGR_I2C: usize = 0x200;
+const PMGR_SENSORS: usize = 0x300;
+const PMGR_SENSOR_ROW: usize = PMGR_SENSORS + 8;
+
+fn pmgr_rom() -> Vec<u8> {
+    let mut rom = vec![0; 0x400];
+    rom[8..11].copy_from_slice(&[12, 6, 1]);
+    rom[12..18].copy_from_slice(&[0x50, 2, 0x70, 0, 0x40, 0]);
+    rom[0x36..0x38].copy_from_slice(&(PMGR_DCB as u16).to_le_bytes());
+    rom[0x68..0x6c].copy_from_slice(&(PMGR_SENSORS as u32).to_le_bytes());
+    rom[PMGR_DCB..PMGR_DCB + 2].copy_from_slice(&[0x41, 35]);
+    rom[PMGR_DCB + 6..PMGR_DCB + 10].copy_from_slice(&rom_dcb::DCB_SIGNATURE.to_le_bytes());
+    for (field, at) in [(4, PMGR_CCB), (0x0a, PMGR_GPIO), (0x12, PMGR_I2C)] {
+        rom[PMGR_DCB + field..PMGR_DCB + field + 2].copy_from_slice(&(at as u16).to_le_bytes());
+    }
+    // Logical primary slot 0 routes to hardware port 2 at 400 kHz.
+    // The secondary slot routes to port 4 at 100 kHz.
+    rom[PMGR_CCB..PMGR_CCB + 14]
+        .copy_from_slice(&[0x41, 6, 2, 4, 0, 1, 0xe2, 3, 0, 0x30, 0xe4, 3, 0, 0x10]);
+    rom[PMGR_GPIO..PMGR_GPIO + 16]
+        .copy_from_slice(&[0x41, 6, 2, 5, 0, 0, 28, 0xcb, 0, 0x16, 0, 29, 0xff, 0, 0, 0]);
+    rom[PMGR_I2C..PMGR_I2C + 4].copy_from_slice(&[0x40, 4, 34, 4]);
+    for i in 0..34 {
+        rom[PMGR_I2C + 4 + 4 * i] = 0xff;
+    }
+    rom[PMGR_I2C + 4..PMGR_I2C + 8].copy_from_slice(&[0x4e, 0x80, 0, 0]);
+    rom[PMGR_SENSORS..PMGR_SENSORS + 4].copy_from_slice(&[0x20, 8, 21, 2]);
+    rom[PMGR_SENSOR_ROW..PMGR_SENSOR_ROW + 3].copy_from_slice(&[0x11, 0, 1]);
+    rom[PMGR_SENSOR_ROW + 15] = 0xcb;
+    rom
+}
+
+fn pmgr_group(rom: &[u8], class: u8, support: Option<PmgrSensorSupport>) -> (Option<()>, Vec<u8>) {
+    let vb = Vbios::new(rom, 0, rom.len() as u32, 0).unwrap();
+    let i = GROUPS.iter().position(|g| g.class == class).unwrap();
+    let mut bytes = vec![0; GROUPS[i].region as usize];
+    let result = emit_with_pmgr_support(&vb, support, i, &mut |off, byte| {
+        bytes[off as usize] = byte;
+    });
+    (result, bytes)
+}
+
+#[test]
+fn pmgr_i2c_preserves_host_extent_and_filters_the_pmu_mask() {
+    let mut rom = pmgr_rom();
+    let row = |i: usize| PMGR_I2C + 4 + 4 * i;
+    rom[row(14)] = 0x98;
+    for (i, ty) in [(15, 0xd0), (16, 0xa1), (32, 0xd2), (33, 0xd3)] {
+        rom[row(i)] = ty;
+    }
+    let (result, bytes) = pmgr_group(&rom, 0x2a, None);
+    assert_eq!(result, Some(()));
+    assert_eq!(le::idx::u16(&bytes, 4), 15);
+    assert_eq!(le::idx::u32(&bytes, 8), 1);
+    assert_eq!(bytes[0xf0], 0);
+    rom[row(31)..row(31) + 4].copy_from_slice(&[0x4b, 0x22, 0x10, 0]);
+    let (result, bytes) = pmgr_group(&rom, 0x2a, None);
+    assert_eq!(result, Some(()));
+    assert_eq!(le::idx::u16(&bytes, 4), 32);
+    assert_eq!(le::idx::u32(&bytes, 8), 0x8000_0001);
+    assert_eq!(bytes[0x205], 31);
+    assert_eq!(le::idx::u32(&bytes, 0x208), 0x628);
+    assert_eq!(bytes[0x20c], 4);
+    rom[PMGR_SENSOR_ROW + 1] = 31;
+    let (result, bytes) = pmgr_group(&rom, 0x27, Some(PmgrSensorSupport::GV100));
+    assert_eq!(result, Some(()));
+    assert_eq!(bytes[0x20], 0x4b);
+    assert_eq!(bytes[0x2c], 31);
+    rom[row(32)] = 0x4e;
+    assert_eq!(pmgr_group(&rom, 0x2a, None).0, None);
+    rom[PMGR_I2C + 2] = 0;
+    let (result, bytes) = pmgr_group(&rom, 0x2a, None);
+    assert_eq!(result, Some(()));
+    assert_eq!(le::idx::u16(&bytes, 4), 0);
+    assert_eq!(le::idx::u32(&bytes, 8), 0);
+}
+
+#[test]
+fn pmgr_ina3221_gpio_requires_a_unique_configured_event_pin() {
+    let mut rom = pmgr_rom();
+    let support = Some(PmgrSensorSupport::GV100);
+    let check = |rom: &[u8], expected| {
+        let (result, bytes) = pmgr_group(rom, 0x27, support);
+        assert_eq!(result, Some(()));
+        assert_eq!(le::idx::u16(&bytes, 4), 1);
+        assert_eq!(le::idx::u32(&bytes, 8), 1);
+        assert_eq!(le::idx::u16(&bytes, 0x2e), 1);
+        assert_eq!(le::idx::u32(&bytes, 0x40), expected);
+    };
+    check(&rom, 2);
+    rom[PMGR_GPIO + 12] = 0x37;
+    rom[PMGR_GPIO + 14] = 0x16;
+    check(&rom, 0);
+    rom[PMGR_GPIO + 14] = 0;
+    check(&rom, 2);
+    rom[PMGR_GPIO + 9] = 0;
+    check(&rom, 0);
+}
+
+#[test]
+fn pmgr_sensor_admission_refuses_before_first_row_write() {
+    let good = pmgr_rom();
+    let support = Some(PmgrSensorSupport::GV100);
+    let reject = |rom: &[u8], support| {
+        let vb = Vbios::new(rom, 0, rom.len() as u32, 0).unwrap();
+        let i = GROUPS.iter().position(|g| g.class == 0x27).unwrap();
+        let result = emit_with_pmgr_support(&vb, support, i, &mut |_, _| {
+            panic!("rejected sensor row wrote to the sink");
+        });
+        assert_eq!(result, None);
+    };
+    reject(&good, None);
+    reject(
+        &good,
+        Some(PmgrSensorSupport {
+            ina3221: false,
+            sensor_4b: true,
+        }),
+    );
+    let mut rom = good.clone();
+    rom[PMGR_I2C + 4] = 0x4b;
+    reject(
+        &rom,
+        Some(PmgrSensorSupport {
+            ina3221: true,
+            sensor_4b: false,
+        }),
+    );
+    for change in [
+        (PMGR_DCB + 6, 0),
+        (PMGR_DCB, 0x43),
+        (0x36, 0),
+        (PMGR_DCB + 0x13, 0),
+        (PMGR_I2C, 0x41),
+        (PMGR_I2C + 1, 3),
+        (PMGR_I2C + 3, 2),
+        (PMGR_SENSOR_ROW, 3),
+        (PMGR_SENSOR_ROW + 1, 1),
+        (PMGR_SENSOR_ROW + 1, 32),
+        (PMGR_I2C + 4, 0x4c),
+        (PMGR_I2C + 4, 0x30),
+        (PMGR_I2C + 4, 0xa1),
+        (PMGR_SENSORS + 1, 3),
+        (PMGR_SENSORS + 2, 12),
+        (PMGR_SENSORS + 2, 45),
+        (PMGR_SENSORS, 0x00),
+        (PMGR_SENSORS, 0x10),
+        (PMGR_SENSORS, 0x30),
+        (PMGR_SENSORS, 0x40),
+        (PMGR_SENSORS, 0xf0),
+    ] {
+        let mut rom = good.clone();
+        rom[change.0] = change.1;
+        reject(&rom, support);
+    }
+    for stride in [13, 16, 17, 20, 21, 44] {
+        let mut rom = good.clone();
+        rom[PMGR_SENSORS + 2] = stride;
+        rom[PMGR_SENSORS + 3] = 1;
+        let end = PMGR_SENSOR_ROW + usize::from(stride);
+        assert_eq!(pmgr_group(&rom[..end], 0x27, support).0, Some(()));
+        reject(&rom[..end - 1], support);
+    }
+    let mut rom = good;
+    rom[PMGR_SENSORS + 3] = 1;
+    rom[PMGR_I2C + 4] = 0x4b;
+    for stride in [17, 21] {
+        rom[PMGR_SENSORS + 2] = stride;
+        let end = PMGR_SENSOR_ROW + usize::from(stride);
+        assert_eq!(pmgr_group(&rom[..end], 0x27, support).0, Some(()));
+        reject(&rom[..end - 1], support);
+    }
+    rom[PMGR_DCB + 0x12..PMGR_DCB + 0x14].copy_from_slice(&0x3fau16.to_le_bytes());
+    rom[0x3fa..0x3fe].copy_from_slice(&[0x40, 4, 1, 4]);
+    assert_eq!(pmgr_group(&rom, 0x2a, None).0, None);
+    reject(&rom, support);
+}
+
 /// Junk VBIOS tables: every group is refused or written inside its region, never a
 /// panic (an overflowing offset or shift panics here, as tests build with overflow
 /// checks), and every serializer really writes on some inputs, so the check is live.
@@ -294,8 +490,16 @@ fn writes_stay_inside_each_region() {
         }
         seed += 1;
     }
+    let pmgr = pmgr_rom();
     for (g, n) in GROUPS.iter().zip(written) {
-        assert!(n > 0, "class {:02x} never wrote a byte", g.class);
+        if matches!(g.class, 0x27 | 0x2a) {
+            // Valid PMGR headers are deliberately rare in the junk-ROM corpus.
+            let (ok, bytes) = pmgr_group(&pmgr, g.class, Some(PmgrSensorSupport::GV100));
+            assert_eq!(ok, Some(()));
+            assert!(bytes.iter().any(|&byte| byte != 0));
+        } else {
+            assert!(n > 0, "class {:02x} never wrote a byte", g.class);
+        }
     }
 }
 
@@ -379,6 +583,108 @@ fn rom_with_p(p_size: u16) -> Vec<u8> {
     let [lo, hi] = p_size.to_le_bytes();
     rom[12..18].copy_from_slice(&[0x50, 2, lo, hi, 0x40, 0]);
     rom
+}
+
+#[test]
+fn gpu_thermal_rom_preserves_group_slots_and_last_adjustment() {
+    const BASE: u32 = 0x100;
+    const EXPANSION: u32 = 0x20;
+    const DEVICES: usize = 0x160;
+    const CHANNELS: usize = 0x180;
+    const ADJUSTMENTS: usize = 0x260;
+    let mut rom = rom_with_p(0x50);
+    rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+    for (field, offset) in [(0x54, DEVICES), (0x88, CHANNELS), (0x8c, ADJUSTMENTS)] {
+        rom[field..field + 4].copy_from_slice(&(offset as u32 - EXPANSION).to_le_bytes());
+    }
+    rom[DEVICES..DEVICES + 10].copy_from_slice(&[0x10, 4, 3, 2, 1, 0, 0, 0x70, 0, 0]);
+    rom[CHANNELS..CHANNELS + 4].copy_from_slice(&[0x10, 9, 5, 21]);
+    for (slot, bytes) in [
+        (0, [1, 1, 5, 0, 0]),     // Another thermal device.
+        (18, [1, 0, 2, 1, 0]),    // A sparse device-0 slot above the legacy 16.
+        (19, [1, 0, 5, 0x80, 0]), // Invalid target.
+        (20, [1, 0, 10, 0, 0]),   // Invalid GPU provider.
+    ] {
+        let at = CHANNELS + 9 + slot * 5;
+        rom[at..at + 5].copy_from_slice(&bytes);
+    }
+    rom[ADJUSTMENTS..ADJUSTMENTS + 14]
+        .copy_from_slice(&[0x10, 4, 5, 2, 18, 2, 1, 0, 0, 18, 0, 1, 0x80, 0xff]);
+
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    let channels = vb.gv100_gpu_thermal_channels().unwrap();
+    let sentinel = [0x5a; THERM_CHANNEL_ENTRY_BYTES];
+    let mut row = sentinel;
+    for slot in [0, 1, 17, 21, u8::MAX] {
+        assert_eq!(channels.write_group_slot(slot, &mut row), Some(false));
+        assert_eq!(row, sentinel);
+    }
+    for slot in [19, 20] {
+        assert_eq!(channels.write_group_slot(slot, &mut row), None);
+        assert_eq!(row, sentinel);
+    }
+    assert_eq!(channels.write_group_slot(18, &mut row), Some(true));
+    assert_eq!((row[0x04], row[0x0a], row[0x1c], row[0x25]), (1, 1, 1, 2));
+    assert_eq!(le::idx::u16(&row, 0x06), 0x0100);
+    assert_eq!(le::idx::u16(&row, 0x08), 0xff80);
+    assert_eq!(le::idx::u32(&row, 0x0c) as i32, (-256 << 8) - 128);
+    assert_eq!(le::idx::u32(&row, 0x10), 0xfff8 - 128);
+
+    // Stock requires the 20-dword layout even when the channel pointer fits.
+    rom[14] = 0x4c;
+    rom[0x8c..0x90].fill(0);
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    assert!(
+        vb.gv100_gpu_thermal_channels().is_none(),
+        "short thermal token"
+    );
+
+    // A later short token shadows a full one. A full later token with a zero
+    // adjustment pointer uses defaults even if the earlier table is malformed.
+    rom[14] = 0x50;
+    rom.copy_within(0x40..0x90, 0x90);
+    rom[0x8c..0x90].copy_from_slice(&(ADJUSTMENTS as u32 - EXPANSION).to_le_bytes());
+    rom[10] = 2;
+    rom[11] = rom[11].wrapping_sub(1);
+    rom[18..24].copy_from_slice(&[b'P', 2, 0x4f, 0, 0x90, 0]);
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    assert!(
+        vb.gv100_gpu_thermal_channels().is_none(),
+        "shadowed thermal token"
+    );
+
+    rom[20] = 0x50;
+    for pointer in [0, rom.len() - 0x4f, rom.len()] {
+        rom[22..24].copy_from_slice(&(pointer as u16).to_le_bytes());
+        let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+        assert!(
+            vb.gv100_gpu_thermal_channels().is_none(),
+            "inadmissible thermal token at {pointer:#x}"
+        );
+    }
+    rom[22..24].copy_from_slice(&0x90u16.to_le_bytes());
+    rom[ADJUSTMENTS] = 0xff;
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    let channels = vb.gv100_gpu_thermal_channels().unwrap();
+    assert_eq!(channels.write_group_slot(18, &mut row), Some(true));
+    assert_eq!((row[0x04], le::idx::u16(&row, 0x08)), (0, 0));
+
+    rom[10] = 1;
+    rom[11] = rom[11].wrapping_add(1);
+    // The first row matches slot 18, but four bytes cannot hold its offset.
+    rom[ADJUSTMENTS..ADJUSTMENTS + 4].copy_from_slice(&[0x10, 4, 4, 1]);
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    assert!(
+        vb.gv100_gpu_thermal_channels().is_none(),
+        "adjustment stride"
+    );
+    rom[ADJUSTMENTS..ADJUSTMENTS + 4].copy_from_slice(&[0xff, 4, 5, 2]);
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    assert!(vb.gv100_gpu_thermal_channels().is_none());
+    rom[0x8c..0x90].fill(0);
+    rom[CHANNELS + 3] = 0xff;
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    assert!(vb.gv100_gpu_thermal_channels().is_none());
 }
 
 #[test]
@@ -483,6 +789,43 @@ fn pwr_device_header_count_is_derived_from_the_table() {
     let hdr = pwr_device_header(&wide).expect("one type-2 device builds");
     assert_eq!(hdr[4], 16);
     assert_eq!(hdr[8..12], 0x8081u32.to_le_bytes());
+}
+
+#[test]
+fn pwr_channel_poll_mask_includes_quadro_channel_ten() {
+    let mut types = [0; 16];
+    types[..=10].fill(1);
+    types[15] = 1;
+    let mut channels = rom_with_pwr_devices(&types, &[]);
+    let ch10 = 0x106 + 10 * 22;
+    channels[ch10 + 6..ch10 + 8].copy_from_slice(&0x1800u16.to_le_bytes());
+
+    // The PMGR fixture has a flagged 0x11 sensor referencing I2C device 0x4e.
+    let mut rom = pmgr_rom();
+    let table = rom.len() as u32;
+    rom.extend_from_slice(&channels[0x100..]);
+    rom[0x7c..0x80].copy_from_slice(&table.to_le_bytes());
+    let emit_channels = |rom: &[u8]| pmgr_group(rom, 0x28, None);
+    let (status, payload) = emit_channels(&rom);
+    assert_eq!(status, Some(()));
+    use crate::le::idx;
+    assert_eq!(idx::u32(&payload, 0x1c), 0x0000_87ff);
+    let entry = 0x30 + 10 * 0x150;
+    assert_eq!(idx::u32(&payload, entry + 0x0c), 0x1000);
+    assert_eq!(idx::u32(&payload, entry + 0x18), 0x1800);
+    rom[PMGR_SENSOR_ROW] = 1;
+    assert_eq!(emit_channels(&rom), (Some(()), payload));
+
+    for offset in [PMGR_DCB + 6, PMGR_I2C] {
+        let mut invalid = rom.clone();
+        invalid[offset] = 0;
+        assert_eq!(emit_channels(&invalid).0, None);
+    }
+    rom[0x68..0x6c].fill(0);
+    rom[0x36..0x38].fill(0);
+    let (status, payload) = emit_channels(&rom);
+    assert_eq!(status, Some(()));
+    assert_eq!(idx::u32(&payload, 0x1c), 0xff);
 }
 
 /// The #136 PCIe board without a trailing `PWR_CHRELATIONSHIP` table: four type-2 devices
@@ -740,6 +1083,116 @@ fn pwr_policy_raw_type_0x2a_uses_class_0x0a() {
     assert_eq!(u32_at(0x42b0 + 4), 0);
     assert_eq!(u32_at(0x42b0 + 8), 0);
     assert_eq!(stock_object_flag, 1);
+}
+
+#[test]
+fn pwr_policy_tgp_keeps_sparse_tails_and_rejects_unsupported_routes() {
+    use crate::le::idx;
+    let mut rom = rom_with_pwr_devices(&[1], &[]);
+    rom.resize(0x800, 0);
+    rom[0x36..0x38].copy_from_slice(&0x600u16.to_le_bytes());
+    rom[0x600..0x602].copy_from_slice(&[0x41, 35]);
+    rom[0x606..0x60a].copy_from_slice(&rom_dcb::DCB_SIGNATURE.to_le_bytes());
+    rom[0x60a..0x60c].copy_from_slice(&0x630u16.to_le_bytes());
+    rom[0x630..0x63b].copy_from_slice(&[0x41, 6, 1, 5, 0, 0, 9, 0x7e, 0x5c, 0, 0]);
+    let (table, first) = (0x300, 0x327);
+    let (tgp, rel) = (first + 108, first + 162);
+    let (balance, viol) = (rel + 30, rel + 40);
+    rom[0x6c..0x70].copy_from_slice(&(table as u32).to_le_bytes());
+    rom[table..table + 4].copy_from_slice(&[0x30, 39, 54, 3]);
+    rom[table + 8..table + 11].copy_from_slice(&[10, 4, 2]);
+    rom[table + 0x1f..table + 0x24].copy_from_slice(&[0xff, 0xff, 0xff, 13, 1]);
+    rom[first] = 0x0a;
+    rom[first + 21] = 0x35;
+    rom[first + 54] = 4;
+    rom[tgp] = 1;
+    rom[tgp + 14] = 1;
+    for (offset, value) in [(2, 100_000u32), (6, 230_000), (10, 260_000)] {
+        rom[tgp + offset..tgp + offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    rom[rel..rel + 4].copy_from_slice(&[1, 0, 0, 0x10]);
+    rom[rel + 10..rel + 14].copy_from_slice(&[1, 1, 0, 0x10]);
+    rom[balance..balance + 10].copy_from_slice(&[2, 0, 1, 0x7e, 40, 5, 0x50, 0xc3, 0, 0xff]);
+    rom[viol..viol + 9].copy_from_slice(&[1, 1, 3, 0x22, 4, 4, 3, 2, 1]);
+    let encode = |rom: &[u8]| {
+        let (status, payload) = pmgr_group(rom, 0x29, None);
+        status.map(|()| payload)
+    };
+    let policy = encode(&rom).unwrap();
+    let slot = PWR_POLICY_HEADER + 2 * PWR_POLICY_STRIDE;
+    let balance_row = PWR_POLICY_REL_HEADER + 0x10 + 3 * PWR_POLICY_REL_STRIDE;
+    let violation_row = PWR_POLICY_VIOL_HEADER + 0x10;
+    assert_eq!(idx::u32(&policy, 8), 7);
+    assert_eq!(idx::u32(&policy, 0x34), 6);
+    assert_eq!(policy[PWR_POLICY_HEADER + 0xc8], 0);
+    assert_eq!(policy[PWR_POLICY_HEADER + 0xd2], 0xff);
+    assert_eq!(idx::u32(&policy, slot + 0x0c), 260_000);
+    assert_eq!(idx::u32(&policy, slot + 0x10), 230_000);
+    assert_eq!(&policy[slot + 0xf1..slot + 0xf3], &[1, 0]);
+    assert_eq!(idx::u32(&policy, PWR_POLICY_REL_HEADER + 8), 0xb);
+    assert_eq!(idx::u32(&policy, balance_row + 8), 270);
+    assert_eq!(policy[balance_row + 0x18], 1);
+    assert_eq!(idx::u32(&policy, PWR_POLICY_VIOL_HEADER + 8), 1);
+    assert_eq!(idx::u16(&policy, violation_row + 8), 0x422);
+    assert_eq!(idx::u32(&policy, violation_row + 0x0c), 0x0102_0304);
+
+    // The balance selector is logical. Both raw DCB aliases resolve to 0x4a.
+    let mut gpio = rom.clone();
+    for raw in [0x41, 0x44] {
+        gpio[0x637] = raw;
+        gpio[balance + 3] = 0x4a;
+        assert_eq!(encode(&gpio).as_deref(), Some(policy.as_slice()));
+        gpio[balance + 3] = raw;
+        assert!(encode(&gpio).is_none());
+    }
+    gpio[balance + 3] = 0x4a;
+    gpio[0x632] = 2;
+    gpio[0x63b..0x640].copy_from_slice(&[9, 0x3d, 0, 0, 0]);
+    assert!(encode(&gpio).is_none());
+    gpio[0x63b..0x63e].copy_from_slice(&[16, 0x41, 0x59]);
+    assert!(encode(&gpio).is_none());
+    gpio[0x63d] = 0x5c;
+    assert_eq!(encode(&gpio).as_deref(), Some(policy.as_slice()));
+
+    for (at, value) in [(0x606, 0), (0x630, 0), (first + 34, 2), (first + 88, 4)]
+        .into_iter()
+        .chain([(tgp + 46, 1), (tgp + 50, 1), (tgp + 14, 2)])
+    {
+        let mut invalid = rom.clone();
+        invalid[at] = value;
+        assert!(encode(&invalid).is_none(), "accepted ROM offset {at:#x}");
+    }
+    for (offset, value) in [(2, 0u32), (2, 240_000), (6, 270_000), (10, 1_000_001)] {
+        let mut invalid = rom.clone();
+        invalid[tgp + offset..tgp + offset + 4].copy_from_slice(&value.to_le_bytes());
+        let vb = Vbios::new(&invalid, 0, invalid.len() as u32, 0).unwrap();
+        assert!(pwr_policy_tgp_limits(&vb).is_none());
+        assert!(encode(&invalid).is_none());
+    }
+    rom[viol + 9..viol + 11].copy_from_slice(&[1, 1]);
+    let policy = encode(&rom).unwrap();
+    assert_eq!(policy[PWR_POLICY_HEADER + 5], 5);
+    assert_eq!(policy[PWR_POLICY_HEADER + PWR_POLICY_STRIDE + 5], 2);
+
+    for (stride, rel_stride, sample) in [(0x41, 10, Some(1)), (0x42, 10, None), (54, 14, Some(3))] {
+        let mut wide = rom.clone();
+        wide[table + 2] = stride;
+        wide[table + 8] = rel_stride;
+        // Widen the rows from back to front so the original offsets still index them.
+        for i in (1..=4).rev() {
+            let end = rel + i * 10;
+            wide.splice(end..end, vec![0; usize::from(rel_stride - 10)]);
+        }
+        for i in (1..=3).rev() {
+            let end = first + i * 54;
+            wide.splice(end..end, vec![0; usize::from(stride - 54)]);
+        }
+        wide[0x600..0x640].copy_from_slice(&rom[0x600..0x640]);
+        if rel_stride == 14 {
+            wide[balance + 22] = 3;
+        }
+        assert_eq!(encode(&wide).map(|p| p[balance_row + 0x1b]), sample);
+    }
 }
 
 fn vf_profile_rom(boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32) -> Vec<u8> {

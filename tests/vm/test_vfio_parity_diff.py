@@ -1671,6 +1671,19 @@ class FinalRoundTests(unittest.TestCase):
 
 
 class LastRoundTests(unittest.TestCase):
+    def test_a_live_run_without_root_is_told_to_rerun_this_tool_not_the_runner(self) -> None:
+        err = io.StringIO()
+        with mock.patch.object(vdiff._rvg().os, "geteuid", return_value=1000), mock.patch.object(vdiff, "run_vfio_arm") as arm, \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            vdiff.main(["--bdf", "0000:26:00.0"])
+        self.assertEqual(stop.exception.code, 2)
+        arm.assert_not_called()
+        msg = err.getvalue().strip().splitlines()[-1]
+        self.assertTrue(msg.endswith("error: the live run must be root: sudo python3 tools/vm/vfio_parity_diff.py ... "
+                                     "(--compare-only works without root)"), msg)
+        for other in ("run_vfio_guest.py", "--self-check"):  # the runner's script and an option this tool does not have
+            self.assertNotIn(other, msg)
+
     """Review fixes before the final push: each case fails without its fix."""
     OK = {"state": "passed", "passed": True}
 
@@ -1722,6 +1735,66 @@ class LastRoundTests(unittest.TestCase):
             self.assertTrue(vdiff.config_problems(rep(bad), rep(bad)), bad)
         both = {**_CFG, "romfile": True, "romfile_sha256": "a" * 64}
         self.assertEqual(vdiff.config_problems(rep(both), rep(both)), [])
+
+    def test_literal_dotted_keys_are_not_suite_timings(self) -> None:
+        for key in ("elapsed_ms", "duration_ms"):
+            with self.subTest(key=key):
+                def log(value):
+                    suite = {"passed": True, f"verified.{key}": value, "verified": {key: value}}
+                    return "PASS a ok\n" + json.dumps(suite) + "\n" + _smi_block("1 MHz")
+
+                res = self._cmp(log(5), log(7))
+                self.assertFalse(res["passed"])
+                self.assertEqual([d["field"] for d in res["strict_diffs"]], [f'suite["verified.{key}"]'])
+                self.assertEqual([d["field"] for d in res["volatile_deltas"]], [f"suite.verified.{key}"])
+
+    def test_the_acpi_rom_pair_must_be_consistent(self) -> None:
+        # an image served to the guest has to be identifiable by digest, and a digest has to mean an image was
+        # served; a report from before --acpi-rom exists carries neither field and is still comparable
+        rep = lambda cfg: {"bdfs": ["0000:01:00.0"], "config": cfg, "rust_module": {"sha256": "a" * 64}}  # noqa: E731
+        self.assertEqual(vdiff.config_problems(rep(dict(_CFG)), rep(dict(_CFG))), [])  # neither field at all
+        for cfg in ({**_CFG, "acpi_rom": True, "acpi_rom_sha256": "a" * 64},  # served and hashed
+                    {**_CFG, "acpi_rom": False, "acpi_rom_sha256": None}):  # the runner's own "no ACPI ROM"
+            self.assertEqual(vdiff.config_problems(rep(cfg), rep(cfg)), [], cfg)
+        for mutate in (lambda c: c.update(acpi_rom=True), lambda c: c.update(acpi_rom=True, acpi_rom_sha256="zz"),
+                       lambda c: c.update(acpi_rom=True, acpi_rom_sha256=None),
+                       lambda c: c.update(acpi_rom=False, acpi_rom_sha256="a" * 64),
+                       lambda c: c.update(acpi_rom="yes", acpi_rom_sha256="a" * 64),
+                       lambda c: c.update(acpi_rom_sha256="a" * 64)):
+            bad = dict(_CFG)
+            mutate(bad)
+            self.assertTrue(vdiff.config_problems(rep(bad), rep(bad)), bad)
+
+    def test_an_explicit_null_acpi_rom_is_not_an_absent_key(self) -> None:
+        # the legacy exception is for keys a report could not have had; a key written as null says nothing,
+        # and --compare-only must not read that silence as "no ACPI ROM was served"
+        rep = lambda cfg: {"bdfs": ["0000:01:00.0"], "config": cfg, "rust_module": {"sha256": "a" * 64}}  # noqa: E731
+        for cfg in ({**_CFG, "acpi_rom": None}, {**_CFG, "acpi_rom": None, "acpi_rom_sha256": None},
+                    {**_CFG, "acpi_rom": None, "acpi_rom_sha256": "a" * 64}):
+            self.assertTrue(vdiff.config_problems(rep(cfg), rep(cfg)), cfg)
+
+    def test_a_half_recorded_acpi_rom_pair_is_refused(self) -> None:
+        # outside the legacy both-absent case both halves must be recorded: "acpi_rom": false with no
+        # acpi_rom_sha256 (and the reverse) is the half-recorded pair; the runner's false/null and a
+        # true/digest pair, and the all-absent legacy report, stay comparable
+        rep = lambda cfg: {"bdfs": ["0000:01:00.0"], "config": cfg, "rust_module": {"sha256": "a" * 64}}  # noqa: E731
+        for cfg in ({**_CFG, "acpi_rom": False}, {**_CFG, "acpi_rom": True},
+                    {**_CFG, "acpi_rom_sha256": None}, {**_CFG, "acpi_rom_sha256": "a" * 64}):
+            self.assertTrue(vdiff.config_problems(rep(cfg), rep(cfg)), cfg)
+        for cfg in ({**_CFG, "acpi_rom": False, "acpi_rom_sha256": None},
+                    {**_CFG, "acpi_rom": True, "acpi_rom_sha256": "a" * 64}, dict(_CFG)):
+            self.assertEqual(vdiff.config_problems(rep(cfg), rep(cfg)), [], cfg)
+
+    def test_a_legacy_pair_stays_comparable_with_a_recorded_no_rom(self) -> None:
+        # the arms of a comparison can come from different runner versions: an absent ACPI ROM pair and the
+        # false/null the current runner writes describe one experiment and must not read as a mismatch,
+        # while a run that really served an image still differs from either of them
+        rep = lambda cfg: {"bdfs": ["0000:01:00.0"], "config": cfg, "rust_module": {"sha256": "a" * 64}}  # noqa: E731
+        legacy, recorded = dict(_CFG), {**_CFG, "acpi_rom": False, "acpi_rom_sha256": None}
+        self.assertEqual(vdiff.config_problems(rep(legacy), rep(recorded)), [])
+        self.assertEqual(vdiff.config_problems(rep(recorded), rep(legacy)), [])
+        self.assertTrue(vdiff.config_problems(rep(dict(_CFG)), rep({**_CFG, "acpi_rom": True,
+                                                                    "acpi_rom_sha256": "a" * 64})))
 
     def test_only_a_timing_field_itself_is_exempt_in_suite_summaries(self) -> None:
         def suite(elapsed):

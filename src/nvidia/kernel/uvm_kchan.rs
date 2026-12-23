@@ -152,6 +152,7 @@ pub(crate) fn push_wait(
     if !ready(g) {
         return Err(EIO);
     }
+    let copy = g.ce_classes().ok_or(EIO)?.copy;
     let token = g.uvm_kchan.ch.token;
     let userd = g.uvm_kchan.ch.userd;
     let userd_sysmem = g.uvm_kchan.ch.userd_sysmem;
@@ -165,6 +166,7 @@ pub(crate) fn push_wait(
                 base: s.pb_offset,
             },
             uk::PUSH_DWORDS - uk::END_DWORDS,
+            copy,
         );
         f(&mut p).map_err(|_| EINVAL)?;
         p.set_limit(uk::PUSH_DWORDS);

@@ -25,6 +25,9 @@ FIXTURE = r"""
 #include <stdlib.h>
 
 typedef uint16_t u16;
+typedef uint32_t u32;
+/* the kernel configuration nv_rs_uvm_module_config reads: none in the fixture */
+#define IS_ENABLED(option) 0
 typedef unsigned short umode_t;
 struct kobject { struct kobject *parent; };
 struct miscdevice { int minor; const char *name; umode_t mode; };
@@ -43,6 +46,8 @@ static int fixture_misc_register_result;
 
 static int nv_rs_rmapi_owns_standard_nodes(void) { return fixture_owns; }
 static u16 nv_rs_device_file_initial_mode(void) { return 0600; }
+static void nv_rs_uvm_set_module_config(u32 bits) { (void)bits; }
+#define pr_notice(...) ((void)0)
 static int misc_register(struct miscdevice *dev) { (void)dev; return fixture_misc_register_result; }
 static int sysfs_create_link_nowarn(struct kobject *parent, struct kobject *target, const char *name)
 {

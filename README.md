@@ -6,327 +6,147 @@
 
 I am taking applications for co-maintainer, if you have been contributing and wish to help maintain this project, please reach out.  eric@quixi.ai
 
-`nvdriver` (`nvidia_rs.ko`) is a clean-room, open-source `#![no_std]` Rust Linux kernel driver for NVIDIA GPUs. The goal is a full drop-in replacement for NVIDIA's proprietary kernel driver across core Linux hardware support, CUDA compute, 3D graphics (Vulkan/OpenGL), and Linux desktop video output (Wayland/X11/KMS), without the software restrictions NVIDIA ships in the closed driver.
+**nvdriver** is a clean-room, open-source Linux kernel driver for NVIDIA GPUs, written in `#![no_std]` Rust. It
+builds `nvidia_rs.ko`, a drop-in replacement for NVIDIA's proprietary kernel driver that runs the **unmodified NVIDIA
+userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorch, cuDNN, NCCL and `llama.cpp`.
 
-It works with unmodified NVIDIA userspace (`libcuda.so`, `libnvidia-ml.so`, `nvidia-smi`, `NVENC`/`NVDEC`, PyTorch, cuDNN, NCCL, `llama.cpp`, Vulkan/OpenGL) and ships both standalone companion modules (`nvidia_rs_modeset.ko`, `nvidia_rs_drm.ko`, `nvidia_rs_peermem.ko`) and `CONFIG_MODVERSIONS` bridges for stock `nvidia-uvm.ko` and `nvidia-modeset.ko`/`nvidia-drm.ko`. One codebase covers pre-GSP GPUs (Maxwell, Pascal, Volta) alongside Turing, Ampere, Hopper, Ada Lovelace, Blackwell, and Rubin.
-
-On Tesla V100 (`GV100`), `nvdriver` ships default-on VBIOS-driven PMU VOLT dynamic V/F scaling, a 5 Hz live power-cap governor (`nvidia-smi -pl`), automatic P8 `300 MHz / 650 mV` idle (`25.83 W`, `-38.5%` vs. stock), and opt-in HBM2 clock scaling up to `1107 MHz` (V100S factory spec, +26.2% memory bandwidth, `1,040.75 GB/s` per card / `8.33 TB/s` across 8× V100 via `v100_hbm_ndiv=82` or per-card auto-calibration with [`nvdriver-tune`](docs/AUTO_TUNE.md)), alongside live `nvidia-smi` / `hwmon` telemetry. The V100 HBM2 clock unlock builds on the hardware work of [arikamidotnet](https://github.com/arikamidotnet) and [FBR-ROM/FBR-RAM-Downloader](https://github.com/FBR-ROM/FBR-RAM-Downloader).
-
----
-
-## Goals
-
-- **Core Linux driver:** Native `#![no_std]` Rust bring-up for Maxwell through Blackwell and Rubin. Handles PCI/MMU/Pre-GSP and GSP-RM boot, `nvidia-smi`/NVML, `/sys/class/hwmon` sensors, clocks/power/thermals, NVENC/NVDEC, multi-GPU P2P/NVLink/RDMA, S3/RTD3 suspend, and both `x86_64` and `arm64`.
-- **CUDA and compute:** Drop-in support for unmodified `libcuda.so`, UVM, PyTorch, cuDNN, NCCL, and `llama.cpp`, matching or beating the proprietary driver where hardware locks can be removed.
-- **3D graphics (Vulkan and OpenGL):** Full hardware-accelerated rendering and compute with unmodified Vulkan and OpenGL stacks, including headless and PRIME render offload on datacenter and mining cards.
-- **Linux desktop (video output):** Native display output for Wayland and X11 through `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko`: VBIOS DCB connector enumeration, KMS CRTC/plane/encoder pipelines, DP/HDMI/eDP link training, EDID, hotplug, and VRR/G-Sync on display-capable cards.
+**Contents:** [What is it about?](#what-is-it-about) · [What works today](#what-works-today) ·
+[Build for your GPU](#build-nvdriver-for-your-gpu) · [How to contribute](#how-to-contribute) ·
+[Documentation](#documentation) · [Credits](#credits--acknowledgments)
 
 ---
 
-## What It Does Today
+## What is it about?
 
-- **Unmodified userspace compatibility:** Runs stock `libcuda.so`, `libnvidia-ml.so`, `nvidia-smi`, `libnvidia-encode.so`, `libnvcuvid.so`, Vulkan/OpenGL userspace, PyTorch, cuDNN, NCCL, and `llama.cpp`, plus stock `nvidia-uvm.ko` and `nvidia-modeset.ko`/`nvidia-drm.ko` via version-aware bridges.
-- **No artificial software locks:** Enables PCIe and Dynamic BAR1 P2P (`RMDynBar1P2PEnable=1` + `RMDisableFeatureDisablement=1`, plus optional PCIe P2P Atomics), Resizable BAR1 by default, native Linux `dma-buf` + `P2PDMA` (including opt-in dynamic `move_notify` importers via `dmabuf_p2p_dynamic=1`) / GPUDirect RDMA, opt-in PCIe Relaxed Ordering (`NVreg_EnablePCIERelaxedOrderingMode=1|2`, alias `enable_pcie_relaxed_ordering`, #1974), GSP-RM `NVreg_RegistryDwords` and `NVreg_RegistryDwordsPerDevice` forwarding (#1973), unrestricted NVENC sessions (`unlock_nvenc_sessions=1` default, verified 12/12 concurrent streams vs. 8/12 stock) and telemetry, opt-in GSP-RM CUDA Force-P2 removal (`disable_cuda_p2=1`), live runtime-writable (`0644`) VBIOS-clamped clock offsets, VF curve pass-through (`0x2080_9032`–`d035`), and undervolt clock ceilings (`gpc_clk_offset_mhz`, `mem_clk_offset_mhz`, `gpc_clk_max_mhz`, and per-BDF `gpc_clk_offset_map`/`mem_clk_offset_map`/`gpc_clk_max_map`, #1982), laptop Dynamic Boost ACPI `NVPCF` (`0x0000_013b`) bridging and opt-in AC-only VBIOS-clamped TGP overrides (`allow_laptop_tgp_override=1` + live `laptop_tgp_target_mw` with automatic DC unplug/teardown rollback, #1990), full compute on mining cards (`CMP 100-210`, `170HX`, `90HX`, `70HX`, `50HX`, `40HX`, `30HX`, `P102-100`), opt-in SM Speed-Select FP32-accumulate Tensor unlock (`unlock_tensor_fp32_acc=1`), unprivileged hardware profiling (`unpriv_profiling=1` by default for non-root `ncu`/`nsys`/CUPTI), zero-reboot ECC toggle (`disable_ecc=1`), and vGPU/SR-IOV without CPUID or GRID licensing timers.
-- **Opt-in HBM2/HBM2e, GDDR5X, and automatic per-GPU tuning (`nvdriver-tune`):** Supports live runtime-writable HBM2 clock scaling on V100 (`v100_hbm_ndiv=82` for `1107 MHz` / +26.2% bandwidth, stock `877.5 MHz` by default for safety across all cards), multi-gen HBM2/HBM2e profiles for P100 and A100 (`p100_hbm_ndiv`, `ga100_hbm_ndiv`, verified with `tools/hbm_gate.py`), Pascal GP102/GP104 GDDR5X timing profiles (`gddr5x_timing_profile`), and [`nvdriver-tune`](docs/AUTO_TUNE.md) — a pure-Rust, zero-dependency companion tool installed by `./install.sh` that performs idle-only per-silicon calibration, stores hardware-ID-bound profiles, and runs a live `/dev/kmsg` fault ratchet.
-- **Native telemetry (`nvidia-smi` + `/sys/class/hwmon`):** Exposes per-GPU Linux `hwmon` sensors (`temp1_input` edge, `temp2_input` GPU hotspot and `temp3_input` VRAM junction via `0x2080_853a`/`853b` [#1977], `power1_average`, `power1_cap`, `in0_input`, `gpc_clock_mhz`, `mem_clock_mhz`, `gpu_util_pct`, `mem_util_pct`, `pstate`, plus opt-in `hwmon_12vhpwr_pins=1|2` exposing `curr1..6`/`in1..6` per-pin 12V-2x6 guard and PMGR multi-rail telemetry [#1986] for `lm-sensors`, `btop`, `nvtop`, Prometheus `node_exporter`) alongside NVML/RMAPI telemetry (PROM BIT VBIOS version, `NV_PPWR_PMU_IDLE_COUNT` GPU/memory utilization, `/proc/driver/nvidia/gpus/<bdf>/power` Dynamic Boost status, and PMGR I2C INA3221 power readings).
-- **x86_64 and ARM64 PCIe (`ARCH=arm64`):** Builds for `x86_64-unknown-none` and `aarch64-unknown-none` (`-C target-feature=-neon,-fp-armv8`) with explicit non-coherent DMA cache sync (`dma_sync_single_for_cpu`/`device`) for ARM64 PCIe boards (RK3588, Ampere Altra, Apple Silicon Linux).
-- **Pre-GSP and GSP-RM in one driver:** Drives Maxwell, Pascal, and Volta natively in Rust alongside Turing, Ampere, Hopper, Ada Lovelace, Blackwell (`620.70.06` GSP-RM default, `580` compat), and Rubin (`GR100`).
-- **Kernel ABI hygiene:** `#![no_std]` Rust core linked into a thin Linux C shim, audited on every build for zero GOT relocations, zero SIMD/x87, zero `memcpy`/`memset`/`memmove`/`strlen` leaks, zero unwind sections, stack frames `<= 1,024` bytes, and `CONFIG_MITIGATION_RETHUNK`, `CONFIG_MITIGATION_SLS`, `CONFIG_X86_KERNEL_IBT`, and `CONFIG_CALL_PADDING` compatibility across Linux 5.15–7.3+.
-- **Live Linux desktop video output, 3D graphics & HDMI audio (GA102 & AD107):** Verified Dual-4K@60Hz GNOME Wayland desktop (`DP-2` + `HDMI-1`), smooth OpenGL (`Xonotic` at 250 fps), and Vulkan + sparse resources (`Counter-Strike 2`) on physical RTX 3080 Ti via `nvidia_rs.ko` + `nvidia_rs_modeset_bridge.ko`, plus **standalone Stage 2** (`nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`) on physical RTX 4060 (`AD107`): `3440×1440@50Hz` KMS/Wayland with `0x00da` SemSurf RM waiters (`glmark2-wayland` `6,182`, `vkmark` `11,392`, `kmscube` `49.98 fps`), `CursorImm` PIO fastpath (`5.6 µs/move`), async tearing flips (`102.1 fps`), 4K60 NVDEC/VA-API playback, and HDMI audio ELD + 48 kHz ALSA PCM ([field report](docs/FIELD-REPORT-rtx-4060-ad107-desktop-video.md)).
-- **Tested on 8× & 4× physical V100s:** Verified side-by-side against stock NVIDIA `580.178.04` on 8× physical Tesla V100-SXM2-32GB (256 GiB VRAM) and 4× V100-SXM2-16GB: 77/77 CUDA Parity Suite checks, 8-GPU PyTorch/NCCL `AllReduce` (`59.71 GB/s` BusBW, `max_err = 0.0`), `8.33 TB/s` aggregate HBM2 STREAM Triad (at `1107 MHz`), multi-GPU FP16/FP32 GEMM and `llama.cpp`, 25.781 Gbps NVLink 2.0 (`48.22 GB/s` unidir / `96.43 GB/s` bidir across 24/24 links), 5 Hz live power-cap governor + P8 `300 MHz / 650 mV` idle (`25.83 W`), H.264/HEVC NVENC & NVDEC, S3/S4 suspend/resume, and automatic Xid 13/31/32/48 RC fault recovery with clean module unload.
+- **One open driver from Maxwell to Rubin.** Maxwell, Pascal and Volta are driven natively in Rust (pre-GSP);
+  Turing through Blackwell and Rubin boot NVIDIA's GSP-RM firmware. The Rust core links into a thin Linux C shim; the
+  kernel does not need `CONFIG_RUST`.
+- **Exact behaviour of the stock driver.** Every RM control, UVM ioctl, page-table format and firmware protocol is
+  derived from the released driver (`580.178.04`, plus driver profiles for `615.71.09` and later) and checked
+  against it offline (unit tests, binary oracles, QEMU guests). Silicon checks cover the families the
+  [matrix](docs/GPU_SUPPORT_MATRIX.md) marks as verified; Hopper, Blackwell 1 and Rubin are verified offline only so
+  far. The rules for this are in [AGENTS.md](AGENTS.md) §1.
+- **No artificial software locks.** P2P and Dynamic BAR1 on GeForce, unlimited NVENC sessions, ECC toggle without a
+  reboot, unprivileged profiling, full compute on mining cards, clock and memory tuning. Full list:
+  [docs/FEATURES.md](docs/FEATURES.md). The tuning is not opt-in: `./install.sh` with `AUTOLOAD=1` enables the
+  calibrator (`nvdriver-tune.service`) unless you pass `AUTO_TUNE=0`, and on an idle V100 it tries higher memory and
+  core clocks, during which a marginal card can panic or reset ([docs/AUTO_TUNE.md](docs/AUTO_TUNE.md)).
+- **CUDA, 3D and the Linux desktop.** Compute and UVM, Vulkan/OpenGL, and display output for Wayland/X11 through
+  `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko`, or the stock display modules through a bridge.
 
 ---
 
-## Performance vs. Proprietary NVIDIA Drivers
+## What works today
 
-### Tesla V100 (`GV100`, SXM2 32GB & 16GB) — Head-to-Head vs. Proprietary `580.178.04`
-
-Measured on identical physical Tesla V100-SXM2 hardware inside disposable VFIO VMs (`0000:b2/b3:00.0` 32GB, plus 4× SXM2-16GB NV2 mesh for 4-GPU NVLink and Auto P8 V/F; full breakdown in [docs/v100-notes.md](docs/v100-notes.md) and [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md)):
-
-| Benchmark | Proprietary `580.178.04` (`877.5 MHz` HBM2) | `nvdriver` Default (`877.5 MHz` HBM2, auto P8) | **`nvdriver` Opt-in Tuned** (`1107 MHz` HBM2 `v100_hbm_ndiv=82` + `1425–1530 MHz` V/F) | Tuned / Default vs. Proprietary |
-|---|---:|---:|---:|---:|
-| **PyTorch STREAM Triad** (768 MiB) | `821.85 GB/s` | `831.78 GB/s` | **`1,040.75 GB/s`** | **+26.6% (>1 TB/s!)** |
-| **HBM2 D2D Copy** (512 MiB) | `819.01 GB/s` | `817.51 GB/s` | **`1,018.28 GB/s`** | **+24.3% (>1 TB/s!)** |
-| **FP16 Tensor Core GEMM** (`8192³`) | `97.69 TFLOPS` | `103.39 TFLOPS` | **`107.17`** *(`1425 MHz`)* / **`110.83 TFLOPS`** *(`1530 MHz` V/F)* | **+9.7% to +13.5%** |
-| **FP32 GEMM** (`8192³`) | `14.18 TFLOPS` | `13.91 TFLOPS` | **`14.37 TFLOPS`** | **+1.3%** |
-| **Memory-Bound LayerNorm + GELU** | `2.612 ms` | `2.636 ms` | **`2.126 ms`** | **1.23× faster (-18.6%)** |
-| **`llama.cpp` Prompt Eval (`pp512`)** | `31,067 tok/s` | `32,886 tok/s` | **`34,884–35,162 tok/s`** | **+12.3% to +13.2%** |
-| **`llama.cpp` Token Gen (`tg128`, 135M)** | `516.84 tok/s` | `461.38 tok/s` | **`498.70 tok/s`** | **96.5% parity** |
-| **Transformer Layer Fwd + Bwd** | `13.245 ms` | `14.174 ms` | **`12.789–12.885 ms`** | **1.03×–1.04× faster (-2.7% to -3.4%)** |
-| **CUDA Graph 50-op Replay** | `76.17 µs` | `80.20 µs` | **`80.20 µs`** | **95.0% parity** |
-| **PCIe Pinned H2D / D2H** (256 MiB) | `12.39 / 13.16 GB/s` | `12.37 / 13.16 GB/s` | **`12.40 / 13.16 GB/s`** | **100% parity** |
-| **2-GPU / 4-GPU NVLink 2.0 `NV2` (Bidir / Unidir)** | `94.0 / 48.1 GB/s` | **`96.43–96.98 / 48.22–48.49 GB/s`** *(24/24 links)* | **`96.43–96.98 / 48.22–48.49 GB/s`** | **100.2%–103.2% parity** *(25.781 Gbps)* |
-| **Idle Power (1-GPU SXM2, Auto P8)** | `42.0 W` *(P8 `644 mV`)* | **`25.83 W`** *(P8 `300 MHz / 650 mV`)* | **`25.83 W`** | **-16.2 W (-38.5%)** |
-| **Live Power-Cap Governor (`nvidia-smi -pl`)** | `300 W → 185 W → 300 W` | **5 Hz live PMU V/F stepping** *(`<= 2 s`)* | **5 Hz live PMU V/F stepping** *(`<= 2 s`)* | **Full live V/F parity** |
-
-*Defaults on `master` keep `v100_hbm_ndiv=0` (`877.5 MHz`) and cap automatic open-loop GPC boost at `1290 MHz` (`v100_p0_gpc_ndiv=511`, `#1676`) for all-bin stability; opt into higher clocks manually (`v100_hbm_ndiv=82`, `v100_p0_gpc_ndiv=190/204`) or let [`nvdriver-tune`](docs/AUTO_TUNE.md) calibrate each card automatically with a live `/dev/kmsg` fault ratchet.*
-
-### Bare-Metal Multi-GPU Tesla V100 Scaling & Production Runs (8× SXM2-32GB & 4× SXM2-16GB)
-
-| Workload | Measured on `nvidia_rs.ko` |
-|---|---|
-| **8× V100 HBM2 STREAM Triad (`1107 MHz`)** | **`8,334.1 GB/s` (`8.33 TB/s`)** aggregate (`1,041.3–1,041.9 GB/s` per GPU) |
-| **8-GPU PyTorch/NCCL `AllReduce` (FP16 256 MiB)** | **`59.71 GB/s` BusBW** (`34.12 GB/s` AlgBW, `max_err = 0.0`) |
-| **8-GPU PyTorch DDP Transformer (92.4M, FP16 AMP)** | **`497,072 tok/s`** (`970.8 samples/s`, **`275.4 TFLOPS`** eff., `0.0e+00` weight parity) |
-| **8-GPU Simultaneous FP16 / FP32 GEMM (`8192³`)** | **`776.14 TFLOPS` FP16 / `103.44 TFLOPS` FP32** aggregate (`1290 MHz`, `97.00–97.03 TFLOPS`/GPU; `106.8–110.8 TFLOPS`/GPU @ `1425–1530 MHz`) |
-| **8-GPU Layer-Split `llama.cpp` (`-sm layer`, 256 GiB)** | **`30,169.8 tok/s` `pp512`**, **`492.28 tok/s` `tg128`** across all 8 GPUs |
-| **4× V100-SXM2-16GB Multi-Replica LLM (`12× llama-server`)** | **3 concurrent replicas/GPU** (`15,246 MiB`/GPU, `92–94%` util, `190–243 W`), hidden-BAR2 fault method buffers, 0 faults, clean P8 idle return |
-| **4× V100-SXM2-16GB Audio/AI (`faster_whisper` + Applio RVC)** | **`97–98%` sustained util** at `300 W` live TDP governor (`1200–1425 MHz` stepping), 0 faults |
-
-### GeForce RTX 4060 (`AD107`, Ada Lovelace) — Head-to-Head vs. Proprietary `580.196.07` & Stage 2 Desktop
-
-Measured on the same physical RTX 4060 (`10de:2882`, `8 GiB` GDDR6, 115 W limit) inside identical disposable VFIO VMs ([docs/40-series-notes.md](docs/40-series-notes.md), [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md), [Stage 2 desktop/video/audio report](docs/FIELD-REPORT-rtx-4060-ad107-desktop-video.md)):
-
-| Benchmark / Capability | Proprietary `580.196.07` | `nvidia_rs.ko` Default / Built-in Tuning | Delta vs. Proprietary |
-|---|---:|---:|---:|
-| **Cold CUDA Init** *(no `nvidia-persistenced`, median of 3)* | `1,632.8 ms` | **`167.0 ms`** *(2nd+ run; `1,711.6 ms` 1st boot)* | **9.8× faster (-89.8%)** |
-| **CUDA Parity Suite** *(77/77 checks, 0 diffs)* | `5,526.2 ms` *(cold)* / `2,126.7 ms` *(warm)* | **`2,253.5 ms`** | **2.45×** *(cold)* / **94.4%** *(warm)* |
-| **1080p NVENC** *(300f, `h264`/`hevc`/`av1`, bit-identical)* | `98.2–99.6` *(cold)* / `231.2–233.1 fps` *(warm)* | **`218.6–220.5 fps`** | **2.21–2.23×** *(cold)* / **94.1–95.4%** *(warm)* |
-| **1080p NVDEC** *(300f, `h264`/`hevc`/`av1`, bit-identical)* | `107.2–118.3` *(cold)* / `285.4–367.9 fps` *(warm)* | **`266.7–339.0 fps`** | **2.49–2.87×** *(cold)* / **90.3–95.9%** *(warm)* |
-| **Concurrent 720p `h264_nvenc` Streams** (`unlock_nvenc_sessions=1`) | `8 / 12` *(capped, err 21)* | **`12 / 12`** *(×2 batches, 0 err)* | **Cap removed (default)** |
-| **VRAM STREAM Triad / D2D Copy** *(warm)* | `253.76 / 251.20 GB/s` | **`253.61 / 251.25`** *(def)* · **`261.43 / 258.98`** *(`disable_cuda_p2=1`)* · **`292.75 / 289.94 GB/s`** *(`+200/+2000`)* | **99.9–100%** *(def)* / **+3.0% to +15.4%** *(tuned)* |
-| **cuBLAS `4096³` FP32 SGEMM** *(warm)* | `8.10 TFLOPS` | **`8.48–8.62 TFLOPS`** *(P0 / `+180/+1500`)* | **+4.7% to +6.4%** |
-| **FP16→FP32 Tensor Core** *(with optional pre-boot [`Zagitta/gpu-unlock`](https://github.com/zagitta/gpu-unlock))* | `34.37` *(PTX)* / `32.82 TFLOPS` *(cuBLAS)* | **`60.73`** *(PTX)* / **`54.55–59.43 TFLOPS`** *(cuBLAS)* | **+76.7% / +66.2%–81.1%** |
-| **CPU Launch Submit / 50-op Graph Replay** *(locked clocks)* | `1.93 µs` / `38.37 µs` | **`1.66 µs`** / **`34.61 µs`** | **-14.0% / -9.8% latency** |
-| **Standalone Stage 2 Desktop, 3D & HDMI Audio** (`3440×1440@50Hz`, `#1659`–`#1667`) | — | **`kmscube` `49.98 fps`**, **`glmark2-wayland` `6,182`**, **`vkmark` `11,392`**, `CursorImm` **`5.6 µs/move`**, async tearing flip **`102.1 fps`** *(2× refresh)*, 4K60 NVDEC **`154 fps`**, 4K60→AV1 **`87 fps`**, HDMI audio ELD + 48 kHz ALSA PCM | **0 Xid 56, clean unload** |
-
-### Cross-Architecture Verified Performance Highlights
-
-| GPU & Architecture | Measured Capability / Benchmark vs. Proprietary | Provenance |
+| GPU family | Path | Status ([details](docs/PARITY_AND_UNLOCKS.md)) |
 |---|---|---|
-| **Tesla P100** (`GP100`, 2× PCIe 16GB) | `p100_hbm_ndiv=62` (`837 MHz` HBM2): **+22% copy bandwidth** and **+7% 27B `llama.cpp` tok/s** vs. stock `580.178.04` (0/130 token diffs) | [#1](https://github.com/nvdriver/nvdriver/issues/1), [#141](https://github.com/nvdriver/nvdriver/issues/141) |
-| **GTX 1650** (`TU117`, 4GB, VFIO `master`) | `25/25` CUDA parity digests equal to stock `580.178.04`/`580.196.07`, H.264/HEVC NVENC/NVDEC bitstream parity, `3 GiB` CE-scrubbed `cuMemAlloc` in **`26 ms`** *(stock `26–28 ms`)*, 10/10 reloads | [field report](docs/FIELD-REPORT-gtx1650-tu117-vfio.md) |
-| **RTX A4500** (`GA102GL`, 20GB, bare metal) | `llama.cpp` vs. stock `620.73.04`: Qwen3.8-27B **`1,064.87 / 32.73 tok/s`** (`+2.5% / +1.3%`), gemma-4-26B **`3,497.15 / 105.09 tok/s`** (`+1.2% / +0.8%`) | [field report](docs/FIELD-REPORT-rtx-a4500-ga102gl.md) |
-| **RTX 3080 Ti** (`GA102`, bare metal) | Dual-4K@60Hz GNOME Wayland desktop (`DP-2` + `HDMI-1`), OpenGL `Xonotic` **`250 fps`**, Vulkan + sparse `Counter-Strike 2` *(Stage 1 modeset bridge)* | [#383](https://github.com/nvdriver/nvdriver/pull/383) |
-| **RTX 4070 Laptop** (`AD106M`, 8GB) | Cold CUDA `~0.28 s` vs. `~2.15 s` (**~7.7×**), 12/12 concurrent NVENC vs. 8/12 stock, `+12.8%` STREAM Triad at `+200/+2000` | [field report](docs/FIELD-REPORT-rtx-4070-mobile-ad106.md) |
-| **RTX 500 Ada Laptop** (`AD107GLM`, 4GB, VFIO `master`) | `26/26` CUDA parity digests equal to stock `580.196.07`, 12/12 concurrent NVENC, H.264/HEVC/AV1 `ffmpeg`, Vulkan 3D matching stock, 10/10 clean reloads | [field report](docs/FIELD-REPORT-rtx-500-ada-laptop-ad107-vfio.md) |
-| **RTX PRO 6000 Blackwell Server** (`GB202`, 2× VFIO, `#1104`/`#1118`) | BF16 **`426 TFLOPS`** *(stock `424–426`)*, FP8 **`~830 TFLOPS`/card** bit-exact, 2-GPU P2P **`43.5–43.6 GB/s`** (`can_device_access_peer=true` vs. `false` on stock), Qwen3-0.6B `56.9` vs. `54.7 tok/s` *(batch 1)* | [#1104](https://github.com/nvdriver/nvdriver/pull/1104), [#1118](https://github.com/nvdriver/nvdriver/pull/1118) |
-| **RTX 5060 Ti** (`GB206`, bare metal `master` & 2× VFIO) | Bare-metal `master`: PyTorch 2.11 bit-exact + `llama.cpp` at stock speed on 34 GB MoE ([#1541](https://github.com/nvdriver/nvdriver/issues/1541)); 2× VFIO contributor build (16 GiB BAR1): **+10.4–12.2%** tensor-split prefill vs. stock `615.71.09` | [50-series notes](docs/50-series-notes.md), [#499](https://github.com/nvdriver/nvdriver/issues/499) |
+| **Volta** (GV100: Tesla V100, Quadro GV100, Titan V) | pre-GSP, native | Tesla V100: live silicon verified against stock (0-diff), head-to-head numbers in [PERFORMANCE.md](docs/PERFORMANCE.md); Quadro GV100 verified on silicon; Titan V not yet tested on silicon |
+| **Ada Lovelace** (AD102–AD107: RTX 4060–4090, L4, L40) | GSP-RM | Live silicon verified on RTX 4060; Stage 2 desktop, video and HDMI audio on RTX 4060 |
+| **Ampere** (GA100, GA102–GA107) | GSP-RM | Community-verified on silicon (RTX A4500, RTX 3080 Ti desktop) |
+| **Turing** (TU102–TU117) | GSP-RM | Community-verified on silicon (RTX 2060, GTX 1650; RTX 2070 on stacked integration branches, not bare `master`) |
+| **Blackwell 2** (GB202–GB207: RTX 50, RTX PRO Blackwell) | GSP-RM | Partial hardware coverage |
+| **Pascal** (GP100–GP108) | pre-GSP, native | Partial hardware coverage |
+| **Maxwell 1 / 2** (GM107/GM108, GM200–GM206) | pre-GSP, native | Partial hardware bring-up |
+| **Hopper, Blackwell 1, Rubin** | GSP-RM | Wired and verified offline; no silicon yet |
+| **Tegra** (Jetson AGX Xavier) | SoC | Offline HALs; silicon bring-up pending |
 
-See [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md) for the full 43-chip architecture matrix, verified workload digests, and unlocked-restriction disassembly notes.
+- **Per GPU and per feature** (core, CUDA, graphics, display): [docs/GPU_SUPPORT_MATRIX.md](docs/GPU_SUPPORT_MATRIX.md)
+- **Performance vs. the proprietary driver:** [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
+- **Reports from real installs:** [docs/FIELD_REPORTS.md](docs/FIELD_REPORTS.md)
+- **What is still missing:** [Known limitations](#known-limitations--roadmap) and [docs/MILESTONES.md](docs/MILESTONES.md)
 
-### GGUF model loading
-
-`tools/llama_cpp_load.py` checks local GGUF metadata and shard numbering before launching
-the runtime. Supply free VRAM in MiB in visible device order. When weights exceed
-the total budget, the runtime fitter can choose the GPU split and expert placement.
-An explicit `--cpu-experts all` or `--cpu-experts N` uses manual placement and
-keeps all experts or the first N layers of experts in host memory. Manual GPU
-splits use the remaining budget on each device. File size estimates weight
-placement. The runtime also needs space for the KV cache and working buffers.
-
-```sh
-python3 tools/llama_cpp_load.py target/models/model.gguf --gpu-mib 30000,30000
-```
-
-`--run` times startup and reports CUDA model buffers. Warmup is disabled, and omitting
-`--prompt-file` supplies a placeholder prompt and generates zero tokens.
-Use `--binary` with a local `llama-completion` built for the model and GPU. Compare
-`--load-mode mmap` and `--load-mode dio` with a runtime that supports those options.
-Interpret startup timings in light of the operating system's page cache. Use the
-repository hardware gate and approved guest workflow before running on the V100s.
-[llama.cpp completion options](https://github.com/ggml-org/llama.cpp/blob/master/tools/completion/README.md)
-
-Add `--prompt-file` to measure prompt processing and decoding separately. The JSON
-report includes the runtime's processed token count and tokens per second for both
-phases. Tune `--threads` and `--threads-batch` independently when using CPU experts.
-`--batch-size`, `--ubatch-size`, and `--flash-attn` let you compare GPU settings.
-`--prompt-cache-dir` stores prompt state for repeat runs with the same model,
-runtime settings, and prompt. Use a directory you own with no other writers.
-Compare processed token counts when measuring a cache hit.
-
-```sh
-python3 tools/llama_cpp_load.py target/models/model.gguf --gpu-mib 30000,30000 \
-  --run --prompt-file prompt.txt --tokens 128 --prompt-cache-dir target/prompt-cache
-```
-
-Step 5 Preview requires a compatible runtime for its specific checkpoint. The
-experimental GGUF release documents a CUDA fork and the tested architectures.
-V100 loading and speed remain unverified here. [StepFun deployment guide](https://github.com/stepfun-ai/Step-5-Preview) · [Experimental GGUF runtime](https://huggingface.co/smalinin/Step-5-Preview-GGUF)
-
-### PyTorch training throughput
-
-`tools/pytorch_training_perf.py` compares gradient synchronization on every
-microbatch with synchronization at the end of each optimizer update. Both runs
-use the same effective batch. A four-microbatch update needs one synchronizing
-backward pass in the deferred mode. The benchmark reports tokens per second,
-wall time per update, and CUDA peak allocated memory when applicable. DDP uses
-gradient views into reduction buckets. Peak CUDA memory is measured after
-warmup and before report generation.
-
-```sh
-torchrun --standalone --nproc-per-node=2 tools/pytorch_training_perf.py --device cpu --accumulate 4
-```
-
-For an approved CUDA run, select `--device cuda` and use one process per GPU.
-`--fp16` enables CUDA autocast with gradient scaling, and `--fused-adamw` lets
-you measure the fused optimizer separately. The benchmark uses synthetic,
-device-resident batches. `train_update` accepts a sum-reduced loss. When
-training with masked labels across DDP ranks, pass the global valid-label count
-divided by world size as `loss_normalizer` on each rank. [PyTorch DDP guidance](https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html) · [PyTorch AMP examples](https://docs.pytorch.org/docs/stable/notes/amp_examples.html)
-
-### CUDA transfer and training diagnostics
-
-`python3 tools/perf_bench.py --queued-transfers` also measures pinned H2D and D2H
-copies queued on a private CUDA stream. Each timed batch waits for completion
-once. The benchmark checks the first and last words of each transfer outside
-the timed region. It releases the 512 MiB device-to-device destination buffer
-before allocating the 256 MiB pinned host buffer. [CUDA copy synchronization](https://docs.nvidia.com/cuda/cuda-driver-api/api-sync-behavior.html)
-
-The native CUDA DDP harness stores loss samples on-device and reads the full
-history once per GPU. The worker barriers still order forward and backward work
-before the peer reductions. Use the repository's existing hardware gates for
-live diagnostics.
-
+> [!WARNING]
+> This is a kernel driver under active development. A failed bring-up can hang the machine or leave the GPU
+> unusable until a power cycle. Test new hardware in a disposable VFIO VM first
+> ([docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md)).
 
 ---
 
-## GPU Support Matrix
+## Build nvdriver for your GPU
 
-GPU families targeted by this driver, ordered newest to oldest and grouped by silicon and display outputs. Silicon results apply to the named devices and workloads. Results that depend on open pull requests are described below the matrix.
+The step-by-step guide per distribution (Ubuntu/Debian, Arch/CachyOS, Fedora, NixOS, Secure Boot, upgrades,
+rollback) is [docs/INSTALL.md](docs/INSTALL.md). This section shows which pieces your GPU needs.
 
-- **Core:** kernel bring-up, Pre-GSP/GSP-RM boot, `nvidia-smi`/NVML, `hwmon`, clocks and power
-- **CUDA:** compute, UVM, PyTorch, `llama.cpp`, NCCL
-- **Graphics:** Vulkan and OpenGL 3D rendering, including headless/PRIME offload
-- **Display:** Linux desktop video output (KMS/DRM, DP/HDMI/eDP, Wayland/X11)
-- **vs. Proprietary:** measured speedup over the proprietary NVIDIA driver
+### 1. Prerequisites
 
-**Legend:** *(blank)* = supported target, not started · <img src="docs/assets/dial-25.svg" width="16" height="16" alt="25%" align="absmiddle" /> **25%** = offline HAL/firmware wired · <img src="docs/assets/dial-50.svg" width="16" height="16" alt="50%" align="absmiddle" /> **50%** = active silicon bring-up · <img src="docs/assets/dial-75.svg" width="16" height="16" alt="75%" align="absmiddle" /> **75%** = working on silicon (some dies or partial features) · <img src="docs/assets/dial-100.svg" width="16" height="16" alt="100%" align="absmiddle" /> **100%** = verified on silicon · `n/a` = no GPU-owned video outputs (headless or separate SoC display engine).
+- Linux `x86_64` or `arm64` with the kernel headers (`/lib/modules/$(uname -r)/build`)
+- Rust via `rustup` (the repository pins the toolchain and the `x86_64-unknown-none` target; on ARM64 run
+  `rustup target add aarch64-unknown-none`)
+- The NVIDIA userspace of the driver release you run (`libcuda.so`, `nvidia-smi`, ...)
 
-| GPU Series | Arch / Silicon | Core | CUDA | Graphics | Display | vs. Proprietary |
-|---|---|:---:|:---:|:---:|:---:|:---:|
-| **Rubin Datacenter** (`GR100`) | Rubin (`GR100`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - R620 GSP-RM arch profile and framing wired offline" /> | | | `n/a` | |
-| **Blackwell Datacenter** (`GB300`, `GB200`, `B300`, `B200`, `B100`) | Blackwell 1 (`GB100`/`GB102`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GSP-RM 620/580 + MMU V3 + FMC wired offline" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - MMU V3 + compute/CE classes wired offline" /> | | `n/a` | |
-| **RTX PRO Blackwell Server** (`RTX PRO 6000 Blackwell Server`) | Blackwell 2 (`GB202`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - GSP-RM boot and stock nvidia-smi on 2x RTX PRO 6000 Blackwell Server Edition in a VFIO guest (#1104)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - CUDA parity suite, PyTorch digests equal to stock (BF16 426 TFLOPS, FP8 ~830 TFLOPS/card), and 2-GPU P2P on 2x RTX PRO 6000 Blackwell Server Edition in a VFIO guest (#1104/#1118)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI scaffolding" /> | `n/a` | **~100%** BF16/FP8 + **P2P unlocked** (2× GB202, `#1104`/`#1118`) |
-| **RTX PRO Blackwell Workstation** (`6000`–`500`, Desktop & Laptop) | Blackwell 2 (`GB202`–`GB207`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GSP-RM 620/580 + MMU V3 wired offline" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - MMU V3 + compute/CE classes wired offline" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS/Vulkan UAPI + Blackwell 0xcd40 inline-to-memory wired (#417/#608)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Stage 1 & Stage 2 Blackwell CA display (0xca70-0xca7e) wired (#608/#621)" /> | |
-| **GeForce RTX 50 Series** (`5090`/`5090 D`, `5080`, `5070 Ti`, `5070`, `5060 Ti`, `5060`, `5050`, Desktop & Laptop; `GB10`; [50-series notes](docs/50-series-notes.md)) | Blackwell 2 (`GB202`–`GB207`/`GB20B`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - GB203 RTX 5070 Ti: GSP-RM 580 boot, open/close and clean unload on physical silicon (#1242); GB206 2x RTX 5060 Ti live GSP boot and PCIe P2P on the contributor fork (#430/#499/#609); GB207 RTX 5050 level-0 (#379); GB202/GB203 offline bring-up" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - CUDA and direct PCIe P2P LLM serving reported on 2x RTX 5060 Ti with 16 GiB BAR1 on the contributor fork (GB206, #430/#499/#609); RTX 5070 Ti CUDA smoke in a VFIO guest with 620.73.04 userspace (#896); 2x RTX 5080 and GB205 CUDA smoke with #991 stacked" /> | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Vulkan transfer and compute on RTX 5070 (GB205, 20/20 processes with #417+#991) and RTX 5070 Ti/5080 (GB203, with #991); PR #417 alone hit DEVICE_LOST, and Vulkan drawing remains pending" /> | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Blackwell CA display code (#608/#621), RTX 5050 connector bring-up (#189), and RTX 5070 Ti fbcon bring-up in PR #857" /> | **+10.4–12.2%** tensor-split prefill vs stock 615.71.09 (2× 5060 Ti, 16 GiB BAR1, [#499](https://github.com/nvdriver/nvdriver/issues/499)) |
-| **Hopper Datacenter** (`GH200`, `H200`, `H100`, `H800`, `H20`) | Hopper (`GH100`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GSP-RM + MMU V3 + FMC wired offline" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - MMU V3 + compute/CE classes wired offline" /> | | `n/a` | |
-| **Ada Datacenter Headless** (`L20`, `L4`, `L2`) | Ada (`AD104`/`AD107`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Ada GSP-RM 580 + 615.71.09 GMCAPI profiles (#619) + scrubber path wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Ada compute/UVM classes wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI scaffolding (#608)" /> | `n/a` | |
-| **Ada Workstation & Display Datacenter** (`L40S`, `L40`, `RTX 6000`–`500 Ada`; *RTX 500 Ada Laptop verified*) | Ada (`AD102`–`AD107`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on RTX 500 Ada Laptop GPU (AD107GLM, VFIO, #1595): GSP-RM 580.196.07 boot, nvidia-smi, 10/10 reloads with full booter-unload; Ada GSP-RM 580 + 615.71.09 GMCAPI profiles (#619)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - CUDA parity suite (26/26 digests equal to stock 580.196.07, #1616) and smoke, 12 concurrent NVENC sessions and H.264/HEVC/AV1 through ffmpeg on RTX 500 Ada Laptop GPU (AD107GLM, VFIO, #1595); MPS clients fail (#1625)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Vulkan instance, device, transfer, compute and offscreen draw matching stock 580.196.07 on RTX 500 Ada Laptop GPU (AD107GLM, #1425); OpenGL untested" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Stage 1 & Stage 2 Ada C7 display (0xc770-0xc77e) wired (#608/#620)" /> | |
-| **GeForce RTX 40 Series** (`4090`–`4050`, Desktop & Laptop; *4090, 4060, 4060 Laptop verified*; [40-series notes](docs/40-series-notes.md)) | Ada (`AD102`–`AD107`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on RTX 4090 (#236), RTX 4060 (AD107: auto 580.196.07 GSP-RM, nvidia-smi, hwmon, clean unload, #145/#167/#1026), and RTX 4060 Laptop (#540); GSP-RM 615.71.09 GMCAPI (#619) & Ada boot firmware install (#502)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - 77/77 CUDA parity suite + UVM + H.264/HEVC/AV1 NVENC/NVDEC (0 diffs vs stock 580.196.07) on RTX 4060 (AD107, #167/#1026), 37/37 CUDA parity checks on RTX 4090 (#236), and verified CUDA on RTX 4060 Laptop (#540)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on RTX 4060 (AD107, #1026/#1027/#1042/#1664/#1667): offscreen Vulkan 1.4 3D & EGL/GBM OpenGL ES 3.2 bit-identical to stock 580.196.07, plus standalone Stage 2 Wayland 3D (glmark2-wayland 6,182, glmark2-es2-wayland 6,605, vkmark 11,392, kmscube 49.98 fps)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on RTX 4060 (AD107, #1027/#1042/#1659-#1667) via standalone nvidia_rs_modeset + nvidia_rs_drm: HDMI-A-2 3440x1440@50Hz KMS/fbdev (0 Xid 56, HW DISP vblanks), Weston 16 Wayland, CursorImm 5.6 us/move, async tearing flip 102.1 fps, HDMI audio ELD + 48 kHz ALSA PCM, and clean unload; other AD102-AD106 cards pending" /> | **9.8×** cold init / **+3.0–15.4%** tuned BW / **12/12** NVENC (RTX 4060; **99.9–100%** warm parity — [details](docs/40-series-notes.md)) |
-| **Ampere Datacenter HBM** (`A100`, `A800`, `A30`; *A100 verified*) | Ampere (`GA100`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on 4x 80 GiB GA100 (PCIe Gen4 x16, GSP-RM 580/615, 8-lane CE scrubber, 80 GiB BAR1, HBM2e DDLL, #378) + A100 PCIe 40 GB NVGI PROM/V2 FWSEC (#585)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified full GA100 compute, 4-GPU tensor-parallel LLM serving, AMD EPYC static BAR1 P2P, and POSIX FD VMM IPC (#378)" /> | | `n/a` | |
-| **Ampere Datacenter PCIe Headless** (`A16`, `A10`, `A10G`, `A2`) | Ampere (`GA102`/`GA107`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GA10x GSP-RM 580 + 615.71.09 GMCAPI profiles (#619) wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GA10x compute/UVM classes wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI wired (#608)" /> | `n/a` | |
-| **Ampere Workstation & Display Datacenter** (`A40`, `RTX A6000`–`A400`; *RTX A4500, A400 verified*) | Ampere (`GA102`–`GA107`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on RTX A4500 (GA102GL, #504) and RTX A400 (GA107GL, #629) with nvidia-smi, hwmon, and clean rmmod; GA104/GA106 pending" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified CUDA + llama.cpp bench parity on RTX A4500 (#504) and CUDA/UVM smoke on RTX A400 (#629)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI wired (#608)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Stage 1 modeset bridge & Stage 2 standalone nvidia_rs_modeset/drm wired (#608)" /> | |
-| **GeForce RTX 30 Series** (`3090 Ti`–`3050`, `RTX 2050`/`MX570`; *3090, 3080 Ti, 3060, 3080 Ti/3050/3050 Ti Laptop verified*) | Ampere (`GA102`–`GA107`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on RTX 3090 (#25/#562), RTX 3080 Ti (#383), RTX 3060 (GA106 R620 GSP-RM #363 + SR-IOV/vGPU #364), RTX 3080 Ti Laptop (GA103, #522), and RTX 3050/3050 Ti Laptop (#147/#187); GSP-RM 615.71.09 (#619)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified CUDA + PyTorch stock parity on RTX 3090 (#25/#562), 11.1 GB/s CE P2P on GA103 (#522), and CUDA 12 matrix on RTX 3050 Laptop (#187)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live OpenGL (Xonotic 250 fps) + Vulkan/sparse (CS2) on RTX 3080 Ti (#383), Vulkan 1.4/OpenGL 4.6/Blender 5.3 EEVEE on RTX 3060 (GA106, #363), and Vulkan 1.4 on GA107M (#266)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live Dual-4K@60Hz GNOME Wayland desktop (DP-2 + HDMI-1) on RTX 3080 Ti (#383) via modeset bridge + Stage 2 standalone nvidia_rs_modeset/drm (#608)" /> |  |
-| **Ampere Mining** (`CMP 170HX`, `90HX`, `70HX`; *CMP 170HX verified*) | Ampere (`GA100`/`GA102`/`GA104`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Unlocked in CMP_UNLOCK_PRODUCTS; verified live GA100/CMP 170HX GSP-RM 580/615 bring-up & HBM2e DDLL (#378) + CMP 90HX bring-up (#57)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live GA100/CMP 170HX compute & multi-GPU tensor-parallel LLM serving (#378)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Headless PRIME render offload scaffolding (#172)" /> | `n/a` | |
-| **Tesla T4** | Turing (`TU104`) | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Turing FWSEC-FRTS, SEC2 booters & TU104 scrubber landed (#267/#268/#590); T4 bring-up (#3)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Turing compute/CE classes wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI wired (#608)" /> | `n/a` | |
-| **Quadro RTX / TITAN RTX / T-Series** (`RTX 8000`–`3000`, `T1200`–`T400`) | Turing (`TU102`–`TU117`) | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Turing GSP-RM booters & TU104 SEC2 scrubber landed (#267/#590); Quadro RTX 6000 (#39) and Quadro RTX 4000 (TU104, #544) level-9 bring-up" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Turing compute/CE classes wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI wired (#608)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Stage 1 modeset bridge & Stage 2 standalone nvidia_rs_modeset/drm wired (#608)" /> | |
-| **GeForce RTX 20 Series** (`2080 Ti`–`2060`, Desktop & Laptop; *2060 verified*) | Turing (`TU102`–`TU106`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live GSP-RM boot on RTX 2060 (TU106, #436); bundled TU102/TU116 booters, TU104 SEC2 scrubber (#590), and 580.178.04/580.196.07 support (#267/#268)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified 25/25 CUDA Parity Suite digests matching stock 580.178.04 on RTX 2060 (TU106, #436)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI wired (#608)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Stage 1 modeset bridge & Stage 2 standalone nvidia_rs_modeset/drm wired (#608)" /> | |
-| **GeForce GTX 16 Series** (`1660 Ti`–`1630`, Desktop & Laptop; `MX550`/`MX450`; *1650 verified*) | Turing (`TU116`–`TU117`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Live GSP-RM boot, nvidia-smi, 10/10 warm reloads and FLR recovery on GTX 1650 (TU117, VFIO, #1535); GSP-RM boot on GTX 1660 SUPER (PR #845)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - 25/25 CUDA parity digests equal to stock 580.178.04/580.196.07 and H.264/HEVC NVENC/NVDEC bitstream parity on GTX 1650 (TU117, VFIO, #1535); native CUDA checks on GTX 1660 SUPER (PR #845)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI wired (#608)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Stage 1 modeset bridge & Stage 2 standalone nvidia_rs_modeset/drm wired (#608)" /> |  |
-| **Turing Mining** (`CMP 50HX`, `40HX`, `30HX`; *CMP 50HX verified*, [field report](docs/FIELD-REPORT-cmp-50hx-tu102.md), [confirming run](https://github.com/nvdriver/nvdriver/issues/1958#issuecomment-7944244474), [64 MiB run](docs/cmp50hx-bar1-64m-confirm-v1-2026-12-22-1032.md), [workloads run](docs/cmp50hx-workloads-confirm-v1-2026-12-22-1041.md)) | Turing (`TU102`/`TU106`/`TU116`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on CMP 50HX (TU102, 10de:1e09; #1954/#2091/#2185/#2211) on master b2e8705d at both BAR1 16 GiB (ReBAR) and 64 MiB dynamic BAR1 (enable_resizable_bar=0; dynamic window active, BAR1 64 MiB): GSP-RM 580.178.04 boot, BAR1 check, nvidia-smi -L/-q/--query-gpu, hwmon, temperature/power/clocks, live nvidia-smi -pl 200->225 W, clean reload; default enable_resizable_bar=1 auto-expands 64 MiB to 16 GiB at probe; 40HX/30HX untested" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on CMP 50HX (TU102; #1954/#1958) on master b2e8705d at BAR1 16 GiB and 64 MiB dynamic BAR1: CUDA parity suite 37/37 checks and 25/25 digests equal to stock 610.43.03, mt-stress JSON equal, cu_bench HtoD/DtoH/DtoD/memset equal to stock, PyTorch 2.13 CUDA parity 12/12 checks equal (10 digests + 2 booleans), llama.cpp SmolLM2-135M completion/bench parity; Addressing Mode/pageable_memory_access, total_mem, the GPU Shutdown/Memory Max Operating Temp and Retired Pages fields (#1958) and non-CUDA workloads remain open; 40HX/30HX untested" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Headless PRIME render offload scaffolding (#172)" /> | `n/a` | |
-| **Tesla V100** (`SXM2`, `SXM3`, `PCIe 16GB/32GB`, `V100S`; [V100 notes](docs/v100-notes.md)) | Volta (`GV100`) | <img src="docs/assets/dial-100.svg" width="18" height="18" alt="100% verified" title="100% - Verified on 8x V100-SXM2-32GB & 4x V100-SXM2-16GB (NVML, hwmon, live 5 Hz nvidia-smi -pl governor, NVLink 2.0, S3/RTD3, Xid 13/31/32/48 RC recovery, PMU VOLT dynamic V/F up to 1530 MHz + P8 300 MHz/650 mV idle, nvdriver-tune #1196/#1216/#1676/#1697/#1703/#1862/#1871)" /> | <img src="docs/assets/dial-100.svg" width="18" height="18" alt="100% verified" title="100% - 77/77 CUDA Parity Suite, 8-GPU PyTorch/NCCL, llama.cpp, vLLM Host KV (#566), H.264/HEVC NVENC/NVDEC (0 diffs), plus 12-replica llama-server & 4-GPU Whisper/Applio bare-metal production runs (#1196/#1216)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM render node & modeset bridge wired; full Vulkan/GL 3D validation pending" /> | `n/a` | **+26.6%** BW / **+9.7–13.5%** FP16 / **-38.5%** idle W ([details](docs/v100-notes.md)) |
-| **Quadro GV100 / TITAN V** (*Quadro GV100 32GB verified*) | Volta (`GV100`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified on 6x physical Quadro GV100 32GB (10de:1dba, VGA class 0x030000, display-aware VRAM placement, PDISP preserve, NVDEC VPR scrub via fuse 0x2167c, 256 MiB BAR1 partial PDE0, per-rail boot-voltage NAFLL cap, NVLink 2.0, nvidia-smi, hwmon, clean rmmod/reload); TITAN V (0x1d81) silicon test pending" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live CUDA SAXPY + 27.46 GiB full-VRAM sweeps (covering former VPR range) across all 6x Quadro GV100 32GB alongside 2x Tesla V100 16GB (8/8 GPUs, 0 errs, 0 ECC errors); TITAN V silicon test pending" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/modeset bridge wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Display/DCB/KMS scaffolding; scanout pending" /> | |
-| **CMP 100-210** | Volta (`GV100`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Unlocked in CMP_UNLOCK_PRODUCTS; verified live on 0x1df4 12 GB (#399) with HBM2 unlock; 0x1d84 WPR1 unload open (#558)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified 96.8 TFLOPS FP16 GEMM on 0x1df4 (#399); shares verified GV100 CUDA/UVM stack" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Headless PRIME render offload scaffolding" /> | `n/a` | |
-| **Jetson AGX Xavier** (`Tegra194`, integrated) | Volta Integrated (`GV11B`, `sm_72`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GV11B arch profile + VoltaIntegrated MMU (#355), opt-in tegra_gv11b=1 platform driver/firmware loader/sysmem BAR2/IRQs (#385/#435), power/hwmon/DVFS/NVML/runtime PM (#443/#444/#467/#594/#602), privring/sysmem FB (#468) wired offline; silicon bring-up pending" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - sm_72 RM API/sysmem USERD (#356/#438), Volta UVM arch 0x150 + 40-bit DMA (#439/#593/#601), sysmem GR/FECS/GPCCS (#469), PMU HS ACR (#470) wired offline; runtime silicon execution pending" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Volta 3D 0xc397 / 2D 0x902d GR0 classes (#440) + opt-in tegra_gv11b=1 render-only DRM node (#441) wired offline; Tegra scanout stays on tegra-drm" /> | `n/a` | |
-| **Tesla P100** (`SXM2`, `PCIe 12GB/16GB`) | Pascal (`GP100`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on 2x/4x Tesla P100-PCIe-16GB (#1/#141): nvidia-smi, 1328 MHz core clock plan, stepped HBM2 overclock to 837/850.5 MHz (#1/#207), physical capacity guard (#599), live CE caps (#352)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live 2-GPU 27B llama.cpp matching stock 580.178.04 token-for-token (0/130 diffs at 837 MHz HBM2, #1/#141) + pre-GSP UVM L2 cache eviction (#568)" /> | | `n/a` | **+22%** BW / **+7%** tok/s (837 MHz HBM2) |
-| **Tesla P40 / P6 / P4** | Pascal (`GP102`/`GP104`) | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Live nvidia-smi on physical P40 (#177/#339) and Tesla P4 stages 0-9 (#586), NVDEC VPR scrubber (#433), XP PCIe Gen3 retrain (#524)" /> | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - GP102/GP104 CUDA bring-up (#177/#339/#358/#545/#554) and UVM L2 eviction work (#568). Tesla P4 signed CUDA and IPC reported on draft PR #897" /> |  | `n/a` |  |
-| **Quadro Pascal & TITAN** (`Quadro GP100`, `P6000`–`P400`, `TITAN Xp`, `TITAN X`; *P2000 Mobile verified*) | Pascal (`GP100`–`GP107`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live bring-up & signed-PMU automatic boost on Quadro P2000 Mobile (GP107, #332), NVDEC VPR scrubber (#433), XP PCIe Gen3 retrain (#524)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live CUDA runtime on Quadro P2000 Mobile (GP107, #332) + GP102/GP104/GP106 Pascal CUDA runtime (#358/#545)" /> | | | |
-| **GeForce GTX 10 / GT 10 Series** (`1080 Ti`–`1010`, Desktop & Laptop; `MX350`–`MX150`; *1080 Ti, 1070 Ti, 1070 verified*) | Pascal (`GP102`–`GP108`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on GTX 1080 Ti (GP102: Boost 3.0 1961 MHz, GDDR5X 5505 MHz, PMU fan curve, VPR scrub, PCIe Gen3 #433/#476/#483/#524/#530/#545), GTX 1070 Ti (GP104: Boost 3.0 & GDDR5 P0 #554), 2x GTX 1070 (#358/#628), GTX 1080 (#616), and GTX 1050 Ti (#332/#345)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live CUDA runtime on GP102 GTX 1080 Ti (#545/#411/#476/#530), GP104 GTX 1070 Ti (#554) & 2x GTX 1070 (#358/#628), GP106 (#358), and GP107 (#332), plus UVM L2 cache eviction (#568) and TLB PRI_FIFO_EMPTY (#611)" /> | | | |
-| **Pascal Mining** (`P102-100`, `P104-100`, `P106-100`, `P106-090`; *P106-100 verified*) | Pascal (`GP102`–`GP106`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - P102-100 unlocked (#342); verified live P106-100 (GP106) bring-up with FECS boot-interrupt ack (#358); XP PCIe Gen3 retrain (#524)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live GP106 CUDA runtime on P106-100 (#358) + GP102/GP104 Pascal CUDA runtime (#545/#358)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Headless PRIME render offload scaffolding (#172)" /> | `n/a` | |
-| **Tesla Maxwell** (`M60`, `M40`, `M10`, `M6`, `M4`) | Maxwell 2/1 (`GM20x`/`GM107`) | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Pre-GSP HALs + Tesla M10 product admission (#270), CE caps (#286), per-FBPA CSTATUS VRAM sizing (#617), TLB PRI_FIFO_EMPTY sync (#611), and GM200 M40 cold POST on PR #858" /> | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Tesla M40 24 GB CUDA kernels and copies reported on the opt-in GM200 path in PR #858" /> |  | `n/a` |  |
-| **Quadro Maxwell & TITAN** (`M6000`–`M520`, `K2200`–`K620`, `NVS 810`, `GTX TITAN X`) | Maxwell 2/1 (`GM20x`/`GM107`) | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Active community GM200 TITAN X bring-up (#24) + per-FBPA VRAM sizing (#617) and TLB sync (#611)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Maxwell MMU V1 & compute classes wired offline" /> | | | |
-| **GeForce GTX 900 Series** (`980 Ti`–`950`, Desktop & Laptop) | Maxwell 2 (`GM200`–`GM206`) | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Active community GM204 GTX 970 (#615/#617 per-FBPA VRAM sizing) and GM206 GTX 960 bring-up (#84/#338 silicon class list, CE/GR/FIFO topology) + TLB sync (#611)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Maxwell MMU V1 & compute classes wired offline" /> | | | |
-| **GeForce GTX 750 Ti / 750 / 745 & `800M`/`900M`** (`940MX`/`MX130`/`MX110`) | Maxwell 1 (`GM107`–`GM108`) | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - GM10x HALs, live telemetry/clocks/VBIOS (#1185/#1314/#1279/#1450/#1456), copy-engine admission (#1045/#1144/#1192/#1354), and GM108 940MX cold POST (PR #693)" /> | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Master still stops at GPFIFO_SCHEDULE on GM107; single-topic GM107 CUDA split tracked in #1337 (superseding idle #643/#645 and closed #856). Development branches: CUDA samples on M2000M (#245); CUDA and llama.cpp on 750 Ti and M10" /> |  |  |  |
+### 2. What your GPU needs
 
-Notes:
-- **vs. Proprietary** shows real-silicon deltas vs. stock NVIDIA drivers. On Tesla V100 (`v100_hbm_ndiv=82`), that is `+26.6%` STREAM Triad HBM2 bandwidth (`1,040.75 GB/s`, up to `+26.8%` / `1,041.72 GB/s`), `+9.7%–13.5%` FP16 Tensor Core GEMM (`1425–1530 MHz`), `+12.3%–13.2%` `llama.cpp` prompt eval, and `-38.5%` P8 idle power (`25.83 W` vs. `42.0 W`); on RTX 4060 (`AD107`), `9.8×` faster cold-start CUDA init, `+3.0%–15.4%` tuned VRAM bandwidth (`disable_cuda_p2=1` / clock offsets), `12/12` concurrent NVENC streams, and `99.9%–100%` warm-GPU bandwidth/Tensor parity; on 2× Tesla P100 (`p100_hbm_ndiv=62`, `#1`), `837 MHz` HBM2 adds `+22%` copy bandwidth and `+7%` 27B LLM generation speed with 0/130 token diffs; on 2× RTX 5060 Ti (`GB206`), direct PCIe P2P delivered `+10.4–12.2%` tensor-split prefill throughput over stock `615.71.09` across the three tested prompt lengths on the contributor build with 16 GiB BAR1 per card. [#499](https://github.com/nvdriver/nvdriver/issues/499) Other GPUs will fill in as head-to-head benchmarks are run.
-- **RTX 5060 Ti report conditions.** The paired tests used [jimdawdy-hub/nvdriver at `a7d6b73`](https://github.com/jimdawdy-hub/nvdriver/tree/a7d6b73bef722254cfbb895e8247f586dece4552) with 16 GiB BAR1 per card. On the same build with 256 MiB windows, the peer-enabled model suites passed 0 of 24 Qwen cases and 0 of 7 DeepSeek cases. [#430](https://github.com/nvdriver/nvdriver/issues/430)
-- **Tesla V100 (`GV100`) report conditions.** Paired VFIO benchmarks on physical Tesla V100-SXM2-32GB vs. stock `580.178.04`, bare-metal 8× V100-SXM2-32GB & 4× V100-SXM2-16GB production runs, built-in HBM2/V/F unlocks (`#1196`/`#1216`/`#1676`), and automatic per-GPU calibration (`nvdriver-tune`, `#1697`/`#1703`) are summarized in [docs/v100-notes.md](docs/v100-notes.md) (full tables in [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md#verified-workloads--subsystem-parity-gv100-tesla-v100)).
-- **RTX 4060 (`AD107`) report conditions.** Paired VFIO benchmarks on the same physical RTX 4060 (`10de:2882`) vs. stock `580.196.07` — plain-English summary, hardware-fuse notes, and out-of-the-box vs. warm-GPU results are in [docs/40-series-notes.md](docs/40-series-notes.md) (full tables in [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md#head-to-head-performance-benchmark-ad107-geforce-rtx-4060), logs in [#1042](https://github.com/nvdriver/nvdriver/pull/1042#issuecomment-7533208463)).
-- **Tegra / Jetson and older GPUs:** `Jetson AGX Xavier (T194 / GV11B)` offline core, UVM, and render-only DRM bring-up is wired (`platform_driver`/firmware loader/sysmem BAR2/IRQs `#385`/`#435`, render-only DRM `#441`, privring/sysmem FB/PDB TLB `#468`, sysmem GR/FECS/GPCCS `#469`, PMU HS ACR `#470`, Volta UVM `0x150` `#593`, runtime PM/fault recovery `#594`); `Jetson Orin (T234)` and `Thor (T264)` are not supported yet. Pre-Maxwell GPUs (Kepler, Fermi, Tesla) are outside the `580.x` driver scope.
-- To test a card on real hardware, see [docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md). For the full 43-chip tuple table, verified workload digests, and disassembly notes on unlocked restrictions, see [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md).
+| Your GPU | Driver path | Firmware | Desktop |
+|---|---|---|---|
+| Maxwell, Pascal | pre-GSP (native Rust) | pre-GSP firmware packs, extracted by `./install.sh` from the installed stock `580.178.04` package | see the [matrix](docs/GPU_SUPPORT_MATRIX.md) |
+| Volta (GV100) | pre-GSP (native Rust) | `gv100.fw`, extracted by hand (below) | Tesla V100: datacenter card, no display; Quadro GV100 / TITAN V: display scaffolding, scanout pending ([matrix](docs/GPU_SUPPORT_MATRIX.md)) |
+| Turing, Ampere, Ada, Hopper, Blackwell | GSP-RM | stock `580.178.04` `gsp_*.bin`, copied by `./install.sh` from the installed stock package. **Ada** also needs the four R580 boot files under `nvidia/ad102/` (`bootloader-580.bin`, `booter_load-580.bin`, `booter_unload-580.bin`, `scrubber-580.bin`): when they are missing, `./install.sh` extracts them from the `580.178.04` kernel object and stops if it finds none (set `GSP_RM_OBJECT`, [docs/MODULE_PARAMETERS.md](docs/MODULE_PARAMETERS.md#install--module-options)). A driver profile such as `615.71.09` boots **AD10x only**, but sets the RM interface of the whole module, and needs its own release's firmware ([docs/DRIVER_PROFILES.md](docs/DRIVER_PROFILES.md)) | Stage 1 (modeset bridge) or Stage 2 (standalone) |
 
-### Hardware results from open pull requests
+`./install.sh` does not download firmware: it extracts or copies it from the stock NVIDIA package on the machine.
+Install the matching package first, or put the firmware in place yourself ([docs/INSTALL.md](docs/INSTALL.md)).
 
-These results were reported by contributors on the tested PR builds.
+### 3. Build and install
 
-| GPU | Reported result | Evidence |
-|---|---|---|
-| RTX 5070 Ti (`GB203`, `10de:2c05`) | Visible fbcon on two monitors. Unload emitted a warning. Wayland/X11, cursor, and hotplug tests are pending. A separate VFIO test reported CUDA smoke with R620.73.04 userspace and R580.178.04 firmware (R620 ABI/teardown fix merged in `#896`). | [#857](https://github.com/nvdriver/nvdriver/pull/857), [#896](https://github.com/nvdriver/nvdriver/pull/896) |
-| RTX 5070 (`GB205`) | Vulkan transfer and compute ran on silicon (`#417` merged). Vulkan drawing and display output remain unverified in this report. | [#417](https://github.com/nvdriver/nvdriver/pull/417) |
-| RTX 3060 Ti (`GA104`) and RTX 3090 (`GA102`) | With a 256 MiB BAR1, the original PR reported desktop scanout and `vkcube` on a 3060 Ti. The port reported successful Vulkan device creation on a 3090 (both PRs closed). | [#556](https://github.com/nvdriver/nvdriver/pull/556), [#843](https://github.com/nvdriver/nvdriver/pull/843) |
-| Tesla P4 (`GP104`, `10de:1bb3`) | CUDA, cross-process IPC, and a 32-token LLM run matched stock R580.178.04 in paired VFIO guests. CUDA usable memory was about 431 MiB lower and the CUDA parity workload took 57 s vs 11 s on stock. Video engines are pending. | Draft [#897](https://github.com/nvdriver/nvdriver/pull/897) |
-| Tesla M40 24 GB (`GM200`, `10de:17fd`) | Opt-in cold POST, CUDA kernel launches, and copies under R580 userspace. Memory ran at the boot clock. | [#858](https://github.com/nvdriver/nvdriver/pull/858) |
-| GTX 750 (`GM107`, `10de:1381`) and GeForce 940MX (`GM108`, `10de:134d`) | GTX 750 reached GR firmware and golden-context initialization. GeForce 940MX completed cold POST and reported 2 GiB VRAM. The GM108 CUDA context is still incomplete. | [#643](https://github.com/nvdriver/nvdriver/pull/643), [#645](https://github.com/nvdriver/nvdriver/pull/645), [#693](https://github.com/nvdriver/nvdriver/pull/693), draft [#856](https://github.com/nvdriver/nvdriver/pull/856) |
-| GTX 750 Ti (`GM107`, `10de:1380`) | After stock R580.178.04 prepared the card, the first `nvidia_rs` load passed a 64-word CUDA smoke test. llama.cpp ran MiniCPM5-1B Q4_K_M with all 25 layers on CUDA at 104.25 tokens/s prompt and 9.79 tokens/s generation in one run. The build combined SAFry76's Tesla M10 series, Dino Vitale's #611 TLB fixes, Scottcjn's #617 VRAM sizing and h4rm0n1c's #1045 copy-engine order. gdevenyi's #643 and #645 carry the equivalent FIFO, MMU and GR work upstream. Separate native-POST builds without stock preparation complete POST, then stall in CUDA context creation. | [Tested commit](https://github.com/h4rm0n1c/nvdriver/commit/7a1e1a4acb3947fc6eb03ab0b06fcfa8d61ac45a), [M10 series](https://github.com/SAFry76/nvdriver/commit/f74c58a9841043fe25c12a8183dcfca23b0c12b9), [#611](https://github.com/nvdriver/nvdriver/pull/611), [#617](https://github.com/nvdriver/nvdriver/pull/617), [#1045](https://github.com/nvdriver/nvdriver/pull/1045), [#643](https://github.com/nvdriver/nvdriver/pull/643), [#645](https://github.com/nvdriver/nvdriver/pull/645), [native POST report](https://github.com/nvdriver/nvdriver/issues/245#issuecomment-7541495746) |
-| Tesla M10 (`GM107`, `10de:13bd`, 4× 8 GiB dies) | On stock-prepared die 3 (`0000:08:00.0`), development branch `m10-gm107-cuda-31338120` (`5540d3c3`) ran CUDA smoke tests, kernels, and a 139-cell sparse-read sweep (`128 KiB` big pages). `llama.cpp` output matched stock R580.178.04 byte for byte (94%/98% pp/tg with userspace clocks). On `master` (`0bf821c5`, post-#617), `nvidia-smi` matches stock at 8192 MiB and `cuDeviceTotalMem` reports 7680 MiB versus 8120 MiB on stock; GM107 CUDA is being split into single-topic PRs under #1337. | [#245](https://github.com/nvdriver/nvdriver/issues/245), [#617](https://github.com/nvdriver/nvdriver/pull/617), [#1337](https://github.com/nvdriver/nvdriver/issues/1337), [#1381](https://github.com/nvdriver/nvdriver/issues/1381), [`5540d3c3`](https://github.com/SAFry76/nvdriver/commit/5540d3c3) |
-
-The Pascal desktop, workstation, and mining CUDA cells include development-branch tests. On `master` (`2294243b`), a GTX 1060 3GB (`GP106`, `10de:1c02`) reaches `nvidia-smi`, but CUDA context creation fails with error 999 ([#1593](https://github.com/nvdriver/nvdriver/issues/1593), [#1616](https://github.com/nvdriver/nvdriver/issues/1616)). Quadro P2000 Mobile, GTX 1080 Ti, GTX 1070, and P106-100 reports describe their specific branches and workloads. [#332](https://github.com/nvdriver/nvdriver/pull/332), [#545](https://github.com/nvdriver/nvdriver/pull/545), [#628](https://github.com/nvdriver/nvdriver/issues/628), [#358](https://github.com/nvdriver/nvdriver/pull/358)
-
----
-
-## Quick Start
-
-For a step-by-step distro install guide (Ubuntu/Debian, Arch/CachyOS, Fedora, NixOS, Secure Boot, upgrading, troubleshooting, and rollback), see [docs/INSTALL.md](docs/INSTALL.md).
-
-### Prerequisites
-- Linux `x86_64` or `arm64` (`aarch64`) with kernel headers (`/lib/modules/$(uname -r)/build`)
-- Rust toolchain with the `x86_64-unknown-none` (or `aarch64-unknown-none`) target
-- Existing NVIDIA userspace libraries (`libcuda.so`, `nvidia-smi`, etc.)
-
-### Build & Validate
 ```sh
-# Build nvidia_rs.ko and run the 36-step unit, oracle, QEMU guest & kernel-hygiene gate
-sh tools/validate_all.sh
-
-# ARM64 / SBC PCIe build (RK3588, Ampere Altra, Apple Silicon Linux)
+# Build nvidia_rs.ko and the companion modules (nvidia_rs_modeset.ko, nvidia_rs_drm.ko, nvidia_rs_peermem.ko)
+make modules
+# ARM64 / SBC PCIe boards (RK3588, Ampere Altra, Apple Silicon Linux)
 ARCH=arm64 make modules
 
-# Optional: x86_64 Unicorn binary oracles & companion module bridges
-python3 tools/mock_gv100_diff.py
-make uvm-bridge && python3 tools/check_uvm_symbol_conformance.py
-make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
-# bridge for the stock nvidia-modeset.ko of a driver profile (ga10x_gsp_rm=615.71.09; 615 interface form)
-make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09
+# Optional: the offline checks of the gate (unit, oracle, QEMU guest and kernel-hygiene checks)
+sh tools/validate_all.sh --offline
+
+# Install: firmware, /etc/modprobe.d/nvdriver.conf, udev rules, Secure Boot MOK signing
+./install.sh
 ```
 
-### Install & Module Options
-Run `./install.sh` to install with `runtime_engines=1`, `pci_target=*`, and `BIND_DEV_NODES=1`. It extracts pre-GSP firmware packs, copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, handles Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility (pass `SKIP_VOLTA_FOREVER=1` to skip). Any `MODPROBE_ARGS` you pass are saved to `/etc/modprobe.d/nvdriver.conf` so they persist across reboots. `./uninstall.sh` unloads the modules and removes the files the installer wrote (`REMOVE_FIRMWARE=1` also deletes `/lib/firmware/nvidia-rs`). If the stock `nvidia` module is loaded, the uninstaller leaves `nvidia-persistenced` running.
+> [!CAUTION]
+> The full `tools/validate_all.sh` (without `--offline`) ends with a live step that loads `nvidia_rs.ko` into the
+> running kernel. Do not run it on a shared or personal machine ([CONTRIBUTING.md](CONTRIBUTING.md)).
+>
+> With Secure Boot on, `mokutil --sb-state` must work and a MOK key must be enrolled before `./install.sh`: the
+> installer signs the modules only when it sees Secure Boot, but unloads the stock modules either way, and an unsigned
+> replacement then fails to load. See [Step 3 of docs/INSTALL.md](docs/INSTALL.md#step-3--check-secure-boot-if-enabled).
 
-For a targeted Ada GPU using the native GSP path, the installer stages missing R580 boot firmware before unloading drivers. If the 580.178.04 open-kernel object is outside the distro source tree, set `GSP_RM_OBJECT=/path/to/kernel-open/nvidia/nv-kernel.o_binary`. Set `EXTRACT_FIRMWARE=0` to manage extracted firmware yourself.
+The module options (clocks, HBM tuning, P2P, NVENC, hwmon, GSP-RM version) are in
+[docs/MODULE_PARAMETERS.md](docs/MODULE_PARAMETERS.md).
 
-Or set options directly in `/etc/modprobe.d/nvdriver.conf`:
+### 4. Bridges for the stock modules
 
-```text
-options nvidia_rs pci_target=* runtime_engines=1
-```
+`nvidia_rs.ko` has UVM built in and ships its own display modules. The bridges let NVIDIA's **stock** modules run on
+top of it instead:
 
-> **UVM bridge PMA window (`uvm_pma_window`):** On GV100 and pre-GSP GPUs, the UVM bridge PMA window defaults to disabled (`uvm_pma_window=0`, fail-closed `(0, 0)`) so the RM user heap keeps all available VRAM and `nvidia_rs_uvm_bridge` receives no PMA frames. If you load `nvidia_rs_uvm_bridge` for UVM PMA allocations, pass `uvm_pma_window=1` (for example in `/etc/modprobe.d/nvdriver.conf` or `MODPROBE_ARGS`).
+| Bridge | Build | Lets you load |
+|---|---|---|
+| `nvidia_rs_modeset_bridge.ko` | `make modeset-bridge` | stock `nvidia-modeset.ko` and `nvidia-drm.ko` (Stage 1 desktop, 580 driver) |
+| the same, for a driver profile | `make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09` | the stock modules of that release (with `ga10x_gsp_rm=615.71.09`; that release's `nvidia/615.71.09/gsp_ga10x.bin` and `ucodes_ga10x.bin` must be installed by its own driver, [docs/DRIVER_PROFILES.md](docs/DRIVER_PROFILES.md)) |
+| `nvidia_rs_uvm_bridge.ko` | `make uvm-bridge` | stock `nvidia-uvm.ko` |
 
-Key module parameters:
-- `v100_hbm_ndiv=0` *(default = stock `877.5 MHz`, runtime-writable `0644`)*: GV100 / CMP 100-210 HBM2 clock divider. Opt in to `82` (`1107 MHz` V100S spec / +26.2%), `80` (`1080 MHz` / +23%), or `78` (`1053 MHz` / +20%). One V100-PCIe-32GB field report saw hangs or NaN results at 1107 and 1053 MHz while stock clocks ran clean; stability varies by card ([Issue #76](https://github.com/nvdriver/nvdriver/issues/76)).
-- `v100_hbm_ndiv_map=""` *(optional, runtime-writable `0644`)*: Per-BDF GV100 HBM2 NDIV overrides (e.g. `v100_hbm_ndiv_map="0000:81:00.0=67,82:00.0=82"`), falling back to `v100_hbm_ndiv`.
-- `p100_hbm_ndiv=0` / `ga100_hbm_ndiv=0` *(opt-in, runtime-writable `0644`; plus `p100_hbm_ndiv_map` / `ga100_hbm_ndiv_map`)*: Multi-gen HBM2/HBM2e clock dividers for GP100 and GA100 (see `tools/hbm_gate.py`).
-- `gddr5x_timing_profile=0` *(opt-in, runtime-writable `0644`; plus `gddr5x_timing_map`)*: Runtime GDDR5X memory timing controller for Pascal GP102/GP104.
-- `v100_p0_gpc_ndiv=511` *(default, runtime-writable `0644`, auto from VBIOS VPSTATE, capped at `172` / `1290 MHz` while NAFLL runs rigid open-loop `SW_OVERRIDE_NDIV`)*: GV100 dynamic P0 GPC NAFLL divider; writable live via `/sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv` (plus `v100_p0_gpc_ndiv_map` for per-BDF overrides, or automatic per-card calibration via [`nvdriver-tune`](docs/AUTO_TUNE.md)). Explicit overrides such as `190` (`1425 MHz`) or `204` (`1530 MHz`) use PMU VOLT V/F scaling when `v100_pmu_volt=1`. The parameter always reads back the requested value; when the boot-voltage cap lowers a request, `dmesg` shows a `GV100 P0 GPC NDIV request capped` line with the requested and applied NDIV/MHz once per distinct capped request on each GPU (an uncapped request in between re-arms it) ([Issue #367](https://github.com/QuixiAI/nvdriver/issues/367)).
-- `v100_pmu_volt=1` *(default)* / `v100_p0_volt_uv=0` *(default)*: Enables automatic PMU VOLT dynamic V/F scaling from VBIOS tables (`0` disables automatic V/F selection, keeping the boot rail and `1290 MHz` cap unless an explicit `v100_p0_volt_uv` target in `[800_000, 1_050_000] µV` is set).
-- `unlock_nvenc_sessions=1` *(default)*: Removes the artificial 8-session concurrent NVENC limit on Pre-GSP and GSP-RM GPUs (`0x20808163`).
-- `disable_cuda_p2=0` *(opt-in)*: Ignores CUDA Force-P2 memory downclocking (`0x00801909`) on GSP-RM GPUs to keep full factory P0 memory clocks during CUDA compute.
-- `gpc_clk_offset_mhz=0` / `mem_clk_offset_mhz=0` *(opt-in)*: GSP-RM core and effective memory VF offsets in MHz, clamped to VBIOS safety bounds.
-- `dmabuf_p2p_dynamic=0` *(opt-in)*: Enables dynamic `move_notify` `dma-buf` P2P importers.
-- `pascal_cold_post_unverified=0` *(opt-in, read-only `0400`, module-wide)*: Permit VBIOS cold POST on GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1070, Tesla P4, and Quadro P400. For an unverified board in a fresh or idle state, cold POST starts only when its POST marker is readable and clear; a posted or unreadable marker returns to the ordinary geometry probe. A board this driver already launched Devinit on continues through its retry and recovery states. GP102 and GTX 1080 remain refused, and chip selection still uses live `PMC_BOOT_0`. If a kernel log reports `Devinit DMA retained`, unbind the PCI function named by that line's device prefix. Unbind alone may not drain DMA; before unloading or reloading the module, wait for that function's existing `Devinit DMA cleanup complete; BAR0 released` line. The line means the retained PCI owner was released after DMA quiescence or physical disconnect.
-- `unlock_ada_tensor=0` *(alias `unlock_tensor_fp32_acc=0`, opt-in)*: Multi-gen SM Speed-Select FP32-accumulate Tensor Core unlock (PLM-guarded).
-- `dyn_bar1_p2p=1` *(default)*: Enables Dynamic BAR1 P2P (`RMDynBar1P2PEnable=1` + `RMDisableFeatureDisablement=1` + `RMForceP2PType=2`) in the GSP-RM registry alongside `EnableResizableBar=1`.
-- `unpriv_profiling=1` *(default)*: Allows non-root CUPTI / `ncu` / `nsys` hardware performance counters (`RMRestrictProfilingToAdminUsers=0`).
-- `disable_ecc=0` *(opt-in)*: Zero-reboot ECC disable toggle across RMAPI, UVM, and GSP-RM without flashing InfoROM.
-- `live_pci_irq=1` *(default)*: Enables storm-guarded hardware MSI-X/PCI IRQ handling across PFIFO, PGRAPH, PMU, THERM, and HUB/MMU (`0` to disable).
-- `enable_resizable_bar=1` *(default)*: Expands BAR1 to the largest supported ReBAR aperture automatically.
-- `force_p2p=0x11` *(default)*: Enables PCIe P2P Read+Write (`0x211` adds PCIe P2P Atomics).
-- `force_pcie_gen=0` *(opt-in, runtime-writable `0644`; plus `force_pcie_gen_map`)*: Overrides target PCIe link generation, clamped to upstream bridge `LNKCAP`.
-- `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
-- `v100_internal_vram_mb=0` *(default, read-only `0444`, requires module reload)*: GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks, runlists, and GR contexts, in MiB (`0` = automatic stock-aligned FB-scaled reserve `212 MiB + ceil(FB / 512)` rounded up to an even MiB: `276 MiB` on 32 GiB and `244 MiB` on 16 GiB; explicit non-zero values are clamped to `192..1024` and rounded up to an even MiB, e.g. `512` restores the historical 512 MiB layout while `192` trims the reserve to the floor, returning +84 MiB on 32 GiB vs automatic `276 MiB`; ignored when `vram_limit_mb` clamps below 1 GiB). Bring-up notes `0x4957_0001` / `0x4957_0002` log the allocator window size excluding the 48 MiB top guard (`effective_reserve - 48 MiB`, e.g. `228 MiB` at default `276 MiB` on 32 GiB, `196 MiB` at default `244 MiB` on 16 GiB, `464 MiB` at explicit `512`) and bump-cursor usage in KiB at activate/deactivate.
-- `idle_pstate=1` *(default, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Built-in headless idle P-state governor (steps GPC & LOGIC rail to P8 `300 MHz / 650 mV` after `idle_pstate_delay_s` and wakes immediately on activity).
-- `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
-- `gsp_abi=620` *(default)*: Selects R620 MCTP+NVDM framing (`580` for `580.178.04` compat). In auto mode the separate GSP path reports `620.85.02` to userspace and probes compatible `620.70.06`, `620.73.04`, or `620.85.02` firmware in that order; the default GA10x path uses R580 firmware. See [GSP firmware](docs/GSP_FIRMWARE.md).
-- With `driver_version=auto` and `strict_version_check=0` *(defaults)*, each open file keeps the version it negotiates. Files that skip negotiation use a shared fallback that tracks the most recently negotiated version.
-  On hosts with mixed userspace versions, running a 620-series `nvidia-smi` can therefore change the version seen by a later 580-series CUDA process and cause `cuInit` to fail with error 803 ([#1581](https://github.com/nvdriver/nvdriver/issues/1581)).
-  Set `driver_version=<ver>` to pin the fallback. The separate `strict_version_check=1` option restores strict stock version matching.
-- `ga10x_gsp=1` *(default)*: Boots Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) on GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07`, TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead. Set `0` to use `gsp_bringup`.
-- `ga10x_events=1` *(default)*: Delivers RM events from GR and copy-engine non-stall interrupts on GA10x and GV100 so blocking-sync waits wake right away instead of hitting `libcuda`'s 100 ms fallback timer.
-- `system_memory_pool_retain_mb=0` *(default)*: Trims cached order-0 system-memory pages on client close so `MemAvailable` stays accurate.
-- `wb_highorder_pool_mb=-1` *(default, runtime-writable `0644`)*: Shrinker-backed high-order (orders 4–9) cached WB system-memory pool (`-1` auto = `256` MiB when only live GSP-RM GPUs (Turing+) are present and running an active R620+ release; `0` MiB whenever any pre-GSP GPU such as GV100 is present — including mixed hosts — or on R580/R615 GSP-RM paths such as default `ga10x_gsp=1, ga10x_gsp_rm=580`; `0` = disabled everywhere; `> 0` = explicit MiB cap everywhere). Retained high-order WB chunks are reclaimed under OS shrinker or RMAPI budget pressure, on cap reduction, or on module unload.
+Each build is checked against the stock symbol versions (`tools/check_modeset_symbol_conformance.py`,
+`tools/check_uvm_symbol_conformance.py`). Without a target ABI the exact stock symbol/CRC check is skipped when the
+installed `nvidia.ko` is not the reference release (`580.178.04`); set `TARGET_STOCK_ABI=580|620|<release>` to make
+it mandatory ([docs/KERNEL_COMPAT.md](docs/KERNEL_COMPAT.md)).
 
-### Bare-Metal Setup (GV100 / Pre-GSP)
+### 5. Desktop: Stage 1 and Stage 2
+
+- **Stage 1:** `nvidia_rs.ko` + modeset bridge + the stock `nvidia-modeset.ko`/`nvidia-drm.ko`.
+- **Stage 2:** `nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`, no stock module at all (580 driver).
+
+`tools/install_desktop_boot.sh` adds GRUB entries for Stage 1 and, on the 580 driver, Stage 2 (a driver profile such
+as `615.71.09` gets the Stage 1 entry only). On Ubuntu and Debian it keeps the distribution's entry with the stock
+driver as the default (`GRUB_DEFAULT=saved`, the nvidia_rs entries are one-shot through `grub-reboot`), so a failed
+boot is one reboot away from a working desktop. Elsewhere it leaves `GRUB_DEFAULT` as it is: check that the default
+is the stock entry, and pick it in the GRUB menu after a failed boot if it is not. Either way the stock entry only
+helps while the stock modules may load: an earlier `./install.sh` with `AUTOLOAD=1` wrote `/etc/modprobe.d/nvdriver.conf`,
+which blacklists them and turns `install nvidia` into `/bin/false`, and `/etc/modules-load.d/nvdriver.conf`, which
+loads `nvidia_rs` at boot before the stock driver can claim the GPU. Before relying on the stock entry, rerun
+`./install.sh` with `AUTOLOAD=0`, or remove both files and `systemctl disable nvdriver-devnodes.service` (it would
+wait for nvidia_rs's control node on every stock boot); on a GV100 set up as below, also remove
+`/etc/modprobe.d/nvidia-blacklist.conf`. Then rebuild the initramfs, which may hold copies of them.
+`tools/reload_stage1.sh` reloads Stage 1 on a running system from an SSH session.
+
+### Volta (GV100) on bare metal
+
 1. **Extract signed GV100 firmware** from your installed stock `580.178.04` package (auto-detects `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`):
    ```sh
    sudo python3 tools/extract_gv100_firmware.py --out /lib/firmware/nvidia-rs/580.178.04/gv100.fw
@@ -344,231 +164,83 @@ Key module parameters:
    ```
 3. **Load `nvidia_rs` with live runtime engines** (for example via `./install.sh` with `MODPROBE_ARGS="pci_target=* runtime_engines=1"`), and run unmodified `nvidia-smi` / CUDA workloads through `tools/rmapi_namespace_launcher.py` (which bind-mounts `/sys/module/nvidia_rs` -> `/sys/module/nvidia` so NVML sees `/sys/module/nvidia/initstate` == `live`).
 
-### Live `/sys/class/hwmon` Telemetry & Runtime Clock Tuning
-Every GPU exposes a Linux `hwmon` sensor node (`name = nvdriver`) readable by `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`. GV100 clocks can be adjusted live without reloading `nvidia_rs.ko`:
-
-```sh
-# Read live per-GPU sensors directly from sysfs (no libnvidia-ml.so required)
-for h in /sys/class/hwmon/hwmon*; do
-  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] && \
-    echo "$h: $(( $(cat $h/temp1_input)/1000 ))C $(( $(cat $h/power1_average)/1000000 ))W gpc=$(cat $h/gpc_clock_mhz)MHz mem=$(cat $h/mem_clock_mhz)MHz util=$(cat $h/gpu_util_pct)%"
-done
-
-# Tune GV100 GPC NAFLL clock live (takes effect within 1 s, no reload)
-echo 160 | sudo tee /sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv   # 1200 MHz
-echo 172 | sudo tee /sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv   # 1290 MHz
-```
-
-### Safe Live Testing in a Disposable VFIO VM
-```sh
-# Single-GPU CUDA Parity Suite v19 on a VFIO-bound Tesla V100
-sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
-```
 
 ---
 
-## `580.178.04` Subsystem Parity & Kernel Modules
+## How to contribute
 
-`nvdriver` ships 4 standalone Linux kernel modules (`nvidia_rs.ko` with integrated UVM, `nvidia_rs_modeset.ko`, `nvidia_rs_drm.ko`, and `nvidia_rs_peermem.ko`), covering 100% of Linux UVM ioctls (`73/73`), `2,107/2,107` RM controls dispatched (plus R620 userspace RM/channel translation `#514`/`#519`), native VRAM `dma-buf` export by RM handle and CUDA address (`#148`), and 1,717+ passing Rust unit/oracle tests:
+### 1. Where the project is going
 
-| Domain | Ported Subsystems (`src/nvidia/src/` & `kernel-open/`) |
-| :--- | :--- |
-| **Compute, Scheduling & Sync** | `CILP` / `GFXP` preemption (`cilp_preempt.rs`), Persisting L2 `EVICT_LAST` (`l2_cache.rs`), Explicit Sync `dma_fence` timelines `0x00da` (`sync_timeline.rs`), NVIDIA MPS (`UVM_REGISTER_MPS_*`), Async CE VRAM/ECC Scrubber (`mem_scrub.rs`) |
-| **Memory, UVM & P2P** | 100% Linux UVM ioctls (`73/73`), Linux HMM / SVA-ATS (`uvm/hmm.rs`), Thrashing/Prefetch heuristics (`uvm/perf_heuristics.rs`), Access Counter Notify Buffer `0xc365`, Native `dma-buf` P2PDMA (`NV_ESC_EXPORT_TO_DMABUF_FD`), `nvidia_rs_peermem.ko` |
-| **Telemetry, Debug & Reliability** | HWPM (`0x90cc`/`0xb0cc`/`0xb1cc`/`0xb2cc`) & `cuda-gdb` (`0x83de`/`0x83df`) + 13 `UVM_TOOLS_*` ioctls, SPI/PROM InfoROM (`inforom_spi.rs`), ECC Poison Xid 94/95 containment (`ecc_poison.rs`), RC Watchdog (`rc_watchdog.rs`), FECS Ctxsw Timeout Dump (`ctxsw_dump.rs`), GSP CrashCat decoder (`crashcat.rs`), stock `NVRM: Xid` logs, full `/proc/driver/nvidia/` tree |
-| **Power, Thermals & Interconnect** | Full PMU task stack `VFE->THERM->VOLT->CLK->PMGR->PERF` (`pmu_task_stack.rs`), LPWR `GR-PG`/`MSCG`/`ELPG` (`lpwr_pg.rs`), RTD3 & S3 VRAM preservation (`rtd3_pm.rs`), Fan 2.0/3.0 PWM (`fan_cooler.rs`), PCIe Gen1–5 & ASPM (`pcie_bif.rs`), NVLink 2.0 telemetry (`nvlink_telemetry.rs`), NVLink-C2C (`nvlink_c2c.rs`), NVSwitch/NVLS Multicast `0x00fd` (`nvls_multicast.rs`) |
-| **Display, Media & Datacenter** | `nvidia_rs_drm.ko` (GEM/PRIME/KMS `/dev/dri/renderD*`), `nvidia_rs_modeset.ko` (`/dev/nvidia-rs-modeset`), EDID/vblank (`display_kms.rs`), DP AUX/DPCD (`dp_aux.rs`), VRR/G-Sync (`vrr_gsync.rs`), HDCP 1.x/2.2 (`hdcp.rs`), ACPI NBCI mux (`acpi_nbci.rs`), Video Falcons `NVDEC`/`NVENC`/`SEC2` (`video_falcon.rs`), `OFA`/`NVJPG` (`ofa_nvjpg.rs`), MIG `0xc637`/`0xc638` & IMEX (`mig_fabric.rs`), SR-IOV/vGPU `0xa080`–`0xa084` (`sriov_vgpu.rs`) |
+Every GPU goes through the same steps, from the first offline check to a daily desktop. Each step is only taken
+when the one before it works on that GPU. (The VFIO runner unbinds the GPU from its host driver and does not rebind it
+afterwards; restore the binding yourself before the host uses that GPU again.)
 
----
+```mermaid
+flowchart LR
+    A["Offline gate<br/>validate_all.sh --offline<br/><i>no GPU</i>"] --> B["QEMU guest<br/>EDU device<br/><i>no GPU</i>"]
+    B --> C["Disposable VFIO VM<br/>run_vfio_guest.py<br/><i>real GPU in an isolated guest</i>"]
+    C --> D["Bare-metal bring-up<br/>bringup=0..9 / GSP-RM boot"]
+    D --> E["Runtime engines<br/>nvidia-smi, NVML, hwmon"]
+    E --> F["CUDA and UVM<br/>parity vs. stock"]
+    F --> G["3D<br/>Vulkan / OpenGL"]
+    G --> H["Desktop Stage 1<br/>modeset bridge +<br/>stock display modules"]
+    H --> I["Desktop Stage 2<br/>nvidia_rs_modeset +<br/>nvidia_rs_drm"]
+```
 
-## Field Reports
+The project milestones group this by architecture ([docs/MILESTONES.md](docs/MILESTONES.md)):
 
-Independent installs on real hardware: environment, measurements, and the rough edges hit
-along the way. Host identifiers redacted.
+```mermaid
+flowchart LR
+    M1["M1 Pre-GSP parity<br/>Maxwell, Pascal, Volta"] --> M5
+    M2["M2 Turing/Ampere<br/>GSP parity"] --> M5
+    M3["M3 Ada parity"] --> M5
+    M4["M4 Blackwell 2<br/>bring-up"] --> M5
+    M5["M5 Desktop<br/>daily driver"] --> M6["M6 Validation and<br/>release hygiene"]
+```
 
-### NVIDIA CMP 50HX (TU102-100, 10 GiB, 64 MiB BAR1), CachyOS kernel 7.3.9 (`580.178.04` GSP-RM; bare `master` and #1858) — [full report](docs/FIELD-REPORT-cmp-50hx-tu102.md)
+### 2. Ways to help
 
-On bare `master` `f0d31766` the R580 firmware boots GSP-RM in 1.19 s and `bar1_identity()` then fails with EINVAL (-22),
-because the 64 MiB BAR1 does not reach the 74.375 MiB GSP-RM `heap_base`. The card was booted three times (one bare-master
-boot and two boots of the same #1858 module: first bring-up/`nvidia-smi`/CUDA smoke, second CUDA Parity Suite/stress/telemetry).
-With the unmerged PR #1858 head (`17b6178b`, merged locally on `f0d31766`) the dynamic BAR1 window is installed and its
-loopback check passes (`6a102b1a` / `51de0ba1`); session open,
-`nvidia-smi -L` (`GPU 0: NVIDIA CMP 50HX`) and `nvidia-smi --query-gpu` (10240 MiB), `rm_issue_rate`, a CUDA smoke
-(`cuInit` 0, `cuCtxCreate_v2` 0) and the in-tree CUDA Parity Suite (`passed: true`, 37/37 checks; all 25 digests equal to stock `620.85.02`, three identical repeats), the in-tree multi-thread stress/leak test (JSON identical to stock) and `nvidia-smi`/`nvidia-smi -q` (telemetry gaps noted: temperature/power-draw/max-clocks `Invalid Argument`, hwmon `nvdriver`) all pass,
-teardown is clean (`rmmod` rc=0, no Xid) and stock `620.85.02` restores.
-The card's compute speed-select lock was released before boot by a community EFI unlock (outside nvdriver).
+- **Test on your GPU and report it.** A field report (setup, `dmesg`, results against the stock driver) is the most
+  useful thing for a family that is not verified yet. Start in a VFIO VM: [docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md).
+  Existing reports: [docs/FIELD_REPORTS.md](docs/FIELD_REPORTS.md).
+- **Pick an open item** of a milestone ([docs/MILESTONES.md](docs/MILESTONES.md)) or an open issue.
+- **Send a pull request.** Read [CONTRIBUTING.md](CONTRIBUTING.md) first. In short:
+  - derive driver logic from the released driver first, never guess it ([AGENTS.md](AGENTS.md) §1);
+  - keep the kernel-object rules: no `memcpy`/`memset`, no SIMD, stack frames `<= 1024` bytes
+    (checked by `make modules`);
+  - one topic per PR, signed off (`git commit -s`), reviewed by CodeRabbit before merge;
+  - never run hardware experiments that can leave a GPU unusable without saying so ([AGENTS.md](AGENTS.md) §2).
 
-### V100-SXM2-32GB, Ubuntu 26.04, kernel 7.0.0-44 — [full report](docs/FIELD-REPORT-v100-sxm2.md)
+### Quadro RTX 4000 Mobile (TU104GLM, 8 GiB), bare-metal hybrid laptop, NixOS 27.05 kernel 7.3.9-xanmod1 (`580.196.07` GSP-RM) — [full report](docs/FIELD-REPORT-quadro-rtx4000-tu104glm-nixos.md)
 
-Single card, bare metal, a 251B-class MoE (`IQ3_S`, 84 GiB, ~45 GiB of experts streamed) at
-256k context, `--kv k8v4`, 4k-token prompt, warm cache, two to three runs per arm:
-
-| Arm | decode tok/s | prefill tok/s |
-|---|---|---|
-| stock `580.178.04`, experts resident | 44.42 | 798.5 |
-| `nvidia_rs`, resident, HBM 1107 | 43.72 / 41.98 | 815.3 / 818.4 |
-| stock, paging | 23.74 / 22.68 | 133.3 / 264.7 |
-| `nvidia_rs`, paging | 21.93 / 22.67 / 22.50 | 266.6 / 274.0 / 275.2 |
-
-**The workload's memory strategy dominates the driver.** Paging versus resident is worth
-~1.9x decode and ~3x prefill; the driver stays inside the noise band in both strategies, and
-the only lever with a consistent sign is the HBM unlock (~5%, resident arm).
-
-**Clock behaviour.** Under load stock holds **1530 MHz at 100% utilisation** and `nvidia_rs`
-holds **1290 MHz** — the driver is 19% lower and still lands within noise, so SM clock is not
-the binding constraint here. 1290 is a ceiling, not a choice: above `v100_p0_gpc_ndiv=172` the
-divider needs `v100_p0_volt_uv`, and every `RM_PMU_UNIT_VOLT` RPC answers
-`NV_ERR_NOT_SUPPORTED` because the PMU task stack (`VFE -> THERM -> VOLT -> ...`) is never
-executed. `PMGR_LOAD` on the same path returns `0x0`, so the transport is fine and this is a
-missing-prerequisite problem, not a payload one.
-
-The report also covers the two installer gaps this install exposed (both since fixed upstream),
-the flaky first start after boot, `power.draw` reading `N/A`, and the empty process table
-(since wired for Pre-GSP in `#354`; `utilization.gpu` does work — it tracks load correctly;
-an earlier note claiming otherwise was sampled during model load).
-
-### RTX A4500 (GA102GL, 20 GB), NixOS 27.05, kernel 7.3.6 — [full report](docs/FIELD-REPORT-rtx-a4500-ga102gl.md)
-
-Single card, bare metal (`#504`), tested on default `ga10x_gsp=1` with `580.178.04` GSP firmware
-and `580.178.04` userspace (`runtime_engines=1`), against stock `620.73.04` with the same
-`llama.cpp` binary (`ee4671584`) and GGUF weights (`-ngl 99 -r 3 -fa on -b 4096 -ub 2048`):
-
-| Model | KV | Test | Stock `620.73.04` | `nvidia_rs` (`580.178.04`) |
-|---|---|---|---:|---:|
-| Qwen3.8-27B UD-Q3_K_XL (12.23 GiB) | `q4_0` | pp512 / tg128 | 1038.42 / 32.31 t/s | 1064.87 / 32.73 t/s |
-| Qwen3.8-27B UD-Q3_K_XL (12.23 GiB) | `q4_0` | pp4096 / tg128 | 1033.17 / 31.54 t/s | 1061.39 / 32.24 t/s |
-| gemma-4-26B-A4B IQ4_NL (12.66 GiB) | `q8_0` | pp512 / tg128 | 3454.47 / 104.28 t/s | 3497.15 / 105.09 t/s |
-
-GSP-RM booted in 1.75 s (`20470 MiB` FB, `nvidia-smi`, `hwmon`, and CUDA Driver API all passed)
-and unloaded cleanly (`fwsec-sb` + `booter-unload`, `WPR2 hi=0`). The report also documents two
-edge cases: R620 userspace controls returning `0x1f` against 580.178.04 GSP-RM (`cuInit=100`),
-and `ga10x_gsp=0` + `gsp_abi=620` timing out on `620.73.04/gsp_ga10x.bin`.
-
-### RTX 4070 Laptop (AD106M, 8 GiB), Ubuntu kernel 7.0.0-48 — [full report](docs/FIELD-REPORT-rtx-4070-mobile-ad106.md)
-
-Hybrid laptop (`amdgpu` desktop, NVIDIA compute + HDMI), VFIO VM and bare metal, against stock `580.178.04`:
-CUDA parity, workload matrix, NVDEC and C hardware tests match stock; NVENC 12/12 sessions vs stock 8/12; cold CUDA
-process ~0.28 s vs ~2.15 s; offsets `+200/+2000` give +12.8% triad. Not reproduced: `disable_cuda_p2` shows no
-steady-state gain, `unlock_ada_tensor` is refused (`plm=0xffffff8f`), `gpu-unlock` has no `0x2860` recipe. Found:
-`+400/+4000` offsets accepted unchanged then CUDA 700 (bounds not measured), `desktop_drm_smoke` 17/19, ~184 MiB less
-VRAM, occasional D2D dip.
-
-### GeForce RTX 4090 (AD102, 24 GB), Void Linux, kernel 7.3.1 — [full report](docs/FIELD-REPORT-rtx-4090-ad102-615.md)
-
-Single card, bare metal, display GPU, on the GMCAPI path with GSP-RM 615.71.09 and the installed 615.71.09 stack, on
-`master` plus open PRs (listed in the report). With the 615 userspace the CUDA parity suite passes with every digest
-equal to stock 615; in the trial's `perf` steps FP16 GEMM measured 169.7–172.4 TFLOPS against 170–173 on stock.
-Stage 1 (`nvidia_rs` + modeset bridge + stock 615 `nvidia-modeset`/`nvidia-drm`) runs Xorg with the stock DDX on three
-1080p monitors at 144 Hz with vsync, sddm and an Openbox session, OpenGL 4.6 as a normal user, Vulkan (`vkcube`, a
-game under Proton for ~30 min) and `hwmon` from the RUSD buffer. Still open: `cuInit` 999 in the desktop
-configuration, VDPAU and one Vulkan client (`libplacebo`).
-
-### GeForce GTX 750 Ti (GM107), Debian kernel 6.12 — [full report](docs/FIELD-REPORT-gm107-750ti-big-pages.md)
-
-A controlled A/B of two nvdriver builds that differ only in SAFry76's 128 KiB big-page commit (`44b9f43b`), on one
-GTX 750 Ti at its boot clock. This is not a comparison with the stock driver. With big pages, sparse reads at 4 KiB
-stride are about 96× to 154× faster (medians of 5 samples). At 128 KiB stride the gain is about 148× over 1 GiB.
-(The report's "about 1.6×" over 64 MiB is not established as a big-page effect: that measurement was dominated
-by per-launch overhead, and why the two values differed is not known. See the
-[stride-sweep report](docs/FIELD-REPORT-gm107-750ti-stride-sweep.md), which maps 139 span and stride pairs on the same
-card.) Contiguous reads and compute are unchanged. A stock run at stock's own (higher) clocks is included as
-an unmatched reference: its sparse-read rates are in the big-page regime. llama.cpp generation is
-about 15% faster in single runs, with identical greedy output. There were no faults in either arm.
-
-### GeForce GTX 750 Ti (GM107), 128 KiB big pages: sparse-read sweep — [full report](docs/FIELD-REPORT-gm107-750ti-stride-sweep.md)
-
-**64× to 232× higher sparse-read throughput in 55 of 139 tested span and stride combinations, with matched measured
-SM clocks.**
-
-[![Speedup of the build with 128 KiB big pages over the build without, by allocation span and access stride, GTX 750 Ti](docs/assets/gm107-750ti-stride-sweep-speedup.png)](docs/FIELD-REPORT-gm107-750ti-stride-sweep.md)
-
-Two nvdriver builds that differ only in SAFry76's 128 KiB big-page commit (`44b9f43b`), on one GTX 750 Ti, both at
-a measured SM clock of 404.5 MHz. The 55 combinations are those with a span of 64 MiB or more and 1,024 or more
-distinct addresses per launch. Outside them, from 32 MiB up, the two builds agree within 4.5 %. Every repetition
-is checksum-verified. This is sparse-read throughput in that region; it is not a general memory-performance figure
-and not a comparison with the stock driver.
-
-### GeForce RTX 4090 (AD102, 24 GB), Linux 7.3.6 (`620.85.02` Parity & Ada `D2b-v5`) — [full report](docs/FIELD-REPORT-rtx-4090-ad102-620-parity.md)
-
-Single card, bare metal (`AMD Ryzen 7 5800X`), on the stacked Wave 13 integration branch (`feat/wave13-full-parity` @ `0f8fbb32`: `master` plus the open Wave 13, Ada Display, and Stage 3/4 PRs listed in the report, not bare `master` alone), paired against True Locked-Stock `620.85.02` (`ss0=0x0`, symmetric
-thermal equalization `<= 38.5 °C`). Across 61 benchmarks (PyTorch/cuBLAS/cuDNN, CUDA bandwidth/launch/API/UVM,
-Vulkan 1.4, and NVENC/NVDEC), `nvidia_rs` Wave 13 R9 matches or beats Stock on **`49/61` (`80.3%`)** and lands
-within `>= 98%` on **`54/61`**, cutting aggregate kernel time across four `ioctl_time.so` profiles by **`-754.904 ms`
-(`-23.3%`)** with `0` Xids. Standalone `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko` (`D2b-v5`) restores a dual-head
-Wayland desktop (`2560x1440@144Hz` + `3840x2160@239.99Hz` `2Heads1OR` DP 1.4a DSC, `10bpc` HDR10, dynamic VRR) with
-zero flip failures. Still open: pageable H2D/D2H throughput (`11.66`/`7.17` vs `14.05`/`8.69 GB/s`) due to `attr 88`
-(Linux HMM/SVM gap).
-
-### GeForce RTX 4090 (AD102, 24 GB), Linux 7.3.6-17 (`620.85.02` Wave 19 R13.2 Zero-Load Paired & Cold-Boot Display) — [full report](docs/FIELD-REPORT-rtx-4090-ad102-620-r13-2.md)
-
-Follow-up bare-metal Run `097` on the stacked Wave 19 R13.2 integration branch (`feat/wave13-r13-perf` @ `bdc95f85`: `master` plus the open prerequisite and Wave 19 follow-up PRs listed in the report, not bare `master` alone): fresh cold boot straight into R13.2 (`NVRS_BOOT_OK`), followed by a zero-load (`1m load <= 0.35`, `0` compile procs, `fbdev=0`, no `drop_caches=3`) same-session `3×`-per-arm paired benchmark against Stock `620.85.02` (`unlock_ada_tensor=0`). Matches or beats Paired Stock on **`45/61` (`73.8%`)** and lands `>= 98%` on **`52/61`** (**`127.69%`** geomean, **`131.32%`** excl. 2 zero-ioctl userspace loops, **`101.53%`** median ratio; **`52/61 >= 100%`** vs. archived `083` Stock where Paired Stock itself is `49/61 >= 100%`), sweeping Vulkan+NVENC+NVDEC (`8/8`), UVM/Managed (`6/6`), Alloc/Reg/Ctx (`11/11`), and small pinned H2D/D2H (`6/6`), while cutting 4-profile `ioctl_time.so` total to **`2,239.393 ms`** vs. **`3,169.448 ms`** (**`-930.055 ms`**, **`1.415×` faster**). DRM refcount-leak fix verified (`nvidia_rs_drm refcnt=0` on iter 1) alongside `6/6` dual-display verification (`4K@240` `10bpc` DSC `2Heads1OR` + `1440p@144`, DPMS `D3 -> D0`, Order-B simultaneous commit) with `0` Xids and `tainted=12288`. Below-100% metrics (`16/61`, all itemized in the report): 2 zero-ioctl userspace loops (tied Stock on S3), `d2h_pageable_gbs` (`86.51%`, `attr 88 = 0`), `cuda_bw` pinned S3 variance (`94.9%–97.3%`), event-sync (`+0.21–0.80 us`), and 7 metrics within `98.98%–99.98%`.
-
-### GeForce RTX 2070 (TU106, 8 GiB, 256 MiB BAR1), Debian 13 Linux 6.12.121 (`580.178.04` GSP-RM & `C57D`/`C57E` Display) — [full report](docs/FIELD-REPORT-rtx-2070-tu106-580-display-compute.md)
-
-Single card, bare metal (PCIe Gen3 x8), on a stacked Turing integration branch (`fc485e85`: `master` plus open PRs
-`#1204`, `#1205`, `#1227`, `#1230`, `#1232`, `#1233`, `#1241`, `#1309`, Turing display `#1421`, CE scrubber draft
-`#932`/local, and local D3 desktop WSI work — not bare `master` alone), compared against the same physical card on
-installed Stock `550.163.01`. Matches or beats Stock on **`20/25` (`80.0%`)** paired compute, CUDA API, VMM, and
-production metrics (`8,606.7 GFLOP/s` FP32 FMA `+35.6%`, `61.3–62.8 tok/s` warm `Ollama qwen3:8b`, `301–317 fps` 4K
-HDR10 `tonemap_cuda -> h264_nvenc`, active `COPY2` `0xc5b5` CE scrubber with `0` leaked words across 2× `7.65 GiB`
-`SIGKILL` tests). Standalone `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko` (`C57D`/`C57E`) drives `DP-4` across Head 0
-and Head 1 (`1080p@120Hz`, `1440p@100Hz`), `64x64`/`256x256` HW cursor, dynamic VRR toggle, `CTM`/`GAMMA`/`DEGAMMA`,
-isolated `Xorg :2`, bit-exact Vulkan 1.4.312 3D + `vkcube` X11 WSI, and OpenGL 4.6.0 / EGL 1.5 GBM 3D + PRIME exports
-with `0` Xids. Caveats: Stock reference used `550.163.01` vs `580.178.04` on `nvidia_rs`; `cuCtxCreate` reuse
-(`77.35` vs `62.89 ms`) and kernel launch enqueue/stream (`2.09`/`1.966` vs `1.95`/`1.89 µs`) trail stock; fresh
-1 GiB `COPY2` CE scrub is `24.52 ms` (no separate fresh-allocation stock number recorded; clean reuse-pool 1 GiB
-allocation is `89.5 µs` vs `162 µs` stock).
-
-### GeForce RTX 2070 (TU106, 8 GiB, 256 MiB BAR1), Debian 13 Linux 6.12.121 (`580.178.04` Wave 19 R13.2 90-Metric Paired & Display) — [full report](docs/FIELD-REPORT-rtx-2070-tu106-580-r13-2.md)
-
-Follow-up bare-metal Run `098` on the stacked Wave 19 R13.2 integration branch (`feat/wave13-r13-perf` @ `bdc95f85` + minimal 4-file TU106 `C57D`/BAR1/Linux-6.12 overlay, not bare `master` alone; `check_kernel_module.py` PASS `largest_stack=1008 B`), paired `3×`-per-arm against host-installed Stock `550.163.01` on the same card (`580.178.04` GSP-RM + userspace on `nvidia_rs`). Matches or beats Paired Stock on **`60/90` (`66.7%`)** metrics (`71/90 >= 98%`, median **`102.90%`**, all-90 geomean **`105.09%`**; **`60/85`** and **`142.71%`** geomean excluding the 5 observed `256 MiB` managed-memory losses against Stock `550.163.01`), sweeping Vulkan+Media (`10/10`), SM 7.5 raw compute (`3/3`), CUDA PCIe BW (`7/7`), and PyTorch compute/training (`6/6`), with `1.237×` faster 3-profile `ioctl_time.so` (`973.812` vs `1,204.919 ms`; `api_bench` `+844.4 ms` driven by `nvidia-uvm mmap0` `+762.3 ms` and `nvidia-uvm 0x1c` `+129.1 ms`, partially offset by faster RM/UVM ioctls). Over prior `v4` (`fc485e85`): `vmm_e_hostreg_pin` `2.26×`, `vmm_c_scatter` `2.09×`, `ctx_create` `77.35 -> 65.43 ms` (`1.18×`, tying Stock), `+24 MiB` usable VRAM (`7,923 MiB`), warm `Ollama qwen3:8b` `60.97 tok/s` (`+16.2%` vs Stock), warm 4K HDR10 `150f` `0.65 s` (`7.51×` RT) / `600f` `324 fps` (`10.8×` RT), and pre-/post-Stock `C57D`/`C57E` display PASS with **`0` `-EBUSY`**, `nvidia_rs_drm refcnt=0`, `0` Xids, and `tainted=12289`. Caveats: Stock baseline is `550.163.01` (`1410 MHz` GPC) vs `580.178.04` (`1890–1905 MHz`), host background load `~6`, and all `30/90` sub-100% metrics (5 observed `256 MiB` managed losses vs. Stock `550`, `memalloc_64m` `7.44%`, 13 moderate, 11 near-parity) are itemized in the report.
-
-### GeForce GTX 1650 (TU117, 4 GiB, 256 MiB BAR1), VFIO guest, Ubuntu 24.04 kernel 6.8 (`580.178.04` & `580.196.07` GSP-RM) — [full report](docs/FIELD-REPORT-gtx1650-tu117-vfio.md)
-
-Single card in a Proxmox VFIO guest on bare `master` `c27a1d48` (no PRs stacked), compared against the stock open
-kernel module on the same VM and card for both GSP-RM releases. Cold and warm bring-up, 10/10 warm reloads, hard-stop
-recovery via FLR, and clean `rmmod` every time. **`25/25`** CUDA Parity Suite digests match stock on both releases,
-H.264/HEVC NVENC/NVDEC bitstream parity passes, and compute and memory bandwidth are at parity with launch latency
-`7–10%` higher. Rough edges: CPU maps above the 256 MiB BAR1 window are refused (`RM_MAP_MEMORY` `0x1f`), which
-fails a 3rd `cuCtxCreate` in one process (on master `ac1dd0bb` the 2nd fails for about 3 s after a large `cuMemFree`, #1577),
-and a single NVENC session once another process holds 100 MiB; fresh `cuMemAlloc` ran about `14 s/GiB` under the global RM lock until
-the CE scrubber (#932, #1579), and on master `ac1dd0bb` 3 GiB takes `26 ms` (stock `26-28 ms`) with clean zero checks and no stall of other clients; injected MMU faults produce no stock-format `NVRM: Xid`
-line; `total_mem` is `123.75 MiB` above stock; CUDA MPS clients fail (#1625); and on `2294243b`, setting a display mode with `nvidia_rs_drm modeset=1` corrupts guest kernel memory ([#1612 report](https://github.com/nvdriver/nvdriver/issues/1612#issuecomment-7728936661)).
-
-### GeForce RTX 2060 SUPER (TU106, 8 GiB, 256 MiB BAR1), VFIO guest from a Ubuntu 24.04 live USB, kernel 6.8 (`580.178.04` GSP-RM) — [full report](docs/FIELD-REPORT-rtx2060super-tu106-vfio.md)
-
-Single display card in a disposable `tools/vm/run_vfio_guest.py` guest on bare `master` `0ec167a0` (no PRs stacked),
-host booted from a live USB stick. Clean GSP-RM boot and unload on every run that reached the GPU, `nvidia-smi` works, and the CUDA Parity
-Suite passes **`37/37`** with current CUDA 12 libraries; all digests equal a paired stock
-580.178.04 run on the same card (`total_mem` and `pageable_memory_access` differ). With Ubuntu's CUDA `12.0.1` libraries a second context failed every
-time after two `RM_MAP_MEMORY` `0x1f` maps outside the static 256 MiB BAR1 window (#1577).
-One later run on `master` `27e8a7b7` did not reproduce it, and `total_mem` was then 256 KiB below stock's.
-
-### RTX 500 Ada Generation Laptop GPU (AD107GLM, 4 GiB), VFIO guest on a laptop host, Ubuntu 24.04 kernel 6.8 (`580.196.07` GSP-RM) — [full report](docs/FIELD-REPORT-rtx-500-ada-laptop-ad107-vfio.md)
-
-Compute/encode-only dGPU (every connector is wired to the Intel iGPU, no MUX) passed through to a QEMU guest on bare
-`master` `d801036d`. With the Ada boot ucode extracted by `tools/extract_gsp_boot_ucode.py --chip ad102`, GSP-RM
-`580.196.07` comes up about 1 s after booter-load; `nvidia-smi`, the CUDA parity suite (cuBLAS tensor, cuFFT,
-cuSPARSE, cuSOLVER, NVRTC, VMM, IPC) and smoke pass, 10/10 reloads run a full booter-unload (#720 not reproduced),
-NVENC runs 12/12 concurrent sessions and H.264/HEVC/AV1 through ffmpeg, and GSP-RM `615.71.09` also runs CUDA.
-Rough edges: no `/dev/nvidiactl` without the udev rule and `nvdriver-devnodes.service`, the first power sample after
-load reads `590.01 W` (stock does the same on AD107GLM, NVIDIA/open-gpu-kernel-modules#1237) and `power.limit` reads N/A. On `2294243b`, the NVIDIA Vulkan ICD needs `libEGL.so.1` (`libegl1`) in the guest, after which Vulkan matches stock ([#1425 report](https://github.com/nvdriver/nvdriver/issues/1425#issuecomment-7729084159)),
-CUDA MPS clients fail because `MPS_COMPUTE` (`0x900e`) is not supported (#1625). CUDA fault kernels (`trap`, `brkpt`, misaligned load) hung on `master` before #1542. The parity suite's sm_70 cubin has no Ada code, so it needs a replacement such as PTX.
+Bare `master` `f691271c` on a ThinkPad P53 in hybrid mode; the Intel iGPU drives the eDP desktop and
+`nvidia_rs.ko` drives the NVIDIA GPU for compute only. Cold GSP-RM `580.196.07` bring-up completes in
+`0x4ac` ms with no #1252 `mbox0 = 0xb`; `nvidia-smi`/NVML and hwmon report the GPU, and `cuInit(0)`, vector add,
+managed memory, streams, cuBLAS `512x512` SGEMM, pinned copies and `cudaMalloc` up to 6144 MiB pass.
+Only `nvidia_rs.ko` is loaded; display/PRIME, NVENC/NVDEC, suspend/resume, clean `rmmod` and the full CUDA
+parity suite were not tested.
 
 ---
 
 ## Documentation
 
-- [docs/INSTALL.md](docs/INSTALL.md): Distro-by-distro install guide (Ubuntu/Debian, Arch/CachyOS, Fedora, NixOS), Secure Boot, troubleshooting, and rollback.
-- [docs/AUTO_TUNE.md](docs/AUTO_TUNE.md): Automatic per-GPU calibration, hardware-ID-bound profile store, and live `/dev/kmsg` fault ratchet (`nvdriver-tune`).
-- [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md): Full 43-chip architecture matrix, verified workload digests, and unlocked NVIDIA restrictions.
-- [docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md): Guide for safe GPU bring-up, disposable VFIO VM testing, `BRINGUP=0..9` staging, and `dmesg` diagnostics.
-- [docs/KERNEL_COMPAT.md](docs/KERNEL_COMPAT.md): Kernel-version compatibility guards across Linux 5.15–7.3+.
-- [docs/REPLAY_TESTING.md](docs/REPLAY_TESTING.md): Offline replay testing workflow.
-- [docs/blog-nvidia-artificial-restrictions.md](docs/blog-nvidia-artificial-restrictions.md): Write-up on the software locks found in NVIDIA's closed driver.
-- [reports/nvidia-580-artificial-restrictions-rea.md](reports/nvidia-580-artificial-restrictions-rea.md): Reverse-engineering notes, disassembly, `.rodata` tables, and struct offsets.
-- [CONTRIBUTING.md](CONTRIBUTING.md) & [SECURITY.md](SECURITY.md): Contribution workflow and private vulnerability reporting.
-- [HANDOFF.md](HANDOFF.md): Engineering log and verified artifact digests.
+- [docs/INSTALL.md](docs/INSTALL.md): install guide per distribution, Secure Boot, troubleshooting, rollback
+- [docs/GPU_SUPPORT_MATRIX.md](docs/GPU_SUPPORT_MATRIX.md): support per GPU and feature, results from open PRs, subsystem coverage
+- [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md): verification status per architecture, workload digests, unlocked restrictions
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md): benchmarks against the proprietary driver, benchmark tools
+- [docs/FIELD_REPORTS.md](docs/FIELD_REPORTS.md): independent installs on real hardware
+- [docs/FEATURES.md](docs/FEATURES.md): goals and the full feature and unlock list
+- [docs/MODULE_PARAMETERS.md](docs/MODULE_PARAMETERS.md): module options, hwmon telemetry, live clock tuning
+- [docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md): safe bring-up, VFIO VMs, `bringup=0..9` staging
+- [docs/MILESTONES.md](docs/MILESTONES.md): milestones per target and their exit criteria
+- [docs/DRIVER_PROFILES.md](docs/DRIVER_PROFILES.md): driver profiles for GSP-RM releases after `580`
+- [docs/AUTO_TUNE.md](docs/AUTO_TUNE.md): per-GPU calibration with `nvdriver-tune`
+- [docs/KERNEL_COMPAT.md](docs/KERNEL_COMPAT.md): kernel compatibility across Linux 5.15–7.3+
+- [docs/REPLAY_TESTING.md](docs/REPLAY_TESTING.md): offline replay testing
+- [docs/blog-nvidia-artificial-restrictions.md](docs/blog-nvidia-artificial-restrictions.md) and
+  [reports/nvidia-580-artificial-restrictions-rea.md](reports/nvidia-580-artificial-restrictions-rea.md): the software locks in NVIDIA's closed driver
+- [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md): contributing, project rules, private vulnerability reports
+- [HANDOFF.md](HANDOFF.md): engineering log and artifact digests
 
 ---
 
@@ -624,6 +296,9 @@ CUDA MPS clients fail because `MPS_COMPUTE` (`0x900e`) is not supported (#1625).
 - **[Zagitta/gpu-unlock](https://github.com/Zagitta/gpu-unlock)** & **[JustAResearcher/gpu-unlock-ada](https://github.com/JustAResearcher/gpu-unlock-ada)**: Ada Lovelace (`AD10x`) pre-GSP SM Speed-Select (`SS0`/`SS1`) FP32-accumulate Tensor Core unlock research.
 - **[Cinderella-Man/geforce-dynbar1-p2p](https://github.com/Cinderella-Man/geforce-dynbar1-p2p)** & **[tinygrad/open-gpu-kernel-modules](https://github.com/tinygrad/open-gpu-kernel-modules)**: Consumer GeForce Dynamic BAR1 P2P (`RMDynBar1P2PEnable`) & P2P unlock research.
 - **[us4us/nvidia-open-gpu-kernel-modules](https://github.com/us4us/nvidia-open-gpu-kernel-modules)** & **[scottjg/nvidia-armsbc](https://github.com/scottjg/nvidia-armsbc)**: Mainline Linux `dma-buf` / P2PDMA export and non-coherent ARM64 SBC PCIe support inspiration.
+
+- **[NVIDIA open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules)** (MIT/GPLv2): the open kernel-module sources of each release, the reference for the interfaces and behaviour `nvdriver` matches.
+- **All contributors:** [github.com/nvdriver/nvdriver/graphs/contributors](https://github.com/nvdriver/nvdriver/graphs/contributors), and everyone who sent a field report.
 
 ---
 

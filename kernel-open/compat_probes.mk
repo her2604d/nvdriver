@@ -27,9 +27,18 @@ endif
 ifeq ($(shell grep -qs 'vma_start_write' $(NV_RS_MM_HEADERS) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VMA_START_WRITE
 endif
+# migrate_device_range() (6.1): part of stock UVM's UVM_IS_CONFIG_HMM() (conftest NV_MIGRATE_DEVICE_RANGE_PRESENT)
+ifeq ($(shell grep -qs 'migrate_device_range' $(srctree)/include/linux/migrate.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_MIGRATE_DEVICE_RANGE
+endif
 # pin_user_pages() lost its `vmas` argument in 6.5 (stock conftest: NV_PIN_USER_PAGES_HAS_ARGS_VMAS)
 ifeq ($(shell grep -A2 'long pin_user_pages.unsigned long start' $(srctree)/include/linux/mm.h 2>/dev/null | grep -q 'vm_area_struct' && echo y),y)
 ccflags-y += -DNV_RS_PIN_USER_PAGES_HAS_VMAS
+endif
+
+# pm_runtime_get_if_active() lost its ign_usage_count argument in 6.9 (Ubuntu 6.8 backports that)
+ifeq ($(shell grep -qs 'pm_runtime_get_if_active.struct device .dev, bool' $(srctree)/include/linux/pm_runtime.h && echo y),y)
+ccflags-y += -DNV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE
 endif
 
 # video_is_primary_device() moved to <asm/video.h> in 6.9 (fb_is_primary_device() before)
@@ -204,6 +213,11 @@ ifeq ($(SRCARCH),x86)
 ifeq ($(shell grep -qs 'int set_pages_array_wc' $(srctree)/arch/x86/include/asm/set_memory.h && grep -qsw 'set_pages_array_wc' $(objtree)/Module.symvers && grep -qs 'bool pat_enabled' $(srctree)/arch/x86/include/asm/memtype.h && grep -qsw 'pat_enabled' $(objtree)/Module.symvers && echo y),y)
 ccflags-y += -DNV_RS_HAVE_PAT_WC_POOL
 endif
+endif
+
+# dma_dev_need_sync() was added to <linux/dma-mapping.h> in 6.10 (dev->dma_skip_sync, later DEV_FLAG_DMA_SKIP_SYNC).
+ifeq ($(shell grep -qsw 'dma_dev_need_sync' $(srctree)/include/linux/dma-mapping.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_DEV_NEED_SYNC
 endif
 
 # Reclaimable non-slab kernel page accounting (`NR_KERNEL_MISC_RECLAIMABLE` +

@@ -80,6 +80,7 @@
 #include "dmabuf_p2p.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
+#include "nv_rs_vm_flags.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
 #include "procfs_params.h"
@@ -431,6 +432,21 @@ void nv_rs_live_irq_state_lock_release(u32 slot);
 void nv_rs_live_irq_state_lock_release(u32 slot)
 {
     spin_unlock(nv_rs_live_irq_state_spinlock(slot));
+}
+
+/* Leaf lock for LIVE_FAN_SLOTS. Order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock
+ * -> nv_rs_live_fan_lock. Runtime publishers can take this lock by itself.
+ * The Linux spinlock prevents a preempted holder from stalling a same-CPU publisher. */
+static DEFINE_SPINLOCK(nv_rs_live_fan_lock);
+void nv_rs_live_fan_lock_acquire(void);
+void nv_rs_live_fan_lock_acquire(void)
+{
+    spin_lock(&nv_rs_live_fan_lock);
+}
+void nv_rs_live_fan_lock_release(void);
+void nv_rs_live_fan_lock_release(void)
+{
+    spin_unlock(&nv_rs_live_fan_lock);
 }
 /* Dedicated strict-leaf IRQ-safe spinlock guarding KcbQueue<N> (Events::kcb
  * and SEMSURF_KCB). Lock order: nv_rs_fast_semsurf_lock (spin_lock) ->
@@ -818,6 +834,8 @@ struct nv_rs_rmapi_file {
     struct file *control;
     struct file *file;
     struct file *userd_control;
+    /* Keeps the file's GPU out of runtime suspend; unbind retires it (nv_rs_pci_pm_holds_retire_all). */
+    struct nv_rs_pci_pm_hold pm_hold;
     unsigned long userd_pgoff;
     bool userd_file;
     u32 userd_gpu_id;
@@ -883,6 +901,8 @@ struct nv_rs_rmapi_gpu_node {
     atomic_t runtime_start_users;
     /* NV_RS_RMAPI_GCX_*: GC6 / GC-OFF support from the GSP-RM static config (nv_rs_rmapi_set_gcx_support). */
     atomic_t gcx_support;
+    /* Probe armed RTD3 runtime suspend for the GPU (nv_rs_rmapi_set_rtd3_enabled). */
+    atomic_t rtd3_enabled;
     atomic_t idle_pstate_mode;
     atomic64_t idle_pstate_transitions;
     atomic64_t idle_pstate_total_secs;
@@ -1111,10 +1131,20 @@ struct nv_rs_rmapi_dma_map {
      * than one page (nv_dma_map_pages -> nv_dma_map_scatterlist). Otherwise each page is mapped on its own as it is
      * first asked for, or a single contiguous range of `map_bytes` bytes (e.g. RUSD). */
     struct sg_table sgt;
+    /* Optional 4 KiB guard page prepended at SG[0] on AMD-Vi (`pgsize_bitmap & 8 KiB`) when
+     * `dm->sgt` would otherwise map a significant portion of a >= 32 MiB allocation with
+     * `8 KiB .. 256 KiB` (`NextLevel=7`) IOMMU PTEs, shifting every allocation page's IOVA
+     * parity by +4 KiB so `iommu_map_nosync` emits 4 KiB PTEs instead of thrashing the
+     * Zen 3 / AMD-Vi `NextLevel=7` IOTLB. `sg_pad_charge` pays for the page and for what `charge`
+     * does not cover of the table behind it, and is refunded with the page
+     * (nv_rs_rmapi_dma_free_sg_pad). */
+    struct page *sg_pad_page;
+    u64 sg_pad_charge;
     bool sg_mapped;
     u64 map_bytes;
     bool coherent;
     bool needs_sync;
+    bool sg_sync_verified;
     unsigned long *mapped_pfn_ranks;
     unsigned long *mapped_pfn_bits;
     u64 mapped_pfn_unique;
@@ -1489,8 +1519,28 @@ static void nv_rs_caps_chrdev_exit(void)
     nv_rs_caps_registered = false;
 }
 
+static unsigned int nv_rs_parse_major_version(const char *s);
+
+/* The driver version the module serves, as /proc/driver/nvidia/version reports it: RM's own version when it
+ * answers, else the profile picked at probe, else the gsp_abi default. `ver` holds `len` bytes. */
+static void nv_rs_active_driver_version(char *ver, size_t len)
+{
+    size_t got = 0;
+
+    memset(ver, 0, len);
+    if (nv_rs_rmapi_state) {
+        nv_rs_rmapi_lock_acquire();
+        got = nv_rs_rmapi_get_driver_version(ver, len);
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
+    if (got == 0 || ver[0] == '\0')
+        strscpy(ver, nv_rs_profile_version[0] ? nv_rs_profile_version : (gsp_abi == 580) ? "580.178.04" : "620.73.04",
+                len);
+}
+
 static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 {
+    char ver[64];
     struct nv_rs_proc_params_live live = {
         .device_file_uid = device_file_uid,
         .device_file_gid = device_file_gid,
@@ -1502,6 +1552,9 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
     };
 
     (void)v;
+    /* The table of the release /proc/driver/nvidia/version reports, so the two files always agree. */
+    nv_rs_active_driver_version(ver, sizeof(ver));
+    live.profile_major = nv_rs_parse_major_version(ver);
     live.enable_msi = nv_rs_registry_msi_options(&live.registry_dwords, &live.registry_dwords_per_device);
     nv_rs_proc_params_render(m, &live);
     return 0;
@@ -1525,18 +1578,9 @@ static int nv_rs_proc_registry_show(struct seq_file *m, void *v)
 static int nv_rs_proc_version_show(struct seq_file *m, void *v)
 {
     char ver[64];
-    size_t len = 0;
 
     (void)v;
-    memset(ver, 0, sizeof(ver));
-    if (nv_rs_rmapi_state) {
-        nv_rs_rmapi_lock_acquire();
-        len = nv_rs_rmapi_get_driver_version(ver, sizeof(ver));
-        mutex_unlock(&nv_rs_rmapi_lock);
-    }
-    if (len == 0 || ver[0] == '\0')
-        strscpy(ver, nv_rs_profile_version[0] ? nv_rs_profile_version : (gsp_abi == 580) ? "580.178.04" : "620.73.04",
-                sizeof(ver));
+    nv_rs_active_driver_version(ver, sizeof(ver));
     seq_printf(m, "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  %s  Release Build  (nvdriver clean-room Rust)\n", ver);
     seq_printf(m, "GCC version:  %s\n", NV_RS_COMPILER_STRING);
     return 0;
@@ -1720,6 +1764,7 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
 {
     struct nv_rs_rmapi_gpu_node *node = m->private;
     int gcx = node ? atomic_read(&node->gcx_support) : 0;
+    int rtd3 = node ? atomic_read(&node->rtd3_enabled) : 0;
     int mode = node ? atomic_read(&node->idle_pstate_mode) : 0;
     s64 transitions = node ? atomic64_read(&node->idle_pstate_transitions) : 0;
     s64 idle_secs = node ? atomic64_read(&node->idle_pstate_total_secs) : 0;
@@ -1727,7 +1772,8 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     struct nv_rs_laptop_tgp_snapshot tgp;
 
     (void)v;
-    seq_puts(m, "Runtime D3 status:          Not supported\n");
+    seq_printf(m, "Runtime D3 status:          %s\n",
+               rtd3 ? "Enabled (coarse-grained)" : "Not supported");
     seq_puts(m, "Video Memory:               Active\n");
     seq_puts(m, "\nGPU Hardware Support:\n");
     seq_printf(m, " Video Memory Self Refresh: %s\n", nv_rs_supported_str(gcx & NV_RS_RMAPI_GCX_GC6));
@@ -2548,7 +2594,8 @@ static inline bool nv_rs_boot0_uses_gsp_rm(u32 boot0)
     return architecture >= 0x160U;
 }
 
-#ifndef NV_RS_PCI_TEST_EDU
+/* Defined here, next to the WB pool rules that also read it (tests/offline/test_rmapi_wb_ho_pool.py extracts this
+ * region); /proc/driver/nvidia/params, above, reads it through the declaration before nv_rs_proc_params_show. */
 static unsigned int nv_rs_parse_major_version(const char *s)
 {
     unsigned int major = 0;
@@ -2563,7 +2610,6 @@ static unsigned int nv_rs_parse_major_version(const char *s)
     }
     return major;
 }
-#endif
 
 static bool nv_rs_wb_ho_r620_auto_active(void)
 {
@@ -3791,6 +3837,7 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out);
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
+u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_base_out);
 u32 nv_rs_rmapi_os_page_dma_peek_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
 void nv_rs_rmapi_os_flush_gpu_cache(void);
 
@@ -3976,6 +4023,81 @@ static void nv_rs_rmapi_return_map_charge(u64 token, u64 pages, bool user_pinned
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
+/* Frees the optional AMD-Vi guard page. Returns the pages the caller refunds for it, storage first and charge after. */
+static inline u64 nv_rs_rmapi_dma_free_sg_pad(struct nv_rs_rmapi_dma_map *dm)
+{
+    u64 charge = dm->sg_pad_charge;
+
+    if (!dm->sg_pad_page)
+        return 0;
+    __free_page(dm->sg_pad_page);
+    dm->sg_pad_page = NULL;
+    dm->sg_pad_charge = 0;
+    return charge;
+}
+
+static inline u64 nv_rs_rmapi_dma_sg_lead_bytes(const struct nv_rs_rmapi_dma_map *dm)
+{
+    return dm->sg_pad_page ? PAGE_SIZE : 0;
+}
+
+/* A walk over the DMA addresses of a range of a whole-allocation scatterlist map: one piece per page, or per part of a
+ * page where the range or a DMA segment starts or ends inside it. Offsets are those of the allocation; the walk skips the
+ * guard page in front of it (`sg_pad_page`, stock divergence SD-26). nv_rs_rmapi_dma_single_sg_base() and
+ * nv_rs_rmapi_dma_load_segments() skip it on their own. */
+struct nv_rs_dma_sg_walk {
+    struct scatterlist *sg;
+    unsigned int segs_left; /* `sg` and the segments after it */
+    u64 lead;
+    u64 seg_off, pos, end; /* start of `sg`, next byte and end of the range, as offsets into the table */
+    /* the current piece */
+    u64 offset;
+    dma_addr_t addr;
+    size_t len;
+};
+
+/* False when the range does not fit the address arithmetic. */
+static inline bool nv_rs_dma_sg_walk_start(struct nv_rs_dma_sg_walk *walk, const struct nv_rs_rmapi_dma_map *dm,
+                                           u64 offset, u64 length)
+{
+    u64 lead = nv_rs_rmapi_dma_sg_lead_bytes(dm);
+
+    if (offset > U64_MAX - lead || length > U64_MAX - lead - offset)
+        return false;
+    walk->sg = dm->sgt.sgl;
+    walk->segs_left = dm->sgt.nents;
+    walk->lead = lead;
+    walk->seg_off = 0;
+    walk->pos = lead + offset;
+    walk->end = walk->pos + length;
+    return true;
+}
+
+static inline bool nv_rs_dma_sg_walk_next(struct nv_rs_dma_sg_walk *walk)
+{
+    while (walk->segs_left && walk->pos < walk->end) {
+        u64 seg_end = walk->seg_off + sg_dma_len(walk->sg);
+
+        if (walk->pos < seg_end) {
+            u64 stop = (walk->pos & PAGE_MASK) + PAGE_SIZE;
+
+            if (stop > seg_end)
+                stop = seg_end;
+            if (stop > walk->end)
+                stop = walk->end;
+            walk->offset = walk->pos - walk->lead;
+            walk->addr = sg_dma_address(walk->sg) + (dma_addr_t)(walk->pos - walk->seg_off);
+            walk->len = (size_t)(stop - walk->pos);
+            walk->pos = stop;
+            return true;
+        }
+        walk->seg_off = seg_end;
+        walk->sg = sg_next(walk->sg);
+        walk->segs_left--;
+    }
+    return false;
+}
+
 /* Frees an empty map and returns its charge, all with the ledger's lock held, storage first and charge after it: the
  * order nv_rs_rmapi_alloc_destroy() keeps for a record's pages. A refund issued while the encoded-address array is
  * still allocated would let a concurrent admission - or the same record's next map - spend headroom the array still
@@ -3991,6 +4113,7 @@ static void nv_rs_rmapi_dma_map_free_locked(struct nv_rs_rmapi_dma_map *dm)
     bool user_pinned = dm->user_pinned;
 
     WARN_ON_ONCE(dm->sg_mapped || dm->contiguous);
+    index_charge += nv_rs_rmapi_dma_free_sg_pad(dm);
     kvfree(dm->mapped_pfn_ranks ? dm->mapped_pfn_ranks : dm->mapped_pfn_bits);
     kvfree(dm->sorted_mapped_pfns);
     dm->sorted_mapped_pfns = NULL;
@@ -4087,7 +4210,7 @@ static void nv_rs_rmapi_dma_map_free_unmapped(struct nv_rs_rmapi_dma_map *dm)
         sg_free_table(&dm->sgt);
     charge = dm->charge;
     reserved = dm->reserved;
-    index_charge = dm->sorted_mapped_charge + dm->mapped_pfn_charge;
+    index_charge = dm->sorted_mapped_charge + dm->mapped_pfn_charge + nv_rs_rmapi_dma_free_sg_pad(dm);
     user_pinned = dm->user_pinned;
     alloc_token = dm->alloc_token;
     put_device(dm->dev);
@@ -4177,6 +4300,269 @@ static void nv_rs_rmapi_dma_map_unmap_pending_unlock(struct nv_rs_rmapi_alloc *a
 /* NV_DMA_MAX_SEGMENT_SIZE (620.73.04 nv-linux.h:1059) */
 #define NV_RS_DMA_MAX_SEGMENT_SIZE 0x80000000u
 
+#ifdef CONFIG_IOMMU_API
+/* The IOMMU domain that translates `dev`'s DMA; NULL without an IOMMU or in passthrough. */
+static struct iommu_domain *nv_rs_dev_translating_domain(struct device *dev)
+{
+    struct iommu_domain *domain = dev ? iommu_get_domain_for_dev(dev) : NULL;
+
+    return domain && domain->type != IOMMU_DOMAIN_IDENTITY ? domain : NULL;
+}
+
+/* Whether the IOMMU `dev` sits behind is driven by Linux's AMD-Vi driver. Its ops are static, so the
+ * driver is recognised by the name it registers every IOMMU instance under, "ivhd%d" (init.c
+ * iommu_init_pci -> iommu_device_sysfs_add, unchanged from 5.15 to 7.3); VT-d registers "dmar%d" and
+ * virtio-iommu its virtio bus name. That name is the /sys/class/iommu entry, and `dev->iommu` holds
+ * the instance for as long as `dev` has a domain. */
+static bool nv_rs_dev_iommu_is_amd_vi(const struct device *dev)
+{
+    const struct iommu_device *iommu = dev->iommu ? dev->iommu->iommu_dev : NULL;
+
+    return iommu && iommu->dev && str_has_prefix(dev_name(iommu->dev), "ivhd");
+}
+
+/* Returns true when `dev` is translated by an AMD-Vi v1 page table that may hold 8 KiB
+ * (`NextLevel=7`) PTEs. The page size alone does not say so: virtio-iommu advertises whatever mask
+ * the hypervisor configured, 8 KiB included. The AMD-Vi driver alone does not either: its v2
+ * tables are 4K/2M/1G, and `amd_iommu=nohugepages` limits v1 to 4K. */
+static bool nv_rs_dev_has_amdv1_8k_iommu(struct device *dev)
+{
+    const struct iommu_domain *domain = nv_rs_dev_translating_domain(dev);
+
+    return domain && (domain->pgsize_bitmap & (PAGE_SIZE << 1)) != 0 &&
+           nv_rs_dev_iommu_is_amd_vi(dev);
+}
+
+/* Counts how many bytes of `sgt` will be mapped with AMD-Vi `NextLevel=7` cliff superpages
+ * (`8 KiB .. 256 KiB`, orders 1..6) when `sgt` is placed at `iova_base + init_off` with
+ * `iova_base` aligned to >= 512 KiB (which `alloc_iova` guarantees for allocations >= 1 MiB).
+ * When `fast_large_out` is non-NULL, also records bytes covered by >= 512 KiB (`512K`/`1M`/`2M`)
+ * mappings that do not hit the Zen 3 / AMD-Vi `NextLevel=7` IOTLB cliff. */
+static u64 nv_rs_sg_amdv1_nl7_bytes(const struct sg_table *sgt, u64 init_off,
+                                    u64 *fast_large_out)
+{
+    const u64 sz_8k = (u64)PAGE_SIZE << 1;
+    const u64 sz_512k = (u64)PAGE_SIZE << 7;
+    struct scatterlist *sg;
+    unsigned int i;
+    u64 iova_off = init_off;
+    u64 bytes_nl7 = 0;
+    u64 fast_large = 0;
+
+    for_each_sgtable_sg(sgt, sg, i) {
+        u64 phys = (u64)sg_phys(sg);
+        u64 len = sg->length;
+        u64 x = iova_off ^ phys;
+
+        if ((x & PAGE_SIZE) == 0) {
+            u64 s8 = ALIGN(iova_off, sz_8k);
+            u64 e8 = ALIGN_DOWN(iova_off + len, sz_8k);
+
+            if (e8 > s8) {
+                if ((x & (sz_512k - 1)) == 0) {
+                    u64 s512 = ALIGN(iova_off, sz_512k);
+                    u64 e512 = ALIGN_DOWN(iova_off + len, sz_512k);
+
+                    if (e512 > s512) {
+                        bytes_nl7 += (s512 - s8) + (e8 - e512);
+                        fast_large += e512 - s512;
+                    } else {
+                        bytes_nl7 += e8 - s8;
+                    }
+                } else {
+                    bytes_nl7 += e8 - s8;
+                }
+            }
+        }
+        iova_off += len;
+    }
+    if (fast_large_out)
+        *fast_large_out = fast_large;
+    return bytes_nl7;
+}
+
+/* The pages sg_alloc_table() allocates for `nents` entries: chunks of one page, where every chunk but the last gives one
+ * entry to the link to the next. Admits the guard page of stock divergence SD-26 only; nv_rs_rmapi_dma_sg_pages(), which
+ * every record reserves for its map, does not count the links. */
+static u64 nv_rs_rmapi_dma_sg_table_pages(u64 nents)
+{
+    const u64 per_chunk = PAGE_SIZE / sizeof(struct scatterlist);
+
+    return nents <= per_chunk ? 1 : DIV_ROUND_UP_ULL(nents - 1, per_chunk - 1);
+}
+#endif
+
+/* stock divergence SD-26: on AMD-Vi translating domains, `iommu_map_nosync` emits `NextLevel=7`
+ * (`8 KiB .. 256 KiB`) PTEs whenever a physically contiguous run has matching IOVA/phys bit 12
+ * without reaching >= 512 KiB alignment; buffers whose `8 KiB .. 256 KiB` `NextLevel=7` coverage
+ * exceeds the Zen 3 / AMD-Vi IOTLB capacity (~32-64 MiB) suffer a severe DMA / SM zero-copy cliff
+ * (-18% to -29%). Unlike stock `nv_dma_map_scatterlist()`, prepending one private 4 KiB guard page
+ * at `SG[0]` flips bit 12 of `(iova ^ phys)` for every real page without altering any physical
+ * address. It is done only when that strictly reduces the `8 KiB .. 256 KiB` `NextLevel=7`
+ * coverage; runs that had the other parity before may still get such PTEs. Buffers smaller than 32 MiB (`< 8192` pages, e.g. 1-2 MiB CUDA
+ * staging/copy buffers) cannot thrash the IOTLB and are left unpadded so they retain 2 MiB/64 KiB
+ * GPU PTE alignment. A buffer that does not fit in one DMA segment boundary window (4 GiB) with the guard page
+ * is left unpadded as well: `iommu_dma_map_sg()` moves the segment that would straddle the boundary behind it,
+ * and the pages from there on lose the 4 KiB shift. So is the buffer of an untrusted PCI device (Thunderbolt):
+ * `iommu_dma_map_sg()` maps each of its entries at an IOVA of its own, so a leading entry shifts nothing. */
+static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
+                                              struct page **pages, u64 *bytes_nl7_out)
+{
+    *bytes_nl7_out = 0;
+#ifdef CONFIG_IOMMU_API
+    {
+        struct sg_table padded;
+        struct scatterlist *src, *dst;
+        struct page *pad;
+        unsigned int i;
+        u64 total_bytes, bytes_nl7, fast_large = 0, padded_nl7, min_nl7;
+        u64 sg_paid, old_table, new_table, peak_charge, keep_charge;
+
+        if (!nv_rs_dev_has_amdv1_8k_iommu(dm->dev) ||
+            (dev_is_pci(dm->dev) && to_pci_dev(dm->dev)->untrusted) ||
+            dm->count < 8192 || dm->count > UINT_MAX - 1 ||
+            dm->sgt.orig_nents == 0 || dm->sgt.orig_nents >= UINT_MAX)
+            return false;
+
+        total_bytes = dm->count << PAGE_SHIFT;
+        if (total_bytes > dma_get_seg_boundary(dm->dev) - (PAGE_SIZE - 1))
+            return false;
+        bytes_nl7 = nv_rs_sg_amdv1_nl7_bytes(&dm->sgt, 0, &fast_large);
+        *bytes_nl7_out = bytes_nl7;
+        min_nl7 = min_t(u64, total_bytes >> 3, 32ULL << 20);
+        if (bytes_nl7 < min_nl7)
+            return false;
+        /* Preserve predominantly >= 512 KiB / 2 MiB THP mappings: a 4 KiB leading offset
+         * would also split every aligned large-page run into 4 KiB PTEs. */
+        if (fast_large > (total_bytes >> 1))
+            return false;
+
+        padded_nl7 = nv_rs_sg_amdv1_nl7_bytes(&dm->sgt, PAGE_SIZE, NULL);
+        if (padded_nl7 >= bytes_nl7)
+            return false;
+
+        /* Admit the peak before allocating: two guard-page candidates (both are held while an adjacent PFN is
+         * replaced) and the replacement table, which lives beside `dm->sgt` until that is freed. What the map paid
+         * beyond its page addresses is for its table and counts towards both; a batched lookup paid for none. Only
+         * the guard page and what the map did not pay of the new table stay charged.
+         * Call `nv_rs_alloc_reg_charge_extra` directly so an opportunistic padding miss
+         * leaves `nv_rs_rmapi_extra_charge_need` untouched and keeps the unpadded table. */
+        sg_paid = dm->charge - nv_rs_rmapi_dma_array_pages(dm->count);
+        old_table = nv_rs_rmapi_dma_sg_table_pages(dm->sgt.orig_nents);
+        new_table = nv_rs_rmapi_dma_sg_table_pages((u64)dm->sgt.orig_nents + 1);
+        keep_charge = 1 + (new_table > sg_paid ? new_table - sg_paid : 0);
+        peak_charge = 2 + (old_table + new_table > sg_paid ? old_table + new_table - sg_paid : 0);
+        if (!nv_rs_alloc_reg_charge_extra(peak_charge, dm->user_pinned,
+                                          nv_rs_rmapi_total_pool_pages(),
+                                          nv_rs_rmapi_total_max_pages(),
+                                          nv_rs_rmapi_memory_max_pages()))
+            return false;
+
+        pad = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        if (!pad) {
+            nv_rs_alloc_reg_uncharge_extra(peak_charge, dm->user_pinned);
+            return false;
+        }
+        if (page_to_pfn(pad) + 1 == page_to_pfn(pages[0])) {
+            struct page *pad2 = alloc_page(GFP_KERNEL | __GFP_ZERO);
+
+            __free_page(pad);
+            if (!pad2 || page_to_pfn(pad2) + 1 == page_to_pfn(pages[0])) {
+                if (pad2)
+                    __free_page(pad2);
+                nv_rs_alloc_reg_uncharge_extra(peak_charge, dm->user_pinned);
+                return false;
+            }
+            pad = pad2;
+        }
+        if (sg_alloc_table(&padded, dm->sgt.orig_nents + 1, GFP_KERNEL)) {
+            __free_page(pad);
+            nv_rs_alloc_reg_uncharge_extra(peak_charge, dm->user_pinned);
+            return false;
+        }
+        dst = padded.sgl;
+        sg_set_page(dst, pad, PAGE_SIZE, 0);
+        for_each_sgtable_sg(&dm->sgt, src, i) {
+            dst = sg_next(dst);
+            sg_set_page(dst, sg_page(src), src->length, src->offset);
+        }
+        sg_free_table(&dm->sgt);
+        dm->sgt = padded;
+        dm->sg_pad_page = pad;
+        dm->sg_pad_charge = keep_charge;
+        nv_rs_alloc_reg_uncharge_extra(peak_charge - keep_charge, dm->user_pinned);
+        return true;
+    }
+#else
+    (void)dm;
+    (void)pages;
+    return false;
+#endif
+}
+
+/* Drops the whole-allocation scatterlist of a record nobody else can see, with its guard page and
+ * `sg_pad_charge`. `mapped` says that dma_map_sgtable() succeeded on it: then it is unmapped first, without
+ * a CPU sync, and the page addresses read back from it are cleared. That its pages need no sync
+ * (`sg_sync_verified`) was said about this table only and goes with it. */
+static void nv_rs_rmapi_dma_drop_sgt_locked(struct nv_rs_rmapi_dma_map *dm, bool mapped)
+{
+    u64 pad_pages;
+
+    if (mapped)
+        dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, DMA_ATTR_SKIP_CPU_SYNC);
+    sg_free_table(&dm->sgt);
+    dm->sg_sync_verified = false;
+    pad_pages = nv_rs_rmapi_dma_free_sg_pad(dm);
+    if (pad_pages)
+        nv_rs_alloc_reg_uncharge_extra(pad_pages, dm->user_pinned);
+    if (mapped)
+        memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
+}
+
+/* The one place that turns a DMA segment and a page range into an address. True, with the address of `start_page` in
+ * `*base_out`, only when `dma_base` is page-aligned and `dma_base + ((start_page + count) << PAGE_SHIFT)`, the end of
+ * the range, fits in 64 bits; neither the shift nor the sum can wrap. Whether the pages belong to the segment is the
+ * caller's check. `*base_out` is left alone otherwise. Stock checks neither (stock divergence SD-79). */
+static bool nv_rs_rmapi_dma_span_base(u64 dma_base, u64 start_page, u64 count, u64 *base_out)
+{
+    u64 max_pages = (U64_MAX - dma_base) >> PAGE_SHIFT;
+
+    if ((dma_base & ~PAGE_MASK) != 0 || start_page > max_pages || count > max_pages - start_page)
+        return false;
+    *base_out = dma_base + (start_page << PAGE_SHIFT);
+    return true;
+}
+
+/* Reads each page's DMA address back from the mapped scatterlist (nv_load_dma_map_scatterlist, 620.73.04
+ * nv-dma.c:327-354). One segment over the whole range needs no per-page addresses (nv_rs_rmapi_dma_single_sg_base).
+ * False, with the addresses read so far left in `encoded`, unless every DMA segment is one or more whole pages that end
+ * within 64 bits and together they cover every page (stock divergence SD-79). The rule is the same with and without a
+ * guard page (stock divergence SD-26). That page is the first one of the table and an empty segment is refused, so it is
+ * the first page of the first segment. It is skipped there: it gets no address in `encoded` and does not count as a page
+ * of the allocation. */
+static bool nv_rs_rmapi_dma_load_segments(struct nv_rs_rmapi_dma_map *dm)
+{
+    u64 lead = nv_rs_rmapi_dma_sg_lead_bytes(dm) >> PAGE_SHIFT;
+    struct scatterlist *sg;
+    unsigned int i;
+    u64 page = 0;
+
+    for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
+        u64 n, base, len = sg_dma_len(sg), pages = len >> PAGE_SHIFT;
+
+        if (!len || (len & ~PAGE_MASK) != 0 ||
+            !nv_rs_rmapi_dma_span_base((u64)sg_dma_address(sg), lead, pages - lead, &base))
+            return false;
+        pages -= lead;
+        lead = 0;
+        if (dm->sgt.nents == 1)
+            return pages >= dm->count;
+        for (n = 0; n < pages && page < dm->count; n++)
+            dm->encoded[page++] = base + (n << PAGE_SHIFT) + 1;
+    }
+    return page == dm->count;
+}
+
 /* nv_dma_map_scatterlist (620.73.04 nv-dma.c:356-399): every page of the allocation in one scatterlist
  * (NV_ALLOC_DMA_SUBMAP_SCATTERLIST, nv-linux.h:1060-1068), mapped with one dma_map_sg, and each page's DMA address
  * read back from the DMA segments, which the mapping may have merged (nv_load_dma_map_scatterlist, nv-dma.c:327-354).
@@ -4184,49 +4570,77 @@ static void nv_rs_rmapi_dma_map_unmap_pending_unlock(struct nv_rs_rmapi_alloc *a
  * caller maps page by page. Called with nv_rs_rmapi_alloc_lock held, on a record nobody else can see yet. */
 static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct page **pages)
 {
-    struct scatterlist *sg;
-    unsigned int i;
-    u64 off, page = 0;
+    bool try_pad = true;
 
     /* nv_dma_map_pages (nv-dma.c:486-559) maps a single page without a scatterlist */
     if (dm->count < 2 || dm->count > UINT_MAX)
         return false;
-    if (sg_alloc_table_from_pages_segment(&dm->sgt, pages, (unsigned int)dm->count, 0,
-                                          (unsigned long)dm->count << PAGE_SHIFT,
-                                          NV_RS_DMA_MAX_SEGMENT_SIZE, GFP_KERNEL))
-        return false;
-    if (dma_map_sgtable(dm->dev, &dm->sgt, dm->dir, 0)) {
-        sg_free_table(&dm->sgt);
-        return false;
+    for (;;) {
+        u64 bytes_nl7 = 0;
+        bool padded = false, mapped;
+
+        if (sg_alloc_table_from_pages_segment(&dm->sgt, pages, (unsigned int)dm->count, 0,
+                                              (unsigned long)dm->count << PAGE_SHIFT,
+                                              NV_RS_DMA_MAX_SEGMENT_SIZE, GFP_KERNEL))
+            return false;
+        if (try_pad)
+            padded = nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, pages, &bytes_nl7);
+        mapped = dma_map_sgtable(dm->dev, &dm->sgt, dm->dir, 0) == 0;
+        if (mapped && nv_rs_rmapi_dma_load_segments(dm)) {
+            dm->sg_mapped = true;
+            pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, %u DMA segments (amdv1_pad=%u bytes_nl7=%llu)\n",
+                     dm->count, dm->sgt.orig_nents, dm->sgt.nents, padded ? 1u : 0u, bytes_nl7);
+            return true;
+        }
+        /* Not mapped, or mapped short: page-aligned segments of whole pages cover every page, and a table that does not
+         * is never used. The guard page is optional, so a padded table that failed is retried once
+         * without it before the caller degrades to per-page mappings. */
+        nv_rs_rmapi_dma_drop_sgt_locked(dm, mapped);
+        if (!padded)
+            return false;
+        try_pad = false;
     }
-    if (dm->sgt.nents == 1 && (u64)sg_dma_len(dm->sgt.sgl) >= (dm->count << PAGE_SHIFT)) {
-        dm->sg_mapped = true;
-        pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, 1 DMA segment\n",
-                 dm->count, dm->sgt.orig_nents);
-        return true;
-    }
-    for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
-        for (off = 0; off < sg_dma_len(sg) && page < dm->count; off += PAGE_SIZE)
-            dm->encoded[page++] = (u64)sg_dma_address(sg) + off + 1;
-    }
-    if (page != dm->count) {
-        /* page-aligned segments cover every page; a table that does not is never used */
-        dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, DMA_ATTR_SKIP_CPU_SYNC);
-        sg_free_table(&dm->sgt);
-        memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
-        return false;
-    }
-    dm->sg_mapped = true;
-    pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, %u DMA segments\n",
-             dm->count, dm->sgt.orig_nents, dm->sgt.nents);
-    return true;
 }
 
+/* The address of the allocation's first page when its scatterlist is one DMA segment: the page behind the guard page if
+ * there is one (stock divergence SD-26). A guard page that is a segment of its own makes two, and the callers then read
+ * `encoded[]`. */
 static inline bool nv_rs_rmapi_dma_single_sg_base(const struct nv_rs_rmapi_dma_map *dm, u64 *base_out)
 {
     if (!dm->sg_mapped || dm->sgt.nents != 1)
         return false;
-    *base_out = (u64)sg_dma_address(dm->sgt.sgl);
+    *base_out = (u64)sg_dma_address(dm->sgt.sgl) + nv_rs_rmapi_dma_sg_lead_bytes(dm);
+    return true;
+}
+
+/* Resolves `[start_page, start_page + count)` of a record whose pages all lie in one DMA segment. False when they do
+ * not (several segments, or pages mapped one by one): the caller reads `encoded[]`. True when the request is answered:
+ * `*rc_out` is 0 with `start_page`'s address in `*base_out`, NV_RS_STATUS_INVALID_ARGUMENT for no pages or pages
+ * outside the record, or NV_RS_STATUS_INVALID_ADDRESS for a segment nv_rs_rmapi_dma_span_base refuses. `*base_out` is
+ * written on success only. */
+static bool nv_rs_rmapi_dma_try_single_span(const struct nv_rs_rmapi_dma_map *dm,
+                                            u64 start_page, u64 count,
+                                            u64 *base_out, u32 *rc_out)
+{
+    u64 dma_base, pages = dm->map_bytes ? dm->map_bytes >> PAGE_SHIFT : dm->count;
+
+    if (!count || start_page >= pages || count > pages - start_page) {
+        *rc_out = NV_RS_STATUS_INVALID_ARGUMENT;
+        return true;
+    }
+    if (dm->map_bytes || (dm->contiguous && !dm->sg_mapped)) {
+        /* One coherent allocation, or one whole-range `dma_map_page(dev, pages[0], 0, count << PAGE_SHIFT, dir)`:
+         * `encoded[0]` is the base of every page. */
+        if (!dm->count || !dm->encoded[0]) {
+            *rc_out = NV_RS_STATUS_INVALID_ARGUMENT;
+            return true;
+        }
+        dma_base = dm->encoded[0] - 1;
+    } else if (!nv_rs_rmapi_dma_single_sg_base(dm, &dma_base)) {
+        return false;
+    }
+    *rc_out = nv_rs_rmapi_dma_span_base(dma_base, start_page, count, base_out) ?
+              0 : NV_RS_STATUS_INVALID_ADDRESS;
     return true;
 }
 
@@ -4246,10 +4660,8 @@ static void nv_rs_rmapi_dma_unmap_whole_discard(struct nv_rs_rmapi_dma_map *dm)
 {
     if (!dm->sg_mapped)
         return;
-    dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, DMA_ATTR_SKIP_CPU_SYNC);
-    sg_free_table(&dm->sgt);
+    nv_rs_rmapi_dma_drop_sgt_locked(dm, true);
     memset(&dm->sgt, 0, sizeof(dm->sgt));
-    memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
     dm->sg_mapped = false;
     dm->needs_sync = false;
 }
@@ -5077,8 +5489,9 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 #ifdef lockdep_assert_not_held
     lockdep_assert_not_held(&nv_rs_rmapi_lock);
 #endif
-#ifdef FOLL_LONGTERM
-    /* Match stock 580.178.04 os-mlock.c: long-term GPU DMA pins must migrate out of CMA/movable zones. */
+#ifdef CONFIG_X86
+    /* As stock (os-mlock.c, x86 only): a pin held this long must not sit in CMA or a movable zone, and pages the pin
+     * faults in come from the unmovable free lists. FOLL_LONGTERM is an enum constant, so #ifdef cannot test for it. */
     gup_flags |= FOLL_LONGTERM;
 #endif
 
@@ -6052,37 +6465,15 @@ static void nv_rs_dma_sync_range(struct nv_rs_rmapi_dma_map *dm,
     req_end = req_start + ctx->length;
 
     if (dm->sg_mapped) {
-        struct scatterlist *sg;
-        unsigned int i;
-        u64 seg_off = 0;
+        struct nv_rs_dma_sg_walk walk;
 
-        for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
-            u64 seg_len = sg_dma_len(sg);
-            u64 seg_end = seg_off + seg_len;
-
-            if (seg_off >= req_end)
-                break;
-            if (seg_end > req_start) {
-                u64 ov_start = seg_off > req_start ? seg_off : req_start;
-                u64 ov_end = seg_end < req_end ? seg_end : req_end;
-                u64 seg_rel_off = ov_start - seg_off;
-                size_t chunk_len = (size_t)(ov_end - ov_start);
-                dma_addr_t addr = sg_dma_address(sg) + (dma_addr_t)seg_rel_off;
-
-                while (chunk_len) {
-                    size_t room = PAGE_SIZE - (size_t)(ov_start & ~PAGE_MASK);
-                    size_t piece = chunk_len < room ? chunk_len : room;
-
-                    if (for_device)
-                        dma_sync_single_for_device(dm->dev, addr, piece, dm->dir);
-                    else
-                        dma_sync_single_for_cpu(dm->dev, addr, piece, dm->dir);
-                    addr += piece;
-                    ov_start += piece;
-                    chunk_len -= piece;
-                }
-            }
-            seg_off = seg_end;
+        if (!nv_rs_dma_sg_walk_start(&walk, dm, req_start, ctx->length))
+            return;
+        while (nv_rs_dma_sg_walk_next(&walk)) {
+            if (for_device)
+                dma_sync_single_for_device(dm->dev, walk.addr, walk.len, dm->dir);
+            else
+                dma_sync_single_for_cpu(dm->dev, walk.addr, walk.len, dm->dir);
         }
         return;
     }
@@ -6427,6 +6818,36 @@ void nv_rs_uvm_unpin_system_root(struct device *dev, u64 phys, u64 dma)
 }
 #endif
 
+/* True when the kernel says for all of `dev` that no page mapped so far needs a sync (Linux 6.10+). False on older
+ * kernels: the caller then asks nv_rs_dma_addr_needs_sync() for every page.
+ *
+ * For a mapping made just before, true excludes everything that makes nv_rs_dma_addr_needs_sync() return true for a
+ * page at its own offset (checked against Linux 6.10, 6.12, 6.18, 7.0 and 7.3):
+ *   no device or no page  tested here; a mapping made from a scatterlist has all its pages.
+ *   non-coherent device   tested here.
+ *   dma_need_sync()       is false whenever dma_dev_need_sync() is false (<linux/dma-mapping.h>).
+ *   IOMMU leads elsewhere only for a bounced page. Every bounce goes through swiotlb_tbl_map_single(), which clears the
+ *                         device's skip-sync flag before it returns the bounced address, so dma_dev_need_sync() is true
+ *                         from then on. Behind a guard page (stock divergence SD-26) the pages start PAGE_SIZE into
+ *                         the first segment, and the callers pass those addresses; the guard page itself is never
+ *                         asked about, as nothing reads or writes it.
+ * Only dma_set_mask() sets the flag again. It does not run between a mapping and its check: every lookup raises the
+ * mask to its final width before it maps (nv_rs_rmapi_gpu_ensure_default_dma()), and after probe only a raise calls it.
+ * The answer may be kept with the mapping: a later bounce clears the flag for the device, but leaves the addresses of
+ * an existing mapping alone. */
+static bool nv_rs_dev_dma_skip_sync_safe(struct device *dev)
+{
+    if (!dev || !dev_is_dma_coherent(dev) || is_swiotlb_force_bounce(dev))
+        return false;
+    if (dev_is_pci(dev) && to_pci_dev(dev)->untrusted)
+        return false;
+#ifdef NV_RS_HAVE_DMA_DEV_NEED_SYNC
+    return !dma_dev_need_sync(dev);
+#else
+    return false;
+#endif
+}
+
 /* Checks whether any active non-coherent / bounced (SWIOTLB) streaming DMA mapping
  * of `dm` covering `[ctx->offset, ctx->offset + ctx->length)` requires explicit sync. */
 static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
@@ -6446,40 +6867,49 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
     req_end = req_start + ctx->length;
 
     if (dm->sg_mapped) {
-        struct scatterlist *sg;
-        unsigned int i;
-        u64 seg_off = 0;
+        struct nv_rs_dma_sg_walk walk;
+        u64 dma_base;
 
-        for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
-            u64 seg_len = sg_dma_len(sg);
-            u64 seg_end = seg_off + seg_len;
+        /* An immutable whole-SG mapping already verified clean across all `[0, dm->count)` pages
+         * at creation time needs no repeat walk on subsequent sync checks. */
+        if (dm->sg_sync_verified && !dm->needs_sync && dm->count <= alloc->count)
+            return;
 
-            if (seg_off >= req_end)
-                break;
-            if (seg_end > req_start) {
-                u64 ov_start = seg_off > req_start ? seg_off : req_start;
-                u64 ov_end = seg_end < req_end ? seg_end : req_end;
-                u64 seg_rel_off = ov_start - seg_off;
-                size_t chunk_len = (size_t)(ov_end - ov_start);
-                dma_addr_t addr = sg_dma_address(sg) + (dma_addr_t)seg_rel_off;
+        /* `dma_set_mask()` sets the skip-sync flag again, so once the mask was raised (nv_rs_pci_widen_dma()) the
+         * flag says nothing about a mapping that was found to need sync before: walk that one.
+         * Page 0 is asked about all the same, and it answers for its whole DMA segment: the kernel bounces an entry of
+         * the scatterlist completely or not at all, and never merges a bounced entry with another one. So a segment of
+         * several entries has no bounced page, and one that starts with a guard page (stock divergence SD-26) has the
+         * entry of page 0 behind it. `dma_base` is the address of page 0, not of the guard page. */
+        if (!dm->needs_sync && nv_rs_dev_dma_skip_sync_safe(dm->dev) &&
+            nv_rs_rmapi_dma_single_sg_base(dm, &dma_base)) {
+            u64 mapped_bytes = dm->count << PAGE_SHIFT;
 
-                while (chunk_len) {
-                    u64 pg = ov_start >> PAGE_SHIFT;
-                    u64 in_page_off = ov_start & ~PAGE_MASK;
-                    size_t room = PAGE_SIZE - (size_t)in_page_off;
-                    size_t piece = chunk_len < room ? chunk_len : room;
+            if ((u64)sg_dma_len(dm->sgt.sgl) < mapped_bytes + nv_rs_rmapi_dma_sg_lead_bytes(dm)) {
+                ctx->needs_sync = true;
+            } else if (req_start < mapped_bytes) {
+                u64 ov_end = req_end < mapped_bytes ? req_end : mapped_bytes;
+                u64 last_pg = (ov_end - 1) >> PAGE_SHIFT;
 
-                    if (pg >= alloc->count ||
-                        nv_rs_dma_addr_needs_sync(dm->dev, addr, alloc->pages[pg], in_page_off)) {
-                        ctx->needs_sync = true;
-                        return;
-                    }
-                    addr += piece;
-                    ov_start += piece;
-                    chunk_len -= piece;
-                }
+                if (last_pg >= alloc->count ||
+                    nv_rs_dma_addr_needs_sync(dm->dev, dma_base, alloc->pages[0], 0))
+                    ctx->needs_sync = true;
             }
-            seg_off = seg_end;
+            return;
+        }
+
+        if (!nv_rs_dma_sg_walk_start(&walk, dm, req_start, ctx->length)) {
+            ctx->needs_sync = true;
+            return;
+        }
+        while (nv_rs_dma_sg_walk_next(&walk)) {
+            u64 pg = walk.offset >> PAGE_SHIFT;
+
+            if (pg >= alloc->count ||
+                nv_rs_dma_addr_needs_sync(dm->dev, walk.addr, alloc->pages[pg], walk.offset & ~PAGE_MASK)) {
+                ctx->needs_sync = true;
+                return;
+            }
         }
         return;
     }
@@ -6534,6 +6964,25 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
             }
         }
     }
+}
+
+/* Validates a newly created whole-allocation scatterlist mapping across `[0, alloc->count)`
+ * and latches `dm->sg_sync_verified` once proven clean so subsequent checks on this immutable
+ * scatterlist finish in O(1). */
+static bool nv_rs_dma_check_whole_sg_sync(const struct nv_rs_rmapi_alloc *alloc,
+                                          struct nv_rs_rmapi_dma_map *dm)
+{
+    struct nv_rs_dma_check_ctx check_ctx = {
+        .alloc = alloc,
+        .offset = 0,
+        .length = alloc->count << PAGE_SHIFT,
+        .needs_sync = false,
+    };
+
+    nv_rs_dma_check_needs_sync(dm, &check_ctx);
+    if (!check_ctx.needs_sync && dm->sg_mapped)
+        dm->sg_sync_verified = true;
+    return check_ctx.needs_sync;
 }
 
 static int nv_rs_pfn_cmp(const void *a, const void *b)
@@ -8017,16 +8466,11 @@ void nv_rs_rmapi_os_mem_unpin_atomic(u64 token)
 static bool nv_rs_dev_has_translating_iommu(struct device *dev)
 {
 #ifdef CONFIG_IOMMU_API
-    if (dev) {
-        struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-
-        if (domain && domain->type != IOMMU_DOMAIN_IDENTITY)
-            return true;
-    }
+    return nv_rs_dev_translating_domain(dev) != NULL;
 #else
     (void)dev;
-#endif
     return false;
+#endif
 }
 
 #ifndef NV_RS_PCI_TEST_EDU
@@ -8465,7 +8909,6 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
     dma_addr_t dma;
     u64 map_pages, sg_pages, reserved;
     bool user_pinned, created = false;
-    u64 dma_base;
     u32 rc = 0;
     int attempt = 0;
 
@@ -8619,15 +9062,7 @@ retry_lookup:
             bool whole_mapped = try_whole && nv_rs_rmapi_dma_map_whole(dm, alloc->pages);
 
             if (whole_mapped) {
-                struct nv_rs_dma_check_ctx check_ctx = {
-                    .alloc = alloc,
-                    .offset = 0,
-                    .length = alloc->count << PAGE_SHIFT,
-                    .needs_sync = false,
-                };
-
-                nv_rs_dma_check_needs_sync(dm, &check_ctx);
-                dm_needs_sync = check_ctx.needs_sync;
+                dm_needs_sync = nv_rs_dma_check_whole_sg_sync(alloc, dm);
                 if (dm_needs_sync) {
                     admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, 0, alloc->count,
                                                                       true);
@@ -8686,17 +9121,8 @@ retry_lookup:
         }
         dm->needs_sync = dm_needs_sync;
     }
-    if (dm->map_bytes) {
-        if (!dm->count || !dm->encoded[0] ||
-            page_index >= (dm->map_bytes >> PAGE_SHIFT)) {
-            rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else {
-            *dma_out = (dm->encoded[0] - 1) + (page_index << PAGE_SHIFT);
-        }
-    } else if (page_index >= dm->count) {
-        rc = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (nv_rs_rmapi_dma_single_sg_base(dm, &dma_base)) {
-        *dma_out = dma_base + (page_index << PAGE_SHIFT);
+    if (nv_rs_rmapi_dma_try_single_span(dm, page_index, 1, dma_out, &rc)) {
+        /* `rc` says whether the record's single segment has the page */
     } else if (!dm->encoded[page_index]) {
         u64 req_start = alloc->contiguous ? 0 : page_index;
         u64 req_count = alloc->contiguous ? alloc->count : 1;
@@ -8738,7 +9164,7 @@ retry_lookup:
                     dm->contiguous = true;
                     for (idx = 0; idx < alloc->count; idx++)
                         dm->encoded[idx] = (u64)dma + (idx << PAGE_SHIFT) + 1;
-                    *dma_out = (u64)dma + (page_index << PAGE_SHIFT);
+                    (void)nv_rs_rmapi_dma_try_single_span(dm, page_index, 1, dma_out, &rc);
                 }
             }
         } else {
@@ -8876,33 +9302,17 @@ static inline void nv_rs_rmapi_dma_fill_contiguous(u64 base, u64 count, u64 *dma
 }
 
 /* Reads DMA addresses from an already-existing `dm` without creating or publishing any new
- * mappings. Returns true and sets `*rc_out` (0 or INVALID_ARGUMENT) when every requested page
- * is already mapped (or out of bounds); returns false when per-page mapping is still required. */
+ * mappings. Returns true and sets `*rc_out` when every requested page is already mapped, or the
+ * request is refused as in nv_rs_rmapi_dma_try_single_span; returns false when per-page mapping is still required. */
 static bool nv_rs_rmapi_dma_read_mapped(const struct nv_rs_rmapi_dma_map *dm,
                                         u64 start_page, u64 count, u64 *dmas_out,
                                         bool check_per_page, u32 *rc_out)
 {
     u64 dma_base, i;
 
-    if (dm->map_bytes) {
-        u64 mapped_pages = dm->map_bytes >> PAGE_SHIFT;
-        if (!dm->count || !dm->encoded[0] ||
-            start_page > mapped_pages || count > mapped_pages - start_page) {
-            *rc_out = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else {
-            nv_rs_rmapi_dma_fill_contiguous((dm->encoded[0] - 1) + (start_page << PAGE_SHIFT),
-                                            count, dmas_out);
-            *rc_out = 0;
-        }
-        return true;
-    }
-    if (start_page > dm->count || count > dm->count - start_page) {
-        *rc_out = NV_RS_STATUS_INVALID_ARGUMENT;
-        return true;
-    }
-    if (nv_rs_rmapi_dma_single_sg_base(dm, &dma_base)) {
-        nv_rs_rmapi_dma_fill_contiguous(dma_base + (start_page << PAGE_SHIFT), count, dmas_out);
-        *rc_out = 0;
+    if (nv_rs_rmapi_dma_try_single_span(dm, start_page, count, &dma_base, rc_out)) {
+        if (*rc_out == 0)
+            nv_rs_rmapi_dma_fill_contiguous(dma_base, count, dmas_out);
         return true;
     }
     if (dm->sg_mapped || dm->contiguous) {
@@ -8972,8 +9382,17 @@ out_unlock:
     return rc;
 }
 
-/* Batched DMA address lookup/mapping for `count` contiguous page indices under a single lock. */
-u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out)
+/* The status of a refused admission. Checking the whole range may run out of memory or scan budget for its PFN index
+ * where the bounded windows of the batched lookup do not, so the single-segment probe declines instead of failing. */
+static u32 nv_rs_rmapi_dma_admit_refusal(u32 admit_rc, bool single_seg_only)
+{
+    return single_seg_only && admit_rc == NV_RS_STATUS_NO_MEMORY ? NV_RS_STATUS_NOT_SUPPORTED : admit_rc;
+}
+
+/* Batched DMA address lookup/mapping for `count` contiguous page indices under a single lock. `single_seg_only` is
+ * the probe of nv_rs_rmapi_os_dma_single_seg, which states the contract. */
+static u32 nv_rs_rmapi_os_page_dma_batch_impl(u32 gpu_id, u64 token, u64 start_page,
+                                              u64 count, u64 *dmas_out, bool single_seg_only)
 {
     struct nv_rs_rmapi_alloc *alloc;
     size_t scan_budget = NV_RS_DMA_SCAN_BUDGET;
@@ -9027,6 +9446,12 @@ retry_lookup:
                 put_device(dev);
             return NV_RS_STATUS_INVALID_ARGUMENT;
         }
+        if (single_seg_only) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (dev)
+                put_device(dev);
+            return NV_RS_STATUS_NOT_SUPPORTED;
+        }
         for (i = 0; i < count; i++)
             dmas_out[i] = alloc->external_dma_addrs[start_page + i];
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -9035,6 +9460,10 @@ retry_lookup:
         return 0;
     }
     if (!dev) {
+        if (single_seg_only) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            return NV_RS_STATUS_NOT_SUPPORTED;
+        }
         for (i = 0; i < count; i++)
             dmas_out[i] = (u64)page_to_phys(alloc->pages[start_page + i]);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -9048,6 +9477,10 @@ retry_lookup:
     dm = nv_rs_dma_reg_find(alloc, gpu_id, dev);
     if (dm) {
         put_device(dev);
+    } else if (single_seg_only && alloc->count < 2) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        put_device(dev);
+        return NV_RS_STATUS_NOT_SUPPORTED;
     } else {
         bool dev_needs_sync = !dev_is_dma_coherent(dev);
         bool dm_needs_sync = false;
@@ -9069,6 +9502,11 @@ retry_lookup:
             if (nv_rs_rmapi_extra_charge_try_reclaim(pend_rc, &attempt, 0, true,
                                                      extra_need, extra_pinned))
                 goto retry_dev;
+            /* The optional single-seg probe asks about the whole span, and UVM has already removed the mapping it
+             * replaces: a teardown pending on one later window must not fail the request here. Decline instead;
+             * the per-window lookups repeat the check for the pages they map. */
+            if (single_seg_only)
+                return NV_RS_STATUS_NOT_SUPPORTED;
             return pend_rc;
         }
         /* Reject mixed coherent + non-coherent/bounced states and multiple bounced mappings
@@ -9086,12 +9524,13 @@ retry_lookup:
             if (nv_rs_rmapi_extra_charge_try_reclaim(admit_rc, &attempt, 0, true,
                                                      extra_need, extra_pinned))
                 goto retry_dev;
-            return admit_rc;
+            return nv_rs_rmapi_dma_admit_refusal(admit_rc, single_seg_only);
         }
-        /* This lookup maps page by page and builds no scatterlist, so it pays for the encoded addresses only; a
-         * lookup above charges nothing. The record's side of the budget is taken now, under the lock: `alloc` carries
-         * no reference of its own, so a concurrent final release could free it before a later read. The record's own
-         * reservation covers its first map (nv_rs_alloc_reg_charge_map). */
+        /* A new map pays for its encoded addresses only; a lookup above charges nothing. Unlike the scalar lookup
+         * (nv_rs_rmapi_dma_map_pages), this one does not charge the scatterlist nv_rs_rmapi_dma_map_whole builds below:
+         * for a record's first map its pages stay in the record's own reservation. The record's side of the budget is
+         * taken now, under the lock: `alloc` carries no reference of its own, so a concurrent final release could free
+         * it before a later read. The record's own reservation covers its first map (nv_rs_alloc_reg_charge_map). */
         user_pinned = alloc->user_pinned;
         map_pages = nv_rs_rmapi_dma_array_pages(alloc->count);
         if (!nv_rs_alloc_reg_charge_map(alloc->token, map_pages, user_pinned, nv_rs_rmapi_total_pool_pages(),
@@ -9148,15 +9587,7 @@ retry_lookup:
          * as the scalar one - one scatterlist over the whole range - which the RM DMA-map path in gsp_route.rs relies
          * on (sysmem_contiguous_dma checks consecutive addresses). */
         if (try_whole && nv_rs_rmapi_dma_map_whole(dm, alloc->pages)) {
-            struct nv_rs_dma_check_ctx check_ctx = {
-                .alloc = alloc,
-                .offset = 0,
-                .length = alloc->count << PAGE_SHIFT,
-                .needs_sync = false,
-            };
-
-            nv_rs_dma_check_needs_sync(dm, &check_ctx);
-            dm_needs_sync = check_ctx.needs_sync;
+            dm_needs_sync = nv_rs_dma_check_whole_sg_sync(alloc, dm);
             if (dm_needs_sync) {
                 admit_rc = nv_rs_rmapi_dma_can_admit_range_budget_locked(alloc, NULL, 0, alloc->count,
                                                                       true, optional_whole ? &whole_budget :
@@ -9180,7 +9611,7 @@ retry_lookup:
                                                                  dm_pinned, extra_need,
                                                                  extra_pinned))
                             goto retry_dev;
-                        return admit_rc;
+                        return nv_rs_rmapi_dma_admit_refusal(admit_rc, single_seg_only);
                     }
                 }
             }
@@ -9195,7 +9626,10 @@ retry_lookup:
         }
         dm->needs_sync = dm_needs_sync;
     }
-    if (!nv_rs_rmapi_dma_read_mapped(dm, start_page, count, dmas_out, false, &rc)) {
+    if (single_seg_only) {
+        if (!nv_rs_rmapi_dma_try_single_span(dm, start_page, count, dmas_out, &rc))
+            rc = NV_RS_STATUS_NOT_SUPPORTED;
+    } else if (!nv_rs_rmapi_dma_read_mapped(dm, start_page, count, dmas_out, false, &rc)) {
         if (alloc->contiguous && !dm->encoded[start_page]) {
             bool cand_needs_sync = dm->needs_sync || !dev_is_dma_coherent(dm->dev);
             int pend = created ? 0 : nv_rs_rmapi_has_pending_dma_unmap_budget_locked(alloc, 0, alloc->count,
@@ -9241,7 +9675,7 @@ retry_lookup:
             }
         }
         if (rc == 0 && dm->contiguous) {
-            nv_rs_rmapi_dma_copy_encoded(dm, start_page, count, dmas_out);
+            (void)nv_rs_rmapi_dma_read_mapped(dm, start_page, count, dmas_out, false, &rc);
         } else {
             if (rc == 0 && !created) {
                 bool any_unmapped = false;
@@ -9311,7 +9745,8 @@ retry_lookup:
     }
     if (newly_mapped_bits && newly_mapped_bits != inline_bits)
         kvfree(newly_mapped_bits);
-    if (rc && created) {
+    if (rc && created &&
+        !(single_seg_only && rc == NV_RS_STATUS_NOT_SUPPORTED && dm->sg_mapped)) {
         u64 extra_need = nv_rs_rmapi_extra_charge_need;
         bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
         u64 fresh_map = dm->charge - dm->reserved;
@@ -9320,8 +9755,9 @@ retry_lookup:
         /* This call created the map and failed (either before mapping anything or mid-batch
          * after mapping earlier pages): detach it from the registry and unmap any mapped pages
          * with DMA_ATTR_SKIP_CPU_SYNC under pending-unmap publication so a failed batch never
-         * leaves behind a stale sync-required record or charge. Pre-existing records (`!created`)
-         * and successful batches keep their entries. */
+         * leaves behind a stale sync-required record or charge. Pre-existing records (`!created`),
+         * published multi-SG records returning `NOT_SUPPORTED` to a single-seg probe, and
+         * successful batches keep their entries. */
         nv_rs_dma_reg_remove(alloc, gpu_id, dev);
         nv_rs_rmapi_dma_map_unmap_pending_unlock(alloc, dm, DMA_ATTR_SKIP_CPU_SYNC);
         if (nv_rs_rmapi_extra_charge_try_reclaim(rc, &attempt, fresh_map, dm_pinned,
@@ -9339,6 +9775,39 @@ retry_lookup:
             goto retry_dev;
     }
     return rc;
+}
+
+u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out)
+{
+    return nv_rs_rmapi_os_page_dma_batch_impl(gpu_id, token, start_page, count, dmas_out, false);
+}
+
+/* Asks for the one DMA segment behind pages `[start_page, start_page + count)`; the consumer is
+ * map_external_sysmem_runs_with (uvm_node.rs). A page is PAGE_SIZE and an address belongs to a page's first byte.
+ *
+ * Returns:
+ *   0                `*dma_base_out` is `start_page`'s address, page-aligned, and page `i` of the range is at
+ *                    `*dma_base_out + (i << PAGE_SHIFT)`; `*dma_base_out + (count << PAGE_SHIFT)` fits in 64 bits.
+ *                    A guard page (stock divergence SD-26) is not a page of the range; it only leaves page 0 4 KiB
+ *                    behind the start of the segment, so the caller has to judge the alignment of this address.
+ *   NOT_SUPPORTED    optional path declined, use nv_rs_rmapi_os_page_dma_batch: several segments (a guard page of its
+ *                    own counts), pages mapped one by one, a one-page allocation without a record, imported pages, no
+ *                    device, an unmap pending in the range, the whole range not admitted (sync conflict or no memory
+ *                    for its PFN index).
+ *   NO_MEMORY        no memory for the map, its charge or its registry slot; the batched lookup may still succeed in
+ *                    smaller windows.
+ *   INVALID_ARGUMENT no output pointer, `count == 0`, unknown token, pages outside the allocation or its record,
+ *                    another GPU's imported pages, or a device that is going away. Final.
+ *   INVALID_ADDRESS  the segment is not page-aligned or ends beyond 64 bits (nv_rs_rmapi_dma_span_base). Final: the
+ *                    batched lookup reads the same record.
+ * The caller falls back on NOT_SUPPORTED and NO_MEMORY and returns every other status.
+ *
+ * `*dma_base_out` is written on success only. A failed call leaves no mapping, record, charge or device reference
+ * behind that it created, except that a new scatterlist of several segments stays published when the call returns
+ * NOT_SUPPORTED, so the batched lookup does not map it again. A record that existed before is never changed. */
+u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_base_out)
+{
+    return nv_rs_rmapi_os_page_dma_batch_impl(gpu_id, token, start_page, count, dma_base_out, true);
 }
 
 /* Batch variant of nv_rs_rmapi_os_page_dma (allows count == 0). */
@@ -10580,6 +11049,36 @@ static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *node,
     nv_rs_rmapi_gpu_attach_registers(nv_rs_rmapi_state, gpu, values, count);
 }
 
+/* Ends an admission counted in runtime_start_users, which the removal of the GPU waits for. */
+static void nv_rs_rmapi_start_done(struct nv_rs_rmapi_gpu_node *node)
+{
+    if (atomic_dec_and_test(&node->runtime_start_users))
+        wake_up_all(&nv_rs_rmapi_owner_wq);
+}
+
+/* Whether `node` still is the GPU sampled as `owner` and `generation`: its slot may have gone to
+ * another one while nv_rs_rmapi_lock was dropped. */
+static bool nv_rs_rmapi_node_is_same(const struct nv_rs_rmapi_gpu_node *node,
+                                     const struct nv_rs_gpu_owner *owner, unsigned int generation)
+{
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    return node->live && node->owner == owner && node->generation == generation;
+}
+
+/* Wakes the GPU of `owner` and keeps it out of runtime suspend until `hold` is released or the
+ * GPU is unbound. The caller is admitted in runtime_start_users, so the owner stays. */
+static int nv_rs_rmapi_owner_pm_hold(struct nv_rs_gpu_owner *owner, struct nv_rs_pci_pm_hold *hold)
+{
+    struct nv_rs_pci *pci = nv_rs_gpu_owner_pci_get(owner);
+    int error;
+
+    if (!pci)
+        return -ENODEV;
+    error = nv_rs_pci_pm_hold_acquire(pci, hold);
+    nv_rs_pci_put(pci);
+    return error;
+}
+
 /* Device node. The open succeeds without engine initialization and attaches the GPU: it is
  * then listed as attached and device objects can be made on it, but only the controls that
  * need no engine state answer (see the implementation notes). The original runs the whole
@@ -10589,6 +11088,7 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     struct nv_rs_rmapi_gpu_node *node;
     struct nv_rs_rmapi_file *context;
     struct nv_rs_gpu_owner *owner = NULL;
+    unsigned int generation;
     int result;
 #ifndef NV_RS_PCI_TEST_EDU
     if (!nv_rs_rmapi_driver_version_supported())
@@ -10601,35 +11101,38 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     if (!context)
         return -ENOMEM;
     nv_rs_rmapi_lock_acquire();
+    generation = node->generation;
     if (node->live && node->owner) {
         owner = node->owner;
         atomic_inc(&node->runtime_start_users);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (owner && nv_rs_runtime_engines()) {
-        result = nv_rs_gpu_owner_runtime_start(owner);
-        if (atomic_dec_and_test(&node->runtime_start_users))
-            wake_up_all(&nv_rs_rmapi_owner_wq);
-        if (result) {
-            kfree(context);
-            return result;
-        }
-    } else if (owner) {
-        if (atomic_dec_and_test(&node->runtime_start_users))
-            wake_up_all(&nv_rs_rmapi_owner_wq);
+    if (owner) {
+        result = nv_rs_rmapi_owner_pm_hold(owner, &context->pm_hold);
+        if (!result && nv_rs_runtime_engines())
+            result = nv_rs_gpu_owner_runtime_start(owner);
+        nv_rs_rmapi_start_done(node);
+        if (result)
+            goto fail;
     }
     nv_rs_rmapi_lock_acquire();
-    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu) : -ENODEV;
-    context->generation = node->generation;
+    /* The hold and the runtime start above were for the GPU sampled first. */
+    if (nv_rs_rmapi_node_is_same(node, owner, generation))
+        result = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu);
+    else
+        result = -ENODEV;
+    context->generation = generation;
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, gpu);
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (result) {
-        kfree(context);
-        return result;
-    }
+    if (result)
+        goto fail;
     file->private_data = context;
     return nonseekable_open(inode, file);
+fail:
+    nv_rs_pci_pm_hold_release(&context->pm_hold);
+    kfree(context);
+    return result;
 }
 
 static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
@@ -10695,6 +11198,8 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
             kfree(ev_node);
         }
     }
+    /* Before kfree_rcu(context): the hold is on the PCI lease's list until it is released. */
+    nv_rs_pci_pm_hold_release(&context->pm_hold);
     if (context->control)
         fput(context->control);
     if (context->userd_control)
@@ -10965,6 +11470,31 @@ unpin:
     return st;
 }
 
+/* An export found its GPU runtime-suspended: wakes it for one retry. Called with nv_rs_rmapi_lock
+ * held, which it drops; the extents gathered so far go, and the retry resolves and authorizes the
+ * objects again. The admission in runtime_start_users keeps the binding the export was authorized
+ * on, so the wake never reaches a successor on the same PCI function, and `hold` ends with it. */
+static int nv_rs_rmapi_export_wake_unlock(u32 minor, struct nv_rs_dmabuf_extents *ext,
+                                          struct nv_rs_pci_pm_hold *hold)
+{
+    /* nv_rs_dmabuf_resolve_one checked the slot under this lock */
+    struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[minor];
+    struct nv_rs_gpu_owner *owner = node->owner;
+    int error;
+
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    if (owner)
+        atomic_inc(&node->runtime_start_users);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_dmabuf_extents_free(ext);
+    memset(ext, 0, sizeof(*ext));
+    if (!owner)
+        return -ENODEV;
+    error = nv_rs_rmapi_owner_pm_hold(owner, hold);
+    nv_rs_rmapi_start_done(node);
+    return error;
+}
+
 /* nvidia_rs dma-buf export of one RM video-memory object range, for callers that found the object
  * themselves (uvm_node.c: by the CUDA GPU virtual address, through the UVM external mapping). It is
  * the single-object case of NV_ESC_EXPORT_TO_DMABUF_FD below, authorized the same way: the
@@ -10986,8 +11516,10 @@ int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 
     struct nv_rs_rmapi_file *context;
     struct pci_dev *pdev = NULL;
     struct dma_buf *dmabuf = NULL;
+    struct nv_rs_pci_pm_hold wake = {};
     struct file *rm_file;
     bool admin = capable(CAP_SYS_ADMIN);
+    bool woken = false;
     u64 owner, control_owner = 0;
     u32 st;
     int fd;
@@ -11003,7 +11535,9 @@ int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 
         return -EINVAL;
     }
     context = rm_file->private_data;
+retry:
     if (nv_rs_rmapi_lock_acquire_interruptible()) {
+        nv_rs_pci_pm_hold_release(&wake);
         fput(rm_file);
         return -ERESTARTSYS;
     }
@@ -11016,12 +11550,25 @@ int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 
         dmabuf = nv_rs_dmabuf_export_create(pdev, res.client_owner, h_client, res.gpu_id, 1,
                                             size, allow_mmap, e.ext, e.count, &pin, 1);
         if (IS_ERR(dmabuf)) {
-            st = nv_rs_errno_to_nv_status(PTR_ERR(dmabuf));
+            int err = PTR_ERR(dmabuf);
+
             dmabuf = NULL;
             nv_rs_dmabuf_unpin_pins_locked(&pin, 1);
+            if (err == -EAGAIN && !woken) {
+                woken = true;
+                pdev = NULL;
+                err = nv_rs_rmapi_export_wake_unlock(res.gpu_minor, &e, &wake);
+                if (!err)
+                    goto retry;
+                st = nv_rs_errno_to_nv_status(err);
+                goto unlocked;
+            }
+            st = nv_rs_errno_to_nv_status(err);
         }
     }
     mutex_unlock(&nv_rs_rmapi_lock);
+unlocked:
+    nv_rs_pci_pm_hold_release(&wake);
     fput(rm_file);
     nv_rs_dmabuf_extents_free(&e);
     if (st != 0) {
@@ -11034,9 +11581,9 @@ int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 
 }
 
 /* The fd of a new dma-buf is only reserved here, in `pending`: the ioctl installs it once the
- * reply has been copied out. */
-static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
-                                     struct nv_rs_dmabuf_pending *pending)
+ * reply has been copied out. noinline: its frame would push nv_rs_rmapi_ioctl's over 1,024 bytes. */
+static noinline int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
+                                              struct nv_rs_dmabuf_pending *pending)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     struct pci_dev *pdev = NULL;
@@ -11048,9 +11595,11 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
     u64 total_size = 0;
     u8 mapping_type = 0, allow_mmap = 0;
     u32 status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
-    u32 gpu_id = 0, i;
+    u32 gpu_id = 0, gpu_minor = 0, i;
     u64 client_owner = 0, control_owner = 0;
+    struct nv_rs_pci_pm_hold wake = {};
     bool admin = capable(CAP_SYS_ADMIN);
+    bool woken = false;
 
     if (size != NV_RS_DMABUF_EXPORT_IOCTL_SIZE)
         return -EINVAL;
@@ -11067,6 +11616,7 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
     /* Backwards-compatible raw BAR1 diagnostic export (root-only, no RM handles). */
     if (h_client == 0 && total_objects == 0 && num_objects == 0) {
         u64 offset0 = 0, size0 = 0, export_size;
+        struct nv_rs_gpu_owner *owner = NULL;
         int gpu;
 
         if (!admin)
@@ -11077,8 +11627,10 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
 
         nv_rs_rmapi_lock_acquire();
         gpu = context->gpu;
-        if (gpu >= 0 && gpu < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[gpu].live) {
-            pdev = nv_rs_rmapi_gpu_nodes[gpu].pdev;
+        if (gpu >= 0) {
+            /* A file left open from a retired binding must not reach the GPU now in its slot. */
+            if (nv_rs_gpu_slot_is_live_gen((u32)gpu, context->generation))
+                pdev = nv_rs_rmapi_gpu_nodes[gpu].pdev;
         } else {
             for (gpu = 0; gpu < NV_RS_RMAPI_MAX_GPUS; gpu++) {
                 if (nv_rs_rmapi_gpu_nodes[gpu].live && nv_rs_rmapi_gpu_nodes[gpu].pdev) {
@@ -11090,13 +11642,23 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
         /* A raw export could outlive a reprogramming of the aperture. */
         if (pdev && nv_rs_rmapi_gpu_nodes[gpu].pascal_userd_gpu && nv_rs_runtime_engines())
             pdev = NULL;
-        if (pdev)
+        if (pdev) {
             pci_dev_get(pdev);
+            owner = nv_rs_rmapi_gpu_nodes[gpu].owner;
+        }
+        /* The unbind waits for this admission: the wake and the export stay on the GPU chosen here,
+         * never on a successor on the same PCI function. */
+        if (owner)
+            atomic_inc(&nv_rs_rmapi_gpu_nodes[gpu].runtime_start_users);
         mutex_unlock(&nv_rs_rmapi_lock);
 
         if (pdev && export_size > 0) {
-            struct dma_buf *raw = nv_rs_dmabuf_export_bar1(pdev, offset0, export_size);
-            int res = IS_ERR(raw) ? PTR_ERR(raw) : nv_rs_dmabuf_reserve_fd(pending, raw);
+            int res = owner ? nv_rs_rmapi_owner_pm_hold(owner, &wake) : 0;
+            struct dma_buf *raw =
+                res ? ERR_PTR(res) : nv_rs_dmabuf_export_bar1(pdev, offset0, export_size);
+
+            nv_rs_pci_pm_hold_release(&wake);
+            res = IS_ERR(raw) ? PTR_ERR(raw) : nv_rs_dmabuf_reserve_fd(pending, raw);
 
             if (res >= 0) {
                 out_fd = res;
@@ -11105,6 +11667,8 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
                 status = nv_rs_errno_to_nv_status(res);
             }
         }
+        if (owner)
+            nv_rs_rmapi_start_done(&nv_rs_rmapi_gpu_nodes[gpu]);
         if (pdev)
             pci_dev_put(pdev);
         goto reply;
@@ -11128,7 +11692,9 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
         goto reply;
     }
 
+retry:
     if (nv_rs_rmapi_lock_acquire_interruptible()) {
+        nv_rs_pci_pm_hold_release(&wake);
         kfree(pins);
         return -ERESTARTSYS;
     }
@@ -11152,6 +11718,7 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
         num_pins++;
         if (num_pins == 1) {
             gpu_id = res.gpu_id;
+            gpu_minor = res.gpu_minor;
             client_owner = res.client_owner;
         } else if (res.gpu_id != gpu_id) {
             status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT: cross-GPU mix */
@@ -11167,8 +11734,21 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
                                                  total_objects, total_size, allow_mmap != 0,
                                                  ext.ext, ext.count, pins, num_pins);
             if (IS_ERR(new_buf)) {
-                status = nv_rs_errno_to_nv_status(PTR_ERR(new_buf));
+                int err = PTR_ERR(new_buf);
+
                 new_buf = NULL;
+                if (err == -EAGAIN && !woken) {
+                    woken = true;
+                    nv_rs_dmabuf_unpin_pins_locked(pins, num_pins);
+                    num_pins = 0;
+                    pdev = NULL;
+                    err = nv_rs_rmapi_export_wake_unlock(gpu_minor, &ext, &wake);
+                    if (!err)
+                        goto retry;
+                    status = nv_rs_errno_to_nv_status(err);
+                    goto unlocked;
+                }
+                status = nv_rs_errno_to_nv_status(err);
             }
         } else {
             int rc = nv_rs_dmabuf_export_append_fd(in_fd, client_owner, h_client,
@@ -11183,6 +11763,8 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
     if (status != 0)
         nv_rs_dmabuf_unpin_pins_locked(pins, num_pins);
     mutex_unlock(&nv_rs_rmapi_lock);
+unlocked:
+    nv_rs_pci_pm_hold_release(&wake);
 
     if (new_buf) {
         int res_fd = nv_rs_dmabuf_reserve_fd(pending, new_buf);
@@ -11805,28 +12387,6 @@ static const struct vm_operations_struct nv_rs_rmapi_vm_operations = {
  *
  * The context is immutable once valid and holds a use of the allocation until the file is
  * released, so nothing is locked here. */
-static inline void nv_rs_vm_flags_set(struct vm_area_struct *vma, vm_flags_t flags)
-{
-#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
-    vma_flags_set_word(&vma->flags, flags);
-#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    vm_flags_set(vma, flags);
-#else
-    vma->vm_flags |= flags;
-#endif
-}
-
-static inline void nv_rs_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t flags)
-{
-#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
-    vma_flags_clear_word(&vma->flags, flags);
-#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    vm_flags_clear(vma, flags);
-#else
-    vma->vm_flags &= ~flags;
-#endif
-}
-
 static bool nv_rs_rmapi_userd_live_locked(struct nv_rs_rmapi_file *context)
 {
     return context->userd_map_refs &&
@@ -11909,6 +12469,7 @@ struct nv_rs_dyn_bar1_map {
     unsigned long pgoff;
     u32 protection;
     bool revoked;
+    bool wc_registered; /* every segment of sc is registered as write-combined */
     struct nv_rs_io_scatter *sc;
 };
 
@@ -12023,10 +12584,34 @@ void nv_rs_rmapi_bar1_static_clear(u32 gpu_id)
     mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
 }
 
+/* On x86 a page that a fault handler inserts gets the memory type registered for its address, not the one in
+ * vm_page_prot, and uncached when none is registered. Stock maps in mmap() (620.85.02 nv-mmap.c:548), where
+ * remap_pfn_range() registers a range that fills the VMA; nv_rs_dyn_bar1_fault inserts pages later, so register here.
+ * Returns false with nothing registered when the kernel refuses a range: the mapping works, but writes are slow. The
+ * kernel also accepts a range that overlaps an uncached one and keeps it uncached, without telling us. */
+static bool nv_rs_dyn_bar1_register_wc(const struct nv_rs_io_scatter *sc)
+{
+    u32 i;
+
+    for (i = 0; i < sc->count; i++) {
+        if (arch_io_reserve_memtype_wc(sc->segs[i].io_phys, sc->segs[i].io_bytes)) {
+            while (i--)
+                arch_io_free_memtype_wc(sc->segs[i].io_phys, sc->segs[i].io_bytes);
+            pr_warn_ratelimited("nvidia_rs: BAR1 mapping not registered as write-combined; CPU writes will be slow\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 static void nv_rs_dyn_bar1_free(struct kref *kref)
 {
     struct nv_rs_dyn_bar1_map *map = container_of(kref, struct nv_rs_dyn_bar1_map, refcount);
+    u32 i;
 
+    if (map->wc_registered)
+        for (i = 0; i < map->sc->count; i++)
+            arch_io_free_memtype_wc(map->sc->segs[i].io_phys, map->sc->segs[i].io_bytes);
     kvfree(map->sc);
     kfree(map);
 }
@@ -12155,6 +12740,7 @@ u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents,
         nv_rs_dyn_bar1_next_pgoff += pages;
         map->protection = read_only ? 1 : 3;
         map->sc = sc;
+        map->wc_registered = nv_rs_dyn_bar1_register_wc(sc);
         list_add_tail(&map->link, &nv_rs_dyn_bar1_maps);
         context->dyn_bar1_map = map;
         *address = first_user_addr;
@@ -13176,6 +13762,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->dev = desc->dev;
         node->pdev = pdev;
+        /* Published with `live`: an open must not find the GPU without the owner whose power it holds. */
+        node->owner = desc->owner;
         node->gpu_id = gpu_id;
         node->boot0 = desc->boot0;
         node->dma_bits = desc->dma_bits ? desc->dma_bits
@@ -13196,6 +13784,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->laptop_tgp_rollback_owned = (init_tgp_state == NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING);
         atomic_set(&node->tensor_fp32_rate, 0);
         atomic_set(&node->gcx_support, 0);
+        atomic_set(&node->rtd3_enabled, 0);
         /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134;
@@ -13232,6 +13821,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->dyn_bar1_static_end = 0;
         node->dev = NULL;
         node->pdev = NULL;
+        node->owner = NULL;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->generation = nv_rs_gpu_slot_deactivate((u32)minor);
         nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu.domain, gpu.bus, gpu.slot);
@@ -13366,7 +13956,19 @@ void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
-int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
+void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node)
+        atomic_set(&node->rtd3_enabled, enabled ? 1 : 0);
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs_gpu_owner *owner)
 {
     struct nv_rs_rmapi_gpu_desc desc = {
         .dev = &pdev->dev,
@@ -13389,8 +13991,14 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .bar2_size = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 2)),
         .boot0 = boot0,
         .primary = nv_rs_rmapi_primary_device(pdev),
+        .owner = owner,
     };
     return nv_rs_rmapi_node_gpu_add_desc(&desc);
+}
+
+int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
+{
+    return nv_rs_rmapi_node_gpu_add_owned(pdev, boot0, NULL);
 }
 
 int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
@@ -13457,6 +14065,28 @@ static bool nv_rs_rmapi_node_start_idle(int minor)
 static void nv_rs_pgraph_rc_drain_gpu(u32 gpu_id, bool flush);
 #endif
 
+/* Notifies the modeset/DRM consumers that the GPU goes (615.71.09 nv_pci_remove:
+ * nvidia_modeset_remove, nv-pci.c:2791). As stock (nv-pci.c:2822-2858), the removal then waits
+ * until the GPU's modeset opens, and closes still releasing one, are gone, so no successor at
+ * this address can be handed an open or a close of this one. Nothing to do for a GPU that is not
+ * registered. */
+static void nv_rs_rmapi_modeset_remove_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot)
+{
+    bool waited = false;
+
+    if (!nv_rs_modeset_unregister_gpu(gpu_id))
+        return;
+    while (!nv_rs_modeset_retire_gpu(gpu_id)) {
+        if (!waited)
+            pr_err("nvidia_rs: Attempting to remove device %04x:%02x:%02x with a modeset open; waiting for it to close\n",
+                   domain, bus, slot);
+        waited = true;
+        msleep(500);
+    }
+    if (waited)
+        pr_err("nvidia_rs: Continuing with GPU removal for device %04x:%02x:%02x\n", domain, bus, slot);
+}
+
 /* pdev is NULL for a platform GPU, which exports no dma-buf (it has no GSP-RM). */
 static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev)
 {
@@ -13484,25 +14114,9 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_dmabuf_revoke_pdev(pdev, &dmabuf_removal);
         nv_rs_dmabuf_flush_unpins();
     }
-    /* Notify modeset/DRM consumers BEFORE tearing down GSP/DMA/RM state so
-     * drm_atomic_helper_shutdown() and display channels can complete cleanly
-     * (615.71.09 nv_pci_remove: nvidia_modeset_remove, nv-pci.c:2791). As stock
-     * (nv-pci.c:2822-2858), the removal then waits until the GPU's modeset opens,
-     * and closes still releasing one, are gone, so no successor at this address
-     * can be handed an open or a close of this one. */
-    if (nv_rs_modeset_unregister_gpu(remove_gpu_id)) {
-        bool waited = false;
-
-        while (!nv_rs_modeset_retire_gpu(remove_gpu_id)) {
-            if (!waited)
-                pr_err("nvidia_rs: Attempting to remove device %04x:%02x:%02x with a modeset open; waiting for it to close\n",
-                       domain, bus, slot);
-            waited = true;
-            msleep(500);
-        }
-        if (waited)
-            pr_err("nvidia_rs: Continuing with GPU removal for device %04x:%02x:%02x\n", domain, bus, slot);
-    }
+    /* BEFORE tearing down GSP/DMA/RM state so drm_atomic_helper_shutdown() and
+     * display channels can complete cleanly. */
+    nv_rs_rmapi_modeset_remove_gpu(remove_gpu_id, domain, bus, slot);
     nv_rs_rmapi_lock_acquire();
     if (pdev)
         nv_rs_dmabuf_drop_pdev_pins(pdev);
@@ -13566,6 +14180,9 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
             dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
                      stop_err);
     }
+    /* A runtime start admitted before the slot went dead registers the GPU with modeset again
+     * (register_live_gpu). None is left now, so this drops the last registration. */
+    nv_rs_rmapi_modeset_remove_gpu(remove_gpu_id, domain, bus, slot);
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, true);
 #endif
@@ -13632,13 +14249,18 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
                                     PCI_SLOT(pdev->devfn), pdev);
 }
 
+/* Every kernel open keeps the GPU out of runtime suspend until its close. The caller holds the
+ * GPU's modeset registration from before the open until after the close, and the removal waits for
+ * that (nv_rs_rmapi_modeset_remove_gpu), so both find the same owner in the node. */
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client)
 {
     u32 domain = (gpu_id >> 16) & 0xffffU;
     u8 bus = (u8)((gpu_id >> 8) & 0xffU);
     u8 slot = (u8)(gpu_id & 0xffU);
     struct nv_rs_gpu_owner *owner = NULL;
+    struct nv_rs_pci *pci = NULL;
     struct nv_rs_rmapi_gpu_node *node;
+    unsigned int generation = 0;
     int minor, result;
 
     if (!nv_rs_rmapi_state)
@@ -13646,7 +14268,9 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client)
     nv_rs_rmapi_lock_acquire();
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+        generation = nv_rs_rmapi_gpu_nodes[minor].generation;
         owner = nv_rs_rmapi_gpu_nodes[minor].owner;
+        pci = nv_rs_gpu_owner_pci_get(owner);
         if (owner)
             atomic_inc(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users);
     } else {
@@ -13655,25 +14279,33 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (minor < 0)
         return minor;
-    if (owner && nv_rs_runtime_engines()) {
-        result = nv_rs_gpu_owner_runtime_start(owner);
-        if (atomic_dec_and_test(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users))
-            wake_up_all(&nv_rs_rmapi_owner_wq);
-        if (result)
+    node = &nv_rs_rmapi_gpu_nodes[minor];
+    if (owner) {
+        result = pci ? nv_rs_pci_power_get(pci) : -ENODEV;
+        if (!result && nv_rs_runtime_engines()) {
+            result = nv_rs_gpu_owner_runtime_start(owner);
+            if (result)
+                nv_rs_pci_power_put_autosuspend(pci);
+        }
+        nv_rs_rmapi_start_done(node);
+        if (result) {
+            nv_rs_pci_put(pci);
             return result;
-    } else if (owner) {
-        if (atomic_dec_and_test(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users))
-            wake_up_all(&nv_rs_rmapi_owner_wq);
+        }
     }
     nv_rs_rmapi_lock_acquire();
-    node = &nv_rs_rmapi_gpu_nodes[minor];
-    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor) : -ENODEV;
+    result = nv_rs_rmapi_node_is_same(node, owner, generation)
+                 ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor)
+                 : -ENODEV;
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, (u32)minor);
     /* nvidia_dev_get (615.71.09 nv.c:5488-5491): after the open, an external kernel client is counted. */
     if (!result && external_client)
         WARN_ON(nv_rs_rmapi_gpu_external_client(nv_rs_rmapi_state, (u32)minor, 1) != 0);
     mutex_unlock(&nv_rs_rmapi_lock);
+    if (result && pci)
+        nv_rs_pci_power_put_autosuspend(pci);
+    nv_rs_pci_put(pci);
     return result;
 }
 
@@ -13682,6 +14314,7 @@ void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client)
     u32 domain = (gpu_id >> 16) & 0xffffU;
     u8 bus = (u8)((gpu_id >> 8) & 0xffU);
     u8 slot = (u8)(gpu_id & 0xffU);
+    struct nv_rs_pci *pci = NULL;
     int minor;
 
     if (!nv_rs_rmapi_state)
@@ -13689,12 +14322,18 @@ void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client)
     nv_rs_rmapi_lock_acquire();
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS) {
+        /* Taken under the lock, so it does not depend on the caller's registration. */
+        pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[minor].owner);
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, (u32)minor);
         /* nvidia_dev_put (615.71.09 nv.c:5513-5516): after the close, the external kernel client goes. */
         if (external_client)
             WARN_ON(nv_rs_rmapi_gpu_external_client(nv_rs_rmapi_state, (u32)minor, 0) != 0);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
+    if (pci) {
+        nv_rs_pci_power_put_autosuspend(pci);
+        nv_rs_pci_put(pci);
+    }
 }
 
 #ifndef NV_RS_PCI_TEST_EDU
@@ -14752,8 +15391,10 @@ int nv_rs_rmapi_node_init(void)
                         "installed; the first open of an AD10x GPU fails until it is\n",
                         nv_rs_profile_version, nv_rs_profile_version);
             if ((sel == 1 || sel == 2) && open_items)
-                pr_warn("nvidia_rs: driver profile %s: %u item(s) of reports/driver-profiles/%s.md not ported yet\n",
-                        nv_rs_profile_version, open_items, nv_rs_profile_version);
+                pr_warn("nvidia_rs: driver profile %s: %u open item(s) not ported or reviewed yet, inherited ones "
+                        "included: see reports/driver-profiles/%s.md and its base's report (the first profile has "
+                        "none: `python3 tools/driver_profile.py report %s` prints its items and writes nothing)\n",
+                        nv_rs_profile_version, open_items, nv_rs_profile_version, nv_rs_profile_version);
             else if (sel == -1)
                 pr_warn("nvidia_rs: ga10x_gsp_rm=%s: no compiled-in driver profile for this release; GA10x keeps "
                         "GSP-RM firmware 580.178.04 (580.196.07 with driver_version=580.196.07), and the reported "

@@ -132,7 +132,7 @@ const _: () = assert!(core::mem::size_of::<PendingModeset>() == 48);
 /// Deferred `NV01_EVENT_KERNEL_CALLBACK` (`0x78`) / `EX` (`0x7e`) invocation decoded from
 /// GSP `EVENT_POST_EVENT` (`0x1003`) or GA10x display `AWAKEN`/`WIN_SEM`/`RG_SEM` interrupts
 /// under `nv_rs_rmapi_lock` and invoked after lock release.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct PendingKernelCb {
     pub gpu: u32,
     pub client: u32,
@@ -838,23 +838,11 @@ impl Events {
         self.win_sem_pending.swap(0, Ordering::AcqRel)
     }
 
-    pub(crate) fn requeue_win_sem(&self, bits: u32) {
-        if bits != 0 {
-            self.win_sem_pending.fetch_or(bits, Ordering::AcqRel);
-        }
-    }
-
     pub(crate) fn take_rg_sem(&self, head: usize) -> u32 {
         if head < self.rg_sem_pending.len() {
             self.rg_sem_pending[head].swap(0, Ordering::AcqRel)
         } else {
             0
-        }
-    }
-
-    pub(crate) fn requeue_rg_sem(&self, head: usize, bits: u32) {
-        if head < self.rg_sem_pending.len() && bits != 0 {
-            self.rg_sem_pending[head].fetch_or(bits, Ordering::AcqRel);
         }
     }
 
@@ -1046,9 +1034,32 @@ impl<const N: usize> KcbQueue<N> {
         self.queue_with_reserve(cb, 0)
     }
 
+    /// Like [`Self::queue`], but an identical callback that still waits in the ring is enough:
+    /// it runs after this call, so its listener sees the new event too. A caller that userspace
+    /// can repeat without limit thus holds one slot per listener.
+    pub(crate) fn queue_once(&self, cb: PendingKernelCb) -> bool {
+        // One lock hold for the search and the push: two callers cannot both miss.
+        let guard = self.lock_kcb();
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut idx = self.head.load(Ordering::Relaxed);
+        while idx != tail {
+            // SAFETY: every access to a slot between `head` and `tail` holds `lock_kcb`.
+            if unsafe { *self.ring[(idx as usize) % N].get() } == cb {
+                return true;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        self.push_unreserved(&guard, cb, 0)
+    }
+
     /// Queues `cb` into unreserved capacity while leaving at least `reserve` unreserved slots.
     pub(crate) fn queue_with_reserve(&self, cb: PendingKernelCb, reserve: usize) -> bool {
-        let _guard = self.lock_kcb();
+        let guard = self.lock_kcb();
+        self.push_unreserved(&guard, cb, reserve)
+    }
+
+    /// [`Self::queue_with_reserve`] for a caller that holds `lock_kcb` (`_guard`).
+    fn push_unreserved(&self, _guard: &KcbLockGuard<'_>, cb: PendingKernelCb, reserve: usize) -> bool {
         if self.stopped.load(Ordering::Acquire) {
             return false;
         }
@@ -1163,7 +1174,11 @@ impl<const N: usize> KcbQueue<N> {
                     } else if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX {
                         let f: extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32) =
                             core::mem::transmute(cb.callback_fn as usize);
-                        let mut ev_buf = cb.ev_data;
+                        // NULL only where stock passes none (`osNotifyEvent`, a list notification without event
+                        // data); a GSP-RM list post always has words (see `deliver_gsp_post`). The words past
+                        // `ev_data_words` are zero, and the buffer holds an `NvNotification` (16 bytes, read by
+                        // `FrameLockEvent`) so no callback read leaves it.
+                        let mut ev_buf = [cb.ev_data[0], cb.ev_data[1], 0, 0];
                         let ev_ptr = if cb.ev_data_words != 0 {
                             ev_buf.as_mut_ptr().cast::<c_void>()
                         } else {
@@ -2803,5 +2818,53 @@ mod tests {
             order.borrow().as_slice(),
             &["modeset", "post_try_ebusy", "modeset", "post_ok", "modeset"]
         );
+    }
+
+    /// Callers that hold no common lock still take one slot for one listener: in every round all
+    /// of them succeed and the ring holds exactly one callback, the one they queued.
+    #[test]
+    fn queue_once_takes_one_slot_for_concurrent_callers() {
+        static RING: KcbQueue<8> = KcbQueue::new();
+        const CALLERS: u32 = 4;
+        const ROUNDS: u32 = 5_000;
+        let barrier = std::sync::Barrier::new(CALLERS as usize);
+        // Asserted after the threads end: a panic between two barrier waits would block the rest.
+        let accepted = AtomicU32::new(0);
+        let exactly_one = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..CALLERS {
+                scope.spawn(|| {
+                    for round in 0..ROUNDS {
+                        // New data each round: a callback left from an earlier one cannot count.
+                        let cb = PendingKernelCb {
+                            gpu: 1,
+                            client: 2,
+                            class: 0x78,
+                            h_event: 3,
+                            data: round,
+                            status: 0,
+                            callback_fn: 4,
+                            callback_arg: 5,
+                            ev_data: [0; 2],
+                            ev_data_words: 0,
+                        };
+                        barrier.wait();
+                        accepted.fetch_add(RING.queue_once(cb).into(), Ordering::Relaxed);
+                        if barrier.wait().is_leader() {
+                            let head = RING.head.load(Ordering::Relaxed);
+                            let tail = RING.tail.load(Ordering::Relaxed);
+                            // SAFETY: the other callers wait at the next barrier, so no other
+                            // thread accesses the ring.
+                            let queued = unsafe { *RING.ring[head as usize % 8].get() };
+                            let one = tail.wrapping_sub(head) == 1 && queued == cb;
+                            exactly_one.fetch_add(one.into(), Ordering::Relaxed);
+                            RING.head.store(tail, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(accepted.into_inner(), CALLERS * ROUNDS);
+        assert_eq!(exactly_one.into_inner(), ROUNDS);
     }
 }

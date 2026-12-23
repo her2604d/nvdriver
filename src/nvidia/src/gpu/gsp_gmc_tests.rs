@@ -994,11 +994,34 @@ fn reserved_console_size_is_the_stock_console_reservation() {
 }
 
 #[test]
+fn legacy_vga_console_is_the_boot_vga_device_without_a_firmware_console() {
+    assert!(legacy_vga_console(0, true));
+    assert!(!legacy_vga_console(0, false));
+    assert!(!legacy_vga_console(0x30_0000, true));
+}
+
+#[test]
+fn r580_console_reservation_ignores_primary_vga_under_passthrough() {
+    // Bare metal: the same as `reserved_console_size`.
+    assert_eq!(reserved_console_size_r580(0, true, false), 0x4_0000);
+    assert_eq!(reserved_console_size_r580(0, false, false), 0);
+    assert_eq!(
+        reserved_console_size_r580(0x30_0000, true, false),
+        0x30_0000
+    );
+    // Passed through: no VGA text reservation, but a firmware console on the GPU keeps its size.
+    assert_eq!(reserved_console_size_r580(0, true, true), 0);
+    assert_eq!(reserved_console_size_r580(0x30_0000, true, true), 0x30_0000);
+}
+
+#[test]
 fn zero_fb_address_region_is_the_hal_default() {
     use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
     // g_mem_mgr_nvoc.c (615.71.09): TU102..TU117, GA102..GA107, AD102..AD107
     for f in [F::Tu10x, F::Tu11x, F::Ga10x, F::Ad10x] {
-        assert!(reserve_zero_fb_addr_as_region(f), "{f:?}");
+        assert!(reserve_zero_fb_addr_as_region(f, false), "{f:?}");
+        // The legacy VGA console's reservation covers offset 0.
+        assert!(!reserve_zero_fb_addr_as_region(f, true), "{f:?}");
     }
     for f in [
         F::Null,
@@ -1009,6 +1032,7 @@ fn zero_fb_address_region_is_the_hal_default() {
         F::Gb10y,
         F::Gb20y,
     ] {
-        assert!(!reserve_zero_fb_addr_as_region(f), "{f:?}");
+        assert!(!reserve_zero_fb_addr_as_region(f, false), "{f:?}");
+        assert!(!reserve_zero_fb_addr_as_region(f, true), "{f:?}");
     }
 }

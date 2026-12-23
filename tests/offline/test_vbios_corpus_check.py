@@ -538,9 +538,10 @@ class CorpusCheckTests(unittest.TestCase):
             roms, envy = self.corpus(tmp, files)
             (envy / (hashlib.sha256(files["flash.rom"]).hexdigest() + ".txt")).unlink()
             lines = []
+            chain = {"valid": True, "images": 1, "pmu_groups": 0}
             for data in files.values():
                 sha = hashlib.sha256(data).hexdigest()
-                lines.append({"key": sha + ".image", **parsed()})
+                lines.append({"key": sha + ".image", **parsed(), "chain": chain})
                 lines.append({"key": sha + ".prom-rotated", **parsed()})
                 lines.append({"key": sha + ".raw-file", **parsed(base=0x600, ok=False)})
             jl = Path(tmp) / "parser.jsonl"
@@ -563,6 +564,9 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(s["ccb"]["prom-rotated/synthetic (one GM107 board's layout) CCB 0x40"]["agree"], 1)
         self.assertEqual(s["isbn"], {"ISBN BV": 1, "no 0x70 image": 1})
         self.assertNotIn("paths", r["images"][0])
+        for rec in r["images"]:
+            self.assertEqual([v.get("chain") for v in rec["views"]],
+                             [chain if v["view"] == "image" else None for v in rec["views"]])
         self.assertEqual(s["bit"]["image/as stored"]["agree"], 1)
         self.assertEqual(s["perf"]["image/as stored"]["agree"], 1)
         self.assertEqual(r["images"][0]["envytools_frame"] if "envytools_frame" in r["images"][0]

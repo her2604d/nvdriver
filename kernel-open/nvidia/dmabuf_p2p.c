@@ -21,6 +21,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/version.h>
@@ -45,6 +46,7 @@ struct nv_rs_dmabuf_priv {
     struct mutex lock;
     struct dma_buf *dmabuf;
     struct pci_dev *pdev;
+    bool pm_held;
     u64 owner;
     u32 h_client;
     u32 gpu_id;
@@ -417,8 +419,31 @@ out_unlock:
     return ret;
 }
 
+/* Keeps the GPU of a new dma-buf out of runtime suspend. It never resumes the GPU: the PCI device
+ * may have been bound again since the caller chose it. -EAGAIN asks the caller to wake its binding. */
+static int nv_rs_dmabuf_pm_hold(struct nv_rs_dmabuf_priv *priv)
+{
+    int rc = nv_rs_pci_dev_power_get_if_active(priv->pdev);
+
+    /* Negative: runtime PM is disabled, so there is nothing to hold, unless its error recovery is
+     * about to enable it again. */
+    if (rc == 0 || (rc < 0 && nv_rs_pci_dev_pm_may_need_wake(priv->pdev)))
+        return -EAGAIN;
+    priv->pm_held = rc > 0;
+    return 0;
+}
+
+static void nv_rs_dmabuf_pm_drop(struct nv_rs_dmabuf_priv *priv)
+{
+    if (priv->pm_held) {
+        priv->pm_held = false;
+        nv_rs_pci_dev_power_put_autosuspend(priv->pdev);
+    }
+}
+
 static void nv_rs_dmabuf_free_priv(struct nv_rs_dmabuf_priv *priv)
 {
+    nv_rs_dmabuf_pm_drop(priv);
     pci_dev_put(priv->pdev);
     kvfree(priv->pins);
     kvfree(priv->extents);
@@ -464,18 +489,21 @@ static void nv_rs_dmabuf_release(struct dma_buf *dmabuf)
 
     /* Leaving the list and queuing the unpin happen in one hold of the list lock: a GPU-removal
      * revoke that finds the dma-buf gone from the list then finds its pins queued, and flushes
-     * them before the GPU leaves the RM. */
+     * them before the GPU leaves the RM. Without pins the runtime-PM hold goes here too, before
+     * the device can be bound again. The count drops last: a revoke that reads 0 skips the lock. */
     mutex_lock(&nv_rs_dmabuf_list_lock);
     if (!list_empty(&priv->list))
         list_del_init(&priv->list);
-    atomic_dec(&nv_rs_dmabuf_live_count);
     if (priv->pins && priv->filled_objects && !priv->pins_dropped) {
         spin_lock(&nv_rs_dmabuf_unpin_lock);
         list_add_tail(&priv->list, &nv_rs_dmabuf_unpin_list);
         spin_unlock(&nv_rs_dmabuf_unpin_lock);
         schedule_work(&nv_rs_dmabuf_unpin_work);
         priv = NULL;
+    } else {
+        nv_rs_dmabuf_pm_drop(priv);
     }
+    atomic_dec(&nv_rs_dmabuf_live_count);
     atomic_inc(&nv_rs_dmabuf_release_seq);
     mutex_unlock(&nv_rs_dmabuf_list_lock);
     wake_up_all(&nv_rs_dmabuf_release_wq);
@@ -674,6 +702,7 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
     struct dma_buf *dmabuf;
     u64 batch_size;
     bool has_dyn_bar1;
+    int error;
 
     if (!pins)
         num_pins = total_objects;
@@ -745,8 +774,16 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
             }
         }
     }
+    /* Taken and, if the export fails, given back under the list lock, as in the release. */
+    error = nv_rs_dmabuf_pm_hold(priv);
+    if (error) {
+        mutex_unlock(&nv_rs_dmabuf_list_lock);
+        nv_rs_dmabuf_free_priv(priv);
+        return ERR_PTR(error);
+    }
     dmabuf = dma_buf_export(&exp_info);
     if (IS_ERR(dmabuf)) {
+        nv_rs_dmabuf_pm_drop(priv);
         mutex_unlock(&nv_rs_dmabuf_list_lock);
         nv_rs_dmabuf_free_priv(priv);
         return dmabuf;
@@ -1015,6 +1052,11 @@ static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
         struct dma_buf *dmabuf = priv->dmabuf;
 
         nv_rs_dmabuf_wait_idle(dmabuf, priv);
+        /* Importers are drained and mappings revoked; retire the runtime-PM hold now so a
+         * lingering revoked dma-buf fd from an old binding cannot block RTD3 after rebind. */
+        mutex_lock(&priv->lock);
+        nv_rs_dmabuf_pm_drop(priv);
+        mutex_unlock(&priv->lock);
         /* Nothing reaches the memory any more: its frames may go with the GPU. */
         mutex_lock(&nv_rs_dmabuf_list_lock);
         list_del_init(&priv->list);

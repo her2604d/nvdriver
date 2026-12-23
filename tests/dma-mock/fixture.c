@@ -74,6 +74,39 @@ static void platform_device(void)
  CHECK(nv_rs_dma_context_force_close(c,&freed)==0);CHECK(freed==1&&dev.refs==0&&mock_live_allocations==before);
  CHECK(device.refs==1&&device.dma_users==0);
 }
+/* The addresses of failed register reads, 0xbad00000 to 0xbadfffff, are never handed out. */
+static void pri_error_addresses(void)
+{
+ struct nv_rs_dma_context *c=open_context();
+ struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;
+ unsigned before=mock_live_allocations,calls=mock_alloc_calls,freed=mock_free_calls;
+ /* The mock steps by 64 KiB per call: the next address is 0xbac... + 64 KiB = 0xbad00000, 16 of them match. */
+ mock_alloc_calls=0xbabf;mock_reuse=true;mock_freed_address=0;
+ CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);CHECK(nv_rs_dma_map(c,&b,&m)==0);
+ CHECK(m.address==0xbae00000);CHECK(mock_alloc_calls==0xbabf+17&&mock_free_calls==freed+16);
+ CHECK(mock_live_allocations==before+1&&nv_rs_dma_context_live(c)==1);CHECK(mock_infos==1&&mock_errors==0);
+ for(size_t i=0;i<4096;i++)CHECK(((unsigned char*)mock_last_cpu)[i]==0);
+ CHECK(nv_rs_dma_unmap(c,&b,&m)==0);CHECK(nv_rs_dma_release(c,&b)==0);CHECK(mock_live_allocations==before);mock_reuse=false;
+ /* The neighbours are fine; the first and the last page inside are not. */
+ static const struct{u64 address;int status;}edges[]={{0xbacff000,0},{0xbad00000,-ENOMEM},{0xbadfd000,-ENOMEM},
+  {0xbadff000,-ENOMEM},{0xbae00000,0},{0x1badfd000,-ENOMEM}};
+ for(size_t i=0;i<sizeof edges/sizeof*edges;i++){
+  mock_address=edges[i].address;mock_errors=0;mock_alloc_calls=0;
+  /* 64 KiB: 16 buffers fill the window, so the 17th match ends the search. */
+  CHECK(nv_rs_dma_allocate(c,65536,4096,&b)==edges[i].status);
+  CHECK(mock_errors==(edges[i].status?1:0)&&mock_alloc_calls==(edges[i].status?17:1));
+  if(!edges[i].status)CHECK(nv_rs_dma_release(c,&b)==0);
+  CHECK(mock_live_allocations==before&&nv_rs_dma_context_live(c)==0);
+ }
+ /* Memory runs out (not the window's fault, so no error line), or the GPU is removed, while buffers are held: they are freed. */
+ mock_address=0xbadfd000;mock_errors=0;mock_alloc_calls=0;mock_alloc_fail_at=3;
+ CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==-ENOMEM);CHECK(mock_alloc_calls==3&&mock_errors==0);
+ CHECK(mock_live_allocations==before);mock_alloc_fail_at=0;mock_address=0;
+ mock_alloc_calls=0xbabf;mock_remove_during_allocate=true;
+ CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==-ENODEV);CHECK(mock_live_allocations==before);
+ mock_remove_during_allocate=false;device.removed=false;mock_alloc_calls=calls;mock_free_calls=freed;
+ CHECK(nv_rs_dma_context_close(c)==0);
+}
 static void atomic_compare_exchange_contract(void)
 {
  atomic64_t value;
@@ -86,6 +119,7 @@ static void atomic_compare_exchange_contract(void)
  CHECK(atomic64_cmpxchg(&value, INT64_MIN, INT64_MAX)==INT64_MIN);
  CHECK(atomic64_read(&value)==INT64_MAX);
 }
+static void init_pci(struct nv_rs_pci *p){memset(p,0,sizeof *p);p->refs=1;p->mask=DMA_BIT_MASK(32);p->dev.dma_mask=&p->mask;p->dev.coherent_dma_mask=p->mask;}
 static void abandon_pci_on_quarantine(void)
 {
  struct nv_rs_dma_context *c=NULL;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;
@@ -115,11 +149,18 @@ static void abandon_pci_on_quarantine(void)
    CHECK(nv_rs_dma_unmap(c,&b,&m)==-ENODEV);
    CHECK(nv_rs_dma_release(c,&b)==-ENODEV);
    CHECK(nv_rs_dma_context_force_close(c,&freed)==-ENODEV);
-   CHECK(nv_rs_dma_context_close(c)==-EBUSY);
+   CHECK(nv_rs_dma_context_close(c)==-ENODEV);
  }
  CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==before+1);
+ CHECK(nv_rs_has_retained(&device.dev)&&device.dev.refs==1&&mock_module_refs==1);
+ { /* While the module unloads nothing can be freed later: no reference may stay behind. */
+  struct nv_rs_retained late={0};struct nv_rs_pci other;
+  init_pci(&other);mock_module_going=true;
+  nv_rs_retain(&late,&other.dev,NULL);
+  mock_module_going=false;
+  CHECK(!nv_rs_has_retained(&other.dev)&&other.dev.refs==0&&mock_module_refs==1);
+ }
 }
-static void init_pci(struct nv_rs_pci *p){memset(p,0,sizeof *p);p->refs=1;p->mask=DMA_BIT_MASK(32);p->dev.dma_mask=&p->mask;p->dev.coherent_dma_mask=p->mask;}
 static void retention_limit(void)
 {
  int i;
@@ -153,6 +194,15 @@ static void retention_limit(void)
   fresh.removed=false;
   CHECK(nv_rs_dma_context_create(&fresh,32,&c)==-EBUSY);
   CHECK(c==NULL&&fresh.refs==1&&fresh.dma_users==0);
+  /* Freeing what is kept for one device, after its reset, returns that set's memory, token, device reference and
+   * module pin, and touches no other device's. */
+  CHECK(mock_module_refs==160&&mock_live_allocations==160);
+  CHECK(!nv_rs_has_retained(&fresh.dev)&&nv_rs_free_retained(&fresh.dev)==0);
+  CHECK(nv_rs_free_retained(&device.dev)==1);
+  CHECK(mock_module_refs==159&&mock_live_allocations==159&&device.dev.refs==0);
+  CHECK(!nv_rs_has_retained(&device.dev)&&nv_rs_free_retained(&device.dev)==0);
+  CHECK(nv_rs_dma_retention_available());
+  CHECK(nv_rs_dma_context_create(&fresh,32,&c)==0&&nv_rs_dma_context_close(c)==0);
  }
 }
-int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();capacity_and_generation();retention_limit();/* 159 retention sets plus the earlier abandoned one stay allocated by design */CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==160);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}
+int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();pri_error_addresses();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();capacity_and_generation();retention_limit();/* the 159 retention sets stay allocated by design */CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==159);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}

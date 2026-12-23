@@ -556,6 +556,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 /* Exact NvDisplay Core / Window / CursorImm method byte offsets (580.178.04 REA). */
 #define NVDISP_CORE_UPDATE             0x0200U
 #define NVDISP_CORE_SOR_SET_CTRL_BASE  0x0300U
+#define NVDISP_SOR_NONE                0xffffffffU
 #define NVDISP_CORE_WIN_SET_CTRL_BASE  0x1000U
 #define NVDISP_CORE_WIN_FMT_BOUNDS_OFF 0x0004U
 #define NVDISP_CORE_WIN_MAX_SCALE_OFF  0x000cU
@@ -625,6 +626,9 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 /* A window channel's 4 KiB user area is 2 KiB of assembly state (what was pushed), then 2 KiB of armed
  * state (what the display uses): 580.178.04 kern_disp_0300.c:233-236. */
 #define NVDISP_WIN_ARMED               0x0800U
+/* Window ring space that a commit reserves. A window-off before a detach reserves the same: a detach in the middle of
+ * a modeset must not use up the space of the flip that follows it. */
+#define NVDISP_WIN_COMMIT_BYTES        128U
 
 /* Standard DRM fourcc codes (inline so nvidia_rs_modeset.ko has zero DRM dependency). */
 #define NV_FOURCC(a, b, c, d) \
@@ -920,14 +924,15 @@ struct nv_rs_kms_head_state {
 	/* Last programmed hardware display state so page flips skip full modeset/link training. */
 	bool hw_active;
 	u32  hw_dpy_id;
-	u32  hw_sor;
+	u32  hw_sor; /* NVDISP_SOR_NONE: another head has taken the SOR this head had */
 	u32  hw_sor_proto;
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
 	u32  hw_fb_format;
 	/* The last window update sent turned the window off. False = it may hold a surface, also one from
-	 * before this driver. A head disable sends the window nothing, so it leaves this alone. */
+	 * before this driver. */
 	bool hw_win_off;
+	bool hw_win_off_unconfirmed; /* sent, but not seen to take effect: the window may still show the old surface */
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -2295,6 +2300,19 @@ static void kms_map_disp_bar0(struct nv_rs_kms_device *dev)
 		dev->disp_fe = ioremap(dev->caps.bar0_phys + 0x600000ULL, 0x40000UL);
 }
 
+/* Drops both mappings of kms_map_disp_bar0(). */
+static void kms_unmap_disp_bar0(struct nv_rs_kms_device *dev)
+{
+	if (dev->disp_bar0) {
+		iounmap(dev->disp_bar0);
+		dev->disp_bar0 = NULL;
+	}
+	if (dev->disp_fe) {
+		iounmap(dev->disp_fe);
+		dev->disp_fe = NULL;
+	}
+}
+
 static void kms_dp_retain_masks_locked(u32 gpu_id, u32 sink, u32 fec,
 				       u32 fec_ready, u32 power_off)
 {
@@ -2774,10 +2792,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				/* The front-end mapping is separate and may have come
 				 * up while the user area did not; nothing else owns it
 				 * once the device is dropped here. */
-				if (dev->disp_fe) {
-					iounmap(dev->disp_fe);
-					dev->disp_fe = NULL;
-				}
+				kms_unmap_disp_bar0(dev);
 				ida_destroy(&dev->fb_slot_ida);
 				mutex_destroy(&dev->scanout_bind_lock);
 	mutex_destroy(&dev->commit_lock);
@@ -2796,6 +2811,12 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				 * to a live client of ours. */
 				nv_rs_modeset_dma_reclaim(gpu_id);
 				kms_init_rm_display_session(dev);
+			} else {
+				/* The device is published without a display session, so a
+				 * failed RM open costs no DRM node. It holds no power
+				 * reference: the GPU may sleep (rtd3_enable), and the
+				 * teardown reads whatever is still mapped. */
+				kms_unmap_disp_bar0(dev);
 			}
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
@@ -3661,6 +3682,19 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				*out_count = 0;
 				return -EIO;
 			}
+		}
+		/* Without the Core and Window channels no commit can reach a monitor (kms_hw_commit_head() returns -EIO).
+		 * Report no connector, and no virtual one in place of a real display.
+		 * stock divergence SD-62: stock does not register the DRM device at all. */
+		if (supported_mask != 0 && !dev->hw_channels_ready) {
+			mutex_lock(&dev->conn_probe_lock);
+			dev->has_physical_connectors = true;
+			dev->connector_probe_ok = true;
+			mutex_unlock(&dev->conn_probe_lock);
+			pr_warn("nvidia_rs_modeset: no display channels, so displays 0x%x are not offered\n",
+				supported_mask);
+			*out_count = 0;
+			return 0;
 		}
 		if (supported_mask != 0) {
 			u32 retries;
@@ -4967,6 +5001,59 @@ static bool nvdisp_win_wait_off(struct nv_rs_kms_device *dev, void __iomem *win_
 							       NVDISP_WIN_SET_CTX_DMA_ISO0;
 
 	return nvdisp_poll_eq(win_ctrl + NVDISP_WIN_ARMED + iso0, 0U, 500U);
+}
+
+static bool kms_hw_window_usable(const struct nv_rs_kms_device *dev, u32 head)
+{
+	return dev->win_ready[head] && dev->win_pb[head].cpu_va;
+}
+
+static void kms_hw_push_window_off(struct nv_rs_kms_device *dev, u32 head)
+{
+	bool addr = dev->caps.window_channel_class >= 0xc97eU;
+
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+			addr ? NVDISP_WIN_SET_SURF_HI_ISO0 : NVDISP_WIN_SET_CTX_DMA_ISO0, 0U);
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+			addr ? NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_OFFSET_ISO0, 0U);
+}
+
+static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head, void __iomem *win_ctrl, bool win_off)
+{
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+
+	/* stock divergence SD-51: no SW_SET_MCLK_SWITCH around the UPDATE when a surface comes or goes. */
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_UPDATE, 0x1U);
+	nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+	/* Set when sent, not when latched: after a timed out wait the methods are still in the ring. */
+	hs->hw_win_off = win_off;
+	hs->hw_win_off_unconfirmed = win_off;
+}
+
+/* Turns the window of a head off before the core detaches the head, as stock does (580.178.04 nvkms-evo.c
+ * nvEvoDetachConnector -> BlankHeadEvo). DRM frees the framebuffer after a disable, and the window would keep it armed.
+ * The window keeps its owner: stock writes it only in EvoInitWindowMapping3 (nvkms-evo3.c:1268), because a window must
+ * not change heads while its head is active (nvkms-modeset.c:3471).
+ * stock divergence SD-89: two updates where stock interlocks them. The head is detached even when the window does not
+ * go off in time, because that is what ends its scanout. */
+static void kms_hw_detach_window(struct nv_rs_kms_device *dev, u32 head)
+{
+	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+
+	if (!kms_hw_window_usable(dev, head))
+		return;
+	if (!hs->hw_win_off &&
+	    nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_COMMIT_BYTES)) {
+		kms_hw_push_window_off(dev, head);
+		kms_hw_kick_window_update(dev, head, win_ctrl, true);
+	}
+	if (hs->hw_win_off && hs->hw_win_off_unconfirmed)
+		hs->hw_win_off_unconfirmed = !nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]) ||
+					     !nvdisp_win_wait_off(dev, win_ctrl);
+	if (!hs->hw_win_off || hs->hw_win_off_unconfirmed)
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u: window not off before the detach (put=%u get=0x%08x)\n",
+				    head, dev->win_put[head], readl(win_ctrl + 0x004U));
 }
 
 static u32 kms_sor_protocol_for_conn(u32 conn_type)
@@ -6917,6 +7004,16 @@ static void ca_independent_core_update(struct nv_rs_kms_device *dev, u32 head)
 #endif
 }
 
+/* The boot head of the opt-in takeover (ca_sst) before the takeover: its window shows the firmware's surface. Not a head
+ * this driver has set a mode on (hw_mode stays after a failed link training) or turned off (hw_win_off). */
+static bool ca_firmware_head(const struct nv_rs_kms_device *dev, u32 head)
+{
+	const struct nv_rs_kms_head_state *hs = &dev->heads[head];
+
+	return dev->ca_boot_dpy && head == dev->ca_boot_head && !dev->dp_manual_enabled &&
+	       !hs->hw_active && !hs->hw_mode.hdisplay && !hs->hw_win_off;
+}
+
 /* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
  * CORE_UPDATE) and waits for Core idle so scanout is confirmed quiesced before touching
  * DP sink DSC / GPU FEC link controls. */
@@ -6925,6 +7022,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	u32 head_stride, hbase, win = head;
 	void __iomem *core_ctrl;
 	struct nv_rs_kms_head_state *hs;
+	bool firmware_head;
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS || !dev->hw_channels_ready ||
 	    !dev->disp_bar0 || !dev->core_pb.cpu_va)
@@ -6934,6 +7032,12 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	hbase = NVDISP_CORE_HEAD_BASE + head * head_stride;
 	core_ctrl = dev->disp_bar0;
 	hs = &dev->heads[head];
+
+	/* ca_restore_boot() can give the firmware's window its owner back, but not its surface. The window goes off before
+	 * the core is asked for room: DRM frees the old framebuffer after a refused commit too. */
+	firmware_head = ca_firmware_head(dev, head);
+	if (!firmware_head)
+		kms_hw_detach_window(dev, head);
 
 	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 80U))
 		return false;
@@ -6948,13 +7052,14 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	 * display owns an SOR: an unassigned one still has hw_sor == 0 from its
 	 * initial state, and writing SOR[0] there would detach whatever head
 	 * currently drives it.  hw_dpy_id survives a timed-out disable, so a
-	 * retry still detaches the SOR it was left owning. */
-	if (hs->hw_dpy_id != 0)
+	 * retry still detaches the SOR it was left owning, unless RM has given
+	 * that SOR to another head since (580.178.04 nvkms-evo.c:5614). */
+	if (hs->hw_dpy_id != 0 && hs->hw_sor != NVDISP_SOR_NONE)
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_SOR_SET_CTRL_BASE + hs->hw_sor * 0x20U, 0U);
-	/* Detach window from head and issue Core UPDATE. */
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-			NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, 0x0fU);
+	if (firmware_head)
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, 0x0fU);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			hbase + NVDISP_HEAD_SET_CTRL_CURSOR,
 			nvdisp_cursor_ctrl_disabled(dev));
@@ -7758,7 +7863,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 (hs->hw_cursor_w != commit->cursor_w);
 	if (have_surface && nvdisp_win_resolve_src_rect(commit, &crop_xy, &crop_wh))
 		return -EINVAL;
-	win_usable = dev->win_ready[head] && dev->win_pb[head].cpu_va;
+	win_usable = kms_hw_window_usable(dev, head);
 	will_flip = win_usable && have_surface;
 	/* Only once: a later commit without a surface, such as a cursor change, does not need the window. */
 	win_off = win_usable && !have_surface && !hs->hw_win_off;
@@ -7778,7 +7883,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
 	 * split from a Window update that times out with -EBUSY. */
 	if ((will_flip || win_off) &&
-	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 128U))
+	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_COMMIT_BYTES))
 		return -EBUSY;
 
 	/* 1. Full Core modeset (ONLY on off->on, mode change, connector change, or bpc change).
@@ -7847,9 +7952,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			  ((dev->caps.core_channel_class >= 0xc57dU) ? (0x3fU << 26) : 0U);
 		if (ca_check_route(dev, commit->dpy_id, head))
 			return -EINVAL;
-		if (dev->ca_boot_dpy && commit->connector_type == NV_RS_KMS_CONN_DP &&
-		    commit->dpy_id == dev->ca_boot_dpy && head == dev->ca_boot_head &&
-		    !dev->dp_manual_enabled && !hs->hw_active && !hs->hw_dpy_id &&
+		if (ca_firmware_head(dev, head) && commit->connector_type == NV_RS_KMS_CONN_DP &&
+		    commit->dpy_id == dev->ca_boot_dpy && !hs->hw_dpy_id &&
 		    !hs->hw_detach_pending && dev->ca_boot_sor < max_sors) {
 			u32 boot_id = readl(core_ctrl + hbase + NVDISP_HEAD_SET_DISPLAY_ID0);
 			u32 ctrl = readl(core_ctrl + NVDISP_CORE_SOR_SET_CTRL_BASE +
@@ -7882,6 +7986,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		/* GET catching PUT only confirms consumption of the boot detach. */
 		if (adopted)
 			msleep(40);
+		/* A detach may have turned the window off already. */
+		win_off = win_off && !hs->hw_win_off;
 		if (!adopted && !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
 			return -EBUSY;
 		/* Tear down prior audio only after mode validation, Core quiesce, and
@@ -8113,6 +8219,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 				if (oh_idx != head) {
 					oh->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
+					/* SOR_SET_CTRL now names this head alone (stock or.ownerHeadMask). */
+					if (oh->hw_sor == sor)
+						oh->hw_sor = NVDISP_SOR_NONE;
 					if (!oh->hw_active && oh->hw_dpy_id == commit->dpy_id) {
 						oh->hw_disable_cleanup_pending = false;
 						oh->hw_dpy_id = 0;
@@ -8233,25 +8342,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	} else if (win_off) {
 		/* No primary framebuffer: turn the window off (stock EvoFlipC3Common, nvkms-evo3.c).
 		 * DRM frees the previous framebuffer after this commit, so the window must let go of it. */
-		if (dev->caps.window_channel_class >= 0xc97eU) {
-			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					NVDISP_WIN_SET_SURF_HI_ISO0, 0U);
-			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					NVDISP_WIN_SET_SURF_LO_ISO0, 0U);
-		} else {
-			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					NVDISP_WIN_SET_CTX_DMA_ISO0, 0U);
-			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-					NVDISP_WIN_SET_OFFSET_ISO0, 0U);
-		}
+		kms_hw_push_window_off(dev, head);
 	}
 	if (will_flip || win_off) {
-		/* stock divergence SD-51: no SW_SET_MCLK_SWITCH around the UPDATE when a surface comes or goes. */
-		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_UPDATE, 0x1U);
-		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
-		/* Set when sent, not when latched: after a timed out wait the methods are still in the ring. */
-		hs->hw_win_off = win_off;
+		kms_hw_kick_window_update(dev, head, win_ctrl, win_off);
 		/* For immediate tearing flips, defer the window-channel idle wait until
 		 * after dev->commit_lock is released so a slow flip on one head does not
 		 * block commits on other heads (#1650). A window-off waits there too. */
@@ -8259,6 +8353,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			*out_wait_win_ctrl = win_ctrl;
 			*out_wait_win_put = dev->win_put[head];
 		}
+	} else if (win_usable && hs->hw_win_off_unconfirmed && out_wait_win_ctrl && out_wait_win_put) {
+		/* An earlier wait for the window-off timed out: wait again, or this commit would report success while the
+		 * window may still show the old surface. */
+		*out_wait_win_ctrl = win_ctrl;
+		*out_wait_win_put = dev->win_put[head];
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
@@ -8322,11 +8421,18 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		mutex_unlock(&nv_rs_kms_lock);
 	}
 	mutex_unlock(&dev->commit_lock);
-	if (ret == 0 && wait_win_ctrl &&
-	    (!nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put) ||
-	     (win_off && !nvdisp_win_wait_off(dev, wait_win_ctrl))))
+	if (ret != 0 || !wait_win_ctrl)
+		return ret;
+	if (!nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put) ||
+	    (win_off && !nvdisp_win_wait_off(dev, wait_win_ctrl)))
 		return -ETIMEDOUT;
-	return ret;
+	if (win_off) {
+		mutex_lock(&dev->commit_lock);
+		if (dev->win_put[commit->head] == wait_win_put) /* nothing newer was sent while we waited unlocked */
+			hs->hw_win_off_unconfirmed = false;
+		mutex_unlock(&dev->commit_lock);
+	}
+	return 0;
 }
 
 static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)

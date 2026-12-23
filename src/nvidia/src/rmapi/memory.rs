@@ -3775,6 +3775,8 @@ impl<A: RmAlloc> Table<A> {
     /// Registers InfoROM `PBL` retired 4 KiB physical VRAM page frame numbers for `gpu`
     /// (`phys_byte_addr = u64::from(pfn) << 12`), excluding `[phys, phys + 0xfff]` from
     /// all future contiguous and scatter video allocations on `gpu` (#1683).
+    /// Page 0 is a page like the others: stock's list builder `_nv043894rm` and its heap
+    /// (`_nv035534rm`, `_nv035539rm`) skip no zero, only the count limits the list.
     ///
     /// Reserves storage before mutating the ledger so an OOM error leaves both the
     /// existing retired-page list and `video_cache` coherent.
@@ -3788,9 +3790,6 @@ impl<A: RmAlloc> Table<A> {
         let mut add_count = 0usize;
         for (idx, &raw_pfn) in pfns.iter().enumerate() {
             let pfn = raw_pfn & 0x0fff_ffff;
-            if pfn == 0 {
-                continue;
-            }
             let mut dup = false;
             for &prev in &pfns[..idx] {
                 if (prev & 0x0fff_ffff) == pfn {
@@ -3825,9 +3824,6 @@ impl<A: RmAlloc> Table<A> {
         }
         for (idx, &raw_pfn) in pfns.iter().enumerate() {
             let pfn = raw_pfn & 0x0fff_ffff;
-            if pfn == 0 {
-                continue;
-            }
             let mut dup = false;
             for &prev in &pfns[..idx] {
                 if (prev & 0x0fff_ffff) == pfn {
@@ -10704,17 +10700,23 @@ mod tests {
     fn retired_pfns_are_excluded_from_video_extents() {
         let mut table: Table = Table::new();
         // Retire physical 4 KiB page at 0x0010_0000 (pfn = 0x100) on GPU 7.
-        table.set_retired_pfns(7, &[0x100, 0x100, 0]).unwrap();
+        table.set_retired_pfns(7, &[0x100, 0x100]).unwrap();
         table.ensure_video_cache(7).unwrap();
         let cached = &table.video_cache.as_slice()[..table.video_cache_len];
-        assert_eq!(cached.len(), 1);
-        assert_eq!(
-            cached[0],
-            Extent {
-                base: 0x0010_0000,
-                last: 0x0010_0fff,
-            }
-        );
+        let retired = Extent {
+            base: 0x0010_0000,
+            last: 0x0010_0fff,
+        };
+        assert_eq!(cached, &[retired]);
+        // Page 0 is a retired page too, not padding: the count of the list says what is valid.
+        table.set_retired_pfns(7, &[0x100, 0]).unwrap();
+        table.ensure_video_cache(7).unwrap();
+        let cached = &table.video_cache.as_slice()[..table.video_cache_len];
+        let page_zero = Extent {
+            base: 0,
+            last: 0xfff,
+        };
+        assert_eq!(cached, &[page_zero, retired]);
         // Unrelated GPU 8 sees no retired pages from GPU 7.
         table.ensure_video_cache(8).unwrap();
         assert_eq!(table.video_cache_len, 0);

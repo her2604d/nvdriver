@@ -2,12 +2,14 @@
 """Offline tests for development scripts and the GV100 firmware extractor."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -993,6 +995,84 @@ class TestExtractGv100Firmware(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("kernel object not found", proc.stderr)
         self.assertNotIn("Traceback", proc.stderr)
+
+    def test_gp100_pack_carries_the_records_of_the_protected_image(self):
+        spec = importlib.util.spec_from_file_location(
+            "extract_gv100_firmware", REPO / "tools/extract_gv100_firmware.py"
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # A made-up object: every descriptor stores its own address, uncompressed.
+        base = 0x1140000
+        data = bytearray(0x30000)
+        pointers = {}
+
+        def descriptor(address):
+            struct.pack_into("<IIQI", data, address - base, 4, 4, 0, 2)
+            struct.pack_into("<I", data, address - base + 0x18000, address)
+            pointers[address + 8] = address + 0x18000
+            return address
+
+        # Bundle entries: the boot loader and PMU pairs as the tool names them, one record elsewhere.
+        entries = {0x11432e0: ((0x12, 0x114fb00), (0x23, 0x114fb18)),
+                   0x1143740: ((0x12, 0x114f6b0), (0x23, 0x114f6c8))}
+        bundles = {*mod.BUNDLES, *mod.LATER_BUNDLES, *mod.MINION_BUNDLES,
+                   *(bundle for family in mod.LEGACY_FAMILY_BUNDLES.values() for bundle in family)}
+        for number, bundle in enumerate(sorted(bundles)):
+            tagged = entries.get(bundle, ((0x23, 0x1156000 + 0x18 * number),))
+            struct.pack_into("<I", data, bundle - base, len(tagged))
+            for index, (tag, address) in enumerate(tagged):
+                struct.pack_into("<I", data, bundle - base + 8 + 16 * index, tag)
+                pointers[bundle + 16 + 16 * index] = descriptor(address)
+        for address in (*mod.DIRECT, *mod.LATER_DIRECT, *mod.UNLOAD_DIRECT, *mod.MSENC_DIRECT,
+                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP100_WPR_DESCRIPTORS):
+            descriptor(address)
+
+        def table(path):
+            blob = path.read_bytes()
+            count, = struct.unpack_from("<I", blob, 12)
+            rows = [struct.unpack_from("<8I", blob, 48 + 64 * index) for index in range(count)]
+            for address, _, _, _, stored, _, offset, _ in rows:
+                self.assertEqual(blob[offset:offset + stored], address.to_bytes(4, "little"))
+            return [(address, bundle) for address, bundle, *_ in rows]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "nv-kernel.o_binary"
+            source.write_bytes(b"made-up object")
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            arguments = ["--rm-object", str(source), "--family", "all",
+                         "--out", str(root / "gv100.fw"), "--manifest", str(root / "gv100.json")]
+            with mock.patch.object(mod, "DIGEST", digest), \
+                    mock.patch.object(mod, "_parse_elf_regions",
+                                      return_value=({0: (base, bytes(data))}, pointers)), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(mod.main(arguments), 0)
+                gp100 = table(root / "gp100.fw")
+                gp104 = table(root / "gp104-runtime.fw")
+                gp10x = table(root / "gp10x.fw")
+
+                # A file of the older extractor is stale.
+                self.assertEqual(mod.main([*arguments, "--check"]), 0)
+                with mock.patch.dict(mod.FAMILY_DESCRIPTORS, {"gp100": ()}):
+                    self.assertEqual(mod.main([*arguments, "--family", "gp100"]), 0)
+                self.assertEqual(table(root / "gp100.fw"), gp100[:len(gp100) - 14])
+                with self.assertRaisesRegex(SystemExit, "gp100.fw .* stale"):
+                    mod.main([*arguments, "--family", "gp100", "--check"])
+
+        # The PMU image and layout stay the tagged records of their bundle, once.
+        tagged = [address for address, bundle in gp100 if bundle]
+        direct = [address for address, bundle in gp100 if not bundle]
+        self.assertEqual(tagged[-2:], [0x114f6b0, 0x114f6c8])
+        self.assertEqual(direct, [address for address in mod.GP100_WPR_DESCRIPTORS
+                                  if address not in (0x114f6b0, 0x114f6c8)])
+        self.assertEqual(len(mod.GP100_WPR_DESCRIPTORS), 16)
+        self.assertEqual(len({address for address, _ in gp100}), len(gp100))
+        self.assertEqual([address for address, bundle in gp104 if not bundle],
+                         list(mod.GP104_WPR_DESCRIPTORS))
+        self.assertTrue(all(bundle for _, bundle in gp10x))
 
     def test_legacy_family_check_mode_does_not_write_and_detects_staleness(self):
         if not STOCK_OBJ.is_file():

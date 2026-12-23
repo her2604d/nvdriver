@@ -1,3 +1,6 @@
+# GNU Make's $(shell) does not receive newly exported command-line variables.
+# Single-quote each resolved Make value, including literal quotes/dollars/newlines.
+nv_rs_shell_quote = '$(subst ','"'"',$(1))'
 # Paths may be overridden for an explicit kernel/header tree and staging area.
 KERNEL_UNAME ?= $(shell uname -r)
 KERNEL_SOURCES ?= $(or $(KDIR),$(SYSSRC),/lib/modules/$(KERNEL_UNAME)/build)
@@ -6,7 +9,7 @@ KERNEL_OUTPUT ?= $(if $(SYSOUT),$(SYSOUT),$(KERNEL_SOURCES))
 # external module builds, so gcc cannot compile the C shims. Default to LLVM=1 for such kernels;
 # an explicit LLVM= on the command line or in the environment is left alone.
 ifeq ($(origin LLVM),undefined)
-ifneq ($(shell grep -q '^CONFIG_CC_IS_CLANG=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),)
+ifneq ($(shell grep -q '^CONFIG_CC_IS_CLANG=y$$' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null && echo y),)
 export LLVM := 1
 endif
 endif
@@ -48,8 +51,8 @@ RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARG
 RUST_KERNEL_FLAGS += -Cllvm-args=--max-store-memcpy=4096 -Cllvm-args=--max-store-memset=4096 \
     -Cllvm-args=--max-store-memmove=32 -Cllvm-args=--disable-memcpy-idiom -Cllvm-args=--disable-memmove-idiom
 NV_RS_ARM64_ABI_MISMATCH :=
-NV_RS_KERNEL_ARM64_BTI ?= $(if $(shell grep -q '^CONFIG_ARM64_BTI_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
-NV_RS_KERNEL_ARM64_PAC ?= $(if $(shell grep -q '^CONFIG_ARM64_PTR_AUTH_KERNEL=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_ARM64_BTI ?= $(if $(shell grep -q '^CONFIG_ARM64_BTI_KERNEL=y$$' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_ARM64_PAC ?= $(if $(shell grep -q '^CONFIG_ARM64_PTR_AUTH_KERNEL=y$$' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_ARM64_BTI)-$(NV_RS_KERNEL_ARM64_PAC),1-1)
 RUST_KERNEL_FLAGS += -Z branch-protection=bti,pac-ret
 NV_RS_ARM64_ABI_MISMATCH += branch-protection
@@ -63,7 +66,7 @@ RUST_KERNEL_FLAGS += -Z branch-protection=pac-ret
 NV_RS_ARM64_ABI_MISMATCH += branch-protection
 export RUSTC_BOOTSTRAP := 1
 endif
-NV_RS_KERNEL_SCS ?= $(if $(shell grep -q '^CONFIG_SHADOW_CALL_STACK=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_SCS ?= $(if $(shell grep -q '^CONFIG_SHADOW_CALL_STACK=y$$' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_SCS),1)
 # Match Linux arch/arm64/Makefile (KBUILD_RUSTFLAGS += -Zfixed-x18): aarch64-unknown-none
 # does not support -Z sanitizer=shadow-call-stack (and mixing -Z sanitizer against prebuilt
@@ -77,7 +80,7 @@ NV_RS_COMMA := ,
 NV_RS_SPACE := $(empty) $(empty)
 RUST_KERNEL_FLAGS += -C unsafe-allow-abi-mismatch=$(subst $(NV_RS_SPACE),$(NV_RS_COMMA),$(strip $(NV_RS_ARM64_ABI_MISMATCH)))
 endif
-NV_RS_KERNEL_KCFI ?= $(if $(shell grep -q '^CONFIG_CFI_CLANG=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_KCFI ?= $(if $(shell grep -q '^CONFIG_CFI_CLANG=y$$' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_KCFI),1)
 RUST_KERNEL_FLAGS += -Z sanitizer=kcfi
 export RUSTC_BOOTSTRAP := 1
@@ -94,41 +97,41 @@ RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARG
 # -C jump-tables=no avoids .rodata.<fn> switch tables that objtool rejects with CONFIG_OBJTOOL_WERROR=y.
 # Export RUSTC_BOOTSTRAP=1 so stable/distro rustc (and rust-toolchain.toml 1.100.0) accepts
 # -Z cf-protection=branch without requiring users to install a nightly toolchain.
-NV_RS_KERNEL_IBT ?= $(if $(shell grep -q '^CONFIG_X86_KERNEL_IBT=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_IBT ?= $(if $(shell grep -q '^CONFIG_X86_KERNEL_IBT=y$$' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_IBT),1)
 RUST_KERNEL_FLAGS += -Z cf-protection=branch -C jump-tables=no
 export RUSTC_BOOTSTRAP := 1
 endif
 # Auto-enable Spectre-v2 return-thunk & retpoline flags when the target kernel enables them
 # (avoids objtool 'naked return' / indirect-call warnings on mitigated kernels, issue #78).
-NV_RS_KERNEL_RETHUNK ?= $(if $(shell grep -Eq '^CONFIG_MITIGATION_RETHUNK=y$$|^CONFIG_RETHUNK=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_RETHUNK ?= $(if $(shell grep -Eq '^CONFIG_MITIGATION_RETHUNK=y$$|^CONFIG_RETHUNK=y$$' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_RETHUNK),1)
 RUST_KERNEL_FLAGS += -Z function-return=thunk-extern
 export RUSTC_BOOTSTRAP := 1
 endif
-NV_RS_KERNEL_RETPOLINE ?= $(if $(shell grep -Eq '^CONFIG_MITIGATION_RETPOLINE=y$$|^CONFIG_RETPOLINE=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_RETPOLINE ?= $(if $(shell grep -Eq '^CONFIG_MITIGATION_RETPOLINE=y$$|^CONFIG_RETPOLINE=y$$' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_RETPOLINE),1)
 RUST_KERNEL_FLAGS += -Z retpoline-external-thunk -C jump-tables=no -C unsafe-allow-abi-mismatch=retpoline,retpoline-external-thunk
 export RUSTC_BOOTSTRAP := 1
 endif
 # Auto-enable Straight-Line Speculation (SLS), kCFI, call padding, and 16B function alignment when configured.
-NV_RS_KERNEL_SLS ?= $(if $(shell grep -Eq '^CONFIG_MITIGATION_SLS=y$$|^CONFIG_SLS=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_SLS ?= $(if $(shell grep -Eq '^CONFIG_MITIGATION_SLS=y$$|^CONFIG_SLS=y$$' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_SLS),1)
 RUST_KERNEL_FLAGS += -C target-feature=+harden-sls-ret,+harden-sls-ijmp
 endif
-NV_RS_KERNEL_KCFI ?= $(if $(shell grep -q '^CONFIG_CFI_CLANG=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_KCFI ?= $(if $(shell grep -q '^CONFIG_CFI_CLANG=y$$' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_KCFI),1)
 RUST_KERNEL_FLAGS += -Z sanitizer=kcfi
 export RUSTC_BOOTSTRAP := 1
 endif
 # Match arch/x86/Makefile CONFIG_CALL_PADDING (required by objtool --prefix=N on call-depth-tracking kernels).
-NV_RS_KERNEL_CALL_PADDING ?= $(if $(shell grep -q '^CONFIG_CALL_PADDING=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
-NV_RS_KERNEL_CALL_PADDING_BYTES ?= $(or $(shell sed -n 's/^CONFIG_FUNCTION_PADDING_BYTES=\([0-9][0-9]*\)$$/\1/p' $(KERNEL_OUTPUT)/.config 2>/dev/null | head -n 1),16)
+NV_RS_KERNEL_CALL_PADDING ?= $(if $(shell grep -q '^CONFIG_CALL_PADDING=y$$' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_CALL_PADDING_BYTES ?= $(or $(shell sed -n 's/^CONFIG_FUNCTION_PADDING_BYTES=\([0-9][0-9]*\)$$/\1/p' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null | head -n 1),16)
 ifeq ($(NV_RS_KERNEL_CALL_PADDING),1)
 RUST_KERNEL_FLAGS += -Z patchable-function-entry=$(NV_RS_KERNEL_CALL_PADDING_BYTES),$(NV_RS_KERNEL_CALL_PADDING_BYTES)
 export RUSTC_BOOTSTRAP := 1
 endif
-NV_RS_KERNEL_FN_ALIGN16 ?= $(if $(shell grep -q '^CONFIG_FUNCTION_ALIGNMENT_16B=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
+NV_RS_KERNEL_FN_ALIGN16 ?= $(if $(shell grep -q '^CONFIG_FUNCTION_ALIGNMENT_16B=y$$' $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)/.config) 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_FN_ALIGN16),1)
 RUST_KERNEL_FLAGS += -C llvm-args=-align-all-functions=4
 endif
@@ -139,9 +142,6 @@ endif
 export VGX_BUILD VGX_KVM_BUILD VGX_DEVICE_VM_BUILD
 RUST_RECEIPT_DIR ?= $(ROOT)/target/build-product
 RUST_BUILD_PRODUCT_RECEIPT ?= $(RUST_RECEIPT_DIR)/config.json
-# GNU Make's $(shell) does not receive newly exported command-line variables.
-# Single-quote each resolved Make value, including literal quotes/dollars/newlines.
-nv_rs_shell_quote = '$(subst ','"'"',$(1))'
 RUST_BUILD_PRODUCT_FLAGS := $(shell VGX_BUILD=$(call nv_rs_shell_quote,$(VGX_BUILD)) VGX_KVM_BUILD=$(call nv_rs_shell_quote,$(VGX_KVM_BUILD)) VGX_DEVICE_VM_BUILD=$(call nv_rs_shell_quote,$(VGX_DEVICE_VM_BUILD)) python3 $(ROOT)/tools/timer-timeout-build-product.py --receipt $(RUST_BUILD_PRODUCT_RECEIPT))
 ifeq ($(strip $(RUST_BUILD_PRODUCT_FLAGS)),)
 $(error Cannot resolve Rust build-product configuration)
@@ -168,8 +168,13 @@ endif
 # Per-configuration content keys isolate shared rlibs and audit intermediates
 # so overlapping builds with different flags or binutils cannot overwrite or
 # reuse each other's outputs.
-RUST_CONFIG_KEY := $(shell printf '%s\n%s\n%s\n' $(call nv_rs_shell_quote,$(RUST_BUILD_PRODUCT_FLAGS)) $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | sha256sum | cut -c1-16)
-RUST_BINUTILS_KEY := $(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) | sha256sum | cut -c1-16)
+# Minimal guest build hosts may lack coreutils sha256sum. Keep the same key bytes.
+nv_rs_digest_stdin := sha256sum
+ifeq ($(shell command -v sha256sum 2>/dev/null),)
+nv_rs_digest_stdin := python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+endif
+RUST_CONFIG_KEY := $(shell printf '%s\n%s\n%s\n' $(call nv_rs_shell_quote,$(RUST_BUILD_PRODUCT_FLAGS)) $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | $(nv_rs_digest_stdin) | cut -c1-16)
+RUST_BINUTILS_KEY := $(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) | $(nv_rs_digest_stdin) | cut -c1-16)
 ifeq ($(strip $(RUST_CONFIG_KEY)),)
 $(error Cannot compute RUST_CONFIG_KEY)
 endif

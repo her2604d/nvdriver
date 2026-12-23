@@ -554,6 +554,16 @@ fn ensure_init(g: &mut Ga10xGpu) {
     }
 }
 
+/// Encodes one pipelined physical VRAM zero-fill push into `SCRUB_PB_WORDS` with the Turing+
+/// scrubber policy (`disable_plc = true`, `use_16b = true`). Stock 580.178.04 `_scrubMemory`
+/// (`kernel/gpu/mem_mgr/mem_scrub.c:1084`) asks for the same pipelined memset; see
+/// [`ce::encode_phys_memset_zero_push_pipelined`] for the completion rule and its evidence.
+fn encode_scrub_push(_g: &mut Ga10xGpu, phys: u64, bytes: u64, seq: u32) -> Option<(usize, u64)> {
+    // SAFETY: Caller holds exclusive `&mut Ga10xGpu` under the RM API lock, serializing `SCRUB_PB_WORDS`.
+    let words = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS) };
+    ce::encode_phys_memset_zero_push_pipelined(phys, bytes, SCRUB_SEM_VA, seq, true, true, words)
+}
+
 /// Zeroes `[phys, phys + bytes)` of physical VRAM using the hardware CE scrubber when available,
 /// falling back to `Ga10xMem::zero` (BAR1 / PRAMIN) if the CE scrubber is unavailable or
 /// `SCRUB_CLIENT` is confirmed stopped. Fails closed (`Err(ETIMEDOUT)`) only if `SCRUB_CLIENT`
@@ -592,11 +602,7 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
     let mut rem = bytes;
     while rem > 0 {
         let seq = g.scrub.last_submit.wrapping_add(1).max(1);
-        let encoded = unsafe {
-            let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
-            ce::encode_phys_memset_zero_push(cur, rem, SCRUB_SEM_VA, seq, true, true, words)
-        };
-        let Some((dwords, covered)) = encoded else {
+        let Some((dwords, covered)) = encode_scrub_push(g, cur, rem, seq) else {
             return g.mem.zero(cur, rem);
         };
         if dwords == 0 || covered == 0 {
@@ -799,11 +805,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
     let mut n = 0usize;
     while rem > 0 {
         let seq = g.scrub.last_submit.wrapping_add(1).max(1);
-        let encoded = unsafe {
-            let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
-            ce::encode_phys_memset_zero_push(cur, rem, SCRUB_SEM_VA, seq, true, true, words)
-        };
-        let Some((dwords, covered)) = encoded else {
+        let Some((dwords, covered)) = encode_scrub_push(g, cur, rem, seq) else {
             unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
             let _ = retire(g);
             return Err(EINVAL);
@@ -962,6 +964,40 @@ pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
 mod tests {
     use super::*;
     use core::ffi::c_void;
+
+    #[test]
+    fn encode_scrub_push_writes_pipelined_fused_sem_to_scratch_buffer() {
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x0007_00a1, gsp, || {
+                let g = crate::ga10x::get(0x0007_00a1).unwrap();
+                // Single-chunk 2 MiB scrub: 17 dwords, final LAUNCH_DMA fuses PIPELINED + FLUSH + SEM + DISABLE_PLC.
+                let (dwords, covered) =
+                    encode_scrub_push(g, 0x2_0000_0000, 0x20_0000, 7).expect("encode 2 MiB");
+                assert_eq!((dwords, covered), (17, 0x20_0000));
+                // SAFETY: `g` holds exclusive `&mut Ga10xGpu` under the test GPU lock, matching `encode_scrub_push`.
+                let snap = unsafe { (&(*core::ptr::addr_of!(SCRUB_PB_WORDS)))[..dwords].to_vec() };
+                assert_eq!(
+                    snap[16],
+                    ce::LAUNCH_DMA_PHYS_MEMSET_PIPELINED_SEM_SYS | ce::LAUNCH_DMA_DISABLE_PLC
+                );
+
+                // Multi-chunk 1 GiB (2 x 512 MiB) scrub: intermediate chunk has no flush/sem, final fuses both.
+                let (dwords2, covered2) =
+                    encode_scrub_push(g, 0x2_0000_0000, 0x4000_0000, 8).expect("encode 1 GiB");
+                assert_eq!((dwords2, covered2), (24, 0x4000_0000));
+                // SAFETY: same exclusive test-GPU serialization as above.
+                let snap2 = unsafe { (&(*core::ptr::addr_of!(SCRUB_PB_WORDS)))[..dwords2].to_vec() };
+                assert_eq!(
+                    snap2[12],
+                    ce::LAUNCH_DMA_PHYS_MEMSET_PIPELINED | ce::LAUNCH_DMA_DISABLE_PLC
+                );
+                assert_eq!(
+                    snap2[23],
+                    ce::LAUNCH_DMA_PHYS_MEMSET_PIPELINED_SEM_SYS | ce::LAUNCH_DMA_DISABLE_PLC
+                );
+            });
+        });
+    }
 
     #[cfg(test)]
     static SCRUB_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

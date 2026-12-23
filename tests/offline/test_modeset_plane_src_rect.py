@@ -86,13 +86,18 @@ enum drm_plane_type {
 #define DRM_PLANE_NO_SCALING (1 << 16)
 
 struct drm_framebuffer { u32 width, height; };
-struct nv_rs_drm_fb { struct drm_framebuffer base; bool has_unscannable_import; };
+enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0 };
+struct nv_rs_gem_object { enum nv_rs_gem_kind kind; };
+struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_gem; bool has_unscannable_import; };
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {
     return (struct nv_rs_drm_fb *)fb;
 }
 struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
-struct drm_plane { enum drm_plane_type type; };
+struct drm_device;
+struct drm_plane { enum drm_plane_type type; struct drm_device *dev; };
+#define to_nv_drm_dev(dev) (dev)
+#define nv_rs_has_window(nv_dev) ((void)(nv_dev), true)
 struct drm_plane_state {
     struct drm_crtc *crtc;
     struct drm_framebuffer *fb;

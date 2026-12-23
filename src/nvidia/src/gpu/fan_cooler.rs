@@ -36,12 +36,195 @@ pub fn read_live_pwm_fxp16(pwm0: u32, pwm1: u32) -> Option<u32> {
         return None;
     }
     let period = pwm0 & PWM_SHARED_MASK;
+    pwm_ratio_to_fxp16(pwm1 & PWM_SHARED_MASK, period)
+}
+
+/// Extended PMU `FAN_COOLER` `GET_STATUS` fields (`_nv027021rm` / `_nv027022rm` /
+/// `_nv013269rm`) plus VBIOS cooler bounds used to compute stock `levelMin`/`levelCurrent`/
+/// `levelTarget` (`0x465b70..0x465bb2`, `0x46619e..0x4662a0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LivePmuFanStatus {
+    /// Zero-based `BOARDOBJGRP` cooler slot index (`0..16`, `mask = 1 << cooler_slot`).
+    pub cooler_slot: u8,
+    /// Host `NV2080_CTRL_FAN_COOLER_TYPE_*` (`1` = `ACTIVE_PWM`, `2` = `ACTIVE_PWM_TACH_CORR`),
+    /// copied to RM status entry byte `+0` (`_nv018075rm` `0x940200`) and `GET_INFO` `type`.
+    pub cooler_type: u8,
+    /// Firmware `RM_PMU_FAN_COOLER_TYPE_*` from PMU `GET_STATUS` entry byte `+0` (Falcon
+    /// `0x62a3 -> 0x17b40`), copied to RM status entry byte `+1` (`_nv027023rm` `0x464a0f`).
+    pub fw_cooler_type: u8,
+    /// `NV2080_CTRL_FAN_COOLER_ACTIVE_CONTROL_UNIT_*` (`1` = PWM, `2` = RPM).
+    pub control_unit: u8,
+    /// Measured fan tachometer RPM (`+0x0c` PMU / `+0x0c` R580 / `+0x14` R620).
+    pub rpm_curr: u32,
+    /// Requested PWM duty in `UFXP16_16` (`+0x14` PMU / `+0x24` R580 / `+0x2c` R620).
+    pub pwm_requested_fxp16: u32,
+    /// Thermal max-fan override active flag (`+0x18` PMU / `+0x28` R580 / `+0x30` R620).
+    pub max_fan_active: bool,
+    /// Type-2 tach-corrected actual PWM in `UFXP16_16` (`+0x1c` PMU / `+0x2c` R580 / `+0x34` R620).
+    pub pwm_actual_fxp16: u32,
+    /// Type-2 target RPM (`+0x20` PMU / `+0x30` R580 / `+0x38` R620).
+    pub rpm_target: u32,
+    /// Type-2 last measured RPM (`+0x24` PMU / `+0x34` R580 / `+0x3c` R620).
+    pub rpm_last: u32,
+    /// VBIOS cooler minimum RPM (`0x88(%r15)` in `_nv013269rm`).
+    pub rpm_min: u32,
+    /// VBIOS cooler maximum RPM (`0x8c(%r15)` in `_nv013269rm`).
+    pub rpm_max: u32,
+    /// VBIOS cooler minimum PWM in `UFXP16_16` (`0x98(%r15)` in `_nv027022rm`).
+    pub pwm_min_fxp16: u32,
+    /// VBIOS cooler maximum PWM in `UFXP16_16` (`0x9c(%r15)` in `_nv027022rm`).
+    pub pwm_max_fxp16: u32,
+    /// Alternate board fan-level scaling mode (`OBJPMU+0x91a` set by `_nv019486rm` at `0x87108`):
+    /// when `true`, non-zero active samples in `[min, max]` map onto `[0x4ccd, 0x10000]`
+    /// (30%..100%) instead of dividing directly by `max` (`_nv027022rm` `0x465b2f..0x465b6d`,
+    /// `_nv013269rm` `0x4661df..0x46622f`).
+    pub bounded_level_scale: bool,
+}
+
+/// Static `0x2080852e` (`NV2080_CTRL_FAN_COOLER_INFO`) metadata for an active cooler
+/// (`_nv057638rm` `0x4637b4..0x4637df`, `_nv027026rm`, `_nv027027rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveFanCoolerInfo {
+    /// Group-level cooler index map (`OBJFAN+0x1130..0x1133`, `[0xff; 4]` when unassigned).
+    pub cooler_idx: [u8; 4],
+    /// `NV2080_CTRL_FAN_COOLER_INFO_ACTIVE::flags` (`0x80(%r12)` in `_nv027026rm`).
+    pub flags: u32,
+    /// Tachometer pulses per revolution (`0x84(%r12)` in `_nv027026rm`).
+    pub tach_rate: u8,
+    /// Whether tachometer monitoring is supported (`0x90(%r12)` in `_nv027026rm`).
+    pub tach_supported: bool,
+    /// `NV2080_CTRL_FAN_COOLER_ACTIVE_CONTROL_UNIT_*` (`1` = PWM, `2` = RPM; `0x92(%r12)`).
+    pub control_unit: u8,
+    /// Tachometer DCB GPIO pin (`0x91(%r12)` in `_nv027026rm`, `0xff` when absent).
+    pub tach_pin: u8,
+    /// PWM scaling slope in `SFXP4_12` (`0xa0(%r12)` in `_nv027027rm`, `0x1000` = 1.0).
+    pub pwm_scale_slope: u16,
+    /// PWM scaling offset in `SFXP4_12` (`0xa2(%r12)` in `_nv027027rm`).
+    pub pwm_scale_offset: u16,
+    /// `RM_PMU_PMGR_PWM_SOURCE_*` (`0xa4(%r12)` in `_nv027027rm`, e.g. `10` = `SCI_FAN`).
+    pub pwm_source: u32,
+    /// Hardware PWM frequency in Hz (`0xa8(%r12)` in `_nv027027rm`, e.g. `27_000`).
+    pub pwm_freq_hz: u32,
+    /// Thermal event mask that triggers max-fan (`0xc0(%r12)` in `_nv027027rm`, e.g. `0x60`).
+    pub max_fan_events: u32,
+    /// Minimum hold time in ms for thermal max-fan (`0xb0(%r12)` in `_nv027027rm`, e.g. `5_000`).
+    pub max_fan_min_time_ms: u16,
+}
+
+impl LiveFanCoolerInfo {
+    /// Default static metadata with unassigned group index bytes (`[0xff; 4]`), absent
+    /// tachometer pin (`0xff`), and unity PWM scaling slope (`0x1000` in `SFXP4_12`).
+    pub const DEFAULT: Self = Self {
+        cooler_idx: [0xff; 4],
+        flags: 0,
+        tach_rate: 0,
+        tach_supported: false,
+        control_unit: 0,
+        tach_pin: 0xff,
+        pwm_scale_slope: 0x1000,
+        pwm_scale_offset: 0,
+        pwm_source: 0,
+        pwm_freq_hz: 0,
+        max_fan_events: 0,
+        max_fan_min_time_ms: 0,
+    };
+}
+
+impl Default for LiveFanCoolerInfo {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Immutable per-activation GV100 cooler identity (`BOARDOBJGRP` slot + host type + static
+/// `0x2080852e` cooler info), retained across transient PMU `GET_STATUS` copy-out fallbacks so
+/// `GET_INFO` / `GET_STATUS` never downgrade a Quadro cooler to legacy slot-0 type-3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveFanCoolerIdentity {
+    /// Zero-based `BOARDOBJGRP` cooler slot index (`0..16`, `mask = 1 << cooler_slot`).
+    pub cooler_slot: u8,
+    /// Host `NV2080_CTRL_FAN_COOLER_TYPE_*` (`1` = `ACTIVE_PWM`, `2` = `ACTIVE_PWM_TACH_CORR`).
+    pub cooler_type: u8,
+    /// Static `0x2080852e` cooler metadata serialized by `_nv057638rm` / `_nv027026rm` / `_nv027027rm`.
+    pub info: LiveFanCoolerInfo,
+}
+
+/// Live fan speed telemetry snapshot (from PMU `FAN_COOLER` `GET_STATUS` or BAR0 fallback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveFanTelemetry {
+    /// Logical fan duty in `UFXP16_16` (`0..=0x10000`).
+    pub pwm_fxp16: u32,
+    /// Active GV100 cooler slot + host type (`None` on legacy Maxwell/Pascal BAR0 path).
+    pub cooler_identity: Option<LiveFanCoolerIdentity>,
+    /// PMU-reported tachometer RPM, requested PWM, max-fan, and type-2 tach-corr state
+    /// (`None` on legacy Maxwell/Pascal or transient GV100 SCI_FAN BAR0 fallback).
+    pub pmu_status: Option<LivePmuFanStatus>,
+}
+
+/// Per-tick fan telemetry update passed from runtime workers into `rmapi_node::publish_runtime_fan_telemetry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveFanState {
+    /// No PMU fan classification; probe BAR0 (`SCI_FAN` on GV100 / `NV_THERM_PWM` on legacy).
+    ProbeBar0,
+    /// Producer stopped; invalidate live PWM/RPM telemetry without overwriting VBIOS flags.
+    Stopped,
+    /// GV100 VBIOS Fan Cooler/Policy tables explicitly confirmed passive (zero active coolers).
+    ConfirmedPassive,
+    /// Active GV100 `SCI_FAN` board whose PMU status poll was unavailable this tick; probe BAR0
+    /// `NV_PGC6_SCI_FAN` with VBIOS-decoded polarity while retaining cooler slot/type identity.
+    ProbeSciFan {
+        inverted: bool,
+        identity: LiveFanCoolerIdentity,
+    },
+    /// Live active fan reading from PMU `FAN_COOLER` `GET_STATUS`.
+    Active(LiveFanTelemetry),
+}
+
+/// Converts a `UFXP16_16` PWM duty fraction (`0..=0x10000`) into standard Linux `hwmon`
+/// `pwm1` scale (`0..=255`, rounded to nearest).
+#[must_use]
+pub const fn fxp16_to_hwmon_pwm(fxp16: u32) -> u32 {
+    let clamped = if fxp16 > 0x1_0000 { 0x1_0000 } else { fxp16 };
+    ((clamped as u64 * 255 + 0x8000) >> 16) as u32
+}
+
+/// Shared period/duty fraction-to-`UFXP16_16` encoder (`0..=0x10000`, rounded to nearest).
+fn pwm_ratio_to_fxp16(duty: u32, period: u32) -> Option<u32> {
     if period == 0 {
         return None;
     }
-    let duty = (pwm1 & PWM_SHARED_MASK).min(period);
-    let fxp = ((u64::from(duty) << 16) + u64::from(period) / 2) / u64::from(period);
+    let clamped_duty = duty.min(period);
+    let fxp = ((u64::from(clamped_duty) << 16) + u64::from(period) / 2) / u64::from(period);
     Some((fxp as u32).min(0x1_0000))
+}
+
+/// `NV_PGC6_SCI_FAN_CFG1` (`0x0011_8f14`; verified in stock `580.178.04` `_nv051329rm`:
+/// `[12:0]` = raw duty ticks, bit 31 = pending update).
+pub const NV_PGC6_SCI_FAN_CFG1: u32 = 0x0011_8f14;
+/// Bit 24 of `NV_PGC6_SCI_FAN_CFG0`: SCI fan PWM sharing enabled (`_nv051339rm`).
+pub const SCI_FAN_CFG0_SHARING_ENABLE: u32 = 1 << 24;
+
+/// Decodes live fan PWM duty cycle from Volta `NV_PGC6_SCI_FAN_CFG0` (`0x118f10`) and
+/// `NV_PGC6_SCI_FAN_CFG1` (`0x118f14`) as a `UFXP16_16` fraction in `0..=0x10000`
+/// (matching stock `580.178.04` `_nv051586rm` / `_nv051329rm` / `_nv030016rm`).
+///
+/// When `inverted` is `true` (active-low DCB GPIO `on_data == 0`), hardware high-time
+/// is subtracted from `period` (`period - raw_duty`) to yield logical fan duty.
+pub fn read_live_sci_fan_pwm_fxp16(cfg0: u32, cfg1: u32, inverted: bool) -> Option<u32> {
+    if is_bus_error(cfg0) || is_bus_error(cfg1) {
+        return None;
+    }
+    if (cfg0 & SCI_FAN_CFG0_ENABLE) == 0 {
+        return None;
+    }
+    let period = cfg0 & PWM_SHARED_MASK;
+    let raw_duty = (cfg1 & PWM_SHARED_MASK).min(period);
+    let duty = if inverted {
+        period - raw_duty
+    } else {
+        raw_duty
+    };
+    pwm_ratio_to_fxp16(duty, period)
 }
 
 /// `NV_THERM_PWM0` (PWM period in clock ticks).
@@ -710,6 +893,42 @@ mod tests {
         assert_eq!(read_live_pwm_fxp16(0x0100_0000, 0x0000_0000), None);
         assert_eq!(read_live_pwm_fxp16(0xbadf_5040, 0x0000_0000), None);
         assert_eq!(read_live_pwm_fxp16(0x0100_00d8, u32::MAX), None);
+    }
+
+    #[test]
+    fn sci_fan_pwm_decodes_inverted_non_inverted_and_gates() {
+        // Quadro GV100 SCI_FAN active-low: period=1000 (0x3e8), raw duty=794 (0x31a)
+        // -> logical duty = (1000 - 794) / 1000 = 20.6% -> ~0x34bc (rounds to 21%).
+        let cfg0 = SCI_FAN_CFG0_ENABLE | SCI_FAN_CFG0_SHARING_ENABLE | 1000;
+        let inv = read_live_sci_fan_pwm_fxp16(cfg0, 794, true).unwrap();
+        assert_eq!(inv, 0x34bc);
+        assert_eq!((inv * 100 + 0x8000) >> 16, 21);
+        assert_eq!(fxp16_to_hwmon_pwm(inv), 53);
+
+        // Non-inverted: raw duty 500 / 1000 = 50% (0x8000 -> hwmon pwm 128).
+        let non_inv = read_live_sci_fan_pwm_fxp16(cfg0, 500, false).unwrap();
+        assert_eq!(non_inv, 0x8000);
+        assert_eq!(fxp16_to_hwmon_pwm(non_inv), 128);
+        assert_eq!(fxp16_to_hwmon_pwm(0), 0);
+        assert_eq!(fxp16_to_hwmon_pwm(0x1_0000), 255);
+        assert_eq!(fxp16_to_hwmon_pwm(0x2_0000), 255);
+
+        // Inverted 0 raw duty -> 100%; inverted >= period -> 0%.
+        assert_eq!(read_live_sci_fan_pwm_fxp16(cfg0, 0, true), Some(0x1_0000));
+        assert_eq!(read_live_sci_fan_pwm_fxp16(cfg0, 1000, true), Some(0));
+        assert_eq!(read_live_sci_fan_pwm_fxp16(cfg0, 1500, true), Some(0));
+
+        // Disabled (bit 27 clear), zero period, or bus errors yield None.
+        assert_eq!(
+            read_live_sci_fan_pwm_fxp16(SCI_FAN_CFG0_SHARING_ENABLE | 1000, 500, true),
+            None
+        );
+        assert_eq!(
+            read_live_sci_fan_pwm_fxp16(SCI_FAN_CFG0_ENABLE, 500, true),
+            None
+        );
+        assert_eq!(read_live_sci_fan_pwm_fxp16(0xbadf_5040, 500, true), None);
+        assert_eq!(read_live_sci_fan_pwm_fxp16(cfg0, u32::MAX, true), None);
     }
 }
 

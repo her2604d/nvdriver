@@ -935,18 +935,35 @@ pub struct SystemInfo<'a> {
     pub registry: &'a [RegEntry<'a>],
 }
 
+/// The legacy console case of `RmSetConsolePreservationParams` (615.71.09 osinit.c:1150): the boot VGA device without a
+/// firmware framebuffer console (`fb_console` 0), whose VGA text memory sits at video memory offset 0.
+pub const fn legacy_vga_console(fb_console: u64, primary_vga: bool) -> bool {
+    fb_console == 0 && primary_vga
+}
+
 /// `RmSetConsolePreservationParams` (615.71.09 osinit.c:1084): `Ram.ReservedConsoleDispMemSize`, which
 /// `kernel_gsp.c` sends to GSP-RM as `NVGMC_SI_CONSOLE_MEM_SIZE` and GSP-RM reserves as its console region at the bottom
 /// of video memory. `fb_console` is `nv_get_screen_info`'s size of a firmware framebuffer console mapped on this GPU
 /// (0 when there is none); without one, the boot VGA device (`primary_vga`) gets the 256 KiB of the VGA text modes.
 /// Rounded up to 64 KiB (`NV_ALIGN_UP(fbConsoleSize, 0x10000)`; the Tegra branch does not apply to a PCIe GPU).
 pub const fn reserved_console_size(fb_console: u64, primary_vga: bool) -> u64 {
-    let size = if fb_console == 0 && primary_vga {
+    let size = if legacy_vga_console(fb_console, primary_vga) {
         0x4_0000
     } else {
         fb_console
     };
     size.div_ceil(0x1_0000).saturating_mul(0x1_0000)
+}
+
+/// [`reserved_console_size`] as the 580 CPU-RM computes it for `GspSystemInfo.consoleMemSize`. The size rule is the
+/// same (580.178.04 osinit.c:1020), but `RmDeterminePrimaryDevice` (osinit.c:968) first clears `nv->primary_vga` and
+/// returns before `RmAssignPrimaryVga` sets it when the GPU is passed through (`IS_PASSTHRU`): in a VM the boot VGA
+/// device gets no VGA text reservation. The closed 580.178.04 binary has both inlined in `_nv000790rm`: `nv+0x28b`
+/// cleared at `0xd6e80a`, the `GPU+0x4de6` (passthrough) exit at `0xd6e811`, the `0x40000` default at `0xd6f4b7`.
+/// A firmware console's size does not depend on passthrough. 595.45.04 has the same source; 615.71.09 and later take
+/// `primary_vga` at PCI probe and never clear it, so the GMCAPI path does not use this.
+pub const fn reserved_console_size_r580(fb_console: u64, primary_vga: bool, passthru: bool) -> u64 {
+    reserved_console_size(fb_console, primary_vga && !passthru)
 }
 
 /// `MemoryManager.bReserveZeroFbAddressAsRegion`, which `_kgspEncodeSystemInfo` sends as
@@ -955,13 +972,16 @@ pub const fn reserved_console_size(fb_console: u64, primary_vga: bool) -> u64 {
 /// mem_mgr.c:633, runs only without GSP-RM, mem_mgr.c:699). Its HAL default (g_mem_mgr_nvoc.c:248-257) is set on TU10x,
 /// TU11x, GA102-GA107 and AD10x; `memmgrConstructEngine` (mem_mgr.c:103-121) clears it on zero-FB and broken-FB GPUs
 /// and with SR-IOV enabled, none of which applies to a discrete GPU this path runs (it sends `VF_TOTAL_VFS` 0).
+/// `RmSetConsolePreservationParams` (osinit.c:1159; 620.85.02 and 621.73.03 osinit.c:1218) also clears it for a
+/// [`legacy_vga_console`]: that console's own reservation already covers offset 0.
 /// GA100 is left out: 620.85.02 and 621.73.03 add it to the HAL list, 615.71.09 does not, and no GMCAPI release boots
 /// a GA100 here (`gsp_ucode::booters_for`); running one makes this profile data.
 pub const fn reserve_zero_fb_addr_as_region(
     family: crate::gpu::gsp_boot::GspFirmwareChipFamily,
+    legacy_vga_console: bool,
 ) -> bool {
     use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
-    matches!(family, F::Tu10x | F::Tu11x | F::Ga10x | F::Ad10x)
+    matches!(family, F::Tu10x | F::Tu11x | F::Ga10x | F::Ad10x) && !legacy_vga_console
 }
 
 /// The driver version (NUL-terminated) and changelist the system info carries (`NVGMC_SI_KERNEL_DRIVER_VERSION_STRING`,

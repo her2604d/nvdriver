@@ -92,8 +92,15 @@ void nv_rs_hwmon_update(u32 gpu_id,
                         u32 gpu_util_pct,
                         u32 mem_util_pct);
 
+/* Bitmask bits for nv_rs_hwmon_update_fan() (separate from 128-byte nv_rs_hwmon_sample). */
+#define NV_RS_HWMON_FAN_VALID_PWM   (1u << 0)
+#define NV_RS_HWMON_FAN_VALID_RPM   (1u << 1)
+
 /* Explicitly invalidate the cached memory-clock channel when GV100 loses HBM verification. */
 void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id);
+
+/* Update per-GPU live fan PWM (0..=255) and tachometer RPM; omitted bits clear stale readings. */
+void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm);
 
 /* Called from Rust GSP-RM control mirroring (zero extra RPCs) to publish partial/full snapshots. */
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample);

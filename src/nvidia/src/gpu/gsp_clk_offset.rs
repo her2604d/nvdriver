@@ -216,6 +216,11 @@ pub fn patch_control_offsets_with_reset(
                         set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, 0);
                         out.gpc_khz = 0;
                         out.patched_mask |= 1;
+                    } else {
+                        // The range refuses 0: report the offset that stays, so a refused
+                        // clear does not look like an applied one to the caller.
+                        out.gpc_khz = get::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08)
+                            .unwrap_or(0) as i32;
                     }
                 } else {
                     let khz = gpc.clamp_khz(i64::from(gpc_offset_mhz).saturating_mul(1000));
@@ -237,6 +242,10 @@ pub fn patch_control_offsets_with_reset(
                         set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, 0);
                         out.mclk_khz = 0;
                         out.patched_mask |= 2;
+                    } else {
+                        // Refused clear: report the offset that stays (as for GPCCLK).
+                        out.mclk_khz = get::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08)
+                            .unwrap_or(0) as i32;
                     }
                 } else {
                     let khz = mclk.clamp_khz(i64::from(mem_offset_mhz).saturating_mul(500));
@@ -250,6 +259,19 @@ pub fn patch_control_offsets_with_reset(
         }
     }
     out
+}
+
+/// The `(min_khz, max_khz)` bounds that kept a requested offset from being applied in full, `(0, 0)` if the clock
+/// domain is not programmable; `None` if all of it was applied.
+pub fn limited_by(
+    range: Option<DomainRange>,
+    asked_khz: i64,
+    applied_khz: i32,
+) -> Option<(i32, i32)> {
+    if asked_khz == i64::from(applied_khz) {
+        return None;
+    }
+    Some(range.map_or((0, 0), |r| (r.min_khz, r.max_khz)))
 }
 
 /// Patches a `0x2080_9030` (`GET_CONTROL`, 1544 B) reply buffer in place for `0x2080_d031`,
@@ -726,6 +748,29 @@ mod tests {
     }
 
     #[test]
+    fn limited_by_names_the_bounds_of_a_shortened_or_refused_offset() {
+        let range = |min_khz, max_khz| {
+            Some(DomainRange {
+                index: 1,
+                min_khz,
+                max_khz,
+            })
+        };
+        assert_eq!(
+            limited_by(range(-1_000_000, 3_000_000), 250_000, 250_000),
+            None
+        );
+        assert_eq!(
+            limited_by(range(-1_000_000, 3_000_000), 4_000_000, 3_000_000),
+            Some((-1_000_000, 3_000_000))
+        );
+        // A Quadro RTX 6000 allows no offset at all.
+        assert_eq!(limited_by(range(0, 0), 250_000, 0), Some((0, 0)));
+        assert_eq!(limited_by(None, 250_000, 0), Some((0, 0)));
+        assert_eq!(limited_by(range(0, 0), 0, 0), None);
+    }
+
+    #[test]
     fn patch_control_offsets_with_reset_explicitly_zeros_reverted_domain() {
         let info = rtx4060_info_fixture();
         let domains = parse_prog_domains(&info).unwrap();
@@ -744,6 +789,32 @@ mod tests {
         assert_eq!(applied.patched_mask, 2);
         assert_eq!(applied.mclk_khz, 0);
         assert_eq!(get::u32(&ctrl, 0x0040), Some(0));
+    }
+
+    #[test]
+    fn patch_control_offsets_with_reset_reports_a_zero_reset_the_range_refuses() {
+        let domains = ProgDomains {
+            prog_mask: 1,
+            gpc: Some(DomainRange {
+                index: 0,
+                min_khz: 10_000,
+                max_khz: 100_000,
+            }),
+            mclk: None,
+        };
+        let mut ctrl = rtx4060_ctrl_fixture();
+        set::u32(&mut ctrl, 0x0010, 50_000);
+
+        // The range admits no 0, so the clear cannot be patched; the value that stays must be
+        // reported, not a 0 that would read as if the clear had been applied.
+        let applied = patch_control_offsets_with_reset(&domains, &mut ctrl, 0, 0, true, false);
+        assert_eq!(applied.patched_mask, 0);
+        assert_eq!(applied.gpc_khz, 50_000);
+        assert_eq!(get::u32(&ctrl, 0x0010), Some(50_000));
+        assert_eq!(
+            limited_by(domains.gpc, 0, applied.gpc_khz),
+            Some((10_000, 100_000))
+        );
     }
 
     #[test]

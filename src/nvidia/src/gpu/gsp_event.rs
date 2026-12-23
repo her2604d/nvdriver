@@ -445,8 +445,10 @@ pub struct Absent {
     pub subsystem: &'static str,
 }
 
-/// The subsystem each remaining stock handler acts on; nvidia_rs constructs none of them (see
-/// `docs/GSP_EVENTS.md` for the stock condition under which GSP-RM sends each event).
+/// The subsystem each remaining stock handler acts on; nvidia_rs constructs none of them. Each event's stock handler
+/// is named in `dispatch` of `analysis/gsp-rpc/580.178.04.json` (and of each profile's
+/// `analysis/driver-profiles/<release>/rpc.json`); the condition under which GSP-RM sends the event is that handler's
+/// subsystem being constructed, in the release's kernel_gsp.c.
 pub const ABSENT: &[(&str, &str)] = &[
     ("SIM_READ", "simulation (IS_SIMULATION)"),
     ("SIM_WRITE", "simulation (IS_SIMULATION)"),
@@ -517,7 +519,8 @@ fn read(p: &[u8], f: &Field) -> u64 {
     }
 }
 
-/// Reads fields of one structure from a payload already checked to hold `sizeof` of it.
+/// Reads fields of one structure from a payload already checked to hold what its handler needs (`sizeof` of it, or for
+/// `RC_TRIGGERED` its Xid fields, [`rc_triggered_need`]); a field the payload does not hold whole reads as absent.
 #[derive(Clone, Copy)]
 struct Reader<'p> {
     p: &'p [u8],
@@ -528,7 +531,9 @@ impl<'p> Reader<'p> {
     fn opt(&self, name: &str) -> Option<u64> {
         self.s
             .field(name)
-            .filter(|f| f.count == 1)
+            .filter(|f| {
+                f.count == 1 && u64::from(f.offset) + u64::from(f.size) <= self.p.len() as u64
+            })
             .map(|f| read(self.p, f))
     }
 
@@ -560,6 +565,40 @@ fn cstr(b: &[u8]) -> &[u8] {
     &b[..n]
 }
 
+/// The bytes an `RC_TRIGGERED` record must hold: its Xid fields (up to `mmuFaultAddrHi`, the last field the `NVRM:
+/// Xid` line and the scrubber are built from, [`RcTriggered::xid_report`]) and, where the release's layout has them,
+/// its channel-info fields (615.71.09 and later: `rcChannelInfoType`, `instblkAddrLo`/`Hi`, `instblkAperture`). A
+/// release that has the channel info selects its handler by it (a VF record notifies nobody, a channel is matched by
+/// its instance block in its aperture): a record without all of it is dropped, not handled as an older release's.
+/// Only the fields behind them may be missing, and read as absent: the staged-dump flag (`bHangDebugDumpStaged`, from
+/// 620.85.02) and the journal size (`rcJournalBufferSize`), so a 580.178.04 record of 44 to 47 bytes is no longer
+/// dropped for lacking it. A record shorter than its structure is taken from the PF only ([`rc_triggered_short_ok`]).
+/// Stock reads the record without a length check (`_kgspRpcRCTriggered`, kernel_gsp.c).
+fn rc_triggered_need(s: &Struct) -> u32 {
+    [
+        "mmuFaultAddrHi",
+        "rcChannelInfoType",
+        "instblkAddrLo",
+        "instblkAddrHi",
+        "instblkAperture",
+    ]
+    .iter()
+    .filter_map(|n| s.field(n))
+    .map(|f| f.offset + f.size)
+    .max()
+    .unwrap_or(s.bytes)
+}
+
+/// Whether an `RC_TRIGGERED` payload shorter than its structure's fixed part may be decoded: only a PF record
+/// (`gfid` 0, always held as it comes before `mmuFaultAddrHi`). A short VF record is dropped as before such records
+/// were taken at all: its ChID is the VF's, so it must not pair with a PF error log of the same Xid and ChID in the Xid
+/// queue, nor spend an armed subdevice action of the PF.
+fn rc_triggered_short_ok(s: &Struct, p: &[u8]) -> bool {
+    s.field("gfid").is_some_and(|f| {
+        u64::from(f.offset) + u64::from(f.size) <= p.len() as u64 && read(p, f) == 0
+    })
+}
+
 /// Decodes event `function` with payload `p` (the bytes after the RPC message header) as `abi`'s release
 /// dispatches it.
 pub fn decode<'a>(abi: &RpcAbi, function: u32, p: &'a [u8]) -> Event<'a> {
@@ -580,9 +619,14 @@ pub fn decode<'a>(abi: &RpcAbi, function: u32, p: &'a [u8]) -> Event<'a> {
             // counts with its offset only: its bytes are read as far as the record holds them, and `sizeof` may add
             // padding the record does not carry (`rpc_post_event_v17_00`: `eventData` at 29, `sizeof` 32). nvidia_rs
             // read `POST_EVENT` and `OS_ERROR_LOG` that way before the layouts were extracted.
-            let need = match s.fields.last() {
+            let fixed = match s.fields.last() {
                 Some(f) if f.size == 1 && f.count != 1 => f.offset,
                 _ => s.bytes,
+            };
+            let need = if name_eq(name, "RC_TRIGGERED") && rc_triggered_short_ok(s, p) {
+                rc_triggered_need(s)
+            } else {
+                fixed
             };
             if (p.len() as u64) < u64::from(need) {
                 return Event::Truncated {

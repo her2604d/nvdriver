@@ -182,6 +182,54 @@ pub fn read_maxwell_fb_bytes(
     (total_mb != 0).then_some(total_mb << 20)
 }
 
+/// Kepler/GF100 PTOP scalar topology words read by `gf108_ram_probe_fbp_amount`
+/// and `gf100_ram_probe_fbp` (`NV_PTOP_SCAL_NUM_FBPS` / `NUM_FBPAS`), plus the
+/// FBPA override bitmap (`NV_PTOP_...` at `0x22554`; bit set = disabled).
+/// GK104/GK107 use this GF100/GF108 path rather than GM107's `0x21c14` fuse word.
+pub const KEPLER_NUM_FBPS: u32 = 0x0002_2438;
+pub const KEPLER_NUM_FBPAS: u32 = MAXWELL_NUM_FBPAS;
+pub const KEPLER_FBPA_OVERRIDE: u32 = 0x0002_2554;
+/// Unicast `NV_PFBPA_CSTATUS` of FBPA 0 and the per-FBPA stride. The same
+/// `((0x110 + i) << 12) + 0x20c` formula as Maxwell (`_nv045583rm`, 580), measured on
+/// GK107 silicon (`0x11020c`/`0x11120c` = `0x400` MiB each, FBPA2 unimplemented).
+pub const KEPLER_FBPA_CSTATUS: u32 = MAXWELL_FBPA_CSTATUS;
+pub const KEPLER_FBPA_STRIDE: u32 = MAXWELL_FBPA_STRIDE;
+pub const KEPLER_FBPA_CSTATUS_MB_MASK: u32 = MAXWELL_FBPA_CSTATUS_MB_MASK;
+
+/// Total Kepler framebuffer: sum each enabled FBPA's own `NV_PFBPA_CSTATUS`
+/// (MiB in `[16:0]`) at `((0x110 + i) << 12) + 0x20c`.
+///
+/// Mirrors nouveau's GK104/GK107 path (`ramgf108.c::gf108_ram_probe_fbp_amount`
+/// and `ramgf100.c::gf100_ram_probe_fbpa_amount`): read FBP count `0x22438`,
+/// total FBPA count `0x2243c`, the floorsweep FBPA override bitmap `0x22554`
+/// (bit set = disabled), and each enabled partition's CSTATUS. In 470.256.02 the GK107
+/// FB-HAL size slots are `0x56` stubs, so static analysis found no sizing path for that
+/// chip. The driver does size GK208B from registers: a BAR0 trace posted on PR #2092 has it
+/// reading `0x22438`, `0x22554`, `0x22434` and `0x11020c`, but not `0x2243c`. No GK10x trace
+/// exists yet, so using `0x2243c` as the partition count rests on nouveau and on GK107
+/// silicon, where probe #2 measured two 1024 MiB FBPAs = 2 GiB. Recheck it before
+/// admitting GK208.
+/// Returns `None` on an unreadable/`0xbadf....` register, zero or absurd
+/// topology counts, or an empty sum; no synthetic fallback.
+pub fn read_kepler_fb_bytes(mut read32: impl FnMut(u32) -> Option<u32>) -> Option<u64> {
+    let mut rd = |reg: u32| read32(reg).filter(|&v| v != 0xffff_ffff && (v >> 20) != 0xbad);
+    let num_fbps = rd(KEPLER_NUM_FBPS)?;
+    let num_fbpas = rd(KEPLER_NUM_FBPAS)?;
+    let fbpa_override = rd(KEPLER_FBPA_OVERRIDE)?;
+    if num_fbps == 0 || num_fbps > 64 || num_fbpas == 0 || num_fbpas > u32::BITS {
+        return None;
+    }
+    let mut total_mb = 0u64;
+    for fbpa in 0..num_fbpas {
+        if fbpa_override & (1u32 << fbpa) != 0 {
+            continue;
+        }
+        let reg = KEPLER_FBPA_CSTATUS.checked_add(fbpa.checked_mul(KEPLER_FBPA_STRIDE)?)?;
+        total_mb += u64::from(rd(reg)? & KEPLER_FBPA_CSTATUS_MB_MASK);
+    }
+    (total_mb != 0).then_some(total_mb << 20)
+}
+
 /// Lower + upper range of `0x100ce0` as GM10x/GM20x RM programs it (`_nv046003rm`): lower
 /// scale `[3:0]` / magnitude `[9:4]` (with the ECC one-sixteenth of [`usable_bytes`]) plus upper
 /// scale `[13:10]` / magnitude `[19:14]`. On a GTX 970 `0x20581386` is 3584 + 512 MiB.
@@ -202,11 +250,8 @@ pub enum VramSizing {
     },
     LocalMemoryRange,
     FbSizeMbWithGa100Fallback,
-    /// Kepler GK10x/GK11x.
-    ///
-    /// The NVIDIA 470.256.02 driver's Kepler VRAM sizing is not modelled yet:
-    /// Kepler has no `PMC_BOOT_42`, so neither the 580-era `0x1183a4` nor the
-    /// `0x10ce0` path is the one the original uses.  No size is claimed.
+    /// Kepler GK10x/GK11x: per-FBPA `NV_PFBPA_CSTATUS` sum over the PTOP
+    /// `NUM_FBPAS` partitions, measured on GK107 silicon (probe #2), no fallback.
     Kepler,
 }
 
@@ -225,7 +270,9 @@ impl VramSizing {
     }
 }
 
-/// 3-tier VRAM sizing across Maxwell–Blackwell:
+/// Tiered VRAM sizing across Kepler–Blackwell:
+/// - Kepler (GK10x): per-FBPA `NV_PFBPA_CSTATUS` sum over the PTOP `NUM_FBPAS`
+///   partitions ([`read_kepler_fb_bytes`]); measured on GK107 silicon, no fallback.
 /// - Maxwell (`GM10x`/`GM20x`): `_nv005925rm` wires `_nv041677rm` (NOT_SUPPORTED, no read); the
 ///   size is the per-FBPA `NV_PFBPA_CSTATUS` sum of `_nv043986rm`/`_nv043987rm`
 ///   ([`read_maxwell_fb_bytes`]). If that cannot be read, falls back to the lower + upper ranges
@@ -250,13 +297,7 @@ pub fn read_vram_bytes(
 ) -> Option<u64> {
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
     let bytes = match sizing {
-        VramSizing::Kepler => {
-            // Kepler has no `PMC_BOOT_42`, so the 580-era `0x1183a4` /
-            // `0x10ce0` paths are not the ones the original uses.  The 470
-            // driver's Kepler VRAM sizing is not modelled yet, so no size is
-            // claimed here.
-            return None;
-        }
+        VramSizing::Kepler => read_kepler_fb_bytes(&mut read32)?,
         VramSizing::MaxwellFbpa { gm20x } => {
             // An implausible sum (e.g. a nonzero total below 64 MiB) must still reach the
             // 0x100ce0 fallback rather than fail the final range check.
@@ -547,7 +588,8 @@ pub const fn legacy_requires_physical_probe(
     pci_device: u16,
 ) -> bool {
     use crate::gpu::legacy_hal::chip::ChipId;
-    matches!(chip, ChipId::Gp100)
+    chip.is_kepler()
+        || matches!(chip, ChipId::Gp100)
         || (matches!(chip, ChipId::Gm204) && pci_device == TESLA_M60_PCI_DEVICE)
         || (matches!(chip, ChipId::Gp102) && pci_device == TESLA_P40_PCI_DEVICE)
 }
@@ -666,7 +708,7 @@ fn legacy_runtime_never_admits_unprobed_tesla_m60_or_p40_on_the_16_gib_fallback(
 /// for sizes below 256 MiB.
 pub fn legacy_raw_vram(chip: crate::gpu::legacy_hal::chip::ChipId, bytes: u64) -> u64 {
     use crate::gpu::legacy_hal::chip::ChipId;
-    if chip == ChipId::Gp100 || bytes >= 256 << 20 {
+    if chip == ChipId::Gp100 || chip.is_kepler() || bytes >= 256 << 20 {
         bytes
     } else {
         16 << 30
@@ -691,6 +733,15 @@ fn legacy_raw_vram_never_re_promotes_an_admitted_gp100_size() {
     assert_eq!(legacy_raw_vram(Gp104, 128 << 20), 16 << 30);
     assert_eq!(legacy_raw_vram(Gp104, 8 << 30), 8 << 30);
     assert_eq!(legacy_raw_vram(Gm200, 0), 16 << 30);
+    // Kepler is admitted only from a real probe and is never re-promoted.
+    assert_eq!(legacy_raw_vram(Gk107, 128 << 20), 128 << 20);
+    assert_eq!(legacy_raw_vram(Gk107, 0), 0);
+    assert!(legacy_requires_physical_probe(Gk107, 0x0ffd));
+    assert_eq!(legacy_runtime_capacity(Gk107, 0x0ffd, false, 0, 0), None);
+    assert_eq!(
+        legacy_runtime_capacity(Gk107, 0x0ffd, true, 2048 << 20, 0),
+        Some(2048 << 20)
+    );
 }
 
 #[test]
@@ -1791,5 +1842,83 @@ mod tests {
         // The inverted fuse word is zero-extended from 32 bits, as in `_nv030402rm`.
         assert_eq!(maxwell_fbpa_enable_mask(64, 0), 0xffff_ffff);
         assert_eq!(maxwell_fbpa_enable_mask(65, 0xffff), 0xffff_0000);
+    }
+
+    #[test]
+    fn kepler_fb_bytes_sums_only_the_ptop_fbpa_count() {
+        const KEPLER_REGS: &[(u32, u32)] = &[
+            (0x0002_2438, 0x1),
+            (0x0002_243c, 0x2),
+            (0x0002_2554, 0x0),
+            (0x0011_020c, 0x400),
+            (0x0011_120c, 0x400),
+            // Unimplemented mirror beyond NUM_FBPAS must not be counted.
+            (0x0011_220c, 0x400),
+        ];
+        let read = |reg: u32| {
+            KEPLER_REGS
+                .iter()
+                .find(|&&(offset, _)| offset == reg)
+                .map(|&(_, value)| value)
+        };
+        assert_eq!(
+            read_vram_bytes_for_family(crate::gpu::chip_arch::ArchFamily::Kepler, read),
+            Some(2048u64 << 20)
+        );
+        // A dead/unimplemented count or CSTATUS rejects (no 16 GiB fallback).
+        assert_eq!(
+            read_vram_bytes(VramSizing::Kepler, |reg| match reg {
+                0x0002_2438 => Some(1),
+                0x0002_243c => Some(0xbadf1000),
+                0x0002_2554 => Some(0),
+                0x0011_020c => Some(0x400),
+                _ => None,
+            }),
+            None
+        );
+        assert_eq!(
+            read_vram_bytes(VramSizing::Kepler, |reg| match reg {
+                0x0002_2438 => Some(1),
+                0x0002_243c => Some(2),
+                0x0002_2554 => Some(0),
+                0x0011_020c => Some(0x400),
+                0x0011_120c => Some(0xbadf2012),
+                _ => None,
+            }),
+            None
+        );
+        assert_eq!(
+            read_vram_bytes(VramSizing::Kepler, |reg| match reg {
+                0x0002_2438 => Some(1),
+                0x0002_243c => Some(0),
+                0x0002_2554 => Some(0),
+                _ => None,
+            }),
+            None
+        );
+        // A floorswept FBPA (override bit set) is skipped.
+        assert_eq!(
+            read_vram_bytes(VramSizing::Kepler, |reg| match reg {
+                0x0002_2438 => Some(2),
+                0x0002_243c => Some(2),
+                0x0002_2554 => Some(0x1),
+                0x0011_020c => Some(0x400),
+                0x0011_120c => Some(0x400),
+                _ => None,
+            }),
+            Some(1024u64 << 20)
+        );
+        // NUM_FBPAS exceeding the 32-bit override bitmap width must reject
+        // rather than panic on `1u32 << fbpa`.
+        assert_eq!(
+            read_vram_bytes(VramSizing::Kepler, |reg| match reg {
+                0x0002_2438 => Some(1),
+                0x0002_243c => Some(33),
+                0x0002_2554 => Some(0xffff_fffe),
+                0x0011_020c => Some(0x400),
+                _ => None,
+            }),
+            None
+        );
     }
 }

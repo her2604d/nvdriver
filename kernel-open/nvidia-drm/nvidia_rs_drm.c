@@ -3426,6 +3426,31 @@ static const struct drm_framebuffer_funcs nv_rs_fb_funcs = {
 	.create_handle = nv_rs_fb_create_handle,
 };
 
+/*
+ * Does this GPU have a display with a window class? The headless device has none. A GPU with only the virtual connector
+ * counts too, although its commits program nothing: stock refuses by memory type, not by connector.
+ */
+static bool nv_rs_has_window(const struct nv_rs_drm_device *nv_dev)
+{
+	return nv_dev->caps.display_present && nv_dev->caps.window_channel_class != 0U;
+}
+
+/*
+ * Can the primary plane show this imported buffer? Stock registers no NVKMS surface for a framebuffer outside video
+ * memory and its plane check refuses it (580.178.04 nvidia-drm-fb.c:167-169, 236-238, nvidia-drm-crtc.c:1178-1181).
+ * A window before C97E reads through a context DMA, which an import never gets. From C97E on the window takes the one
+ * DMA address of a dma-buf: stock divergence SD-88.
+ */
+static bool nv_rs_import_scannable(const struct nv_rs_drm_device *nv_dev,
+				   const struct nv_rs_gem_object *nv_gem)
+{
+	if (nv_gem->kind == NV_RS_GEM_DMABUF)
+		return nv_gem->import_sgt->nents == 1 &&
+		       (!nv_rs_has_window(nv_dev) ||
+			nv_dev->caps.window_channel_class >= 0xc97eU);
+	return !nv_rs_has_window(nv_dev);
+}
+
 static struct drm_framebuffer *nv_rs_fb_create(
 	struct drm_device *dev, struct drm_file *file_priv,
 #ifdef NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
@@ -3439,6 +3464,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	const struct drm_format_info *fmt_info = drm_get_format_info(dev, mode_cmd);
 #endif
 	struct drm_gem_object *objs[4] = { NULL, NULL, NULL, NULL };
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct nv_rs_drm_fb *nv_fb;
 	unsigned int i, num_planes;
 	bool has_unscannable_import = false;
@@ -3452,7 +3478,6 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	/* Validate explicit FB format modifiers against our advertised modifier list
 	 * and reject compressible NVIDIA block-linear modifiers (stock nvidia-drm-fb.c). */
 	if (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) {
-		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 		u64 mod = mode_cmd->modifier[0];
 		bool mod_ok = false;
 
@@ -3506,14 +3531,11 @@ static struct drm_framebuffer *nv_rs_fb_create(
 				ret = -EINVAL;
 				goto err_put_objs;
 			}
-			/*
-			 * As in stock nv_drm_framebuffer_init(), a valid FB can
-			 * exist without a scanout surface. Our PRIME scanout
-			 * path supplies one DMA address for the entire plane.
-			 */
-			if (sgt->nents != 1)
-				has_unscannable_import = true;
 		}
+		/* As in stock nv_drm_framebuffer_init(), a valid FB can exist without a scanout surface. */
+		if (to_nv_gem(objs[i])->kind != NV_RS_GEM_NVKMS &&
+		    !nv_rs_import_scannable(nv_dev, to_nv_gem(objs[i])))
+			has_unscannable_import = true;
 	}
 
 	nv_fb = kzalloc(sizeof(*nv_fb), GFP_KERNEL);
@@ -3526,7 +3548,6 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	nv_fb->has_modifier = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0;
 	nv_fb->has_unscannable_import = has_unscannable_import;
 	if (nv_fb->nv_gem->kind == NV_RS_GEM_NVKMS) {
-		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 		struct nv_rs_kms_device *kms;
 		int idx;
 
@@ -3754,6 +3775,12 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 			mutex_unlock(&nv_dev->master_lock);
 		}
 	}
+	/* DRM counts the flip of a legacy cursor update as done at once, so the commits after it do not wait for it.
+	 * One that takes a full commit carries a window flip, and those piled up in the window's ring until its
+	 * framebuffer was gone. Stock waits for the previous flip in every commit (nv_drm_atomic_commit), so only the
+	 * update that just moves the cursor stays unsynchronised. */
+	if (!state->async_update)
+		state->legacy_cursor_update = false;
 	return drm_atomic_helper_commit(dev, state, nonblock);
 }
 
@@ -3848,6 +3875,12 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
+		return -EINVAL;
+	/* A commit takes the cursor image from NVKMS memory only and would show no cursor for an import. Stock refuses
+	 * it too (nvidia-drm-crtc.c:299-302). */
+	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
+	    nv_rs_has_window(to_nv_drm_dev(plane->dev)) &&
+	    to_nv_fb(new_state->fb)->nv_gem->kind != NV_RS_GEM_NVKMS)
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
@@ -5250,8 +5283,10 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 		if (ret)
 			goto err_drm_put;
 		/* Hand off simpledrm/efifb/vesafb only after KMS setup succeeds and before
-		 * drm_dev_register so failed KMS init leaves the firmware framebuffer intact. */
-		if (nv_dev->pdev && nv_dev->caps.display_present)
+		 * drm_dev_register so failed KMS init leaves the firmware framebuffer intact.
+		 * Without a connector there is nothing to show the console on instead
+		 * (stock divergence SD-62). */
+		if (nv_dev->pdev && nv_dev->caps.display_present && nv_dev->num_connectors)
 			nv_rs_drm_remove_conflicting_fb(nv_dev->pdev);
 	}
 
@@ -5374,43 +5409,67 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 	nv_rs_drm_destroy_device(found);
 }
 
-static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
+/* The DRM device of a GPU with modesetting, with a reference. Callers go on without nv_rs_drm_list_lock: turning a head
+ * on or off waits for a vblank, and nv_rs_drm_cb_vblank() needs that lock to deliver it. */
+static struct drm_device *nv_rs_drm_get_modeset_dev(u32 gpu_id)
 {
 	struct nv_rs_drm_device *nv_dev;
-
-	mutex_lock(&nv_rs_drm_list_lock);
-	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
-			drm_kms_helper_poll_disable(nv_dev->dev);
-	}
-	mutex_unlock(&nv_rs_drm_list_lock);
-}
-
-static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
-{
-	struct nv_rs_drm_device *nv_dev;
+	struct drm_device *dev = NULL;
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
 		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev) {
-			drm_kms_helper_poll_enable(nv_dev->dev);
-			drm_kms_helper_hotplug_event(nv_dev->dev);
+			dev = nv_dev->dev;
+			drm_dev_get(dev);
+			break;
 		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
+	return dev;
+}
+
+static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
+{
+	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
+
+	if (!dev)
+		return;
+	drm_kms_helper_poll_disable(dev);
+	drm_dev_put(dev);
+}
+
+/* With fbdev the event lights heads itself. drm_dev_unplug() waits for the section, so the device is still registered
+ * throughout, and a device that is already unplugged gets no event. */
+static void nv_rs_drm_send_hotplug(struct drm_device *dev)
+{
+	int idx;
+
+	if (!drm_dev_enter(dev, &idx))
+		return;
+	drm_kms_helper_hotplug_event(dev);
+	drm_dev_exit(idx);
+}
+
+static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
+{
+	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
+
+	if (!dev)
+		return;
+	drm_kms_helper_poll_enable(dev);
+	nv_rs_drm_send_hotplug(dev);
+	drm_dev_put(dev);
 }
 
 static void nv_rs_drm_cb_hotplug(u32 gpu_id, u32 dpy_mask)
 {
-	struct nv_rs_drm_device *nv_dev;
+	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
 
 	(void)dpy_mask;
-	mutex_lock(&nv_rs_drm_list_lock);
-	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
-			drm_kms_helper_hotplug_event(nv_dev->dev);
-	}
-	mutex_unlock(&nv_rs_drm_list_lock);
+	if (!dev)
+		return;
+	nv_rs_drm_send_hotplug(dev);
+	drm_dev_put(dev);
 }
 
 static void nv_rs_drm_cb_vblank(u32 gpu_id, u32 head)

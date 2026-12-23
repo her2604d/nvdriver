@@ -25,6 +25,7 @@ FUNCTIONS = (
     "nv_rs_rmapi_live_gpu_node_locked",
     "nv_rs_rmapi_set_gcx_support",
     "nv_rs_rmapi_set_laptop_tgp_status",
+    "nv_rs_rmapi_set_rtd3_enabled",
 )
 
 FIXTURE = r"""
@@ -58,6 +59,7 @@ struct nv_rs_rmapi_gpu_node {
     bool live;
     u32 gpu_id;
     atomic_t gcx_support;
+    atomic_t rtd3_enabled;
     atomic_t idle_pstate_mode;
     atomic64_t idle_pstate_transitions;
     atomic64_t idle_pstate_total_secs;
@@ -189,18 +191,22 @@ int main(void)
     laptop_tgp_snap.target_mw = 0;
     nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING, 0, 0x65, 2, 0, 0, true);
     show(node);
+    /* 17: opt-in RTD3 enabled on live GPU */
+    nv_rs_rmapi_set_rtd3_enabled(0x100, true);
+    show(node);
     return 0;
 }
 """
 
 
-def stock(gc6, gcoff, s0ix_platform, dynamic_boost=False):
-    """nv_procfs_read_power of 580.178.04, with rm_get_power_info's values for this driver: RTD3 never enabled
-    ("Not supported"), GC-OFF never entered ("Active"), s0ix_pm_enabled clear ("Disabled"), and Notebook Dynamic
-    Boost reflecting ACPI \\_SB.NPCF presence."""
+def stock(gc6, gcoff, s0ix_platform, dynamic_boost=False, rtd3=False):
+    """nv_procfs_read_power of 580.178.04, with rm_get_power_info's values for this driver: RTD3 only when opted in
+    ("Enabled (coarse-grained)", else "Not supported"), GC-OFF never entered ("Active"), s0ix_pm_enabled clear
+    ("Disabled"), and Notebook Dynamic Boost reflecting ACPI \\_SB.NPCF presence."""
     supported = lambda b: "Supported" if b else "Not Supported"
+    rtd3_str = "Enabled (coarse-grained)" if rtd3 else "Not supported"
     return (
-        "Runtime D3 status:          %s\n" % "Not supported"
+        "Runtime D3 status:          %s\n" % rtd3_str
         + "Video Memory:               %s\n\n" % "Active"
         + "GPU Hardware Support:\n"
         + " Video Memory Self Refresh: %s\n" % supported(gc6)
@@ -290,6 +296,8 @@ class ProcfsPowerTest(unittest.TestCase):
                 stock(True, False, False, dynamic_boost=True)
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Inactive (On Battery / Fail-Closed)"),
                 stock(True, False, False, dynamic_boost=True)
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
+                stock(True, False, False, dynamic_boost=True, rtd3=True)
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending (status 0x65)"),
             ],
         )

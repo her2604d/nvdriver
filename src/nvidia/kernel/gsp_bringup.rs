@@ -4991,6 +4991,29 @@ pub(crate) fn test_quarantine_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Runs `run` while `gpu_id` has an active session in [`GSP_SESSIONS`].
+#[cfg(test)]
+pub(crate) fn with_test_session<T>(gpu_id: u32, run: impl FnOnce() -> T) -> T {
+    struct Active;
+    impl Drop for Active {
+        fn drop(&mut self) {
+            // SAFETY: the kernel unit tests run on one thread, and no reference into the pool is live here.
+            let session = unsafe { &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0] };
+            session.active.store(0, Ordering::Relaxed);
+            session.gpu_id = 0;
+        }
+    }
+    {
+        // SAFETY: as above.
+        let session = unsafe { &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0] };
+        assert!(!session.is_active());
+        session.gpu_id = gpu_id;
+        session.active.store(1, Ordering::Relaxed);
+    }
+    let _active = Active;
+    run()
+}
+
 #[cfg(test)]
 pub(crate) fn mark_native_quarantine_for_test(gpu_id: u32) {
     NATIVE_DMA_QUARANTINE.record(gpu_id);

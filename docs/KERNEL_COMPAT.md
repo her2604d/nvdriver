@@ -34,7 +34,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 
 | Symbol | Boundary | Site |
 |---|---|---|
-| `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** (or `RHEL_RELEASE_CODE`) | `rmapi_node.c` ×4, `uvm_node.c` ×1, `nvidia_rs_drm.c` ×2 |
+| `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** (or `RHEL_RELEASE_CODE`) | `nvidia/nv_rs_vm_flags.h` (`nv_rs_vm_flags_set` / `nv_rs_vm_flags_clear`), used by `rmapi_node.c`, `uvm_node.c`; `dmabuf_p2p.c` ×1, `nvidia_rs_drm.c` ×4 |
 | `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | `#ifndef PCI_IRQ_INTX` (6.10 & RHEL 9.8) | `irq_adapter.c` ×2 (via `NV_RS_PCI_IRQ_INTX`) |
 | `MODULE_IMPORT_NS` (`DMA_BUF` / `"DMA_BUF"`) | **5.16** / `RHEL_RELEASE_CODE` (ident), **6.13** (string) | `dmabuf_p2p.c`, `nvidia_rs_drm.c` |
 | `hrtimer_init` → `hrtimer_setup` | **6.15** | `nano_timer_adapter.c` |
@@ -55,6 +55,8 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `drm_plane_helper_funcs.atomic_async_check` `bool flip` parameter | declaration in `drm_modeset_helper_vtables.h` (seen in **7.0+**) | `nvidia-drm/nvidia_rs_drm.c` (`nv_rs_cursor_atomic_async_check`, via `NV_RS_HAVE_DRM_ATOMIC_ASYNC_CHECK_FLIP` from `kernel-open/compat_probes.mk`) |
 | `drm_edid_read_custom` / `drm_edid_connector_add_modes` | **6.3** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_EDID_READ_CUSTOM`) |
 | `pin_user_pages(..., vmas)` → without `vmas` | declaration in `mm.h` (**6.5**), as stock's `NV_PIN_USER_PAGES_HAS_ARGS_VMAS` | `rmapi_node.c` (via `NV_RS_PIN_USER_PAGES_HAS_VMAS` from `kernel-open/compat_probes.mk`) |
+| `pm_runtime_get_if_active(dev, ign_usage_count)` → `(dev)` | declaration in `pm_runtime.h` (**6.9**; Ubuntu 6.8 backports it) | `pci_adapter.c` (via `NV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE` from `kernel-open/compat_probes.mk`) |
+| `migrate_device_range()` (part of stock UVM's `UVM_IS_CONFIG_HMM()`, conftest `NV_MIGRATE_DEVICE_RANGE_PRESENT`) | declaration in `linux/migrate.h` (**6.1**) | `uvm_node.c` (`nv_rs_uvm_module_config`, via `NV_RS_HAVE_MIGRATE_DEVICE_RANGE` from `kernel-open/compat_probes.mk`) |
 | `MAX_ORDER` → `MAX_PAGE_ORDER` | `#if defined(MAX_PAGE_ORDER)` (**6.8**) | `rmapi_node.c`, `rom_fw_adapter.c` |
 | `dma_resv_reserve_shared` / `dma_resv_add_{shared,excl}_fence` → `dma_resv_reserve_fences` / `dma_resv_add_fence` | declarations in `dma-resv.h` (**5.19**; Ubuntu 5.15 backported `dma_resv_reserve_fences` independently) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_RESV_RESERVE_FENCES` / `NV_RS_HAVE_DMA_RESV_ADD_FENCE` from `kernel-open/compat_probes.mk`) |
 | `dma_fence_ops.use_64bit_seqno` → `dma_fence_init64` | declaration in `dma-fence.h` (**6.17**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_FENCE_INIT64` from `kernel-open/compat_probes.mk`) |
@@ -71,8 +73,10 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `system_wq` / `system_unbound_wq` → `system_percpu_wq` / `system_dfl_wq` | declarations in `linux/workqueue.h` (**6.19+ / 7.x**, where direct uses of the old symbols warn at runtime) | `nvidia/nv_rs_wq.h` (`NV_RS_SYSTEM_PERCPU_WQ` / `NV_RS_SYSTEM_DFL_WQ` via `NV_RS_HAVE_SYSTEM_PERCPU_WQ` / `NV_RS_HAVE_SYSTEM_DFL_WQ` from `kernel-open/compat_probes.mk`), used by `rmapi_node.c`, `uvm_node.c`, `acpi_power_adapter.c` |
 | `mm->mmap` / `vma->vm_next` → `VMA_ITERATOR` / `for_each_vma` | **6.1** (`maple_tree` VMA iterator) | `nvidia/rmapi_node.c` (`nv_rs_rmapi_detect_caller_lib_version`) |
 | `set_pages_array_wc` + `pat_enabled` (`<asm/set_memory.h>`, `<asm/memtype.h>`) | x86 declarations + `Module.symvers` exports (5.6+ `<asm/memtype.h>`) | `nvidia/rmapi_node.c`, `tests/vm/edu_adapter_test.c` (via `NV_RS_HAVE_PAT_WC_POOL` from `kernel-open/compat_probes.mk`) |
+| `dma_dev_need_sync()` (`<linux/dma-mapping.h>`; `dev->dma_skip_sync`, later `DEV_FLAG_DMA_SKIP_SYNC`) | declaration in `linux/dma-mapping.h` (**6.10**); without it creation-time SG sync validation runs the full per-page walk and caches clean spans in `dm->sg_sync_verified` | `nvidia/rmapi_node.c` (`nv_rs_dev_dma_skip_sync_safe`, via `NV_RS_HAVE_DMA_DEV_NEED_SYNC` from `kernel-open/compat_probes.mk`) |
 | `NR_KERNEL_MISC_RECLAIMABLE` + `mod_node_page_state` (`<linux/mmzone.h>`, `<linux/vmstat.h>`) | enum + declaration + `Module.symvers` export (Stock 620.73.04/620.85.02 `nv-vm.c:410-418`) | `nvidia/rmapi_node.c` (`nv_rs_ho_pool_mod_reclaimable`, via `NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE` from `kernel-open/compat_probes.mk`) |
 
+- **Recognising the AMD-Vi driver** (`nv_rs_dev_iommu_is_amd_vi` in `rmapi_node.c`) needs no guard and no symbol: `dev->iommu->iommu_dev->dev` exists in every supported kernel, and the driver has registered its instances as `ivhd%d` in each release checked (5.15, 6.1, 6.6, 6.12, 6.18, 7.0, 7.3). Its `iommu_ops` are static and `iommu_ops.owner` is `NULL` for every built-in IOMMU driver, so neither identifies it. If a kernel renames the instances, the guard page of SD-26 silently stops being used and DMA addresses are stock's again.
 - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.
 
 ## ENDBR / IBT (`CONFIG_X86_KERNEL_IBT=y` + `CONFIG_OBJTOOL_WERROR=y`)

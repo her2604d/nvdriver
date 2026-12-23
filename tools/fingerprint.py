@@ -35,7 +35,7 @@ TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\d[T ][\d:.]+Z?\s*")
 ERROR_LINE = re.compile(
     r"(?i)(\berror\b|\bfailed\b|\bfailure\b|\bfatal\b|panicked|assertionerror|traceback|^FAIL:)")
 NOT_ERROR = re.compile(
-    r"(?i)(\b0 failed\b|\.\.\. ok$|extraheader|includeIf|orphan process|0 errors?\b"
+    r"(?i)(\b0 failed\b|\.\.\. ok$|extraheader|includeIf|orphan process|(?<![\w,.])0+ errors?\b"
     r"|^##\[error\]Process completed with exit code \d+\.?$)")  # runner status, says nothing about the cause
 
 SECRETS = [

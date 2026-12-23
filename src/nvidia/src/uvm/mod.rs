@@ -44,6 +44,7 @@ pub mod r620_service;
 pub mod range_cursor;
 pub mod replayable_faults;
 pub mod status;
+mod table;
 pub mod tools;
 pub mod va_space;
 

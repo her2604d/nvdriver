@@ -144,6 +144,8 @@ pub struct PmuState {
     pub byte_42f: bool,
     /// +f60: type of the image started last, `NO_IMAGE` afterwards.
     pub word_f60: u32,
+    /// Whether this launch wrote the PMU DMA index words for its descriptor.
+    pub dma_addresses_published: bool,
 }
 
 /// OBJACR bytes.
@@ -587,11 +589,79 @@ pub fn gp104_devinit_on_pmu<S: Services>(
     inputs: &Inputs,
     descriptor: &[u8; 0x54],
 ) -> Result<NvStatus, Error> {
-    // Stock discards the PREOS status and checks the POST bit after every
-    // completed launch call, including a nonzero launch status. The GP104
-    // diagnostic callback at VBIOS+220 returns immediately.
-    super::vbios_devinit::gp104_preos(io)?;
-    let status = launch(
+    devinit_on_pmu(
+        io,
+        pack,
+        workspace,
+        scratch,
+        state,
+        pmu_state,
+        inputs,
+        descriptor,
+        super::vbios_devinit::gp104_preos,
+        launch,
+    )
+}
+
+/// `_nv000286rm` on a cold GV100. Its PMU+2f0 callback is the GV100
+/// `_nv052403rm` hook, unlike the no-op GP104 callback.
+#[allow(clippy::too_many_arguments)]
+pub fn gv100_devinit_on_pmu<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    state: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    descriptor: &[u8; 0x54],
+) -> Result<NvStatus, Error> {
+    devinit_on_pmu(
+        io,
+        pack,
+        workspace,
+        scratch,
+        state,
+        pmu_state,
+        inputs,
+        descriptor,
+        super::vbios_devinit::gv100_preos,
+        launch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn devinit_on_pmu<S, L>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    state: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    descriptor: &[u8; 0x54],
+    preos: impl FnOnce(&mut S) -> Result<NvStatus, NvStatus>,
+    launch_image: L,
+) -> Result<NvStatus, Error>
+where
+    S: Services,
+    L: FnOnce(
+        &mut S,
+        &Pack<'_>,
+        &mut Workspace,
+        &mut [u8],
+        &mut PmuFalcon,
+        &mut PmuState,
+        &Inputs,
+        &[u8; 0x54],
+        u32,
+    ) -> Result<NvStatus, Error>,
+{
+    // `_nv000286rm` ignores the return from its PMU+310 callback and proceeds
+    // to PMU+2e0. The callback's scalar register reads have no provider-error
+    // channel in stock, so discard adapter read errors with its status too.
+    let _ = preos(io);
+    let status = launch_image(
         io,
         pack,
         workspace,
@@ -621,6 +691,7 @@ fn launch<S: Services>(
     descriptor: &[u8; 0x54],
     image_type: u32,
 ) -> Result<NvStatus, Error> {
+    pmu_state.dma_addresses_published = false;
     let falcon = pmu();
     if !inputs.mc_present {
         return Ok(NvStatus::NOT_SUPPORTED);
@@ -661,6 +732,7 @@ fn launch<S: Services>(
     interrupt_mask(io, &falcon, false)?;
     // PMU+278 and +280: indexes 0 and 2 for the framebuffer, 1 unused, 3
     // and 4 for system memory.
+    pmu_state.dma_addresses_published = true;
     for (index, value) in [4, 0, 4, 5, 6].into_iter().enumerate() {
         io.write32(DMA_WORDS + index as u32 * 4, value)?;
     }

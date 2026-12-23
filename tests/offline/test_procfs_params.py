@@ -1,8 +1,11 @@
 """/proc/driver/nvidia/params, warnings/README and patches/README text against goldens.
 
 Compiles tests/procfs-params/fixture.c, which renders kernel-open/nvidia/procfs_params.h on the host.
-params-stock-580.golden is stock 580.196.07's params with default options [O]; with nvdriver's options
-set to the same meaning, nvdriver's text may differ from it only in ModifyDeviceFiles (procfs_params.h).
+params-stock-580.golden is stock 580.196.07's params with default options [O], params-stock-615.golden stock
+615.71.09's [O] (RTX 4090 desktop, nvdiag 39). params-stock-620.golden is derived from 615's with the two table
+changes of 620.85.02's nv-reg.h (EnableUserNUMAManagement renamed EnableNUMA, EnablePCIeErrorRecovery = 1 added
+after EnablePCIERelaxedOrderingMode), which 621.73.03 keeps [D]. With nvdriver's options set to the same meaning,
+nvdriver's text may differ from each only in ModifyDeviceFiles (procfs_params.h).
 """
 from pathlib import Path
 import re
@@ -51,6 +54,19 @@ class ProcfsParams(unittest.TestCase):
         self.assertEqual(keep(ours), keep(stock))
         # 35 nv_parms DWORDs, then the 7 string parameters
         self.assertEqual(len(ours), 42)
+
+    def test_params_follow_the_driver_profile(self):
+        keep = lambda lines: [l for l in lines if not l.startswith("ModifyDeviceFiles: ")]
+        for profile, gold, dwords in (("615", "params-stock-615.golden", 39), ("620", "params-stock-620.golden", 40),
+                                      ("621", "params-stock-620.golden", 40)):
+            with self.subTest(profile=profile):
+                stock = self.golden(gold).splitlines()
+                ours = self.render(f"stock-options-{profile}").splitlines()
+                self.assertIn("ModifyDeviceFiles: 1", stock)
+                self.assertIn("ModifyDeviceFiles: 0", ours)
+                self.assertEqual(keep(ours), keep(stock))
+                # the nv_parms DWORDs, then 8 string parameters (RegistryBinaryFilePerDevice is new in 615)
+                self.assertEqual(len(ours), dwords + 8)
 
     def test_readmes(self):
         self.assertEqual(self.render("warnings-readme"), self.golden("warnings-README.golden"))

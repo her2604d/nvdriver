@@ -19,6 +19,9 @@ typedef uint64_t resource_size_t;
 #define IORESOURCE_BUSY 0x80000000UL
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MEMORY 0x02
+#define PCI_PM_CTRL 4
+#define PCI_PM_CTRL_STATE_MASK 0x0003
+#define PCI_PM_CTRL_NO_SOFT_RESET 0x0008
 #define PCI_COMMAND_MASTER 0x04
 #define PCI_EXP_DEVCTL 0x08
 #define PCI_EXP_DEVCTL_RELAX_EN 0x0010
@@ -107,6 +110,14 @@ unsigned int saves;
 int command_read_error, device_status_read_error;
 bool ignore_set_master;
 unsigned int master_clears;
+bool no_flr, d3, dead_after_reset;
+unsigned char pm_cap;
+u16 pmcsr;
+/* What the GPU's registers hold once a reset has completed. */
+u32 boot0_after_reset, gsp_after_reset[5], scratch30_after_reset, scratch30_at_reset;
+bool scratch30_survives;
+int power_error, reset_error;
+unsigned int resets;
 u16 device_status;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource resource[6];
@@ -119,7 +130,7 @@ static unsigned int kzalloc_calls,kzalloc_fail_at;
 static struct pci_dev *current,*lookup_device;
 static unsigned int lookup_calls,lookup_gets,lookup_puts,mmio_reads,mmio_writes;
 #ifndef NV_RS_PCI_MOCK_MMIO_DWORDS
-#define NV_RS_PCI_MOCK_MMIO_DWORDS 1024
+#define NV_RS_PCI_MOCK_MMIO_DWORDS 2048
 #endif
 static u32 mmio[NV_RS_PCI_MOCK_MMIO_DWORDS],config_space[1024];
 static unsigned int config_reads;
@@ -283,11 +294,63 @@ static bool pci_is_pcie(struct pci_dev *p)
 #ifndef NV_RS_PCI_TEST_REBAR
 static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 {
+    if (p->pm_cap && where == p->pm_cap + PCI_PM_CTRL) {
+        *value = p->pmcsr;
+        return 0;
+    }
     assert(where == PCI_COMMAND);
     *value = p->master ? PCI_COMMAND_MASTER : 0;
     return p->command_read_error;
 }
 #endif
+#define PCI_D0 0
+#define SZ_2M 0x200000
+static unsigned long slept_ms;
+static inline void msleep(unsigned int ms) { slept_ms += ms; }
+#ifndef NV_RS_PCI_TEST_EDU
+/* Four small offsets stand in for the real registers. The rule itself is tested in Rust (gpu/ga10x_gsp.rs). */
+#define NV_RS_MOCK_GSP_REG 0x20
+bool nv_rs_gsp_after_reset_regs(u32 boot0, u32 boot42, u32 (*regs)[5])
+{
+    (void)boot42;
+    for (u32 i = 0; i < 5; ++i) (*regs)[i] = NV_RS_MOCK_GSP_REG + 4 * i;
+    return boot0 >> 24 == 0x16;
+}
+int nv_rs_gsp_after_reset(u32 boot0, u32 boot42, const u32 (*values)[5])
+{
+    (void)boot0; (void)boot42;
+    return !(*values)[0] || !(*values)[1] ? -EAGAIN : (*values)[3] || (*values)[4] ? -EIO : 0;
+}
+#endif
+static int pci_set_power_state(struct pci_dev *p, int state)
+{
+    assert(state == PCI_D0);
+    if (p->power_error) return p->power_error;
+    p->d3 = false;
+    return 0;
+}
+/* A reset clears the function's registers; it needs a saved state to come back from. */
+static int pcie_reset_flr(struct pci_dev *p, bool probe)
+{
+    if (p->no_flr) return -ENOTTY;
+    if (probe) return 0;
+    assert(!p->driver && !p->d3 && !p->master && p->state_saved);
+    p->resets++;
+    p->command_read_error = p->dead_after_reset ? -EIO : 0;
+    mmio[0] = p->boot0_after_reset;
+    memcpy(&mmio[NV_RS_MOCK_GSP_REG / 4], p->gsp_after_reset, sizeof p->gsp_after_reset);
+    p->scratch30_at_reset = mmio[0x1478 / 4];
+    if (!p->scratch30_survives)
+        mmio[0x1478 / 4] = p->scratch30_after_reset;
+    return p->reset_error;
+}
+static bool pci_device_is_present(struct pci_dev *p) { return !p->disconnected && !p->command_read_error; }
+static void pci_restore_state(struct pci_dev *p)
+{
+    assert(p->state_saved);
+    p->master = p->saved_config_space[PCI_COMMAND / 4] & PCI_COMMAND_MASTER;
+    p->state_saved = false;
+}
 static int pci_wait_for_pending_transaction(struct pci_dev *p)
 {
     return !p->pending_timeout;

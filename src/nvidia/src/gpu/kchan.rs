@@ -134,12 +134,14 @@ pub mod kernel_client {
     /// The first and last handle of the reserved internal range.
     pub const FIRST: u32 = 0xc1e0_f000;
     pub const LAST: u32 = 0xc1e0_f0ff;
-    /// Golden context client (`ga10x_objects::GOLD_CLIENT`).
+    /// Golden context client (`ga10x_objects::GOLD`).
     pub const GOLDEN: u32 = 0xc1e0_f001;
     /// VRAM scrubber client.
     pub const SCRUB: u32 = 0xc1e0_f002;
     /// UVM kernel copy-engine channel client.
     pub const UVM: u32 = 0xc1e0_f003;
+    /// TU10x GR scrubber client (`ga10x_objects::GR_SCRUBBER`).
+    pub const GR_SCRUBBER: u32 = 0xc1e0_f004;
 
     /// Whether `handle` lies in the kernel-client handle range.
     pub const fn contains(handle: u32) -> bool {
@@ -491,7 +493,7 @@ impl Rpc {
     /// `(hClient, hParent, hObject, hClass)` for an alloc RPC, or `(hClient, hObject, cmd, 0)` for
     /// a control RPC, parameterized by `spec` and the GPU's [`Classes`].
     ///
-    /// Note: the root client alloc uses `hObject = h.client`, matching `ga10x_objects::golden_run`
+    /// Note: the root client alloc uses `hObject = h.client`, matching `ga10x_objects::internal_gr_channel`
     /// and `gsp_route` on both R580 and GMCAPI GSP-RM.
     pub const fn header_of(self, spec: &Spec, classes: Classes) -> (u32, u32, u32, u32) {
         let h = &spec.handles;

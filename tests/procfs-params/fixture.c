@@ -18,15 +18,19 @@ int main(int argc, char **argv)
         .unpriv_profiling = true,
         .nvlink = true,
         .enable_resizable_bar = true,
+        .profile_major = 580,
     };
     const char *mode = argc > 1 ? argv[1] : "";
 
     if (strcmp(mode, "default") == 0) {
         nv_rs_proc_params_render(stdout, &live);
-    } else if (strcmp(mode, "stock-options") == 0) {
-        /* The nvdriver options set to what stock's defaults mean. */
+    } else if (strcmp(mode, "stock-options") == 0 || strcmp(mode, "stock-options-615") == 0 ||
+               strcmp(mode, "stock-options-620") == 0 || strcmp(mode, "stock-options-621") == 0) {
+        /* The nvdriver options set to what stock's defaults mean, under the profile the mode names. */
         live.unpriv_profiling = false;
         live.enable_resizable_bar = false;
+        if (strcmp(mode, "stock-options") != 0)
+            live.profile_major = (u32)strtoul(mode + strlen("stock-options-"), NULL, 10);
         nv_rs_proc_params_render(stdout, &live);
     } else if (strcmp(mode, "options") == 0) {
         live.enable_msi = 0;
@@ -57,7 +61,7 @@ int main(int argc, char **argv)
     } else if (strcmp(mode, "patches-readme") == 0) {
         fputs(nv_rs_proc_patches_readme, stdout);
     } else {
-        fprintf(stderr, "usage: %s default|stock-options|options|device-file-options|device-file-zero|devnode-mode <mode> <uid> <gid>|warnings-readme|patches-readme\n", argv[0]);
+        fprintf(stderr, "usage: %s default|stock-options[-615|-620|-621]|options|device-file-options|device-file-zero|devnode-mode <mode> <uid> <gid>|warnings-readme|patches-readme\n", argv[0]);
         return 2;
     }
     return 0;

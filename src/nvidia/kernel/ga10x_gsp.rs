@@ -173,6 +173,8 @@ const QUEUE_BYTES: u64 = 0x4_0000;
 const RADIX3_L2_PAGES: u64 = 512;
 const VBIOS_BYTES: usize = 0x10_0000;
 const RPC_TIMEOUT_MS: u64 = 10_000;
+/// 580.178.04 `RPC_TIMEOUT_GPU_RESET_THRESHOLD`, 615.71.09+ `RmGspRpcTimeoutGpuResetThreshold` (default).
+const RPC_TIMEOUT_RESET_THRESHOLD: u8 = 3;
 const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
 // RMARGS and WPR metadata must advertise the same coherent heap.
 const ZERO_FB_GSP_HEAP_BYTES: u64 = 133 * 1024 * 1024;
@@ -615,6 +617,44 @@ impl Radix3 {
     }
 }
 
+// ---- after a function-level reset of an unbound GPU (`release_retained`) ----
+
+fn family_of(boot0: u32, boot42: u32) -> GspFirmwareChipFamily {
+    GspFirmwareChipFamily::from_boot_id(&BootId::from_pmc_boot(boot0, boot42))
+}
+
+/// The five BAR0 registers `nv_rs_gsp_after_reset` judges, to be read in this order. False: no rule for this GPU.
+/// # Safety
+/// `out` points to five writable words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gsp_after_reset_regs(
+    boot0: u32,
+    boot42: u32,
+    out: *mut [u32; 5],
+) -> bool {
+    let Some(regs) = fw::gsp_after_reset_regs(family_of(boot0, boot42)) else {
+        return false;
+    };
+    unsafe { *out = regs };
+    true
+}
+
+/// 0: no sign of GSP-RM. `-EAGAIN`: the GPU still boots or the GSP falcon has not halted. `-EIO`: WPR2 or the core state say it may still run.
+/// # Safety
+/// `values` points to five readable words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gsp_after_reset(
+    boot0: u32,
+    boot42: u32,
+    values: *const [u32; 5],
+) -> i32 {
+    match fw::gsp_after_reset(family_of(boot0, boot42), unsafe { *values }) {
+        fw::GspAfterReset::Stopped => 0,
+        fw::GspAfterReset::Booting => -11,
+        fw::GspAfterReset::NotStopped => -5,
+    }
+}
+
 // ---- DMA buffers ----
 
 /// One coherent system-memory buffer of a [`LinuxDma`] context; `live` false = none (valid all-zero).
@@ -828,6 +868,19 @@ pub(crate) struct RcNotify {
     pub gone: GoneChannel,
     /// `ECC_NOTIFIER_WRITE_ACK`s GSP-RM asked for after this record and before the next one ([`Ga10xGsp::owe_ecc_ack`]).
     pub acks_after: u32,
+    /// When the record arrived, in the order [`next_event_order`] counts ([`Ga10xGsp::push_rc_notify`] sets it): stock
+    /// handled the record then, so only the CPU-RM actions armed before it are its subscribers.
+    pub queued_at: u64,
+}
+
+/// One order for the CPU-RM notification actions being armed and the RC records arriving: a record handled later
+/// than stock would (a busy notifier, a channel freed meanwhile) still notifies only the actions that existed when it
+/// arrived.
+static EVENT_ORDER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The next number of [`EVENT_ORDER`], above every one handed out before.
+pub(crate) fn next_event_order() -> u64 {
+    EVENT_ORDER.fetch_add(1, core::sync::atomic::Ordering::SeqCst).wrapping_add(1)
 }
 
 /// What an `RC_TRIGGERED` handler needs of the channel its record named once the channel is freed
@@ -1047,7 +1100,9 @@ pub(crate) struct Ga10xGsp {
     /// Sends of the owed `ECC_NOTIFIER_WRITE_ACK` that published nothing, in a row: deferred event passes retry it
     /// until [`ECC_ACK_RETRIES`], then it is dropped and logged.
     ecc_ack_tries: u8,
-    /// `KernelGsp::bFatalError` (`PMU_HALTED`, `FORCED_DRIVER_SHUTDOWN`): no RPC is sent any more
+    /// `OBJRPC::timeoutCount`: unanswered requests since this GSP-RM was booted.
+    rpc_timeouts: u8,
+    /// `KernelGsp::bFatalError` (`PMU_HALTED`, `FORCED_DRIVER_SHUTDOWN`, too many RPC timeouts): no RPC is sent any more
     /// (`_kgspRpcSanityCheck` returns `NV_ERR_RESET_REQUIRED`).
     pub fatal: bool,
     /// The recovery state `RECOVERY_ACTION` sets (`_kgspRpcGspEventRecoveryAction`), by the member name the release
@@ -2455,6 +2510,12 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), i32> {
+        self.push_with(function, payload, rpc_seq, false)
+    }
+
+    /// [`Self::push`]; with `no_wait` only into the command-queue room there is now (no wait for more): ETIMEDOUT,
+    /// with nothing published, when there is not enough.
+    fn push_with(&mut self, function: u32, payload: &[u8], rpc_seq: u32, no_wait: bool) -> Result<(), i32> {
         // This path boots 580 firmware, which only accepts the legacy element header.
         let abi = RPC_ABI;
         if payload.len() > fw::max_rpc_payload(abi) {
@@ -2481,7 +2542,7 @@ impl Ga10xGsp {
                 if free >= 1 {
                     break free;
                 }
-                if now_ns() > end {
+                if no_wait || now_ns() > end {
                     return Err(ETIMEDOUT);
                 }
                 sleep_us(10);
@@ -2642,6 +2703,12 @@ impl Ga10xGsp {
     ) -> Result<(u32, usize), i32> {
         let end = now_ns() + timeout_ms * 1_000_000;
         loop {
+            // `_kgspRpcRecvPoll`: a GSP-RM found dead after a drain (`kgspHealthCheck_HAL`, which reads
+            // `bFatalError`) ends the wait with NV_ERR_RESET_REQUIRED instead of running out the timeout
+            if self.fatal {
+                self.mark_stale(function, seq);
+                return Err(ENODEV);
+            }
             let left = end.saturating_sub(now_ns()) / 1000;
             if left == 0 {
                 // which side stalled: GSP-RM not consuming commands, or replies not arriving
@@ -2658,6 +2725,7 @@ impl Ga10xGsp {
                     (msg_r << 32) | msg_w,
                 );
                 self.dump(b"rpc timeout regs\0");
+                self.rpc_timed_out();
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
@@ -2723,6 +2791,10 @@ impl Ga10xGsp {
                 self.mark_stale(function, seq);
                 return Err(e);
             }
+            // an `ECC_NOTIFIER_WRITE_ACK` the event asked for goes now, as stock's handler sends it from within the
+            // receive poll (`_kgspRpcRCTriggered`, `_kgspRpcEccPossibleErrFastPath`), also while GSP_INIT_DONE is
+            // awaited; one held behind queued RCs still waits for them (the element scratch is free again here)
+            self.flush_ecc_acks_in_poll();
         }
     }
 }
@@ -2791,7 +2863,7 @@ impl fw::LargeRpcIo for GmcLargeRpcIo<'_> {
         seq: u32,
     ) -> core::result::Result<(), i32> {
         self.gsp
-            .push_gmc_record(function, payload, seq, self.max, Some(self.end))
+            .push_gmc_record(function, payload, seq, self.max, Some(self.end), false)
             .map_err(|(e, published)| {
                 if published {
                     self.published_on_err = true;
@@ -2861,8 +2933,9 @@ impl Ga10xGsp {
                 // `ROBUST_CHANNEL_FAST_PATH_ERROR` record with `ECC_NOTIFIER_WRITE_ACK` and stops there
                 if abi.event("ECC_POSSIBLE_ERR_FAST_PATH").is_none() && rc.except_type == gsp_xid::XID_FAST_PATH {
                     self.owe_ecc_ack();
-                    // the watched CE scrubber channel still learns of its fault (the scrubber's handoff, not stock's)
-                    if rc.chid != 0 && rc.chid == self.scrub_watch_chid {
+                    // the watched CE scrubber channel still learns of its fault (the scrubber's handoff, not stock's);
+                    // a VF's ChIDs are its own (`gfid` != 0), never the scrubber's
+                    if rc.gfid == 0 && rc.chid != 0 && rc.chid == self.scrub_watch_chid {
                         self.scrub_rc = true;
                     }
                     return Ok(());
@@ -2878,7 +2951,8 @@ impl Ga10xGsp {
                 if self.xid.push_rc_triggered(&report) {
                     self.xids_later();
                 }
-                if report.chid != 0 && report.chid == self.scrub_watch_chid {
+                // the scrubber's channel is a PF channel: a VF record with the same ChID is another channel
+                if rc.gfid == 0 && report.chid != 0 && report.chid == self.scrub_watch_chid {
                     self.scrub_rc = true;
                 }
                 // the CPU-RM half of `_kgspRpcRCTriggered` needs the GPU's channels: queued for the event pass. Which
@@ -2900,6 +2974,7 @@ impl Ga10xGsp {
                     channel_gone: false,
                     gone: GoneChannel::default(),
                     acks_after: 0,
+                    queued_at: 0,
                 });
             }
             Event::MmuFaultQueued => self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0),
@@ -2956,15 +3031,10 @@ impl Ga10xGsp {
                 self.fatal = true;
             }
             Event::ForcedDriverShutdown => {
-                // `_kgspRpcGspForcedDriverShutdown`: gpuMarkDeviceForReset (NV_PBUS_SW_SCRATCH(30) GPU_RESET_REQUIRED,
-                // `gpuSetResetScratchBit_GP100` via `gpuWritePBusScratch_TU102`), then bFatalError
+                // `_kgspRpcGspForcedDriverShutdown`: gpuMarkDeviceForReset, then bFatalError
                 self.error(b"GSP-RM: forced driver shutdown by error injection test; GPU marked for reset\0", 0, 0,
                     0, 0);
-                if self.pbus_scratch_tu102() {
-                    let v = self.rd(0x1400 + 30 * 4);
-                    self.wr(0x1400 + 30 * 4, v | 1);
-                }
-                self.fatal = true;
+                self.fatal_for_reset();
             }
             Event::TriggerBugcheck { code } => {
                 // `_kgspRpcGspTriggerBugcheck` -> osBugCheck -> os_bug_check: panic(OS_BUG_CHECK_BUGCODE_STR[code])
@@ -3059,7 +3129,8 @@ impl Ga10xGsp {
 
     /// Queues an RC for [`crate::ga10x_objects::rc_triggered`] and asks for an event pass. Only a failed allocation
     /// loses the record.
-    fn push_rc_notify(&mut self, rc: RcNotify) {
+    fn push_rc_notify(&mut self, mut rc: RcNotify) {
+        rc.queued_at = next_event_order();
         let q = &mut self.rc_notify.0;
         if q.len() == q.cap() && self.rc_notify_head > 0 {
             retain_untaken(q, &mut self.rc_notify_head, |_| true);
@@ -3230,10 +3301,42 @@ impl Ga10xGsp {
         *acks = acks.saturating_add(1);
     }
 
+    /// `gpuMarkDeviceForReset` (`NV_PBUS_SW_SCRATCH(30)` GPU_RESET_REQUIRED, `gpuSetResetScratchBit_GP100` via
+    /// `gpuWritePBusScratch_TU102`) and `bFatalError`.
+    fn fatal_for_reset(&mut self) {
+        if self.pbus_scratch_tu102() {
+            let v = self.rd(0x1400 + 30 * 4);
+            self.wr(0x1400 + 30 * 4, v | 1);
+        }
+        self.fatal = true;
+    }
+
+    /// A request went unanswered (`_kgspRpcRecvPoll`; `kgspRecvPoll_IMPL` in 615.71.09+): the third one gives GSP-RM
+    /// up. An answer in between does not restart the count: stock's `timeoutCount = 0` stands behind a loop that is
+    /// left only by `goto done`, in 580.178.04, 615.71.09 and 620.85.02 alike. Stock divergence SD-40.
+    fn rpc_timed_out(&mut self) {
+        self.rpc_timeouts = self.rpc_timeouts.saturating_add(1);
+        if self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD {
+            self.error(
+                b"GSP-RM left too many requests unanswered (count); no further RPC is sent, GPU marked for reset\0",
+                u64::from(self.rpc_timeouts),
+                0,
+                0,
+                0,
+            );
+            self.fatal_for_reset();
+        }
+    }
+
     /// Requests owed to GSP-RM that were raised while one of its messages was being read: sent now, without waiting
     /// (`_issueRpcAsync`). Called once the message has been handled (the element scratch is free again), and by the
     /// event pass for the requests that waited behind RCs. The first failed send ends the call.
     pub(crate) fn flush_async(&mut self) {
+        self.flush_async_with(false);
+    }
+
+    /// [`Self::flush_async`]; with `no_wait` each send takes only the command-queue room there is now.
+    fn flush_async_with(&mut self, no_wait: bool) {
         if !self.ecc_ack_owed() {
             return;
         }
@@ -3242,7 +3345,7 @@ impl Ga10xGsp {
             return;
         };
         while self.ecc_ack_owed() {
-            let Err((e, published)) = self.send_async(f, &[]) else {
+            let Err((e, published)) = self.send_async(f, &[], no_wait) else {
                 self.ecc_acks_owed -= 1;
                 self.ecc_ack_tries = 0;
                 self.ecc_ack_failed = false;
@@ -3286,6 +3389,20 @@ impl Ga10xGsp {
         }
     }
 
+    /// From within a receive poll (`wait`, `drain_gmc`), right after the event that asked for an ack: stock's handler
+    /// sends it there. It takes only the room the command queue has now (no wait for more, and no deadline that
+    /// could expire while the record is framed), so it never spends the awaited reply's time;
+    /// without room, or after a failed try, the ack is left to the flush after the wait and the deferred event pass,
+    /// as [`Self::flush_new_ecc_acks`] does.
+    fn flush_ecc_acks_in_poll(&mut self) {
+        if !self.ecc_ack_failed {
+            self.flush_async_with(true);
+        } else if self.ecc_ack_owed() {
+            // SAFETY: as in `flush_new_ecc_acks`.
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
+    }
+
     /// Whether an `ECC_NOTIFIER_WRITE_ACK` is owed and can be sent now ([`Self::flush_async`]).
     pub(crate) fn ecc_ack_owed(&self) -> bool {
         self.ecc_acks_owed != 0 && self.running && !self.fatal
@@ -3296,7 +3413,7 @@ impl Ga10xGsp {
     /// did not reach the queue. On the 580 framing that is every failure: [`Self::push`] publishes the element with the
     /// command queue's write pointer, its last step that can fail.
     #[inline(never)]
-    fn send_async(&mut self, function: u32, tx: &[u8]) -> Result<(), (i32, bool)> {
+    fn send_async(&mut self, function: u32, tx: &[u8], no_wait: bool) -> Result<(), (i32, bool)> {
         if !self.running || self.fatal {
             return Err((ENODEV, false));
         }
@@ -3304,9 +3421,9 @@ impl Ga10xGsp {
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         if self.gmc {
             let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
-            self.push_gmc_record(function, tx, seq, max, None)?;
+            self.push_gmc_record(function, tx, seq, max, None, no_wait)?;
         } else {
-            self.push(function, tx, seq).map_err(|e| (e, false))?;
+            self.push_with(function, tx, seq, no_wait).map_err(|e| (e, false))?;
         }
         self.mark_stale(function, seq);
         Ok(())
@@ -3814,6 +3931,7 @@ impl Ga10xGsp {
         seq: u32,
         max: usize,
         deadline: Option<u64>,
+        no_wait: bool,
     ) -> Result<(), (i32, bool)> {
         use nv_rs_core::gpu::gsp_rpc::{func, RpcHeader, NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES};
         if payload.len() + RPC_HEADER_BYTES > max {
@@ -3848,6 +3966,7 @@ impl Ga10xGsp {
             NVDM_TYPE_RM_RPC,
             (RPC_HEADER_BYTES + payload.len()) as u32,
             deadline,
+            no_wait,
         )
         .map_err(|e| {
             let published = e != ETIMEDOUT && e != E2BIG && e != EFAULT && e != ENODEV;
@@ -3885,6 +4004,11 @@ impl Ga10xGsp {
                     return Err(e);
                 }
             }
+            // as `wait`: a GSP-RM marked fatal by what the drain read ends the wait (`_kgspRpcRecvPoll`)
+            if self.fatal {
+                self.mark_stale(function, seq);
+                return Err(ENODEV);
+            }
             let now = now_ns();
             if now > end {
                 self.error(
@@ -3895,6 +4019,7 @@ impl Ga10xGsp {
                     0,
                 );
                 self.dump_gmc();
+                self.rpc_timed_out();
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
@@ -3992,7 +4117,7 @@ impl Ga10xGsp {
         }
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push_gmc_record(function, &buf[..tx_len], seq, max, None)?;
+        self.push_gmc_record(function, &buf[..tx_len], seq, max, None, false)?;
         let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
         self.wait_gmc_record(function, seq, buf, max, end)
             .map_err(|e| (e, true))
@@ -4163,14 +4288,10 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `kflcnIsRiscvActive_HAL`: `NV_PRISCV_RISCV_CORE_SWITCH_RISCV_STATUS.ACTIVE_STAT` on Turing, `RISCV_CPUCTL` bit 7
-    /// on GA10x.
+    /// `kflcnIsRiscvActive_HAL`.
     fn riscv_active(&self) -> bool {
-        if self.tu_falcons() {
-            self.frd(GSP, RV + 0x240) & 1 != 0
-        } else {
-            self.frd(GSP, RV + 0x388) & 0x80 != 0
-        }
+        let (reg, active) = fw::riscv_active_stat(self.fw_family);
+        self.frd(GSP, RV + reg) & active != 0
     }
 
     // ---- boot ----
@@ -4440,6 +4561,9 @@ impl Ga10xGsp {
         } else {
             info.bar[3]
         };
+        let is_virtual = nv_rs_core::gpu::pf_construct::is_virtual_device(self.rd(4), || {
+            Ok::<u32, i32>(self.rd(0x8_f020))
+        })?;
         let mut s = fw::SystemInfo {
             bar0: info.bar[0],
             bar1: info.bar[1],
@@ -4448,10 +4572,17 @@ impl Ga10xGsp {
             // attach arguments): 0, as for 615's GPU_PHYS_IO_ADDR
             io: 0,
             bdf,
-            console_mem_size: if self.display_fused_off {
+            // No reservation at all on a virtual GPU (`GPU+0xe00`): `_nv000790rm` leaves at `0xd6e9ae`
+            console_mem_size: if self.display_fused_off || is_virtual {
                 0
             } else {
-                gsp_gmc::reserved_console_size(info.console_fb_size, info.primary_vga != 0)
+                // Stock's own passthrough condition, not `info.is_passthru`: that one is the CPU's hypervisor bit
+                // and can be forced with `gsp_passthru`.
+                gsp_gmc::reserved_console_size_r580(
+                    info.console_fb_size,
+                    info.primary_vga != 0,
+                    crate::software_manager::passthru_capable(),
+                )
             },
             max_user_va: info.max_user_va,
             pci_config_mirror_base: mirror_base,
@@ -5745,7 +5876,7 @@ impl Ga10xGsp {
     /// reference waits up to 1 s per element; here the whole record gets 1 s per element.
     #[inline(never)]
     fn send_gmc(&mut self, nvdm_type: u8, size: u32) -> Result<(), i32> {
-        self.send_gmc_until(nvdm_type, size, None)
+        self.send_gmc_until(nvdm_type, size, None, false)
     }
 
     /// [`Self::send_gmc`] capped by an optional shared `deadline` (nanoseconds): refuses to wait
@@ -5756,6 +5887,7 @@ impl Ga10xGsp {
         nvdm_type: u8,
         size: u32,
         deadline: Option<u64>,
+        no_wait: bool,
     ) -> Result<(), i32> {
         // `kgspSendRpc` -> `_kgspRpcSanityCheck`: nothing is sent to a GSP-RM marked fatal (PMU_HALTED,
         // FORCED_DRIVER_SHUTDOWN), GMCAPI commands included (`gpuSendGmcRpc_KERNEL`; 615.71.09 kernel_gsp.c:364-377,
@@ -5822,8 +5954,9 @@ impl Ga10xGsp {
             elem,
             nvdm_type,
             size,
+            // `no_wait`: only the room the queue has now, never a wait for more (BusyRetry: nothing published)
             || {
-                if now_ns() > end {
+                if no_wait || now_ns() > end {
                     false
                 } else {
                     sleep_us(10);
@@ -6023,7 +6156,11 @@ impl Ga10xGsp {
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             match gsp_gmc::classify_status_record(t, status_payload(elem), expected, seq) {
                 StatusRecord::Awaited => return Ok(true),
-                StatusRecord::RpcEvent { function, .. } => self.rpc_event_gmc(function)?,
+                StatusRecord::RpcEvent { function, .. } => {
+                    self.rpc_event_gmc(function)?;
+                    // an ack the event asked for goes now, as in `wait` (the element scratch is free again)
+                    self.flush_ecc_acks_in_poll();
+                }
                 StatusRecord::GmcEvent { command, size } => self.gmc_event_gmc(command, size)?,
                 StatusRecord::OversizedGmcEvent { command, size } => {
                     self.oversized_gmc_event(command, size)?
@@ -6355,7 +6492,10 @@ impl Ga10xGsp {
                 info.console_fb_size,
                 info.primary_vga != 0,
             ),
-            reserve_zero_fb_addr_as_region: gsp_gmc::reserve_zero_fb_addr_as_region(fw_family),
+            reserve_zero_fb_addr_as_region: gsp_gmc::reserve_zero_fb_addr_as_region(
+                fw_family,
+                gsp_gmc::legacy_vga_console(info.console_fb_size, info.primary_vga != 0),
+            ),
             driver_version: gsp_gmc::driver_version(),
             driver_changelist: gsp_gmc::driver_changelist(),
             registry: &gsp_gmc::BOOT_REGISTRY,
@@ -7060,6 +7200,37 @@ fn rpc_wait_leaves_a_post_queued_when_the_full_ring_has_no_overflow_slot() {
 
 #[cfg(test)]
 #[test]
+fn third_unanswered_request_stops_all_further_rpcs() {
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+    }
+    // GSP-RM answers only the request sent with sequence 0
+    with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[])], |gsp| {
+        // SAFETY: a fixture switch without arguments that could be invalid; the kernel-unit tests run on one thread
+        unsafe { fixture_gsp_regs(true) };
+        gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1640_00a1, 0x1640_a100); // TU104
+        let mut rx = [0u8; 4];
+        let mut unanswered = |gsp: &mut Ga10xGsp, seq| {
+            assert_eq!(gsp.wait(function::GSP_RM_CONTROL, seq, &mut rx, 0), Err(ETIMEDOUT));
+            gsp.fatal
+        };
+        assert!(!unanswered(gsp, 7));
+        assert!(!unanswered(gsp, 8));
+        // an answer in between does not restart the count, as in stock
+        assert_eq!(gsp.wait(function::GSP_RM_CONTROL, 0, &mut [0u8; 4], 1000), Ok((0, 0)));
+        assert_eq!(gsp.rd(0x1478) & 1, 0);
+        assert!(unanswered(gsp, 9));
+        assert_eq!(gsp.rd(0x1478) & 1, 1); // GPU_RESET_REQUIRED
+        let sent = gsp.test_cmdq_writes();
+        assert_eq!(gsp.rpc(function::GSP_RM_CONTROL, &[0u8; 8], &mut [0u8; 4]), Err(ENODEV));
+        assert_eq!(gsp.test_cmdq_writes(), sent);
+        // SAFETY: as above
+        unsafe { fixture_gsp_regs(false) };
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn rpc_wait_reads_its_reply_when_the_full_ring_has_no_overflow_slot() {
     let post = test_post_event_payload(2, 0x100);
     // GSP-RM answers the request sent with sequence 0, then posts an event
@@ -7678,6 +7849,14 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
     assert_eq!(cl.fhb.subvendor_id, 0x1022);
     assert_eq!(cl.fhb.subdevice_id, 0x14d8);
     assert_eq!(cl.fhb.revision_id, 0x07);
+
+    // A firmware console keeps the zero-FB region; the legacy VGA console replaces it with its own reservation.
+    assert!(s.reserve_zero_fb_addr_as_region);
+    let mut vga = info;
+    vga.console_fb_size = 0;
+    let s_vga = Ga10xGsp::build_system_info_gmc(&vga, &ad107, GspFirmwareChipFamily::Ad10x, true);
+    assert_eq!(s_vga.console_mem_size, 0x4_0000);
+    assert!(!s_vga.reserve_zero_fb_addr_as_region);
 
     // Clamping of out-of-range hypervisor_type to OS_HYPERVISOR_UNKNOWN.
     let mut bare = info;

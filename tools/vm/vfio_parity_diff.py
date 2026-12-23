@@ -355,7 +355,11 @@ def diff_nested(
 
     if isinstance(stock, dict) and isinstance(rust, dict):
         for k in sorted(set(stock.keys()) | set(rust.keys())):
-            path = f"{prefix}.{k}" if prefix else k
+            # A literal suite key like "verified.elapsed_ms" is not a nested timing field.
+            if leaf_only and "." in k:
+                path = f"{prefix}[{json.dumps(k)}]"
+            else:
+                path = f"{prefix}.{k}" if prefix else k
             if k not in stock:
                 strict.append({"field": path, "stock": None, "rust": rust[k]})  # presence is never volatile
             elif k not in rust:
@@ -494,8 +498,17 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
     s_bdfs, r_bdfs = (r.get("bdfs") for r in (stock_report, rust_report))
     if not s_bdfs or s_bdfs != r_bdfs:
         out.append({"field": "bdfs", "stock": s_bdfs, "rust": r_bdfs})
-    for k in sorted(set(s_cfg) | set(r_cfg)):
-        if s_cfg.get(k) != r_cfg.get(k):
+    # A report written before --acpi-rom existed carries neither key, and every runner since has written
+    # both, so an absent pair says exactly what the recorded false/null says. Comparing the raw dicts would
+    # turn that into a config.acpi_rom mismatch between an old arm and a new one - the same experiment,
+    # refused by the diff while the per-arm check below accepts it. Only these two keys read as their
+    # default: a value that is actually in a report is compared as it stands.
+    def _comparable(cfg: dict) -> dict:
+        return {"acpi_rom": False, "acpi_rom_sha256": None, **cfg}
+
+    s_cmp, r_cmp = _comparable(s_cfg), _comparable(r_cfg)
+    for k in sorted(set(s_cmp) | set(r_cmp)):
+        if s_cmp.get(k) != r_cmp.get(k):
             out.append({"field": f"config.{k}", "stock": s_cfg.get(k), "rust": r_cfg.get(k)})
     for arm, rep, cfg in (("stock", stock_report, s_cfg), ("rust", rust_report, r_cfg)):
         for where, holder in (("report", rep), ("config", cfg)):
@@ -514,6 +527,24 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a ROM file was used but its hash is unknown"})
         elif not rom and rom_hash is not None:
             out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a hash is recorded although no ROM file was used"})
+        # --acpi-rom is recorded the same way and means the same thing: served implies a known digest, and a
+        # digest implies something was served. Unlike --romfile the field did not always exist, so a report
+        # carrying neither half of the pair stays comparable - a half-recorded pair is the doubt worth refusing.
+        # The exception is keyed on the keys being absent, not on their value: a report that writes
+        # "acpi_rom": null has said nothing, which is the very thing this check exists to catch.
+        acpi, acpi_hash = cfg.get("acpi_rom"), cfg.get("acpi_rom_sha256")
+        if "acpi_rom" not in cfg and "acpi_rom_sha256" not in cfg:
+            pass  # an older runner: no ACPI ROM was served, and the option it would have come from did not exist
+        elif ("acpi_rom" in cfg) != ("acpi_rom_sha256" in cfg):
+            # outside the legacy both-absent case both halves must be present: an image flag written without
+            # its digest (or a digest without the flag) is exactly the doubt this pair check exists to catch
+            out.append({"field": f"config.acpi_rom.{arm}", "problem": "only one half of the acpi_rom/acpi_rom_sha256 pair is recorded"})
+        elif type(acpi) is not bool:
+            out.append({"field": f"config.acpi_rom.{arm}", "problem": "the report does not say whether an ACPI ROM was served"})
+        elif acpi and not (isinstance(acpi_hash, str) and re.fullmatch(r"[0-9a-f]{64}", acpi_hash)):
+            out.append({"field": f"config.acpi_rom_sha256.{arm}", "problem": "an ACPI ROM was served but its hash is unknown"})
+        elif not acpi and acpi_hash is not None:
+            out.append({"field": f"config.acpi_rom_sha256.{arm}", "problem": "a hash is recorded although no ACPI ROM was served"})
         if not isinstance(cfg.get("host_userspace"), dict) or not cfg.get("host_userspace") or _has_unknown(cfg.get("host_userspace")):
             out.append({"field": f"config.host_userspace.{arm}", "problem": "missing, or a host userspace file could not be hashed"})
         tree = cfg.get("tree")
@@ -1113,7 +1144,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
             ap.error(f"--stock-kmods-dir not a directory: {args.stock_kmods_dir}")
         if args.cmd is None and len(bdfs) > 1:
             ap.error("the default workload exercises only the first GPU; pass --cmd for several --bdf")
-        why = _rvg().root_refusal()
+        why = _rvg().root_refusal("tools/vm/vfio_parity_diff.py", "--compare-only")
         if why:
             ap.error(why)
         workload_cmd = resolve_default_workload_cmd() if args.cmd is None else args.cmd

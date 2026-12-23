@@ -378,8 +378,35 @@ fn parse_kernel_uint(val: &str) -> Option<u32> {
     }
 }
 
+/// Splits module options like the kernel's `next_arg`: whitespace inside `"..."` stays part of
+/// the same argument.
+fn split_module_args(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = None;
+    let mut in_quote = false;
+    for (i, c) in line.char_indices() {
+        // isspace() in the kernel also takes \v
+        if (c.is_ascii_whitespace() || c == '\x0b') && !in_quote {
+            if let Some(s) = start.take() {
+                out.push(&line[s..i]);
+            }
+            continue;
+        }
+        if start.is_none() {
+            start = Some(i);
+        }
+        if c == '"' {
+            in_quote = !in_quote;
+        }
+    }
+    if let Some(s) = start {
+        out.push(&line[s..]);
+    }
+    out
+}
+
 fn parse_modprobe_logical_line(line: &str, out: &mut ManualOverrides) {
-    let mut tokens = line.split_whitespace();
+    let mut tokens = split_module_args(line).into_iter();
     if tokens.next() != Some("options") {
         return;
     }
@@ -677,6 +704,19 @@ options nvidia_rs runtime_engines=1 \
         let ov2 = parse_modprobe_overrides(conf2);
         assert!(ov2.is_locked(Some("v100_hbm_ndiv"), None, "0000:82:00.0"));
         assert!(ov2.is_locked(Some("v100_p0_gpc_ndiv"), None, "0000:82:00.0"));
+    }
+
+    #[test]
+    fn modprobe_overrides_keep_quoted_map_values_with_spaces() {
+        let conf = "options nvidia_rs v100_hbm_ndiv_map=\"0000:81:00.0=82, 0000:82:00.0=78\" runtime_engines=1\n";
+        let ov = parse_modprobe_overrides(conf);
+        assert!(ov.is_locked(None, Some("v100_hbm_ndiv_map"), "0000:81:00.0"));
+        assert!(ov.is_locked(None, Some("v100_hbm_ndiv_map"), "0000:82:00.0"));
+        assert!(!ov.is_locked(None, Some("v100_hbm_ndiv_map"), "0000:83:00.0"));
+
+        let ov =
+            parse_modprobe_overrides("options nvidia_rs runtime_engines=1\x0bv100_hbm_ndiv=0\n");
+        assert!(ov.is_locked(Some("v100_hbm_ndiv"), None, "0000:81:00.0"));
     }
 
     #[test]

@@ -11,6 +11,8 @@
 use crate::mmu::ramin::Aperture;
 use nv_rs_abi::NvStatus;
 
+pub mod gp100;
+
 pub const GR_STATUS: u32 = 0x40_0700;
 pub const GR_ACTIVITY_PENDING: u32 = 0x40_060c;
 pub const GR_CUR_CTX: u32 = 0x40_9b00;
@@ -642,7 +644,7 @@ fn write_cwd_pd_tables<I: Io>(
     io: &mut I,
     regions: &GoldenRegions<'_>,
     sm_id: u32,
-    cwd_sm_words: &[u32; 16],
+    cwd_sm_words: &[u32],
     inv_sm_words: &[u32; 16],
 ) {
     // `_nv033195rm`: CWD and PD per-GPC TPC counts.
@@ -812,6 +814,20 @@ fn replay_sw_method_init<I: Io>(io: &mut I, list: &[u8]) {
     }
 }
 
+/// Replays `sw_bundle_init` and `sw_veid_bundle_init` in FE bundle mode, then waits for GR idle.
+fn replay_bundles<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) -> NvStatus {
+    io.write32(FE_BUNDLE_CONFIG, 0x8000_0000);
+    let mut st = replay_bundle_list(io, regions.sw_bundle_init);
+    if st == NvStatus::OK {
+        st = replay_veid_bundle_list(io, regions.sw_veid_bundle_init);
+    }
+    io.write32(FE_BUNDLE_CONFIG, 0);
+    if st == NvStatus::OK {
+        st = wait_gr_idle(io);
+    }
+    st
+}
+
 /// Replays `sw_bundle_init` and `sw_veid_bundle_init` while holding `GR_CLK_GATE_CTRL`
 /// bits 18:17 clear (`_nv033490rm`), restoring both `GR_CLK_GATE_CTRL` and
 /// `FE_CTXSW_HALT_REG` (`saved_404154`) on every path.
@@ -827,15 +843,7 @@ fn replay_bundles_with_clk_gate<I: Io>(
     }
     io.write32(GR_CLK_GATE_CTRL, saved_clk & 0xfff9_ffff);
 
-    io.write32(FE_BUNDLE_CONFIG, 0x8000_0000);
-    let mut st = replay_bundle_list(io, regions.sw_bundle_init);
-    if st == NvStatus::OK {
-        st = replay_veid_bundle_list(io, regions.sw_veid_bundle_init);
-    }
-    io.write32(FE_BUNDLE_CONFIG, 0);
-    if st == NvStatus::OK {
-        st = wait_gr_idle(io);
-    }
+    let st = replay_bundles(io, regions);
     let clk = io.read32(GR_CLK_GATE_CTRL);
     let clk_err = is_pri_error(clk);
     let restore_clk = if clk_err { saved_clk } else { clk };
@@ -939,9 +947,13 @@ pub struct GoldenOutcome {
     pub unload_failed: bool,
 }
 
+/// `reset` is the chip's ctxsw reset; `prepare` runs between it and the bind, `replay` on the
+/// bound context.
 fn create_golden_diag_with<I: Io>(
     io: &mut I,
     inst_block_phys: u64,
+    reset: impl Fn(&mut I) -> NvStatus,
+    prepare: impl FnOnce(&mut I),
     replay: impl FnOnce(&mut I) -> NvStatus,
 ) -> GoldenOutcome {
     let finish = |io: &mut I, status: NvStatus, step: u32, unload_failed: bool| GoldenOutcome {
@@ -955,16 +967,17 @@ fn create_golden_diag_with<I: Io>(
     if st != NvStatus::OK {
         return finish(io, st, 1, false);
     }
-    let st = ctxsw_reset(io);
+    let st = reset(io);
     if st != NvStatus::OK {
         return finish(io, st, 2, false);
     }
+    prepare(io);
     let st = fecs_bind(io, inst_block_phys);
     if st != NvStatus::OK {
         // Bind may have already been accepted by FECS before polling failed; attempt
         // ctxsw reset and verify GR idle so callers know whether scratch state is still live.
         let mut diag = finish(io, st, 3, false);
-        let reset_ok = ctxsw_reset(io) == NvStatus::OK;
+        let reset_ok = reset(io) == NvStatus::OK;
         let idle_ok = wait_gr_idle(io) == NvStatus::OK;
         // Reset and idle alone do not prove the scratch context is unloaded:
         // GR_CUR_CTX bit 31 stays set while it is live.
@@ -981,7 +994,7 @@ fn create_golden_diag_with<I: Io>(
         if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
         {
             diag.unload_failed = true;
-            let _ = ctxsw_reset(io);
+            let _ = reset(io);
         }
         return diag;
     }
@@ -991,7 +1004,7 @@ fn create_golden_diag_with<I: Io>(
         if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
         {
             diag.unload_failed = true;
-            let _ = ctxsw_reset(io);
+            let _ = reset(io);
         }
         return diag;
     }
@@ -999,7 +1012,7 @@ fn create_golden_diag_with<I: Io>(
     let st = fecs_unload_ctx(io, inst_block_phys);
     if st != NvStatus::OK {
         let diag = finish(io, st, 6, true);
-        let _ = ctxsw_reset(io);
+        let _ = reset(io);
         let _ = wait_gr_idle(io);
         return diag;
     }
@@ -1014,9 +1027,13 @@ pub fn create_golden_diag<I: Io>(
     regions: &GoldenRegions<'_>,
     global_cbs: &GlobalCtxBuffers,
 ) -> GoldenOutcome {
-    create_golden_diag_with(io, inst_block_phys, |io| {
-        replay_init_lists(io, regions, global_cbs)
-    })
+    create_golden_diag_with(
+        io,
+        inst_block_phys,
+        ctxsw_reset,
+        |_| {},
+        |io| replay_init_lists(io, regions, global_cbs),
+    )
 }
 
 /// Exact `580.196.07` `.rodata+0x4ce4660` scale-shift table used by `_nv033641rm`
@@ -1216,7 +1233,11 @@ pub fn program_global_ctx_buffers_gp10x<I: Io>(
     }
     io.write32(0x41_81e4, 0x100);
     io.write32(0x41_befc, 0x100);
-    // `gk104_grctx_generate_unkn`: enable attrib/bundle/sked gates.
+    enable_context_buffer_gates(io)
+}
+
+/// `gk104_grctx_generate_unkn`: enable attrib/bundle/sked gates.
+fn enable_context_buffer_gates<I: Io>(io: &mut I) -> NvStatus {
     for (reg, bit) in [
         (0x41_8c6c, 0x0000_0001u32),
         (0x41_980c, 0x0000_0010),
@@ -1343,8 +1364,20 @@ pub fn program_cwd_floorsweep_gp10x<I: Io>(
     // `_nv033199rm` -> `Graphics+0xe98` (`_nv033641rm`): program screen-space tile map
     // across `GPM/PD` (`0x41_8b08..`), `WWDX` (`0x41_bf00..`), and `RSTR2D` (`0x40_780c..`).
     program_pascal_screen_tile_map(io, regions);
+    program_pascal_skip_table_and_tpc_mask(io, regions, pascal);
 
-    // `gm200_grctx_generate_dist_skip_table`: `0x40_64d0..0x40_64ec`.
+    write_cwd_pd_tables(io, regions, sm_id, &cwd_sm_words, &inv_sm_words);
+    NvStatus::OK
+}
+
+/// `gm200_grctx_generate_dist_skip_table` (`0x40_64d0..0x40_64ec`), `gm200_grctx_generate_r406500`
+/// and `gm200_grctx_generate_tpc_mask` (`0x40_41c4`). `pascal` has passed validation.
+fn program_pascal_skip_table_and_tpc_mask<I: Io>(
+    io: &mut I,
+    regions: &GoldenRegions<'_>,
+    pascal: &PascalTopology,
+) {
+    let gpc_count = usize::from(regions.gpc_count);
     let mut skip_bytes = [0u8; 32];
     for gpc in 0..gpc_count {
         for ppc in 0..3usize {
@@ -1364,7 +1397,6 @@ pub fn program_cwd_floorsweep_gp10x<I: Io>(
         let word = crate::le::idx::u32(&skip_bytes, i * 4);
         io.write32(0x40_64d0 + (i as u32) * 4, word);
     }
-    // `gm200_grctx_generate_r406500` and `gm200_grctx_generate_tpc_mask`.
     io.write32(0x40_6500, 0);
     let mut tpc_mask = 0u32;
     let stride = u32::from(pascal.tpc_max);
@@ -1373,9 +1405,6 @@ pub fn program_cwd_floorsweep_gp10x<I: Io>(
         tpc_mask |= ((1u32 << cnt) - 1) << shift;
     }
     io.write32(0x40_41c4, tpc_mask);
-
-    write_cwd_pd_tables(io, regions, sm_id, &cwd_sm_words, &inv_sm_words);
-    NvStatus::OK
 }
 
 /// Pascal `GP10x` init-list replay (`_nv033275rm`): replays `sw_ctx_load`,
@@ -1394,6 +1423,29 @@ pub fn replay_init_lists_gp10x<I: Io>(
     if let Err(st) = validate_global_cb_vas(global_cbs) {
         return st;
     }
+    replay_init_lists_pascal(
+        io,
+        regions,
+        |io| {
+            let st = program_global_ctx_buffers_gp10x(io, regions, pascal, global_cbs);
+            if st != NvStatus::OK {
+                return st;
+            }
+            program_cwd_floorsweep_gp10x(io, regions, pascal)
+        },
+        |io, saved_404154| replay_bundles_with_clk_gate(io, regions, saved_404154),
+    )
+}
+
+/// The Pascal replay order. `program` writes the chip's context buffers and floorsweeping
+/// tables; `bundles` replays the bundle lists and restores `FE_CTXSW_HALT_REG` to the value
+/// it is given, on every path. The caller has validated the inputs.
+fn replay_init_lists_pascal<I: Io>(
+    io: &mut I,
+    regions: &GoldenRegions<'_>,
+    program: impl FnOnce(&mut I) -> NvStatus,
+    bundles: impl FnOnce(&mut I, u32) -> NvStatus,
+) -> NvStatus {
     let st = wait_gr_idle(io);
     if st != NvStatus::OK {
         return st;
@@ -1409,12 +1461,7 @@ pub fn replay_init_lists_gp10x<I: Io>(
     }
     io.write32(FE_CTXSW_HALT_REG, 0);
 
-    let st = program_global_ctx_buffers_gp10x(io, regions, pascal, global_cbs);
-    if st != NvStatus::OK {
-        io.write32(FE_CTXSW_HALT_REG, saved_404154);
-        return st;
-    }
-    let st = program_cwd_floorsweep_gp10x(io, regions, pascal);
+    let st = program(io);
     if st != NvStatus::OK {
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return st;
@@ -1424,13 +1471,13 @@ pub fn replay_init_lists_gp10x<I: Io>(
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return st;
     }
-    let st = replay_bundles_with_clk_gate(io, regions, saved_404154);
+    let st = bundles(io, saved_404154);
     if st != NvStatus::OK {
         return st;
     }
     replay_sw_method_init(io, regions.sw_method_init);
 
-    // `gm200_grctx_generate_r419a3c`: clear bits 2 & 4 on Pascal GP10x.
+    // `gm200_grctx_generate_r419a3c`: clear bits 2 & 4.
     let r = io.read32(0x41_9a3c);
     if is_pri_error(r) {
         return TIMEOUT;
@@ -1458,9 +1505,13 @@ pub fn create_golden_diag_gp10x<I: Io>(
             unload_failed: false,
         };
     }
-    create_golden_diag_with(io, inst_block_phys, |io| {
-        replay_init_lists_gp10x(io, regions, pascal, global_cbs)
-    })
+    create_golden_diag_with(
+        io,
+        inst_block_phys,
+        ctxsw_reset,
+        |_| {},
+        |io| replay_init_lists_gp10x(io, regions, pascal, global_cbs),
+    )
 }
 
 /// GM107 CWD/PD floorsweep + SM ID programming (`_nv033405rm` writes `TPC + 0x698`,

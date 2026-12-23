@@ -15,6 +15,11 @@ impl GpuSlotKey {
     pub fn load(&self) -> u32 {
         self.0.load(Ordering::Acquire)
     }
+
+    /// Reclaims this slot back to the empty sentinel so a future GPU ID can reuse it.
+    pub fn clear(&self) {
+        self.0.store(GPU_SLOT_EMPTY, Ordering::Release);
+    }
 }
 
 /// Finds the slot for `gpu_id` or claims the first empty slot. Sharing this keying rule keeps
@@ -82,3 +87,29 @@ pub const fn undecodable_sample_state(previous: State) -> State {
 #[cfg(test)]
 #[path = "telemetry_validity_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod clear_tests {
+    use super::{find_gpu_slot, find_or_claim_gpu_slot, GpuSlotKey, GPU_SLOT_EMPTY};
+
+    #[test]
+    fn gpu_slot_key_clear_preserves_other_owner_and_allows_reuse() {
+        let keys = [GpuSlotKey::empty(), GpuSlotKey::empty()];
+        assert_eq!(find_or_claim_gpu_slot(&keys, 41), Some(0));
+        assert_eq!(find_or_claim_gpu_slot(&keys, 42), Some(1));
+
+        keys[0].clear();
+        assert_eq!(keys[0].load(), GPU_SLOT_EMPTY);
+        assert_eq!(find_gpu_slot(&keys, 41), None);
+        assert_eq!(find_gpu_slot(&keys, 42), Some(1));
+        // Existing GPU 42 must keep slot 1 instead of claiming cleared slot 0.
+        assert_eq!(find_or_claim_gpu_slot(&keys, 42), Some(1));
+        assert_eq!(keys[0].load(), GPU_SLOT_EMPTY);
+
+        // Reclaimed slot 0 can be reused by a new GPU without disturbing slot 1.
+        assert_eq!(find_or_claim_gpu_slot(&keys, 43), Some(0));
+        assert_eq!(find_gpu_slot(&keys, 43), Some(0));
+        assert_eq!(find_gpu_slot(&keys, 42), Some(1));
+        assert_eq!(find_or_claim_gpu_slot(&keys, 44), None);
+    }
+}

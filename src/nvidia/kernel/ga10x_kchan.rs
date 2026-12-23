@@ -364,7 +364,8 @@ fn channel(
 ) -> Result<(), Fail> {
     // Do NOT force `INTERNAL_TSG_ID_VALID` on GMCAPI/620: user `0xa06c` TSGs
     // (`ga10x_objects::tsg_alloc`), standalone user channels (`ga10x_objects::channel_alloc`),
-    // golden context (`golden_run`), and CE scrubber (`ga10x_scrub`) all leave `TSG_ID_VALID` /
+    // golden context and GR scrubber (`internal_gr_channel`), and CE scrubber (`ga10x_scrub`)
+    // all leave `TSG_ID_VALID` /
     // `INTERNAL_TSG_ID_VALID` clear so GSP-RM auto-assigns a free `grpID` on each per-runlist
     // `CHID_MGR` (`kfifoChidMgrAllocChannelGroupHwID` with `bFixedGrpID = NV_FALSE`,
     // `kernel_fifo.c:1469-1480`; matches stock 620's `!IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED` bypass

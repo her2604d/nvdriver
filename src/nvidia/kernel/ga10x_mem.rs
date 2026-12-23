@@ -114,6 +114,67 @@ pub(crate) const SPARSE_PDE: u64 = 0x8;
 /// `VOL = TRUE (1 << 3)`. Reads return 0 and writes are silently dropped without MMU fault.
 pub(crate) const SPARSE_PTE: u64 = 0x8;
 
+/// CPU-side list of every 4 KiB page-table / page-directory page allocated from [`Ga10xMem`] for
+/// one kernel-managed VA space `root` (including `root` itself).
+///
+/// Matches NVIDIA `580.178.04` OGKM page-table ownership and teardown (`mmu_walk.c:1107-1285`,
+/// `mmu_walk.c:205,1556-1590`, `gmmu_walk.c:107,554`, `gpu_vaspace.c:911,1238-1271,5197-5221`):
+/// `_mmuWalkLevelInstAcquire` tracks each allocated table in host RAM (`pLevel->pInstances`), and
+/// `gvaspaceDestruct_IMPL -> _gvaspaceGpuStateDestruct -> _gvaspaceForceFreePageLevelInstances ->
+/// mmuWalkLevelInstancesForceFree -> _mmuWalkLevelInstRelease -> _gmmuWalkCBLevelFree` (followed
+/// by `mmuWalkDestroy` at `mmu_walk.c:130-143`) frees every GPU page-table backing directly from
+/// host RAM with zero PCIe BAR1/BAR0 reads. `620.73.04` is identical across `mmu_walk.c` (adding
+/// only `mmuWalk{Get,Set}TraceInfo*` helpers) and `_gvaspaceForceFreePageLevelInstances`; `580.178.04`
+/// additionally retains UVM root mirroring (`_mirrorLevel`/`pMirroredRoot` in `gmmu_walk.c:66-76,
+/// 563-573`), which `620.73.04` removed and single-root [`Ga10xMem`] does not instantiate.
+///
+/// OOM parity: matching `580.178.04` `_mmuWalkLevelInstAcquire` / `_mmuWalkLevelInstRelease`,
+/// host-heap OOM while registering a VAS (`vas_server_pdes`) or recording a newly allocated table
+/// (`record_vas_page` / `alloc_vas_page` / `demote_2m_to_64k`) fails the operation with `ENOMEM`
+/// and immediately unwinds the newly allocated GPU table page(s) before they are linked into any
+/// parent PDE, preserving the existing tracked VAS intact with zero leaked pages. A new table for a
+/// root without a list is refused and unwound the same way (`record_vas_page`).
+struct VasPageList {
+    root: u64,
+    pages: crate::kernel_vec::KernelVec<u64>,
+}
+
+impl VasPageList {
+    fn clear_and_deactivate(&mut self) {
+        self.pages.clear_and_free();
+        self.root = 0;
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_RD64_CALLS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static TEST_FREE_CALLS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static TEST_DOUBLE_FREE_CALLS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_reset_pt_counters() {
+    TEST_RD64_CALLS.with(|c| c.set(0));
+    TEST_FREE_CALLS.with(|c| c.set(0));
+    TEST_DOUBLE_FREE_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_rd64_calls() -> u64 {
+    TEST_RD64_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(crate) fn test_free_calls() -> u64 {
+    TEST_FREE_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(crate) fn test_double_free_calls() -> u64 {
+    TEST_DOUBLE_FREE_CALLS.with(|c| c.get())
+}
+
 /// Coherent system-memory pool backing `Ga10xMem` on `ZERO_FB` Blackwell SoC GPUs
 /// (`GB10B`/`GB20B`/`GB20C`) where dedicated VRAM and BAR1 are absent (`<= 64 MiB` DMA cap).
 pub(crate) const ZERO_FB_INTERNAL_POOL_BYTES: u64 = 32 << 20;
@@ -162,8 +223,10 @@ pub(crate) struct Ga10xMem {
     sys_bytes: u64,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
-    /// True when `[int_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
+    /// True when `[pt_wc_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
     pt_wc: bool,
+    /// `int_floor`, or higher when only the top of the area is mapped (`fw::BAR1_PT_WINDOW`).
+    pt_wc_floor: u64,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
     /// A TU10x / TU11x, GA100, Ada or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
@@ -178,6 +241,8 @@ pub(crate) struct Ga10xMem {
     /// Direct-mapped CPU-side cache of `(root, va >> 29, pd0_pa)` avoiding 3 BAR1 WC reads
     /// (`PD3 -> PD2 -> PD1`) on repeated maps/unmaps in the same 512 MiB region.
     pd0_cache: [(u64, u64, u64); 64],
+    /// Per-VAS CPU-side table tracking (`root != 0` active slots). Valid all-zero.
+    vas_pages: crate::kernel_vec::KernelVec<VasPageList>,
     /// Which `init` of any GPU this allocator is (never 0): a table it handed out goes back only to it.
     pub generation: u32,
 }
@@ -185,7 +250,7 @@ pub(crate) struct Ga10xMem {
 /// The last [`Ga10xMem::generation`] handed out.
 static GENERATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// [`Ga10xMem::pt_window`]: the kernel-side area through the BAR1 write-combined window, written without the
+/// [`Ga10xMem::pt_window`]: the kernel-side area, or its top, through the BAR1 write-combined window, written without the
 /// allocator. Valid until that allocator's [`Ga10xMem::fini`] unmaps it; a UVM page tree drops its copy before then,
 /// under the UVM lock it writes under (`uvm_node::nv_rs_uvm_vid_area_lost`).
 #[derive(Clone, Copy)]
@@ -267,6 +332,15 @@ impl PtWindow {
     }
 }
 
+/// The GPU behind `pci` is removed or its DMA was revoked (lost during a suspend, AER); null counts as removed.
+///
+/// # Safety
+/// `pci` is null or a live PCI adapter handle.
+pub(crate) unsafe fn pci_gone(pci: *mut c_void) -> bool {
+    // SAFETY: the caller's contract; both accept null
+    unsafe { nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci) }
+}
+
 impl Ga10xMem {
     /// The stock CPU-RM's `HEAP_SIZE` (CUDA's total memory); 0 when no modeled region table is available.
     /// On the 580 Turing path the region table is not decoded: derive the total from the static-info heap
@@ -299,6 +373,137 @@ impl Ga10xMem {
             self.client_last,
             total,
         );
+    }
+
+    fn clear_vas_pages(&mut self) {
+        for entry in self.vas_pages.iter_mut() {
+            entry.clear_and_deactivate();
+        }
+        self.vas_pages.clear_and_free();
+    }
+
+    #[inline(never)]
+    fn register_vas_pages(&mut self, root: u64, initial: &[u64]) -> Result<(), i32> {
+        // Root 0 marks a free slot.
+        if root == 0 || self.vas_pages.iter().any(|entry| entry.root == root) {
+            return Err(EINVAL);
+        }
+        let mut pages = crate::kernel_vec::KernelVec::new();
+        if !pages.reserve(initial.len()) {
+            return Err(ENOMEM);
+        }
+        for &p in initial {
+            if pages.push(p).is_none() {
+                pages.clear_and_free();
+                return Err(ENOMEM);
+            }
+        }
+        for entry in self.vas_pages.iter_mut() {
+            if entry.root == 0 {
+                entry.root = root;
+                entry.pages = pages;
+                return Ok(());
+            }
+        }
+        if !self.vas_pages.reserve_one() {
+            pages.clear_and_free();
+            return Err(ENOMEM);
+        }
+        if self.vas_pages.push(VasPageList { root, pages }).is_none() {
+            return Err(ENOMEM);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn test_configure_pool(
+        &mut self,
+        floor: u64,
+        pages: usize,
+        map: *mut u64,
+        ram: *mut u8,
+        reset_state: bool,
+    ) {
+        if reset_state {
+            self.clear_vas_pages();
+            self.pd0_cache = [(0, 0, 0); 64];
+            self.int_used = 0;
+            self.int_peak = 0;
+            self.zero_fb = !ram.is_null();
+            self.sys_cpu = ram;
+            self.sys_bytes = if ram.is_null() {
+                0
+            } else {
+                (pages as u64) * 0x1000
+            };
+        }
+        self.int_floor = floor;
+        self.int_top = floor + (pages as u64) * 0x1000;
+        self.int_pages = pages;
+        self.map = map;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_pool(&mut self, floor: u64, pages: usize, map: *mut u64) {
+        self.test_configure_pool(floor, pages, map, core::ptr::null_mut(), map.is_null());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_ram_backing(
+        &mut self,
+        floor: u64,
+        pages: usize,
+        map: *mut u64,
+        ram: *mut u8,
+        v3: bool,
+    ) {
+        self.v3 = v3;
+        self.test_configure_pool(floor, pages, map, ram, true);
+    }
+
+    /// A copy of the allocation bitmap. A test reads it through this, not through the buffer behind the pool's raw
+    /// pointer.
+    #[cfg(test)]
+    pub(crate) fn test_pool_bitmap(&self) -> std::vec::Vec<u64> {
+        // SAFETY: a test pool's map has a word per 64 pages and stays allocated until the pool is reset
+        // (`test_configure_pool`).
+        (0..self.int_pages / 64).map(|i| unsafe { *self.map.add(i) }).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_vas_pages_len(&self) -> usize {
+        self.vas_pages.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_register_vas_pages(&mut self, root: u64, pages: &[u64]) -> Result<(), i32> {
+        self.register_vas_pages(root, pages)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_tracked_vas_count(&self) -> usize {
+        self.vas_pages.iter().filter(|e| e.root != 0).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_vas_page_count(&self, root: u64) -> Option<usize> {
+        self.vas_pages
+            .iter()
+            .find(|e| e.root == root)
+            .map(|e| e.pages.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_vas_page_cap(&self, root: u64) -> Option<usize> {
+        self.vas_pages
+            .iter()
+            .find(|e| e.root == root)
+            .map(|e| e.pages.cap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_find_pd0(&self, root: u64, va: u64) -> Option<u64> {
+        self.find_pd0(root, va)
     }
 
     #[inline(never)]
@@ -445,6 +650,7 @@ impl Ga10xMem {
     }
 
     pub fn fini(&mut self) {
+        self.clear_vas_pages();
         for entry in &mut self.pd0_cache {
             *entry = core::hint::black_box((0, 0, 0));
         }
@@ -485,10 +691,10 @@ impl Ga10xMem {
     #[inline(always)]
     fn pt_wc_off(&self, fb: u64, bytes: u64) -> Option<u64> {
         if self.pt_wc
-            && fb >= self.int_floor
+            && fb >= self.pt_wc_floor
             && fb.checked_add(bytes).is_some_and(|end| end <= self.int_top)
         {
-            Some(fb - self.int_floor)
+            Some(fb - self.pt_wc_floor)
         } else {
             None
         }
@@ -647,6 +853,8 @@ impl Ga10xMem {
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
+        #[cfg(test)]
+        TEST_RD64_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         if self.zero_fb {
             if let Some(p) = self.sys_pool_ptr(fb, 8) {
                 if (fb & 7) == 0 {
@@ -671,11 +879,11 @@ impl Ga10xMem {
         u64::from(self.regs.rd(a)) | u64::from(self.regs.rd(a + 4)) << 32
     }
 
-    /// The BAR1 write-combined window over `[int_floor, int_top)`; `None`: the area has none.
+    /// The BAR1 write-combined window over `[pt_wc_floor, int_top)`; `None`: the area has none.
     pub fn pt_window(&self) -> Option<PtWindow> {
         self.pt_wc.then_some(PtWindow {
             pci: self.regs.0,
-            floor: self.int_floor,
+            floor: self.pt_wc_floor,
             top: self.int_top,
         })
     }
@@ -705,12 +913,13 @@ impl Ga10xMem {
     /// True when the GPU's PCI lease is live and neither removed nor suspend-DMA-revoked,
     /// so BAR1/BAR0 page-table updates and TLB invalidations are safe to issue.
     pub fn bar1_hw_live(&self) -> bool {
-        // SAFETY: `self.regs.0` is verified non-null and points to the live PCI adapter lease.
-        !self.regs.0.is_null()
-            && !unsafe {
-                nv_rs_pci_is_removed(self.regs.0)
-                    || crate::pci::nv_rs_pci_is_suspend_dma_revoked(self.regs.0)
-            }
+        !self.regs.0.is_null() && !self.hw_gone()
+    }
+
+    /// The GPU is removed or its DMA was revoked (lost during a suspend, AER): no register or video memory access.
+    pub fn hw_gone(&self) -> bool {
+        // SAFETY: a non-null `self.regs.0` points to the live PCI adapter lease.
+        !self.regs.0.is_null() && unsafe { pci_gone(self.regs.0) }
     }
 
     /// Checked 64-bit VRAM page-table read using `pt_wc` when mapped, else BAR0/PRAMIN;
@@ -979,6 +1188,36 @@ impl Ga10xMem {
         self.alloc_inner(size, align, true)
     }
 
+    /// A zeroed 4 KiB page table inside [`Self::pt_window`], the highest free page; `None` when it is full.
+    #[inline(never)]
+    pub fn alloc_pt(&mut self) -> Option<u64> {
+        if self.map.is_null() || !self.pt_wc {
+            return None;
+        }
+        let first = ((self.pt_wc_floor - self.int_floor) >> 12) as usize;
+        let mut end = self.int_pages;
+        while end > first {
+            // the pages of one bitmap word below `end`
+            let base = ((end - 1) / 64 * 64).max(first);
+            // SAFETY: `base < int_pages`, and `map` holds a bit for each of them.
+            if unsafe { *self.map.add(base / 64) } != u64::MAX
+                && let Some(i) = (base..end).rev().find(|&i| !self.bit(i))
+            {
+                self.set_bits(i, 1, true);
+                self.int_used += 0x1000;
+                self.int_peak = self.int_peak.max(self.int_used);
+                let pa = self.int_floor + ((i as u64) << 12);
+                if self.fill(pa, 0, 0x1000).is_err() {
+                    self.free(pa, 0x1000);
+                    return None;
+                }
+                return Some(pa);
+            }
+            end = base;
+        }
+        None
+    }
+
     #[inline(never)]
     fn alloc_inner(&mut self, size: u64, align: u64, top_down: bool) -> Option<u64> {
         if self.map.is_null() || size == 0 {
@@ -1105,6 +1344,8 @@ impl Ga10xMem {
         let start = ((pa - self.int_floor) >> 12) as usize;
         let n = (size >> 12) as usize;
         if (start..start + n).any(|k| !self.bit(k)) {
+            #[cfg(test)]
+            TEST_DOUBLE_FREE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
             crate::ga10x_gsp::error(
                 self.regs.0,
                 b"kernel-side free of pages not allocated (pa, size)\0",
@@ -1117,6 +1358,8 @@ impl Ga10xMem {
         }
         self.set_bits(start, n, false);
         self.int_used -= size;
+        #[cfg(test)]
+        TEST_FREE_CALLS.with(|c| c.set(c.get().saturating_add(n as u64)));
     }
 
     // ---- TLB ----
@@ -1260,6 +1503,14 @@ impl Ga10xMem {
         let static_verify =
             fw::bar1_plan_has_static_client_probe(vram, static_end, self.client_base, self.client_last);
         let dyn_verified = dyn_plan.is_some() && !static_verify;
+        // the top of the kernel-side area in the BAR1 space the plan left for it (2 MiB entries)
+        let pt_slot = dyn_plan.map_or(0, |p| p.dynamic_va_start - p.static_end);
+        let pt_slot_fb = self.int_top.saturating_sub(pt_slot);
+        let pt_slot = if pt_slot_fb >= self.int_floor && pt_slot_fb & ((2 << 20) - 1) == 0 {
+            pt_slot
+        } else {
+            0
+        };
         // the directories between the root and PD0, a page each: PD1, PD2 and, in version 3, PD3.
         // Place them at the top of the internal pool so `int_floor + 0` stays free for aligned GR globals.
         let uppers: u64 = if self.v3 { 3 } else { 2 };
@@ -1272,7 +1523,9 @@ impl Ga10xMem {
         };
         let mut va = 0u64;
         while va < len {
-            let entry = if dyn_plan.is_some() && va >= static_end {
+            let entry = if va >= static_end && va - static_end < pt_slot {
+                self.pte(pt_slot_fb + (va - static_end), false, 0, false, false)
+            } else if dyn_plan.is_some() && va >= static_end {
                 SPARSE_PDE
             } else {
                 self.pte(va, false, 0, false, false)
@@ -1357,20 +1610,7 @@ impl Ga10xMem {
         self.bar1_mapped = static_end;
         self.bar1_doorbell = if self.v3 { vram } else { 0 };
         if self.int_top <= static_end {
-            let wc_rc = unsafe {
-                nv_rs_pci_bar1_wc_map(self.regs.0, self.int_floor, self.int_top - self.int_floor)
-            };
-            if wc_rc == 0 {
-                self.pt_wc = true;
-            }
-            crate::ga10x_gsp::note(
-                self.regs.0,
-                b"BAR1 PT pool WC map (floor, bytes, rc)\0",
-                self.int_floor,
-                self.int_top - self.int_floor,
-                wc_rc as u64,
-                0,
-            );
+            self.map_pt_wc(self.int_floor, self.int_floor);
         }
         if let Some(plan) = dyn_plan {
             if let Err(e) = self.activate_dynamic_bar1(dyn_bar1, root, pd1, vram, plan) {
@@ -1478,6 +1718,8 @@ impl Ga10xMem {
                         0,
                     );
                 }
+            } else if pt_slot != 0 {
+                self.map_pt_slot(pt_slot_fb, static_end);
             }
         }
         crate::ga10x_gsp::note(
@@ -1489,6 +1731,55 @@ impl Ga10xMem {
             root,
         );
         Ok(())
+    }
+
+    /// Maps `[floor, int_top)`, which is at BAR1 `bar1_va`, write-combined for [`Self::pt_window`].
+    #[inline(never)]
+    fn map_pt_wc(&mut self, floor: u64, bar1_va: u64) {
+        let bytes = self.int_top - floor;
+        // SAFETY: `regs.0` is the live PCI adapter handle; the call checks the range against BAR1.
+        let rc = unsafe { nv_rs_pci_bar1_wc_map(self.regs.0, bar1_va, bytes) };
+        if rc == 0 {
+            self.pt_wc_floor = floor;
+            self.pt_wc = true;
+        }
+        crate::ga10x_gsp::note(
+            self.regs.0,
+            b"BAR1 PT pool WC map (floor, bytes, rc, BAR1 offset)\0",
+            floor,
+            bytes,
+            rc as u64,
+            bar1_va,
+        );
+    }
+
+    /// [`Self::map_pt_wc`] for the top of an area above BAR1, after a word went both ways through the
+    /// slot. Without the window page tables stay in system memory.
+    #[inline(never)]
+    fn map_pt_slot(&mut self, floor: u64, bar1_va: u64) {
+        let Some(page) = self.alloc_top(0x1000, 0x1000) else {
+            return;
+        };
+        let probe = if page >= floor {
+            self.bar1_roundtrip_probe(page, bar1_va + (page - floor))
+        } else {
+            Err(ENOMEM)
+        };
+        self.free(page, 0x1000);
+        match probe {
+            Ok((0x6a10_2b1a, 0x51de_0ba1)) => self.map_pt_wc(floor, bar1_va),
+            other => {
+                let (got, back) = other.unwrap_or((0, 0));
+                crate::ga10x_gsp::error(
+                    self.regs.0,
+                    b"BAR1 page-table window: check failed (floor, BAR1 offset, words read)\0",
+                    floor,
+                    bar1_va,
+                    u64::from(got),
+                    u64::from(back),
+                );
+            }
+        }
     }
 
     #[inline(never)]
@@ -1678,7 +1969,84 @@ impl Ga10xMem {
             fw::wr32(params, l + 16, aperture).map_err(|_| EINVAL)?;
             fw::wr32(params, l + 20, shift[i]).map_err(|_| EINVAL)?;
         }
+        if let Err(err) = self.register_vas_pages(pd[0], &pd[..n]) {
+            for &p in pd[..n].iter().rev() {
+                self.free(p, 0x1000);
+            }
+            return Err(err);
+        }
         Ok(pd[0])
+    }
+
+    /// Adds the new table `page` to the list of `root`. Every root that is mapped into comes from `vas_server_pdes` and
+    /// has its list until [`Self::free_tracked_vas_pages`]. A root without one (0 marks a free slot) is refused with
+    /// `EINVAL`: nothing would free the page later. Most callers report that as `ENOMEM`, so it is logged here.
+    #[inline(never)]
+    fn record_vas_page(&mut self, root: u64, page: u64) -> Result<(), i32> {
+        for entry in self.vas_pages.iter_mut() {
+            if root != 0 && entry.root == root {
+                // Match `580.178.04` `_mmuWalkLevelInstAcquire`: propagate host-heap OOM so the
+                // caller unwinds the newly allocated table instance instead of dropping tracking.
+                return entry.pages.push(page).map(|_| ()).ok_or(ENOMEM);
+            }
+        }
+        crate::ga10x_gsp::error(
+            self.regs.0,
+            b"no table list for a kernel-managed VA space, a new table is refused (root, table)\0",
+            root,
+            page,
+            0,
+            0,
+        );
+        Err(EINVAL)
+    }
+
+    /// Records the new, still unlinked table `page` for `root`, or frees it when that fails.
+    #[inline(never)]
+    fn record_or_free_vas_page(&mut self, root: u64, page: u64) -> Result<u64, i32> {
+        if let Err(err) = self.record_vas_page(root, page) {
+            self.free(page, 0x1000);
+            return Err(err);
+        }
+        Ok(page)
+    }
+
+    #[inline(never)]
+    fn alloc_vas_page(&mut self, root: u64) -> Option<u64> {
+        let p = self.alloc(0x1000, 0x1000)?;
+        self.record_or_free_vas_page(root, p).ok()
+    }
+
+    /// Frees every 4 KiB page-table / directory page tracked in CPU RAM for `root` with zero PCIe
+    /// BAR1/BAR0 reads (matching `580.178.04` `_gvaspaceForceFreePageLevelInstances` /
+    /// `mmuWalkLevelInstancesForceFree` / `mmuWalkDestroy`). Returns `true` when `root` was tracked
+    /// and all its pages were freed, or `false` when `root` has no list (`vas_server_pdes` did not
+    /// make it, or its tables were already freed) and nothing was freed.
+    #[inline(never)]
+    pub fn free_tracked_vas_pages(&mut self, root: u64) -> bool {
+        if root == 0 {
+            return false;
+        }
+        self.invalidate_pd0_cache_root(root);
+        let Some(idx) = self.vas_pages.iter().position(|e| e.root == root) else {
+            return false;
+        };
+        let mut pages = {
+            let slot = &mut self.vas_pages.as_mut_slice()[idx];
+            slot.root = 0;
+            core::mem::replace(&mut slot.pages, crate::kernel_vec::KernelVec::new())
+        };
+        for i in (0..pages.len()).rev() {
+            let pa = pages.as_slice()[i];
+            if pa >= self.int_floor && pa < self.int_top {
+                self.free(pa, 0x1000);
+            }
+        }
+        pages.clear_and_free();
+        if self.vas_pages.iter().all(|e| e.root == 0) {
+            self.vas_pages.clear();
+        }
+        true
     }
 
     #[inline(never)]
@@ -1709,12 +2077,12 @@ impl Ga10xMem {
     /// The child table an MMU v2 directory entry points to, made (zeroed, or initialized to
     /// sparse entries when splitting a `SPARSE_PDE`) from the kernel-side area when absent.
     #[inline(never)]
-    fn pde_child(&mut self, table: u64, off: u64, child_is_pd0: bool) -> Option<u64> {
+    fn pde_child(&mut self, root: u64, table: u64, off: u64, child_is_pd0: bool) -> Option<u64> {
         let e = self.rd64(table + off);
         if (e >> 1) & 3 != 0 {
             return Some(((e >> 8) & ((1 << 46) - 1)) << 12);
         }
-        let child = self.alloc(0x1000, 0x1000)?;
+        let child = self.alloc_vas_page(root)?;
         if e == SPARSE_PDE {
             self.fill_sparse_table(child, child_is_pd0);
         }
@@ -1734,9 +2102,9 @@ impl Ga10xMem {
     #[inline(never)]
     fn ensure_pd1(&mut self, root: u64, va: u64) -> Result<u64, i32> {
         let pd2 = self
-            .pde_child(root, ((va >> 47) & 3) * 8, false)
+            .pde_child(root, root, ((va >> 47) & 3) * 8, false)
             .ok_or(ENOMEM)?;
-        self.pde_child(pd2, ((va >> 38) & 0x1ff) * 8, false)
+        self.pde_child(root, pd2, ((va >> 38) & 0x1ff) * 8, false)
             .ok_or(ENOMEM)
     }
 
@@ -1774,7 +2142,7 @@ impl Ga10xMem {
         }
         let pd1 = self.ensure_pd1(root, va)?;
         let pd0 = self
-            .pde_child(pd1, ((va >> 29) & 0x1ff) * 8, true)
+            .pde_child(root, pd1, ((va >> 29) & 0x1ff) * 8, true)
             .ok_or(ENOMEM)?;
         self.pd0_cache[slot] = (root, key, pd0);
         Ok(pd0)
@@ -1815,9 +2183,11 @@ impl Ga10xMem {
 
     /// Demotes an active 2 MiB PD0 leaf PTE at `pd0 + slot_off` into a 4 KiB Small-PT at `pd0 + slot_off + 8`.
     #[inline(never)]
-    fn demote_2m_to_4k(&mut self, pd0: u64, slot_off: u64) -> Result<u64, i32> {
+    fn demote_2m_to_4k(&mut self, root: u64, pd0: u64, slot_off: u64) -> Result<u64, i32> {
         let low = self.rd64(pd0 + slot_off);
-        let small_pt = self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
+        let small_pt = self
+            .pde_child(root, pd0, slot_off + 8, false)
+            .ok_or(ENOMEM)?;
         if (low & 1) != 0 {
             let base_pa = ((low >> 8) & ((1 << 46) - 1)) << 12;
             let flags = low & !0x003f_ffff_ffff_ff00u64;
@@ -1829,7 +2199,7 @@ impl Ga10xMem {
 
     /// Demotes an active 2 MiB PD0 leaf PTE at `pd0 + slot_off` into a 64 KiB Big-PT at `pd0 + slot_off`.
     #[inline(never)]
-    fn demote_2m_to_64k(&mut self, pd0: u64, slot_off: u64) -> Result<u64, i32> {
+    fn demote_2m_to_64k(&mut self, root: u64, pd0: u64, slot_off: u64) -> Result<u64, i32> {
         let low = self.rd64(pd0 + slot_off);
         let big_pt = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
         if (low & 1) != 0 {
@@ -1840,6 +2210,7 @@ impl Ga10xMem {
                 return Err(e);
             }
         }
+        let big_pt = self.record_or_free_vas_page(root, big_pt)?;
         self.wr64(pd0 + slot_off, pde_vid(big_pt));
         Ok(big_pt)
     }
@@ -1862,6 +2233,7 @@ impl Ga10xMem {
     #[inline(never)]
     fn prepare_small_pt_with_pd0(
         &mut self,
+        root: u64,
         pd0: u64,
         cur_va: u64,
         pt_idx: u64,
@@ -1870,15 +2242,19 @@ impl Ga10xMem {
         let slot_off = ((cur_va >> 21) & 0xff) * 16;
         let low = self.rd64(pd0 + slot_off);
         if (low & 1) != 0 {
-            return self.demote_2m_to_4k(pd0, slot_off);
+            return self.demote_2m_to_4k(root, pd0, slot_off);
         }
         if low == SPARSE_PDE {
-            let small_pt = self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
+            let small_pt = self
+                .pde_child(root, pd0, slot_off + 8, false)
+                .ok_or(ENOMEM)?;
             self.fill_ptes(small_pt, 0, 512, SPARSE_PTE);
             self.wr64(pd0 + slot_off, 0);
             return Ok(small_pt);
         }
-        let small_pt = self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
+        let small_pt = self
+            .pde_child(root, pd0, slot_off + 8, false)
+            .ok_or(ENOMEM)?;
         if (low >> 1) & 3 != 0 {
             let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
             let b0 = pt_idx >> 4;
@@ -1905,16 +2281,16 @@ impl Ga10xMem {
         chunk: u64,
     ) -> Result<u64, i32> {
         let pd0 = self.ensure_pd0(root, cur_va)?;
-        self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)
+        self.prepare_small_pt_with_pd0(root, pd0, cur_va, pt_idx, chunk)
     }
 
     /// The child table a directory entry points to, made (zeroed, from the kernel-side area) when absent.
     #[inline(never)]
-    fn pde_child_v3(&mut self, table: u64, off: u64) -> Option<u64> {
+    fn pde_child_v3(&mut self, root: u64, table: u64, off: u64) -> Option<u64> {
         if let Some(child) = self.pde_target(self.rd64(table + off)) {
             return Some(child);
         }
-        let child = self.alloc(0x1000, 0x1000)?;
+        let child = self.alloc_vas_page(root)?;
         self.wr64(table + off, self.pde(child));
         Some(child)
     }
@@ -1938,7 +2314,7 @@ impl Ga10xMem {
             let (dirs, n) = self.dirs(va);
             let mut pt = root;
             for &off in &dirs[..n] {
-                pt = self.pde_child_v3(pt, off).ok_or(ENOMEM)?;
+                pt = self.pde_child_v3(root, pt, off).ok_or(ENOMEM)?;
             }
             let pte = self.pte(pa, sys, kind, priv_only, read_only);
             self.wr64(pt + ((va >> 12) & 0x1ff) * 8, pte);
@@ -2005,7 +2381,7 @@ impl Ga10xMem {
                 let (dirs, n) = self.dirs(cur_va);
                 let mut pt = root;
                 for &off in &dirs[..n] {
-                    pt = self.pde_child_v3(pt, off).ok_or(ENOMEM)?;
+                    pt = self.pde_child_v3(root, pt, off).ok_or(ENOMEM)?;
                 }
                 for j in 0..chunk {
                     let pte = self.pte(cur_pa + (j << 12), sys, 0, priv_only, read_only);
@@ -2021,7 +2397,7 @@ impl Ga10xMem {
                     cached_pd0 = p;
                     p
                 };
-                let pt = self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)?;
+                let pt = self.prepare_small_pt_with_pd0(root, pd0, cur_va, pt_idx, chunk)?;
                 self.write_vram_ptes(pt, pt_idx, cur_pa, 0x1000, flags, chunk)?;
             }
             done += chunk;
@@ -2088,7 +2464,8 @@ impl Ga10xMem {
         volatile: bool,
     ) -> Result<(), (i32, u64)> {
         if self.v3 {
-            return fw::v3_set_4k(self, root, va, pages_n, true, |i, _| {
+            let mut v3t = V3RootTables { mem: self, root };
+            return fw::v3_set_4k(&mut v3t, root, va, pages_n, true, |i, _| {
                 fw::v3_range_pte(phys_start + (i << 12), false, kind, read_only, volatile)
             })
             .map_err(|done| (ENOMEM, done));
@@ -2138,12 +2515,12 @@ impl Ga10xMem {
                 let n_big = slot_rem >> 4;
                 let big_idx = pt_idx >> 4;
                 let big_pt = if (low & 1) != 0 {
-                    self.demote_2m_to_64k(pd0, slot_off)
+                    self.demote_2m_to_64k(root, pd0, slot_off)
                         .map_err(|e| (e, done))?
                 } else if (low >> 1) & 3 != 0 {
                     ((low >> 8) & ((1 << 46) - 1)) << 12
                 } else {
-                    let p = self.alloc(0x1000, 0x1000).ok_or((ENOMEM, done))?;
+                    let p = self.alloc_vas_page(root).ok_or((ENOMEM, done))?;
                     if low == SPARSE_PDE && high == 0 {
                         self.fill_ptes(p, 0, 32, SPARSE_PTE);
                     }
@@ -2167,7 +2544,7 @@ impl Ga10xMem {
                 slot_rem
             };
             let small_pt = self
-                .prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)
+                .prepare_small_pt_with_pd0(root, pd0, cur_va, pt_idx, chunk)
                 .map_err(|e| (e, done))?;
             self.write_vram_ptes(small_pt, pt_idx, cur_pa, 0x1000, flags, chunk)
                 .map_err(|e| (e, done))?;
@@ -2221,7 +2598,8 @@ impl Ga10xMem {
         volatile: bool,
     ) -> Result<(), (i32, u64)> {
         if self.v3 {
-            return fw::v3_set_4k(self, root, va, dmas.len() as u64, true, |i, _| {
+            let mut v3t = V3RootTables { mem: self, root };
+            return fw::v3_set_4k(&mut v3t, root, va, dmas.len() as u64, true, |i, _| {
                 fw::v3_range_pte(dmas[i as usize], true, kind, read_only, volatile)
             })
             .map_err(|done| (ENOMEM, done));
@@ -2251,7 +2629,7 @@ impl Ga10xMem {
                 p
             };
             let pt = self
-                .prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)
+                .prepare_small_pt_with_pd0(root, pd0, cur_va, pt_idx, chunk)
                 .map_err(|e| (e, done))?;
             let slice = &dmas[done as usize..(done + chunk) as usize];
             self.write_sysmem_ptes(pt, pt_idx, slice, flags)
@@ -2269,7 +2647,8 @@ impl Ga10xMem {
         let mut cur_va = va & !0xfff;
         let mut rem = len.div_ceil(0x1000).saturating_mul(0x1000);
         if self.v3 {
-            return fw::v3_sparsify(self, root, cur_va, rem >> 12).map_err(|_| ENOMEM);
+            let mut v3t = V3RootTables { mem: self, root };
+            return fw::v3_sparsify(&mut v3t, root, cur_va, rem >> 12).map_err(|_| ENOMEM);
         }
         while rem > 0 {
             // Fast path 1: 512 MiB aligned PD1 sparse entry.
@@ -2323,7 +2702,7 @@ impl Ga10xMem {
                 let big_pt = if (low >> 1) & 3 != 0 {
                     ((low >> 8) & ((1 << 46) - 1)) << 12
                 } else {
-                    let p = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+                    let p = self.alloc_vas_page(root).ok_or(ENOMEM)?;
                     self.wr64(pd0 + slot_off, pde_vid(p));
                     p
                 };
@@ -2375,7 +2754,8 @@ impl Ga10xMem {
             .div_ceil(0x1000)
             .saturating_mul(0x1000);
         if self.v3 {
-            return fw::v3_unsparsify(self, root, cur_va, rem >> 12).map_err(|_| ENOMEM);
+            let mut v3t = V3RootTables { mem: self, root };
+            return fw::v3_unsparsify(&mut v3t, root, cur_va, rem >> 12).map_err(|_| ENOMEM);
         }
         while rem > 0 {
             let pd1_rem = 0x2000_0000 - (cur_va & 0x1fff_ffff);
@@ -2433,11 +2813,37 @@ impl Ga10xMem {
         Ok(())
     }
 
+    /// Splits the 2 MiB leaf or 64 KiB entry that `end`, the end of an MMU v2 range to unmap, cuts through. The
+    /// translations stay the same. `keep_sparse`: a sparse 64 KiB entry stays whole.
+    #[inline(never)]
+    fn split_unmap_end(&mut self, root: u64, end: u64, keep_sparse: bool) -> Result<(), i32> {
+        let pt_idx = (end >> 12) & 0x1ff;
+        if pt_idx == 0 {
+            return Ok(());
+        }
+        let Some(pd0) = self.find_pd0(root, end) else {
+            return Ok(());
+        };
+        let low = self.rd64(pd0 + ((end >> 21) & 0xff) * 16);
+        let mut cut = (low & 1) != 0;
+        if !cut && (low >> 1) & 3 != 0 && pt_idx & 0xf != 0 {
+            let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
+            let entry = self.rd64(big_pt + (pt_idx >> 4) * 8);
+            cut = (entry & 1) != 0 || (entry == SPARSE_PTE && !keep_sparse);
+        }
+        if cut {
+            self.prepare_small_pt_with_pd0(root, pd0, end, pt_idx, 1)?;
+        }
+        Ok(())
+    }
+
     /// Clears `pages_n` 4 KiB-equivalent VA pages starting at `va` across 2 MiB leaf PTEs,
     /// 64 KiB Big-PTs, and 4 KiB Small-PTs (demoting cleanly on partial unmaps). When
     /// `restore_sparse` is true, unmapped entries revert to `SPARSE_PTE` (`0x8`) instead of `0`.
     /// Propagates demotion allocation errors on partial unmaps while keeping whole-leaf clears
-    /// allocation-free.
+    /// allocation-free. After such an error the whole range is still mapped: only the pages the range's ends cut
+    /// through need a table, the end's is made first and the start's before the first clear. `EINVAL`, with nothing
+    /// changed, for a range whose end is not a 64-bit address.
     #[inline(never)]
     pub fn unmap4k_range_opt(
         &mut self,
@@ -2446,14 +2852,25 @@ impl Ga10xMem {
         pages_n: u64,
         restore_sparse: bool,
     ) -> Result<(), i32> {
+        // An empty range has no end to split at.
+        if pages_n == 0 {
+            return Ok(());
+        }
+        let end = pages_n
+            .checked_mul(0x1000)
+            .and_then(|bytes| va.checked_add(bytes))
+            .ok_or(EINVAL)?;
         if self.v3 {
             let fill = if restore_sparse {
                 mmu_v3::make_sparse_pte()
             } else {
                 0
             };
-            return fw::v3_set_4k(self, root, va, pages_n, false, |_, _| fill).map_err(|_| ENOMEM);
+            let mut v3t = V3RootTables { mem: self, root };
+            return fw::v3_set_4k(&mut v3t, root, va, pages_n, false, |_, _| fill)
+                .map_err(|_| ENOMEM);
         }
+        self.split_unmap_end(root, end, restore_sparse)?;
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
@@ -2479,7 +2896,7 @@ impl Ga10xMem {
                     if pt_idx == 0 && chunk == 512 {
                         self.wr64(pd0 + slot_off, fill_val);
                     } else {
-                        let small_pt = self.demote_2m_to_4k(pd0, slot_off)?;
+                        let small_pt = self.demote_2m_to_4k(root, pd0, slot_off)?;
                         self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
                     }
                 } else {
@@ -2498,14 +2915,16 @@ impl Ga10xMem {
                             } else {
                                 let entry = self.rd64(big_pt + bi * 8);
                                 if (entry & 1) != 0 {
-                                    let small_pt =
-                                        self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
+                                    let small_pt = self
+                                        .pde_child(root, pd0, slot_off + 8, false)
+                                        .ok_or(ENOMEM)?;
                                     created_small = true;
                                     self.demote_64k_to_4k(big_pt, small_pt, bi)?;
                                     self.fill_ptes(small_pt, u_start, u_end - u_start, fill_val);
                                 } else if entry == SPARSE_PTE && !restore_sparse {
-                                    let small_pt =
-                                        self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
+                                    let small_pt = self
+                                        .pde_child(root, pd0, slot_off + 8, false)
+                                        .ok_or(ENOMEM)?;
                                     created_small = true;
                                     self.fill_ptes(small_pt, b_start, 16, SPARSE_PTE);
                                     self.wr64(big_pt + bi * 8, 0);
@@ -2582,18 +3001,23 @@ impl Ga10xMem {
     }
 }
 
-impl fw::V3Tables for Ga10xMem {
+struct V3RootTables<'a> {
+    mem: &'a mut Ga10xMem,
+    root: u64,
+}
+
+impl fw::V3Tables for V3RootTables<'_> {
     fn rd64(&self, pa: u64) -> u64 {
-        Ga10xMem::rd64(self, pa)
+        Ga10xMem::rd64(self.mem, pa)
     }
     fn wr64(&mut self, pa: u64, v: u64) {
-        Ga10xMem::wr64(self, pa, v)
+        Ga10xMem::wr64(self.mem, pa, v)
     }
     fn alloc_table(&mut self) -> Option<u64> {
-        self.alloc(0x1000, 0x1000)
+        self.mem.alloc_vas_page(self.root)
     }
     fn tables_in_vidmem(&self) -> bool {
-        !self.zero_fb
+        !self.mem.zero_fb
     }
 }
 
@@ -2772,6 +3196,24 @@ mod tests {
         mem.free(next, 0x1000);
         mem.free(buf, 0x2000);
 
+        // Page tables come from the window only, from its top down, zeroed, until it is full.
+        assert_eq!(mem.alloc_pt(), None);
+        let (free, top) = (mem.int_used, mem.int_top);
+        mem.pt_wc = true;
+        mem.pt_wc_floor = top - (70 << 12);
+        mem.fill(top - 0x1000, u32::MAX, 0x1000).unwrap();
+        for i in 1..=70u64 {
+            let page = mem.alloc_pt().expect("a page in the window");
+            assert_eq!(page, top - (i << 12));
+            assert_eq!(mem.rd32(page + 0xffc), 0);
+        }
+        assert_eq!(mem.alloc_pt(), None);
+        mem.free(top - 0x5000, 0x1000);
+        assert_eq!(mem.alloc_pt(), Some(top - 0x5000));
+        mem.free(top - (70 << 12), 70 << 12);
+        assert_eq!(mem.int_used, free);
+        mem.pt_wc = false;
+
         // Server-reserved VAS PDEs use GMMU_APERTURE_SYS_COH (4) and coherent-sysmem v3 PDEs.
         let mut params = [0u8; 0xb8];
         let root = mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
@@ -2842,8 +3284,11 @@ mod tests {
             let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
             mem.init_zero_fb_sized(pci, info, v3, false, &mut sys_pool, 1 << 20)
                 .expect("init_zero_fb");
-            let root_s = mem.alloc(0x1000, 0x1000).unwrap();
-            let root_b = mem.alloc(0x1000, 0x1000).unwrap();
+            let [root_s, root_b] = [(); 2].map(|()| {
+                let root = mem.alloc(0x1000, 0x1000).unwrap();
+                mem.register_vas_pages(root, &[root]).unwrap();
+                root
+            });
 
             let mut off = 0u64;
             while off < bytes {

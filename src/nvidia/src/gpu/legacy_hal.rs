@@ -118,13 +118,18 @@ impl LegacyHal {
     }
 }
 
-/// Maxwell (`GM107`..`GM206`) & Pascal (`GP100`..`GP108`) chip identification
-/// and HAL capability profiles.
+/// Kepler (`GK104`..`GK107`), Maxwell (`GM107`..`GM206`) & Pascal (`GP100`..`GP108`)
+/// chip identification and HAL capability profiles. Kepler identity is sourced from
+/// the NVIDIA 470.256.02 oracle and kept in a separate profile table; its pre-GSP
+/// HAL is refused before any register write or firmware request.
 pub mod chip {
-    use super::MAXWELL_PASCAL_PROFILES;
+    use super::{KEPLER_PROFILES, MAXWELL_PASCAL_PROFILES};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ChipId {
+        Gk104,
+        Gk106,
+        Gk107,
         Gm107,
         Gm108,
         Gm200,
@@ -139,6 +144,13 @@ pub mod chip {
     }
 
     impl ChipId {
+        /// Kepler GK10x (`PMC_BOOT_42` arch `0x0e`, impls 4/6/7). These parts
+        /// predate the 580.178.04 baseline; identity/classes come from 470.256.02
+        /// and the pre-GSP boot path refuses them with `-EOPNOTSUPP`.
+        pub const fn is_kepler(self) -> bool {
+            matches!(self, Self::Gk104 | Self::Gk106 | Self::Gk107)
+        }
+
         pub const fn is_maxwell(self) -> bool {
             matches!(
                 self,
@@ -151,9 +163,10 @@ pub mod chip {
         }
 
         /// Maxwell/Pascal lack Volta's `0xc361` doorbell (`_nv040435rm`) and use BAR1 USERD
-        /// (`GP_PUT` at `+0x8c`, `_nv027839rm`).
+        /// (`GP_PUT` at `+0x8c`, `_nv027839rm`). Kepler's USERD path is not established by
+        /// the 470 REA yet, so it stays false until ported.
         pub const fn uses_bar1_userd(self) -> bool {
-            true
+            !self.is_kepler()
         }
 
         /// Maxwell/Pascal do not support Volta SCG subcontexts (`VEID != 0`).
@@ -162,8 +175,10 @@ pub mod chip {
         }
 
         /// Per-chip pre-GSP firmware pack name for Maxwell/Pascal bring-up.
+        /// Kepler has no 580.178.04 pack; its name is an identifier only.
         pub const fn firmware_pack_name(self) -> &'static str {
             match self {
+                Self::Gk104 | Self::Gk106 | Self::Gk107 => "kepler.fw",
                 Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => "gm20x.fw",
                 Self::Gp100 => "gp100.fw",
                 Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => "gp10x.fw",
@@ -174,6 +189,9 @@ pub mod chip {
         /// Names the `request_firmware` path and `tools/extract_gv100_firmware.py`.
         pub const fn missing_firmware_log(self) -> &'static [u8] {
             match self {
+                Self::Gk104 | Self::Gk106 | Self::Gk107 => {
+                    b"pre-gsp firmware: Kepler GK10x has no 580.178.04 pack; the 470.256.02 HAL port has not landed, so first open is refused with -EOPNOTSUPP before firmware is requested\0"
+                }
                 Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => {
                     b"pre-gsp firmware: nvidia-rs/580.178.04/gm20x.fw failed; extract with tools/extract_gv100_firmware.py --family gm20x, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
                 }
@@ -205,6 +223,8 @@ pub mod chip {
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
         pub const fn acr_firmware_bundles(self) -> Option<(u32, u32)> {
             match self {
+                // Kepler GK10x: ACR/SEC2 absent on GK107 (470 REA B3); no 580 pack.
+                Self::Gk104 | Self::Gk106 | Self::Gk107 => None,
                 Self::Gm107 | Self::Gm108 => None,
                 Self::Gm200 | Self::Gm204 | Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
                 Self::Gp100 => Some((0x0114_3290, 0x0114_31b8)),
@@ -219,7 +239,10 @@ pub mod chip {
         }
 
         pub const fn is_pascal(self) -> bool {
-            !self.is_maxwell()
+            matches!(
+                self,
+                Self::Gp100 | Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108
+            )
         }
     }
 
@@ -271,6 +294,13 @@ pub mod chip {
             }
             i += 1;
         }
+        let mut i = 0;
+        while i < KEPLER_PROFILES.len() {
+            if KEPLER_PROFILES[i].hal_index == hal_index {
+                return Some(&KEPLER_PROFILES[i]);
+            }
+            i += 1;
+        }
         None
     }
 
@@ -283,15 +313,27 @@ pub mod chip {
             }
             i += 1;
         }
+        let mut i = 0;
+        while i < KEPLER_PROFILES.len() {
+            let p = &KEPLER_PROFILES[i];
+            if p.arch == arch && p.impl_id == impl_id {
+                return Some(p);
+            }
+            i += 1;
+        }
         None
     }
 
-    /// Decode `NV_PMC_BOOT_0` (`0x000000`) / `NV_PMC_BOOT_42` (`0x0000a8`) into a
-    /// Maxwell/Pascal profile. On Maxwell/Pascal, `boot_0[28:24]` is arch (`0x11`/`0x12`/`0x13`)
-    /// and `boot_0[23:20]` is impl; when `boot_42` is populated, `boot_42[28:24]` / `[23:20]`
-    /// carry the same fields.
+    /// Decode `NV_PMC_BOOT_0` (`0x000000`) / `NV_PMC_BOOT_42` (`0x0000a8` for
+    /// Maxwell/Pascal, `0x000a00` for Kepler) into a chip profile. `boot_0[28:24]`
+    /// is arch (`0x0e` Kepler, `0x11`/`0x12`/`0x13` Maxwell/Pascal) and
+    /// `boot_0[23:20]` is impl; when `boot_42` is populated, `boot_42[28:24]` /
+    /// `[23:20]` carry the same fields. A `boot_42` that is not a register value is
+    /// ignored: GK107's `0xa8` reads `0xbad0011f`, so Kepler identity comes from
+    /// `boot_0` or the `0xa00` word, never `0xa8`.
     pub fn profile_for_pmc_boot(boot0: u32, boot42: u32) -> Option<&'static ChipProfile> {
-        let word = if (boot42 >> 24) & 0x1f != 0 {
+        let readable = boot42 != u32::MAX && (boot42 >> 20) != 0xbad;
+        let word = if readable && (boot42 >> 24) & 0x1f != 0 {
             boot42
         } else {
             boot0
@@ -306,6 +348,13 @@ pub mod chip {
         while i < MAXWELL_PASCAL_PROFILES.len() {
             if MAXWELL_PASCAL_PROFILES[i].id == id {
                 return &MAXWELL_PASCAL_PROFILES[i];
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < KEPLER_PROFILES.len() {
+            if KEPLER_PROFILES[i].id == id {
+                return &KEPLER_PROFILES[i];
             }
             i += 1;
         }
@@ -2270,6 +2319,92 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn kepler_gk10x_profiles_match_470_identity_and_fail_closed_fields() {
+        assert_eq!(KEPLER_PROFILES.len(), 3);
+        for (id, arch, implementation_id, hal, gr, compute, copy, gpfifo) in [
+            (
+                chip::ChipId::Gk104,
+                0x0e,
+                0x04,
+                0x0f,
+                0xa097,
+                0xa0c0,
+                0xa0b5,
+                0xa06f,
+            ),
+            (
+                chip::ChipId::Gk106,
+                0x0e,
+                0x06,
+                0x10,
+                0xa097,
+                0xa0c0,
+                0xa0b5,
+                0xa06f,
+            ),
+            (
+                chip::ChipId::Gk107,
+                0x0e,
+                0x07,
+                0x11,
+                0xa097,
+                0xa0c0,
+                0xa0b5,
+                0xa06f,
+            ),
+        ] {
+            let p = chip::profile_for_chip(id);
+            assert_eq!(p.id, id);
+            assert!(id.is_kepler());
+            assert!(!id.is_maxwell());
+            assert!(!id.is_pascal());
+            assert!(!id.uses_bar1_userd());
+            assert_eq!(
+                (p.arch, p.impl_id, p.hal_index),
+                (arch, implementation_id, hal)
+            );
+            assert_eq!(p.mmu_version, chip::MmuVersion::V1);
+            assert_eq!(p.va_bits, 40);
+            assert!(!p.supports_sparse);
+            assert!(!p.supports_per_vas_big_page);
+            assert_eq!(p.acr_target, chip::AcrFalconTarget::None);
+            assert_eq!(p.acr_bundle_offset, 0);
+            assert!(!p.pmu_pri_reset);
+            assert_eq!(p.runlist_entry_bytes, 0);
+            assert_eq!(p.max_channels, 0);
+            assert_eq!(p.fault_buffer_class, 0);
+            assert_eq!(
+                (p.gr_class, p.compute_class, p.copy_class, p.gpfifo_class),
+                (gr, compute, copy, gpfifo)
+            );
+            assert_eq!(id.firmware_pack_name(), "kepler.fw");
+            assert!(id.missing_firmware_log().ends_with(&[0]));
+            assert_eq!(id.acr_firmware_bundles(), None);
+            let boot0 = ((arch as u32) << 24) | ((implementation_id as u32) << 20);
+            assert_eq!(chip::profile_for_pmc_boot(boot0, 0).unwrap().id, id);
+            let boot42 = boot0;
+            assert_eq!(chip::profile_for_pmc_boot(0, boot42).unwrap().id, id);
+            assert_eq!(
+                chip::profile_for_arch_impl(arch, implementation_id)
+                    .unwrap()
+                    .id,
+                id
+            );
+            assert_eq!(chip::profile_for_hal_index(hal).unwrap().id, id);
+        }
+        // The NVS 510 words: `0xa8` is an error value there and must not hide `boot_0`.
+        for unreadable in [0xbad0_011f, u32::MAX] {
+            let profile = chip::profile_for_pmc_boot(0x0e73_d0a2, unreadable);
+            assert_eq!(profile.unwrap().id, chip::ChipId::Gk107);
+        }
+        // Kepler capability fields never enter Maxwell/Pascal paths.
+        assert!(chip::profile_for_arch_impl(0x11, 0x07).unwrap().id == chip::ChipId::Gm107);
+        assert!(chip::profile_for_arch_impl(0x0e, 0x08).is_none());
+        assert!(!chip::ChipId::Gm107.is_pascal());
+        assert!(chip::ChipId::Gp108.is_pascal());
     }
 
     #[test]

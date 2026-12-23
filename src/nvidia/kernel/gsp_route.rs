@@ -125,7 +125,7 @@ fn post_os_file_data(
     info16: u16,
 ) -> bool {
     #[cfg(test)]
-    if tests::event_data_queue_fail() {
+    if tests::event_data_queue_fail(owner) {
         return false;
     }
     #[cfg(test)]
@@ -144,6 +144,11 @@ fn post_os_file_data(
 /// Whether the GPU's Xid lines may print now: stock writes the notifier before the Xid is reported, so the lines wait
 /// while the head record is busy, for a bounded time counted from the first busy pass whichever records are busy in
 /// turn ([`crate::ga10x_gsp::RcXidHold::busy`]); a pass that writes every record ends the wait.
+///
+/// stock divergence SD-32 (docs/STOCK_DIVERGENCES.md): a busy head also holds the later records of the GPU, those
+/// of other channels and clients included, and their channel, client and subdevice notifications wait with it.
+/// Stock has no busy state (it writes and notifies when the record arrives); letting later records pass would
+/// reorder the subdevice notifications and hand a SINGLE action to a later fault, so the queue keeps one order.
 #[must_use]
 fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &mut Ga10xGpu,
@@ -157,7 +162,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
             |g, client, err_ctxdma, err_ctxdma_id| {
                 notify_error_notifier_listeners(g, gpu, classes, client, err_ctxdma, err_ctxdma_id)
             },
-            |g, client, channel| notify_object_events(g, gpu, classes, client, channel, 0, (0, 0)),
+            |g, client, channel| notify_channel_error_events(g, gpu, classes, client, channel),
         );
         if outcome == objs::RcOutcome::Busy {
             let hold = g.rc_busy_holds_xids(crate::ga10x_gsp::now_ns());
@@ -177,13 +182,18 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         }
         g.pop_rc_notify();
         match outcome {
-            objs::RcOutcome::NotifySubdevices => notify_subdevices(
-                g,
-                gpu,
-                classes,
-                NV2080_NOTIFIERS_RC_ERROR,
-                (rc.except_type, rc.partition),
-            ),
+            objs::RcOutcome::NotifySubdevices => {
+                let mut ring_full = false;
+                let _ = notify_subdevices(
+                    g,
+                    gpu,
+                    classes,
+                    NV2080_NOTIFIERS_RC_ERROR,
+                    &Delivery::list(rc.except_type, rc.partition),
+                    &mut ring_full,
+                    rc.queued_at,
+                );
+            }
             objs::RcOutcome::Busy | objs::RcOutcome::Stopped(0) => {}
             objs::RcOutcome::Stopped(st) => trace(
                 b"RC: CPU-RM handling stopped (chid, type, status)\0",
@@ -206,47 +216,227 @@ fn schedule_events_later() {
     unsafe { nv_rs_rmapi_engine_events_later() };
 }
 
-fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
-    g: &Ga10xGpu,
+/// What one notification hands an event, as stock's two paths do (unix `os.c`, 615.71.09):
+/// `osNotifyEvent` (one event) gives a kernel callback the caller's `Data`/`Status` and no event data and an OS event
+/// `info32`/`info16` 0; `osEventNotificationWithInfo` (a list) gives a callback the event data with `Data` 0 and
+/// `NV_OK`, and an OS event the caller's `info32`/`info16`.
+#[derive(Clone, Copy)]
+struct Delivery {
+    /// A kernel callback's `Data` and `Status`.
+    kcb: (u32, u32),
+    /// An OS event's `info32` and `info16`.
+    info: (u32, u16),
+    /// The first event data words a kernel callback gets (the record's `eventData`, e.g. `Nv2080HotplugNotification`'s
+    /// plug and unplug masks), and how many arrived.
+    ev_data: ([u32; 2], u8),
+    /// Whether a full callback ring may grow the deferred table (`queue_or_defer_kcb_inner`).
+    growable: bool,
+}
+
+impl Delivery {
+    /// `osEventNotificationWithInfo(info32, info16)` without event data.
+    const fn list(info32: u32, info16: u16) -> Self {
+        Self {
+            kcb: (0, 0),
+            info: (info32, info16),
+            ev_data: ([0, 0], 0),
+            growable: true,
+        }
+    }
+}
+
+/// The `0x78`/`0x7e` kernel callback record of `e` for delivery `d`.
+fn event_kernel_cb(
     gpu: u32,
+    e: &nv_rs_core::rmapi::event::Event,
+    d: &Delivery,
+) -> crate::ga10x_events::PendingKernelCb {
+    crate::ga10x_events::PendingKernelCb {
+        gpu,
+        client: e.client,
+        class: e.class,
+        h_event: e.handle,
+        data: d.kcb.0,
+        status: d.kcb.1,
+        callback_fn: e.callback_fn,
+        callback_arg: e.callback_arg,
+        ev_data: d.ev_data.0,
+        ev_data_words: d.ev_data.1,
+    }
+}
+
+/// Posts an OS event as both of stock's paths do (`os.c:1451-1509`): a dataless post when the
+/// event asked for no data (`NV01_EVENT_WITHOUT_EVENT_DATA`), else the data record with
+/// `info32`/`info16`. Returns false when the record could not be queued.
+fn post_os_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
     events: &nv_rs_core::rmapi::event::Table<A>,
     e: &nv_rs_core::rmapi::event::Event,
-    data: u32,
-    (info32, info16): (u32, u16),
-    kcb_ring_full: &mut bool,
-    queued_kcb: &mut bool,
+    info32: u32,
+    info16: u16,
 ) -> bool {
-    if e.callback_fn != 0 {
-        let cb = crate::ga10x_events::PendingKernelCb {
-            gpu,
-            client: e.client,
-            class: e.class,
-            h_event: e.handle,
-            data,
-            status: 0,
-            callback_fn: e.callback_fn,
-            callback_arg: e.callback_arg,
-            ev_data: [0, 0],
-            ev_data_words: 0,
-        };
-        if !queue_or_defer_kcb_inner(g, gpu, cb, kcb_ring_full, true) {
-            return false;
-        }
-        *queued_kcb = true;
-    } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
-        if (e.notify_index & nv_rs_core::rmapi::event::FLAG_WITHOUT_EVENT_DATA) != 0 {
-            post_os_file(os.file);
-        } else if !post_os_file_data(
+    let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) else {
+        return true;
+    };
+    if (e.notify_index & nv_rs_core::rmapi::event::FLAG_WITHOUT_EVENT_DATA) != 0 {
+        post_os_file(os.file);
+        true
+    } else {
+        post_os_file_data(
             os.file,
             e.handle,
             e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK,
             info32,
             info16,
-        ) {
+        )
+    }
+}
+
+fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &Ga10xGpu,
+    gpu: u32,
+    events: &nv_rs_core::rmapi::event::Table<A>,
+    e: &nv_rs_core::rmapi::event::Event,
+    d: &Delivery,
+    kcb_ring_full: &mut bool,
+    queued_kcb: &mut bool,
+) -> bool {
+    let (info32, info16) = d.info;
+    if e.callback_fn != 0 {
+        let cb = event_kernel_cb(gpu, e, d);
+        if !queue_or_defer_kcb_inner(g, gpu, cb, kcb_ring_full, d.growable) {
             return false;
         }
+        *queued_kcb = true;
+    } else if !post_os_event(events, e, info32, info16) {
+        return false;
     }
     true
+}
+
+/// Delivers `NV2080_CTRL_CMD_EVENT_SET_TRIGGER_FIFO`'s HOST engine notification on a
+/// GPU without a GA10x slot (pre-GSP): `_gpuEngineEventNotificationListNotify`
+/// (`event_notification.c:279-443`) as `engineNonStallIntrNotifyEvent(pGpu,
+/// RM_ENGINE_TYPE_HOST, hEvent)` calls it (`subdevice_ctrl_event_kernel.c:65-75`).
+/// Every listener of `gpu`'s HOST non-stall list is posted, or only the one whose
+/// handle is `h_event`; stock compares the handle alone, not the owning client.
+///
+/// Kernel callbacks go to the GPU-independent `SEMSURF_KCB` queue (there is no per-GPU
+/// KCB ring without a GA10x slot); it is dispatched outside the RM locks by
+/// `nv_rs_gpu_dispatch_pending_kcbs`. Semaphore waiters share that queue, and userspace can
+/// repeat this control in a loop, so a listener holds one slot at most. A callback the full
+/// queue refuses is marked on its event and queued by the next deferred pass
+/// ([`retry_host_engine_notifications`]).
+fn notify_host_engine_list(
+    events: &mut nv_rs_core::rmapi::event::Table<impl nv_rs_core::rmapi::slab::RmAlloc>,
+    gpu: u32,
+    h_event: u32,
+) {
+    let mut queued_kcb = false;
+    let mut kcb_ring_full = false;
+    let mut idx = 0;
+    while idx < events.events.len() {
+        let Some(e) = events.events.get(idx) else {
+            idx += 1;
+            continue;
+        };
+        if nv_rs_core::rmapi::event::host_engine_listener(&e, gpu, h_event) {
+            if e.callback_fn == 0 {
+                let _ = post_os_event(events, &e, 0, 0);
+            } else {
+                let queued = crate::ga10x_events::SEMSURF_KCB
+                    .queue_once(event_kernel_cb(gpu, &e, &Delivery::list(0, 0)));
+                queued_kcb |= queued;
+                kcb_ring_full |= !queued;
+                // One mark per listener: the deferred pass retries it, a queued delivery clears it.
+                if let Some(Some(slot)) = events.events.get_mut(idx) {
+                    slot.host_trigger_pending = !queued;
+                }
+            }
+        }
+        idx += 1;
+    }
+    if queued_kcb || kcb_ring_full {
+        schedule_events_later();
+    }
+}
+
+/// Retries the HOST engine notifications a trigger could not queue because `SEMSURF_KCB` was
+/// full ([`notify_host_engine_list`]): one mark per listener, so repeated triggers coalesce into
+/// one delivered callback. Runs under the RM API node's lock in the deferred event pass
+/// (`rmapi_node.c` `nv_rs_rmapi_events_retry_fn` -> [`nv_rs_gpu_events_retry`]). The callback is
+/// rebuilt from the live event record, so a freed event or client leaves no stale pointer, and a
+/// removed GPU's marks are cleared by `GpuClasses::remove_gpu_except`.
+///
+/// Returns whether a mark still waits for a slot, so the caller schedules another pass: each
+/// pass is followed by the post-lock `SEMSURF_KCB` dispatch, which frees the slots a retry could
+/// not use.
+fn retry_host_engine_notifications<A: nv_rs_core::rmapi::slab::RmAlloc>(
+    events: &mut nv_rs_core::rmapi::event::Table<A>,
+) -> bool {
+    let stopped = crate::ga10x_events::SEMSURF_KCB.is_stopped();
+    let mut waiting = false;
+    for e in events.events.iter_mut().flatten() {
+        if !e.host_trigger_pending {
+            continue;
+        }
+        let gpu = e.gpu_id;
+        if stopped || e.callback_fn == 0 {
+            e.host_trigger_pending = false;
+        } else if crate::ga10x_events::SEMSURF_KCB
+            .queue_once(event_kernel_cb(gpu, e, &Delivery::list(0, 0)))
+        {
+            e.host_trigger_pending = false;
+        } else {
+            waiting = true;
+        }
+    }
+    waiting
+}
+
+/// The RM_CONTROL escape carrying `NV2080_CTRL_CMD_EVENT_SET_TRIGGER_FIFO`:
+/// [`pre`] handles it even with no GA10x slot active, since a pre-GSP GPU has none.
+pub(crate) fn host_event_trigger_control(escape: u32, top: &[u8]) -> bool {
+    escape == nv_rs_core::rmapi::escape::RM_CONTROL
+        && top.len() >= 32
+        && rd(top, 8) == nv_rs_core::rmapi::ctrl_ext7::CMD_SUBDEV_0308
+}
+
+/// `NV2080_CTRL_CMD_EVENT_SET_TRIGGER_FIFO` (4 B: `hEvent` at +0) on a GPU without a
+/// GSP session: stock's `subdeviceCtrlCmdEventSetTriggerFifo_IMPL`
+/// (`subdevice_ctrl_event_kernel.c:65-75`) always answers NV_OK and wakes the HOST
+/// non-stall listeners, ignoring the status of the notification.
+///
+/// `Some(ioctl result)` when handled; `None` leaves the control to the GSP mirror path
+/// or to the core RM's own answer.
+fn native_event_set_trigger_fifo(
+    node: &mut Node,
+    owner: u64,
+    top: &mut [u8],
+    params: &mut [u8],
+) -> Option<i32> {
+    if params.len() != 4 {
+        // a wrong length was already refused by prepare(); leave anything else to the core
+        return None;
+    }
+    if rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED != 0 {
+        // the core refuses serialized parameters
+        return None;
+    }
+    let (client, object) = (rd(top, 0), rd(top, 4));
+    if node.server.client_owner(client) != Some(owner) {
+        return None;
+    }
+    let entry = node.classes.find(client, object)?;
+    if entry.kind != nv_rs_core::rmapi::gpu::Kind::Subdevice {
+        return None;
+    }
+    let gpu = entry.gpu_id;
+    if crate::ga10x::is_ga10x(gpu) || crate::gsp_bringup::has_session_for(gpu) {
+        return None;
+    }
+    notify_host_engine_list(&mut node.classes.events, gpu, rd(params, 0));
+    wr(top, 28, 0);
+    Some(0)
 }
 
 /// Posts index-0 listeners registered on a channel's error `NV01_CONTEXT_DMA` (`err_ctxdma`)
@@ -283,8 +473,13 @@ fn notify_error_notifier_listeners<const N: usize, A: nv_rs_core::rmapi::slab::R
             gpu,
             events,
             e,
-            err_ctxdma,
-            (0, 0),
+            // `notifyEvents(..., Data = the context DMA's handle)` -> `osNotifyEvent`
+            &Delivery {
+                kcb: (err_ctxdma, 0),
+                info: (0, 0),
+                ev_data: ([0, 0], 0),
+                growable: true,
+            },
             &mut kcb_ring_full,
             &mut queued_kcb,
         ) {
@@ -308,49 +503,154 @@ fn set_notification_is_host_nonstall(node: &Node, client: u32, object: u32, ev_i
         })
 }
 
-/// `subdeviceCtrlCmdEventSetNotification_IMPL` after GSP-RM accepted the forwarded request (`IS_FW_CLIENT`): CPU-RM's
-/// own action for the index, SINGLE or REPEAT only from DISABLE (else `NV_ERR_INVALID_STATE`), DISABLE always.
-/// Returns the status the control ends with.
-fn record_subdevice_action(gpu: u32, client: u32, subdevice: u32, ev_idx: u32, action: u32) -> u32 {
-    // SAFETY: `NONSTALL_ACTIONS` changes only under the RM API node lock, which the control path calling this holds;
-    // the shared borrow ends with `current`, before `nonstall_action_fits` and `set_nonstall_action` borrow it again.
-    let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-    let current = table
+/// CPU-RM's notification action of `client`'s object `object` on `gpu` for `ev_idx` (`Subdevice::notifyActions`,
+/// `DisplayApi::pNotifyActions`); DISABLE when none was set.
+fn notify_action(gpu: u32, client: u32, object: u32, ev_idx: u32) -> u32 {
+    // SAFETY: the callers hold the RM API node lock, and the slice is dropped before this returns.
+    unsafe { nonstall_actions() }
         .iter()
-        .find(|e| e.used && e.gpu == gpu && e.client == client && e.source == subdevice && e.ev_idx == ev_idx)
-        .map_or(NOTIFY_ACTION_DISABLE, |e| e.action);
+        .find(|e| e.is(gpu, client, object, ev_idx))
+        .map_or(NOTIFY_ACTION_DISABLE, |e| e.action)
+}
+
+/// The action transition of `subdeviceCtrlCmdEventSetNotification_IMPL` (after GSP-RM accepted the forwarded request,
+/// `IS_FW_CLIENT`) and `dispapiCtrlCmdEventSetNotification_IMPL`: SINGLE or REPEAT only from DISABLE (else
+/// `NV_ERR_INVALID_STATE`) and only when the event is bound (`bound`; a display API's `hEvent` must be on its list,
+/// `bindEventNotificationToSubdevice`, else `NV_ERR_INVALID_STATE`), DISABLE always, anything else
+/// `NV_ERR_INVALID_ARGUMENT`. Returns the status the control ends with.
+fn record_notify_action(gpu: u32, client: u32, object: u32, ev_idx: u32, action: u32, bound: bool) -> u32 {
     match action {
-        1 | 2 if current != NOTIFY_ACTION_DISABLE => ST_INVALID_STATE,
-        1 | 2 if !nonstall_action_fits(gpu, client, subdevice, ev_idx) => ST_INSUFFICIENT_RESOURCES,
+        1 | 2 if notify_action(gpu, client, object, ev_idx) != NOTIFY_ACTION_DISABLE => ST_INVALID_STATE,
+        1 | 2 if !bound => ST_INVALID_STATE,
+        1 | 2 if !nonstall_action_fits(gpu, client, object, ev_idx) => ST_INSUFFICIENT_RESOURCES,
         // DISABLE frees the record, if there is one ([`set_nonstall_action`])
+        // the record has room (above): it is kept
         0..=2 => {
-            set_nonstall_action(client, gpu, subdevice, ev_idx, action);
+            let _ = set_nonstall_action(client, gpu, object, ev_idx, action);
             0
         }
         _ => ST_INVALID_ARGUMENT,
     }
 }
 
-/// `NONSTALL_ACTIONS` can keep an action for `client`'s `source` index `ev_idx` on `gpu`: it has its record, or a free
-/// one. Stock keeps a subdevice's actions in an array of its own (`Subdevice::notifyActions`), which never runs full;
-/// the shared table here can, with SINGLE and REPEAT actions only (DISABLE holds no record).
+/// `NONSTALL_ACTIONS` can keep an action for `client`'s `source` index `ev_idx` on `gpu`: it has its record, or room
+/// for one (grown here when it has none). Stock keeps an object's actions in an array of its own
+/// (`Subdevice::notifyActions`, `DisplayApi::pNotifyActions`), which never runs full; the shared table here grows with
+/// the SINGLE and REPEAT actions (DISABLE holds no record), and only a failed allocation leaves it without room.
 fn nonstall_action_fits(gpu: u32, client: u32, source: u32, ev_idx: u32) -> bool {
-    // SAFETY: `NONSTALL_ACTIONS` changes only under the RM API node lock, which the controls calling this hold; the
-    // shared borrow ends before any write.
-    let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-    table
-        .iter()
-        .any(|e| !e.used || (e.gpu == gpu && e.client == client && e.source == source && e.ev_idx == ev_idx))
+    // SAFETY: the controls calling this hold the RM API node lock; the borrow ends before this returns.
+    let table = unsafe { nonstall_actions_mut() };
+    table.iter().any(|e| e.is(gpu, client, source, ev_idx)) || table.reserve_one()
 }
+
+/// One `EVENT_POST_EVENT` as `_kgspRpcPostEvent` sends it (kernel_gsp.c 580.178.04:519-573, 615.71.09:632-708):
+/// nothing unless `(hClient, hEvent)` names an event (on this GPU; `CliGetEventInfo`, else `NV_ERR_OBJECT_NOT_FOUND`).
+/// Without `bNotifyList`, that one event (`osNotifyEvent` with the record's `data` and `status`). With it, the
+/// subdevices (`gpuNotifySubDeviceEvent`); from 615.71.09 only for an event on a subdevice, and the notifier's own
+/// list (`osEventNotificationWithInfo`) for any other. Every driver profile (615.71.09 and later) has the 615 handler,
+/// the 580.178.04 base does not.
+fn deliver_gsp_post<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &Ga10xGpu,
+    gpu: u32,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+    pe: &crate::ga10x_gsp::PostedEvent,
+    kcb_ring_full: &mut bool,
+) {
+    let events = &classes.events;
+    // `gpu`'s GSP-RM posted the record, so only an event on `gpu` is its target. The same (hClient, hEvent) can name
+    // another owner's event on another GPU: a client whose free this GSP-RM refused keeps its firmware events (and
+    // their posts) after `close` forgets it, and its handles are free for reuse.
+    let Some(ev) = events
+        .events
+        .iter()
+        .flatten()
+        .find(|e| e.gpu_id == gpu && e.client == pe.client && e.handle == pe.event)
+    else {
+        trace(
+            b"GSP post for no registered event dropped (client, event, index)\0",
+            pe.client,
+            pe.event,
+            pe.notify_index,
+            0,
+        );
+        return;
+    };
+    let idx = pe.notify_index & 0xffff;
+    if !pe.notify_list {
+        let mut queued_kcb = false;
+        let d = Delivery {
+            kcb: (pe.data, pe.status),
+            info: (0, 0),
+            ev_data: ([0, 0], 0),
+            growable: false,
+        };
+        if !deliver_matched_event(g, gpu, events, ev, &d, kcb_ring_full, &mut queued_kcb) {
+            crate::ga10x_gsp::error(
+                g.pci,
+                b"kcb: deferred table full (gpu, client, event, status)\0",
+                u64::from(gpu),
+                u64::from(ev.client),
+                u64::from(ev.handle),
+                u64::from(pe.status),
+            );
+        }
+        if queued_kcb || *kcb_ring_full {
+            schedule_events_later();
+        }
+        return;
+    }
+    // the list paths pass `eventData`, the words that arrived (`posted_event_words`). It is the record's flexible
+    // array (`rpc_post_event_v17_00`), so the callee's `pEventData` is never NULL, even for an `eventDataSize` of 0:
+    // at least one (zero) word.
+    let d = Delivery {
+        kcb: (0, 0),
+        info: (pe.data, pe.info16),
+        ev_data: (pe.ev_data, pe.ev_data_words.max(1)),
+        // a list post reaches every listener of the object, so it may defer more callbacks than the fixed table holds:
+        // growable, as `Delivery::list`, so no listener (the post's original target included) is dropped; the exact
+        // post above keeps the bounded table, as it did
+        growable: true,
+    };
+    let on_subdevice = classes
+        .find(ev.client, ev.source)
+        .is_some_and(|en| en.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice);
+    if on_subdevice || nv_rs_core::profile::active().is_none() {
+        let _ = notify_subdevices(g, gpu, classes, idx, &d, kcb_ring_full, u64::MAX);
+    } else {
+        let _ = notify_object_events(g, gpu, classes, ev.client, ev.source, idx, &d, kcb_ring_full);
+    }
+}
+
+/// `NVC370_NOTIFIERS_RG_SEM_NOTIFICATION`, `NVC370_NOTIFIERS_WIN_SEM_NOTIFICATION`, `NVC370_NOTIFIERS_MAXCOUNT`
+/// (`clc370_notification.h`: after `NV5070_NOTIFIERS_SW` 0).
+const NVC370_NOTIFIERS_RG_SEM: u32 = 1;
+const NVC370_NOTIFIERS_WIN_SEM: u32 = 2;
+const NVC370_NOTIFIERS_MAXCOUNT: u32 = 3;
 
 /// `NV2080_NOTIFIERS_RC_ERROR` (`cl2080_notification.h`).
 const NV2080_NOTIFIERS_RC_ERROR: u32 = 37;
+/// `NV2080_NOTIFIERS_GPU_UNAVAILABLE` (`cl2080_notification.h`).
+const NV2080_NOTIFIERS_GPU_UNAVAILABLE: u32 = 191;
 /// `NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_*`.
 const NOTIFY_ACTION_DISABLE: u32 = 0;
 const NOTIFY_ACTION_SINGLE: u32 = 1;
 
+/// The events a channel's error raises on its listeners (an RC, or the teardown's `fail_user_channels`): index 0, the
+/// list delivery's empty data, and a full callback ring only noted for this call.
+fn notify_channel_error_events<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &Ga10xGpu,
+    gpu: u32,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+    client: u32,
+    channel: u32,
+) -> u32 {
+    let mut ring_full = false;
+    notify_object_events(g, gpu, classes, client, channel, 0, &Delivery::list(0, 0), &mut ring_full)
+}
+
 /// Posts the events of `client`'s object `source` with notify index `index` (`notifyEvents` on its list, e.g.
-/// `kchannelNotifyEvent` for a channel's RC event): `info32`/`info16` go to OS events, `source` is a callback's data.
+/// `kchannelNotifyEvent` for a channel's RC event, `osEventNotificationWithInfo` on a notifier's list) as `d` says.
+#[allow(clippy::too_many_arguments)]
 fn notify_object_events<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &Ga10xGpu,
     gpu: u32,
@@ -358,10 +658,11 @@ fn notify_object_events<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     client: u32,
     source: u32,
     index: u32,
-    info: (u32, u16),
+    d: &Delivery,
+    kcb_ring_full: &mut bool,
 ) -> u32 {
     let events = &classes.events;
-    let (mut kcb_ring_full, mut queued_kcb, mut all_delivered) = (false, false, true);
+    let (mut queued_kcb, mut all_delivered) = (false, true);
     for e in events.events.iter().flatten() {
         if e.client != client
             || e.source != source
@@ -370,11 +671,11 @@ fn notify_object_events<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         {
             continue;
         }
-        if !deliver_matched_event(g, gpu, events, e, source, info, &mut kcb_ring_full, &mut queued_kcb) {
+        if !deliver_matched_event(g, gpu, events, e, d, kcb_ring_full, &mut queued_kcb) {
             all_delivered = false;
         }
     }
-    if queued_kcb || kcb_ring_full {
+    if queued_kcb || *kcb_ring_full {
         schedule_events_later();
     }
     if all_delivered { 0 } else { ST_NO_MEMORY }
@@ -382,45 +683,134 @@ fn notify_object_events<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
 
 /// `gpuNotifySubDeviceEvent` for a notification CPU-RM raises itself: every subdevice on `gpu` whose notification
 /// action for `index` (CPU-RM's own `Subdevice::notifyActions`, kept in `NONSTALL_ACTIONS`) is not DISABLE gets its
-/// events of that index posted with `info32`/`info16`, and a SINGLE action goes back to DISABLE. The subdevice's
-/// notifier memory (`SET_MEMORY_NOTIFIES`) is not filled: nvidia_rs keeps it only in GSP-RM.
+/// events of that index posted (`osEventNotificationWithInfo`, as `d` says), and a SINGLE action goes back to
+/// DISABLE. The subdevice's notifier memory (`SET_MEMORY_NOTIFIES`) is not filled: nvidia_rs keeps it only in GSP-RM.
 fn notify_subdevices<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &Ga10xGpu,
     gpu: u32,
     classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
     index: u32,
-    info: (u32, u16),
-) {
-    let is_subdevice = |client: u32, source: u32| {
+    d: &Delivery,
+    kcb_ring_full: &mut bool,
+    arrived: u64,
+) -> u32 {
+    notify_by_actions(g, gpu, classes, index, d, kcb_ring_full, arrived, |client, source| {
         classes
             .find(client, source)
             .is_some_and(|en| en.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice && en.gpu_id == gpu)
-    };
-    // SAFETY: `NONSTALL_ACTIONS` changes only under the RM API node lock, which the event pass calling this holds
-    // (`nv_rs_gpu_events` runs under it); nothing inside the loop touches the table, so the exclusive borrow is the
-    // only one while it lives.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
-    let mut changed = false;
+    })
+}
+
+/// One notification to every object on `gpu` that `is_target` accepts and whose CPU-RM action for `index` is not
+/// DISABLE (`gpuNotifySubDeviceEvent`, `kdispNotifyEvent`): its events of that index are posted as `d` says, then a
+/// SINGLE action goes back to DISABLE. `arrived` is when the notification arrived ([`crate::ga10x_gsp::next_event_order`];
+/// `u64::MAX` for one handled as it arrives): an action armed after it is not notified, since stock had handled the
+/// notification by then and found that action DISABLE. Returns `ST_NO_MEMORY` when some event could not be handed a
+/// callback.
+fn notify_by_actions<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &Ga10xGpu,
+    gpu: u32,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+    index: u32,
+    d: &Delivery,
+    kcb_ring_full: &mut bool,
+    arrived: u64,
+    is_target: impl Fn(u32, u32) -> bool,
+) -> u32 {
+    // SAFETY: the event pass calling this holds the RM API node lock (`nv_rs_gpu_events` runs under it); nothing inside
+    // the loop touches the table, so the exclusive borrow is the only one while it lives.
+    let table = unsafe { nonstall_actions_mut() };
+    let (mut changed, mut st) = (false, 0u32);
     for a in table.iter_mut() {
-        if !a.used || a.gpu != gpu || a.ev_idx != index || a.action == NOTIFY_ACTION_DISABLE {
+        if a.gpu != gpu || a.ev_idx != index || a.action == NOTIFY_ACTION_DISABLE || a.armed_at > arrived {
             continue;
         }
-        if !is_subdevice(a.client, a.source) {
+        if !is_target(a.client, a.source) {
             continue;
         }
-        // Stock ignores the delivery's result and disarms a SINGLE action either way: 580.178.04
+        // A failed post is reported, but the SINGLE action is consumed either way, as stock does: 580.178.04
         // `gpuNotifySubDeviceEvent_IMPL` (gpu_rmapi.c) drops `osEventNotificationWithInfo`'s status (which is always
         // NV_OK, os.c) and then resets SINGLE to DISABLE unconditionally.
-        let _ = notify_object_events(g, gpu, classes, a.client, a.source, index, info);
+        let r = notify_object_events(g, gpu, classes, a.client, a.source, index, d, kcb_ring_full);
+        if r != 0 {
+            st = r;
+        }
         if a.action == NOTIFY_ACTION_SINGLE {
-            // back to DISABLE, which holds no record
-            *a = EMPTY_NONSTALL_ACTION;
+            // back to DISABLE, which holds no record: dropped below
+            a.action = NOTIFY_ACTION_DISABLE;
             changed = true;
         }
     }
     if changed {
-        NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        clear_nonstall_actions(|a| a.action == NOTIFY_ACTION_DISABLE);
     }
+    st
+}
+
+/// `kdispNotifyEvent` (kern_disp.c, 580.178.04 and 615.71.09) for one pass's display semaphore interrupts: each display
+/// API on `gpu` that `is_disp_api` accepts and whose CPU-RM action for the notifier is not DISABLE
+/// (`NVC370_CTRL_CMD_EVENT_SET_NOTIFICATION`) gets its events posted (`osEventNotification`: a callback gets the event
+/// data, Data 0, NV_OK), then a SINGLE action goes back to DISABLE; once for WIN_SEM (the window mask), once per
+/// (head, semaphore) for RG_SEM. Returns how many of those notifications had a post refused.
+///
+/// Nothing is requeued when a post is refused: stock's kdispNotifyEvent (kern_disp.c 615.71.09:1069-1079) ignores
+/// osEventNotification's result and resets a SINGLE action whatever it was, so every target gets each occurrence at most
+/// once. A refusal here is a bounded resource being full (the deferred-callback table, or the file's event queue for an
+/// OS event); requeueing the occurrence would post it again to the targets that already got it. The refused occurrence
+/// is lost: a REPEAT target gets the next one, a SINGLE target whose post was refused is DISABLE by then and gets nothing
+/// until its client arms it again, as in stock.
+fn notify_display_semaphores<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &Ga10xGpu,
+    gpu: u32,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+    win_sem: u32,
+    rg_sem: &[u32; 4],
+    kcb_ring_full: &mut bool,
+    is_disp_api: impl Fn(u32, u32) -> bool + Copy,
+) -> u32 {
+    let sem = |words: [u32; 2], n: u8| Delivery {
+        kcb: (0, 0),
+        info: (0, 0),
+        ev_data: (words, n),
+        growable: false,
+    };
+    let mut refused = 0u32;
+    if win_sem != 0
+        && notify_by_actions(
+            g,
+            gpu,
+            classes,
+            NVC370_NOTIFIERS_WIN_SEM,
+            &sem([win_sem, 0], 1),
+            kcb_ring_full,
+            u64::MAX,
+            is_disp_api,
+        )
+            != 0
+    {
+        refused += 1;
+    }
+    for (head, &sem_bits) in rg_sem.iter().enumerate() {
+        for sem_idx in 0..6u32 {
+            if (sem_bits & (1 << sem_idx)) == 0 {
+                continue;
+            }
+            if notify_by_actions(
+                g,
+                gpu,
+                classes,
+                NVC370_NOTIFIERS_RG_SEM,
+                &sem([head as u32, sem_idx], 2),
+                kcb_ring_full,
+                u64::MAX,
+                is_disp_api,
+            ) != 0
+            {
+                refused += 1;
+            }
+        }
+    }
+    refused
 }
 
 const CLASS_ROOT: u32 = 0;
@@ -537,6 +927,11 @@ fn is_gsp_copy_class(class: u32) -> bool {
 #[inline]
 fn is_gsp_2d_i2m_class(class: u32) -> bool {
     matches!(class, 0x902d | 0x9072 | 0xa040 | 0xa140)
+}
+
+/// The NvDispApi classes (`NVC370_DISPLAY` and its successors).
+fn is_nvdisp_api_class(class: u32) -> bool {
+    matches!(class, 0xc370 | 0xc570 | 0xc670 | 0xc770 | 0xc970 | 0xca70 | 0xcb70)
 }
 
 /// Display RM classes (DispCommon `0x0073`, NvDisplay `*70`, DispSfUser `*71`,
@@ -1471,7 +1866,7 @@ fn drop_mirror_slot(
     if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
         gpu_nice.remove_object(client, e.object);
     }
-    if e.class == 0x2080 {
+    if e.class == 0x2080 || is_nvdisp_api_class(e.class) {
         clear_nonstall_actions(|a| a.client == client && a.gpu == e.gpu && a.source == e.object);
     }
     let mut unconfirmed_zbc_fallback = false;
@@ -1694,6 +2089,108 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
         None => unsafe { crate::rmapi_node::on_gsp_gpu_teardown(gpu) },
     }
 }
+/// Why [`fail_channels`] ends the channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelsEnd {
+    /// A teardown frees them next. `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL`, the code GSP-RM 580.178.04 writes itself for a
+    /// channel it removes with work on it. The display module's channels are left out, as stock's
+    /// `bSkipKernelChannels`: it hears of the suspend on its own.
+    Teardown,
+    /// The GPU does not answer any more (`osHandleGpuLost`): `NV2080_NOTIFIERS_GPU_UNAVAILABLE` to the subdevices,
+    /// then `ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS` to every channel, the display module's too. No access to the
+    /// GPU: a notifier in video memory counts as not told, and callbacks of kernel clients are dropped with the GPU's
+    /// event state (stock divergence SD-56).
+    Lost,
+}
+
+/// Each channel gets an error, or its program would wait for ever, or take what it reads for the result of work that
+/// was cut off. Without `classes` (the RM API node is gone) only the listeners are not woken; the errors are written
+/// all the same.
+pub(crate) fn fail_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &mut Ga10xGpu,
+    classes: Option<&nv_rs_core::rmapi::gpu::GpuClasses<N, A>>,
+    why: ChannelsEnd,
+) {
+    let gpu = g.gpu_id;
+    let lost = why == ChannelsEnd::Lost;
+    let xid = if lost {
+        nv_rs_core::gpu::rc_recovery::xid::GPU_FALLEN_OFF_BUS
+    } else {
+        nv_rs_core::gpu::gsp_xid::XID_PREEMPTIVE_REMOVAL
+    };
+    if lost && let Some(c) = classes {
+        // the list delivery of (xid, 0); a full callback ring is only noted for this call
+        let mut kcb_ring_full = false;
+        notify_subdevices(
+            g,
+            gpu,
+            c,
+            NV2080_NOTIFIERS_GPU_UNAVAILABLE,
+            &Delivery::list(xid, 0),
+            &mut kcb_ring_full,
+            u64::MAX,
+        );
+    }
+    let (told, failed, unwoken) = objs::rc_all_channels(
+        g,
+        xid,
+        |client| {
+            !lost && find_root(gpu, client).is_some_and(|r| r.owner == KERNEL_MODESET_OWNER)
+        },
+        |g, client, ctxdma, id| {
+            classes.map_or(0, |c| notify_error_notifier_listeners(g, gpu, c, client, ctxdma, id))
+        },
+        |g, client, channel| {
+            classes.map_or(0, |c| notify_channel_error_events(g, gpu, c, client, channel))
+        },
+    );
+    if told != 0 {
+        crate::ga10x_gsp::note(
+            g.pci,
+            b"channels ended with an error (count, code)\0",
+            u64::from(told),
+            u64::from(xid),
+            0,
+            0,
+        );
+    }
+    if failed != 0 || unwoken != 0 {
+        crate::ga10x_gsp::error(
+            g.pci,
+            b"channels ended, programs may miss it (without an error in the notifier, not woken, code)\0",
+            u64::from(failed),
+            u64::from(unwoken),
+            u64::from(xid),
+            0,
+        );
+    }
+}
+
+/// Frees every client that GSP-RM still has on this GPU, for a teardown with open files (system sleep, AER, removal).
+/// `UNLOADING_GUEST_DRIVER` with `bInPMTransition` 0 is stock's unload after its last client went; with a client left
+/// GSP-RM 580.178.04 does not answer it, and its channels would run on in memory the teardown has released. The mirrors
+/// stay for [`forget_gpu`]. A refused free is passed over; an RPC error ends the walk, and so does a GPU that is gone.
+#[inline(never)]
+pub(crate) fn free_firmware_clients(g: &mut Ga10xGpu) {
+    let gpu = g.gpu_id;
+    for root in active_roots().iter().filter(|r| r.used && r.gpu == gpu) {
+        if g.mem.regs.rd(0) == u32::MAX {
+            return;
+        }
+        let r = g.rm_free(root.client, 0, root.client);
+        trace(
+            b"teardown: free client (client, gpu, status)\0",
+            root.client,
+            root.gpu,
+            err(r),
+            0,
+        );
+        if r.is_err() {
+            return;
+        }
+    }
+}
+
 #[inline(never)]
 fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     if let Some(root) = find_root(g.gpu_id, client) {
@@ -2419,19 +2916,23 @@ fn gsp_vf_voltage_control(cmd: u32) -> bool {
 /// A GSP-RM `NV_ERR_NOT_SUPPORTED` that is final (no CPU-RM fallback): the hardware PMGR
 /// power policy/monitor controls (except `0x2080_a613`, which can use CPU-RM's recorded
 /// live-power responder), the clock-domain VF offset controls, the V/F-point & voltage
-/// controls, and the clock-lock controls. The pre-GSP answers are GV100-only defaults
-/// (300 W; `INVALID_STATE`; a local NOT_SUPPORTED for `0x2080_e0af`; a local OK for the
-/// 12-byte `0x2080_206f`) and must not replace GSP-RM's status or copyback.
-/// Also `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x2080_2a02`): its flags (`0x30349`) carry
+/// controls, the clock-lock controls, `0x2080_1322` (`FB_GET_OFFLINED_PAGES`, whose
+/// CPU-RM fallback answers OK zeros; stock GSP-RM 610 answers 56 on a CMP 50HX and R610
+/// NVML then prints `Retired Pages: N/A`, while the zero fallback printed `0/0/No`), and
+/// `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x2080_2a02`): its flags (`0x30349`) carry
 /// `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL`, so stock serializes it to GSP-RM on a firmware client
 /// (`rmresControlSerialization_Prologue_IMPL`, `resource.c:220`) and returns GSP-RM's status as
 /// is: `NOT_SUPPORTED` for a copy engine GSP-RM does not expose (COPY4..7 on AD102). The pre-GSP
 /// answer is the GV100 table in `ctrl_ext3`, which would report Volta PCE masks for them.
+/// The pre-GSP answers are GV100-only defaults (300 W; `INVALID_STATE`; a local NOT_SUPPORTED
+/// for `0x2080_e0af`; a local OK for the 12-byte `0x2080_206f`) and must not replace GSP-RM's
+/// status or copyback.
 #[inline]
 fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
     ((0x2080_a610..=0x2080_a61f).contains(&cmd) && cmd != 0x2080_a613)
         || (class == 0x2080
-            && (gsp_clock_offset_control(cmd)
+            && (cmd == 0x2080_1322
+                || gsp_clock_offset_control(cmd)
                 || gsp_clock_lock_control(cmd)
                 || gsp_vf_voltage_control(cmd)
                 || cmd == nv_rs_core::rmapi::ctrl_ext3::CMD_CE_2A02))
@@ -2581,6 +3082,13 @@ pub(crate) fn pre(
         return None;
     }
     let (client, object, cmd) = (rd(top, 0), rd(top, 4), rd(top, 8));
+    // NV2080_CTRL_CMD_EVENT_SET_TRIGGER_FIFO on a pre-GSP GPU: the HOST engine's non-stall
+    // listeners are woken here even when no GA10x slot is active.
+    if cmd == nv_rs_core::rmapi::ctrl_ext7::CMD_SUBDEV_0308 {
+        if let Some(v) = native_event_set_trigger_fifo(node, owner, top, params) {
+            return Some(v);
+        }
+    }
     if cmd == 0x00da_0003 && owner == KERNEL_MODESET_OWNER {
         mark_fast_semsurf_overflowed(client, object);
     } else if cmd == 0x00da_0005 {
@@ -2790,6 +3298,13 @@ pub(crate) fn pre(
             0,
         );
         return Some(0);
+    }
+    // GSP-RM refuses these two with 0x40; in stock the CPU-RM answers them (no ROUTE_TO_PHYSICAL).
+    if m.class == nv_rs_core::rmapi::gpu::CLASS_CONFIDENTIAL_COMPUTE {
+        if let Some(st) = nv_rs_core::rmapi::gpu::cc_system_query(cmd, params) {
+            wr(top, 28, st.0);
+            return Some(0);
+        }
     }
     match cmd {
         // NV2080_CTRL_CMD_RUSD_GET_SUPPORTED_FEATURES (flags 0x10b, not ROUTE_TO_PHYSICAL): the kernel-side RM's
@@ -3192,18 +3707,50 @@ pub(crate) fn pre(
         // when `event` is a host-side non-stall engine notifier (`NV01_EVENT_NONSTALL_INTR`,
         // `eventConstruct_IMPL` `0x327d50`), handle locally without forwarding to GSP-RM
         // (which has no mirror of non-stall subdevice events and would return `0x40`).
+        // NVC370_CTRL_CMD_EVENT_SET_NOTIFICATION (`0xc370_0901`, flags 0x8, no ROUTE_TO_PHYSICAL): CPU-RM's own
+        // `dispapiCtrlCmdEventSetNotification_IMPL` (disp_objs.c, 580.178.04 and 615.71.09), never sent to GSP-RM. It
+        // keeps the display API's action per notifier, which `kdispNotifyEvent` reads (RG_SEM / WIN_SEM).
+        // NV0073_CTRL_EVENT_SET_NOTIFICATION_PARAMS: subDeviceInstance +0, hEvent +4, event +8, action +12.
+        0xc370_0901 if is_nvdisp_api_class(m.class) && params.len() >= 16 => {
+            let (sub, h_event, ev_idx, action) = (rd(params, 0), rd(params, 4), rd(params, 8), rd(params, 12));
+            let on_object = |e: &nv_rs_core::rmapi::event::Event| e.client == client && e.source == object;
+            let events = &node.classes.events;
+            let st = if !events.events.iter().flatten().any(on_object) {
+                // no event list on the object
+                ST_INVALID_STATE
+            } else if ev_idx >= NVC370_NOTIFIERS_MAXCOUNT || sub >= 1 {
+                // the event index, then the subdevice instance (one subdevice per GPU, no SLI)
+                ST_INVALID_ARGUMENT
+            } else {
+                let bound = events.events.iter().flatten().any(|e| on_object(e) && e.handle == h_event);
+                record_notify_action(m.gpu, client, object, ev_idx, action, bound)
+            };
+            wr(top, 28, st);
+            trace(
+                b"kernel-side: display API set notification (object, event, action, status)\0",
+                object,
+                ev_idx,
+                action,
+                st,
+            );
+            return Some(0);
+        }
         0x2080_0301 if m.class == 0x2080 && params.len() >= 8 => {
             let ev_idx = rd(params, 0);
             let action = rd(params, 4);
             if set_notification_is_host_nonstall(node, client, object, ev_idx) {
                 let st = if action <= 2 {
                     invalidate_fast_nonstall_table();
-                    set_nonstall_action(client, g.gpu_id, object, ev_idx, action);
+                    let kept = set_nonstall_action(client, g.gpu_id, object, ev_idx, action);
                     sync_fast_nonstall_table(node);
-                    if action != 0 {
-                        crate::ga10x_events::arm(g);
+                    if !kept {
+                        ST_INSUFFICIENT_RESOURCES
+                    } else {
+                        if action != 0 {
+                            crate::ga10x_events::arm(g);
+                        }
+                        0
                     }
-                    0
                 } else {
                     ST_INVALID_ARGUMENT
                 };
@@ -3211,10 +3758,10 @@ pub(crate) fn pre(
                 return Some(0);
             }
             // a SINGLE or REPEAT action that CPU-RM could not keep after GSP-RM accepted it is refused before GSP-RM
-            // applies it, so the two do not disagree ([`record_subdevice_action`])
+            // applies it, so the two do not disagree ([`record_notify_action`])
             if matches!(action, 1 | 2) && !nonstall_action_fits(m.gpu, client, object, ev_idx) {
                 trace(
-                    b"EVENT_SET_NOTIFICATION: action table full (client, subdevice, index)\0",
+                    b"EVENT_SET_NOTIFICATION: action table could not grow (client, subdevice, index)\0",
                     client,
                     object,
                     ev_idx,
@@ -3234,13 +3781,11 @@ pub(crate) fn pre(
             let mut kcb_ring_full = false;
             let mut queued_kcb = false;
             for e in events.events.iter().flatten() {
-                if !e.nonstall || e.gpu_id != m.gpu {
+                if !nv_rs_core::rmapi::event::host_engine_listener(e, m.gpu, h_event) {
                     continue;
                 }
-                if (e.notify_index & 0xffff) != 35 {
-                    continue;
-                }
-                if h_event != 0 && (e.client != client || e.handle != h_event) {
+                // this arm also matches the owning client; stock compares the handle only
+                if h_event != 0 && e.client != client {
                     continue;
                 }
                 let _ = deliver_matched_event(
@@ -3248,8 +3793,7 @@ pub(crate) fn pre(
                     m.gpu,
                     events,
                     e,
-                    0,
-                    (0, 0),
+                    &Delivery::list(0, 0),
                     &mut kcb_ring_full,
                     &mut queued_kcb,
                 );
@@ -3284,12 +3828,33 @@ pub(crate) fn pre(
                 return Some(0);
             }
         }
-        // NV2080_CTRL_CMD_TIMER_GET_TIME (16 B: u64 time_nsec @ +0): host-side BAR0 PTIMER read
-        // (`subdeviceCtrlCmdTimerGetTime_IMPL` -> `tmrGetCurrentTime_IMPL`), avoiding GSP-RM RPCs.
-        0x2080_0401 if params.len() >= 8 => {
-            let t = objs::ptimer(g);
+        // NV2080_CTRL_CMD_TIMER_GET_TIME (0x2080_0403, 8 B: u64 time_nsec @ +0): host-side BAR0
+        // PTIMER read (`subdeviceCtrlCmdTimerGetTime_IMPL` -> `tmrGetCurrentTime` ->
+        // `tmrGetTimeEx_GM107`), avoiding GSP-RM RPCs. Stock CPU-RM runs it on the host even on a
+        // GSP system: its flags (0x10118) carry no ROUTE_TO_PHYSICAL. `validate` refuses any other
+        // length first; the same check here keeps the control off GSP-RM without it.
+        0x2080_0403 if m.class == 0x2080 => {
+            if params.len() != 8 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            // stock divergence SD-71: a time that could not be read is an error here; stock
+            // answers OK with ~0 or 0.
+            let r = g.mem.regs;
+            let (t, st) = match nv_rs_core::rmapi::providers::tmr::time_ns(|reg| r.try_rd(reg).ok())
+            {
+                Ok(t) => (t, 0),
+                Err(st) => (u64::MAX, st.0),
+            };
             let _ = fw::wr64(params, 0, t);
-            wr(top, 28, 0);
+            wr(top, 28, st);
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_TIMER_SCHEDULE (0x2080_0401, 16 B): stock CPU-RM runs it too (flags
+        // 0x8), with an OS timer that notifies the client's TIMER event. Neither exists here, so
+        // refuse it, as the pre-GSP path does (stock divergence SD-72).
+        0x2080_0401 if m.class == 0x2080 => {
+            wr(top, 28, nv_rs_core::rmapi::status::NOT_SUPPORTED.0);
             return Some(0);
         }
         // NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO: GSP-RM cannot read the CPU's clocks
@@ -3742,6 +4307,15 @@ pub(crate) fn pre(
     } else {
         cmd
     };
+    // Preserve the requested thermal event id before the GSP-RM call can touch `params`.
+    let thermal_event = if cmd == 0x2080_8546 && params.len() >= 24 {
+        params[0]
+    } else {
+        0
+    };
+    if cmd == nv_rs_core::rmapi::gpu::CMD_THERMAL_SYSTEM_EXECUTE_V2 && m.class == 0x2080 {
+        nv_rs_core::rmapi::nvml_ctrl::thermal_system_execute_v2_clear_executed(params);
+    }
     let mut r = g.rm_control_with_copyback_staged(client, object, wire_cmd, params);
     let mut remapped_policy_idx = None;
     if matches!(r, Ok((ST_NOT_SUPPORTED, _))) {
@@ -3802,6 +4376,44 @@ pub(crate) fn pre(
             }
         }
     }
+    // R610 NVML asks `0x2080_8546` event `0x15` for GPU Shutdown Temp; R580 GSP-RM answers
+    // that event (and `0x16`) with NOT_SUPPORTED. Answer it from the thermal limits the
+    // `0x2080_852a`/`0x2080_852c` policy reply already carries (e.g. 94 C on a CMP 50HX).
+    if !g.gmc()
+        && m.class == 0x2080
+        && cmd == 0x2080_8546
+        && params.len() >= 24
+        && matches!(r, Ok((ST_NOT_SUPPORTED, _)))
+    {
+        let event = thermal_event;
+        if event == 0x15 || event == 0x16 {
+            if let Some(tc_mc) = g.thermal_shutdown_mc() {
+                if nv_rs_core::rmapi::nvml_ctrl::fill_thermal_event_temp_reply(
+                    params,
+                    event,
+                    (tc_mc / 1000) as u32,
+                ) {
+                    // Publish the cached shutdown limit to hwmon even when the poll is
+                    // passive (`hwmon_poll_ms=0`): with no `poll_hwmon` cycle nothing else
+                    // sets the valid bit and sysfs `temp1_crit` would read -ENODATA. Record
+                    // the cached millidegrees (not `tc * 1000`, which would truncate
+                    // `94500` mC to `94000` mC) through the same sample path
+                    // `sync_hwmon_from_gsp_reply` uses for event `0x16`.
+                    use nv_rs_core::gpu::hwmon_telemetry as ht;
+                    let mut sample = ht::HwmonSample::default();
+                    sample.temp_crit_mc = tc_mc;
+                    sample.valid_mask |= ht::VALID_TEMP_CRIT;
+                    #[cfg(not(test))]
+                    unsafe {
+                        nv_rs_hwmon_update_sample(m.gpu, &sample);
+                    }
+                    let _ = (m.gpu, sample);
+                    wr(top, 28, 0);
+                    return Some(0);
+                }
+            }
+        }
+    }
     // The info lists whose entries are completed below require a reply so the request's data fields
     // cannot be returned as GSP-RM's answer (as `info_v2`).
     if matches!(r, Ok((0, false))) && matches!(cmd, 0x2080_1823 | 0x2080_0102) {
@@ -3843,7 +4455,7 @@ pub(crate) fn pre(
     // (`subdeviceCtrlCmdEventSetNotification_IMPL` applies its transition after forwarding, IS_FW_CLIENT); a
     // host-side non-stall notifier was answered above without GSP-RM
     if cmd == 0x2080_0301 && m.class == 0x2080 && params.len() >= 8 {
-        let st = record_subdevice_action(m.gpu, client, object, rd(params, 0), rd(params, 4));
+        let st = record_notify_action(m.gpu, client, object, rd(params, 0), rd(params, 4), true);
         if st != 0 {
             wr(top, 28, st);
             return Some(0);
@@ -4053,11 +4665,19 @@ fn forward_r620_resized_gsp(
         err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
     let mut r620_pwr_rails = None;
+    let mut r620_therm_map = None;
     let st = match fw::route_control_reply(r) {
         Some(Ok(v580)) => {
             if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
                 r620_pwr_rails =
                     Some(nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(v580));
+            } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO
+                && v580.len() == nv_rs_core::gpu::hwmon_telemetry::LEN_THERMAL_CHANNEL_GET_INFO
+            {
+                // Record channel discovery from the translated R580 reply, as the
+                // non-translated route does before mirroring the same control.
+                r620_therm_map =
+                    Some(nv_rs_core::gpu::hwmon_telemetry::parse_thermal_channels(v580));
             }
             let st = match r620::decode_single_reply(cmd, v580, params) {
                 Ok(()) => 0,
@@ -4087,6 +4707,11 @@ fn forward_r620_resized_gsp(
     };
     if let Some(rails) = r620_pwr_rails {
         g.record_hwmon_pwr_rails(rails);
+    }
+    if let Some(map) = r620_therm_map {
+        if !map.is_empty() {
+            g.record_hwmon_therm_map(map);
+        }
     }
     wr(top, 28, st);
     Some(0)
@@ -4919,10 +5544,18 @@ pub(crate) fn post(
                 if st != 0 {
                     wr(top, 12, st);
                 }
-            } else if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true) {
-                let st = err(r);
-                if st != 0 {
-                    wr(top, 12, st);
+            } else {
+                if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true) {
+                    let st = err(r);
+                    if st != 0 {
+                        wr(top, 12, st);
+                    }
+                }
+                // The native free also took the context DMAs that depended on `object` (its
+                // memory): their display bindings go with them.
+                if disp_bind_may_have_client(root) {
+                    let node = &*node;
+                    ga10x::each_active(|g| unbind_freed_ctxdmas(g, node, root));
                 }
             }
             clear_pre_unmapped_dma();
@@ -5302,6 +5935,33 @@ fn gpu_pte_kind(g: &Ga10xGpu, kind: u8) -> u8 {
         nv_rs_core::rmapi::memory::gmk_only_kind(kind)
     } else {
         kind
+    }
+}
+
+/// The PTE kind for mapping on `target` a memory object of `owner` whose allocation recorded `kind`: what
+/// `memdescSetPteKind` for the owner and then `memdescGetPteKindForGpu` for the mapping GPU make of it. Only the default
+/// kind is translated between GPUs (`RM_DEFAULT_PTE_KIND`): PITCH before Turing (580.178.04 `_nv043961rm`,
+/// `_nv043922rm`), GENERIC_MEMORY from Turing on (`memmgrGetHwPteKindFromSwPteKind_TU102`). As in stock every other kind
+/// passes unchanged, also one the mapping GPU does not have (a depth kind of a Turing on a GB20x), which faults on
+/// access. For a kind above 0xf (most depth kinds from before Turing) integrated UVM writes an empty entry on MMU
+/// version 3: the map call returns OK and access faults as unmapped (stock divergence SD-52).
+/// `target` 0: the mapping GPU is not known, the owner's kind.
+pub(crate) fn uvm_memory_kind(owner: u32, target: u32, kind: u8) -> u8 {
+    // Not `ga10x_gpu`: with an active GSP-RM session it is true for GPU id 0 whatever GPU that is.
+    let gsp = |gpu| ga10x::is_ga10x(gpu) || crate::gsp_bringup::has_session_for(gpu);
+    let default_kind = |gpu| if gsp(gpu) { 0x06 } else { 0x00 };
+    // What stock's allocation would have recorded on the owner.
+    let own = if gsp(owner) {
+        let own = nv_rs_core::rmapi::memory::resolve_mapping_pte_kind(true, 0, 0, false, kind, 0)
+            .unwrap_or(kind);
+        ga10x::get(owner).map_or(own, |g| gpu_pte_kind(g, own))
+    } else {
+        kind
+    };
+    if target != 0 && own == default_kind(owner) {
+        default_kind(target)
+    } else {
+        own
     }
 }
 
@@ -5836,17 +6496,9 @@ fn prepare_ga10x_dma_unmap(
 
 #[inline(never)]
 fn unmap_dma_ga10x_no_flush(g: &mut Ga10xGpu, unmap: &Ga10xDmaUnmap) -> Result<(), i32> {
-    const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
-    let total_pages = (unmap.end - unmap.va).div_ceil(0x1000);
-    let mut done = 0u64;
-    while done < total_pages {
-        let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
-        let cur_va = unmap.va + (done << 12);
-        g.mem
-            .unmap4k_range_opt(unmap.root, cur_va, chunk, unmap.sparse)?;
-        done += chunk;
-    }
-    Ok(())
+    // In one call: a failed unmap leaves the whole range mapped.
+    let pages = (unmap.end - unmap.va).div_ceil(0x1000);
+    g.mem.unmap4k_range_opt(unmap.root, unmap.va, pages, unmap.sparse)
 }
 
 /// Unmaps `hMemory` pages from the GA10x kernel-managed `0x90f1` VA space (or implicit device
@@ -7712,7 +8364,12 @@ fn channel(
         mut err_ctxdma,
         mut err_ctxdma_id,
     ) = (0u64, 0u64, 0u64, 0u64, false, 0u32, 0u32, 0u64);
-    let raw_err = rd(p, 0);
+    // no hObjectError of its own: a channel in a TSG takes the TSG's (`kchannelConstruct_IMPL`,
+    // kernel_channel.c:511-517 of 580.178.04), resolved and backed as if the channel had named it
+    let raw_err = match rd(p, 0) {
+        0 => g.objs.tsg_error_context(client, parent),
+        h => h,
+    };
     if raw_err != 0 {
         // hObjectError may be a Memory handle directly OR a ContextDma (0x2) wrapping a Memory handle + offset.
         let (resolved_err, ctx_off) = node.classes.resolve_memory_with_offset(client, raw_err);
@@ -7879,14 +8536,10 @@ fn is_disp_dma_channel_class(class: u32) -> bool {
     )
 }
 
-/// Sends `NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER` (`0x2080_0a58`, 56 B) matching
-/// 580.178.04 `kdispSetPushBufferParamsToPhysical_IMPL` (`0x1a5d10`) and
-/// `kdispGetPBTargetAperture_v03_00` (`0x1a2d10`).
-const MAX_NONSTALL_ACTIONS: usize = 128;
-
+/// One SINGLE or REPEAT notification action CPU-RM keeps for an object's notifier index (`Subdevice::notifyActions`,
+/// `DisplayApi::pNotifyActions`, and the host non-stall notifiers): DISABLE is the absence of a record.
 #[derive(Clone, Copy)]
 struct NonstallAction {
-    used: bool,
     /// GPU the client was authorized on. A client handle is a per-file name, so the same number can
     /// belong to another session on another GPU; the record must carry the instance it was made for.
     gpu: u32,
@@ -7894,19 +8547,40 @@ struct NonstallAction {
     source: u32,
     ev_idx: u32,
     action: u32,
+    /// When the action was set from DISABLE, in [`crate::ga10x_gsp::next_event_order`]'s order: a notification that
+    /// arrived before it is not the action's ([`notify_by_actions`]).
+    armed_at: u64,
 }
 
-const EMPTY_NONSTALL_ACTION: NonstallAction = NonstallAction {
-    used: false,
-    gpu: 0,
-    client: 0,
-    source: 0,
-    ev_idx: 0,
-    action: 0,
-};
+impl NonstallAction {
+    /// The record of `client`'s object `source` index `ev_idx` on `gpu`.
+    fn is(&self, gpu: u32, client: u32, source: u32, ev_idx: u32) -> bool {
+        self.gpu == gpu && self.client == client && self.source == source && self.ev_idx == ev_idx
+    }
+}
 
-static mut NONSTALL_ACTIONS: [NonstallAction; MAX_NONSTALL_ACTIONS] =
-    [EMPTY_NONSTALL_ACTION; MAX_NONSTALL_ACTIONS];
+/// The actions that are not DISABLE, one record each, in the order they were set. It grows with them, as stock's
+/// per-object arrays never run full, and gives its memory back when the last one goes. Changed only under the RM API
+/// node lock.
+static mut NONSTALL_ACTIONS: crate::kernel_vec::KernelVec<NonstallAction> = crate::kernel_vec::KernelVec::new();
+
+/// `NONSTALL_ACTIONS` to read.
+///
+/// # Safety
+/// The caller holds the RM API node lock and drops the slice before anything changes the table.
+unsafe fn nonstall_actions() -> &'static [NonstallAction] {
+    // SAFETY: the caller holds the RM API node lock, under which alone the table changes.
+    unsafe { (*core::ptr::addr_of!(NONSTALL_ACTIONS)).as_slice() }
+}
+
+/// `NONSTALL_ACTIONS` to change.
+///
+/// # Safety
+/// The caller holds the RM API node lock, and no other borrow of the table lives while this one does.
+unsafe fn nonstall_actions_mut() -> &'static mut crate::kernel_vec::KernelVec<NonstallAction> {
+    // SAFETY: as the caller guarantees, this is the only borrow of the table.
+    unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) }
+}
 
 static NONSTALL_ACTION_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static LAST_FAST_EV_GEN: core::sync::atomic::AtomicU64 =
@@ -7945,64 +8619,41 @@ static mut FAST_NONSTALL_GPUS: [FastNonstallGpu; FAST_NONSTALL_MAX_GPUS] = [Fast
 }; FAST_NONSTALL_MAX_GPUS];
 
 /// Sets `client`'s action for `source` index `ev_idx` on `gpu`. DISABLE is the absence of a record (stock's
-/// `notifyActions[]` starts DISABLE): it frees the record, so DISABLE never holds one of the shared slots.
-fn set_nonstall_action(client: u32, gpu: u32, source: u32, ev_idx: u32, action: u32) {
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
-    if let Some(slot) = table
-        .iter_mut()
-        .find(|e| {
-            e.used
-                && e.gpu == gpu
-                && e.client == client
-                && e.source == source
-                && e.ev_idx == ev_idx
-        })
-    {
-        if action == NOTIFY_ACTION_DISABLE {
-            *slot = EMPTY_NONSTALL_ACTION;
-            NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        } else if slot.action != action {
+/// `notifyActions[]` starts DISABLE): it drops the record. False when a new record could not be stored (the table could
+/// not grow); [`nonstall_action_fits`] beforehand rules that out. The caller holds the RM API node lock.
+fn set_nonstall_action(client: u32, gpu: u32, source: u32, ev_idx: u32, action: u32) -> bool {
+    if action == NOTIFY_ACTION_DISABLE {
+        clear_nonstall_actions(|e| e.is(gpu, client, source, ev_idx));
+        return true;
+    }
+    // SAFETY: the caller holds the RM API node lock; the borrow ends before this returns.
+    let table = unsafe { nonstall_actions_mut() };
+    if let Some(slot) = table.iter_mut().find(|e| e.is(gpu, client, source, ev_idx)) {
+        if slot.action != action {
             slot.action = action;
             NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
-        return;
+        return true;
     }
-    if action == NOTIFY_ACTION_DISABLE {
-        return;
+    let armed_at = crate::ga10x_gsp::next_event_order();
+    if table.push(NonstallAction { gpu, client, source, ev_idx, action, armed_at }).is_none() {
+        return false;
     }
-    if let Some(slot) = table.iter_mut().find(|e| !e.used) {
-        *slot = NonstallAction {
-            used: true,
-            gpu,
-            client,
-            source,
-            ev_idx,
-            action,
-        };
-        NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
+    NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    true
 }
 
 #[cfg(test)]
 fn nonstall_action(gpu: u32, client: u32, source: u32, ev_idx: u32) -> u32 {
-    let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-    table
-        .iter()
-        .find(|e| {
-            e.used
-                && e.gpu == gpu
-                && e.client == client
-                && e.source == source
-                && e.ev_idx == ev_idx
-        })
-        .map_or(NOTIFY_ACTION_DISABLE, |e| e.action)
+    notify_action(gpu, client, source, ev_idx)
 }
 
 /// `NV2080_NOTIFIERS_NVPCF_EVENTS`: CPU-RM posts it when the ACPI NVPCF device notifies (`rm_acpi_nvpcf_notify`).
 const NOTIFIER_NVPCF_EVENTS: u32 = 177;
 
-/// `gpuNotifySubDeviceEvent(gpumgrGetGpu(0), NV2080_NOTIFIERS_NVPCF_EVENTS)`: every armed subdevice of the first GPU
-/// posts its events of that index, and a SINGLE action disarms. The caller holds the RM API node's lock.
+/// `gpuNotifySubDeviceEvent(gpumgrGetGpu(0), NV2080_NOTIFIERS_NVPCF_EVENTS, NULL, 0, 0, 0)` (osapi.c): every armed
+/// subdevice of the first GPU posts its events of that index without info32/info16 or event data, and a SINGLE
+/// action disarms ([`notify_subdevices`]). The caller holds the RM API node's lock.
 pub(crate) fn post_nvpcf_events(node: &Node) {
     let Some(gpu) = ga10x::first_gpu_id() else {
         return;
@@ -8010,33 +8661,16 @@ pub(crate) fn post_nvpcf_events(node: &Node) {
     let Some(g) = ga10x::get(gpu) else {
         return;
     };
-    let events = &node.classes.events;
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
-    let (mut ring_full, mut queued) = (false, false);
-    for a in table.iter_mut() {
-        if !a.used || a.gpu != gpu || a.ev_idx != NOTIFIER_NVPCF_EVENTS || a.action == 0 {
-            continue;
-        }
-        for e in events.events.iter().flatten() {
-            if e.gpu_id == gpu
-                && e.client == a.client
-                && e.source == a.source
-                && (e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK)
-                    == NOTIFIER_NVPCF_EVENTS
-            {
-                // `gpuNotifySubDeviceEvent(pGpu, NV2080_NOTIFIERS_NVPCF_EVENTS, NULL, 0, 0, 0)` (osapi.c): no info32/info16
-                let _ = deliver_matched_event(g, gpu, events, e, 0, (0, 0), &mut ring_full, &mut queued);
-            }
-        }
-        if a.action == NOTIFY_ACTION_SINGLE {
-            // back to DISABLE, which holds no record ([`set_nonstall_action`])
-            *a = EMPTY_NONSTALL_ACTION;
-            NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    if queued || ring_full {
-        schedule_events_later();
-    }
+    let mut kcb_ring_full = false;
+    notify_subdevices(
+        g,
+        gpu,
+        &node.classes,
+        NOTIFIER_NVPCF_EVENTS,
+        &Delivery::list(0, 0),
+        &mut kcb_ring_full,
+        u64::MAX,
+    );
 }
 
 /// Drops the nonstall action records of `client`, but only on the GPUs this session was authorized
@@ -8046,18 +8680,18 @@ fn clear_nonstall_actions_client(client: u32, authorized: &[u32]) {
     clear_nonstall_actions(|e| e.client == client && authorized.contains(&e.gpu));
 }
 
-/// Drops the action records `gone` selects, as their subdevice's `notifyActions` go with it.
+/// Drops the action records `gone` selects, as their subdevice's `notifyActions` go with it, and the table's memory
+/// with the last one. The caller holds the RM API node lock.
 fn clear_nonstall_actions(gone: impl Fn(&NonstallAction) -> bool) {
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
-    let mut changed = false;
-    for e in table.iter_mut() {
-        if e.used && gone(e) {
-            *e = EMPTY_NONSTALL_ACTION;
-            changed = true;
-        }
-    }
-    if changed {
+    // SAFETY: the caller holds the RM API node lock; the borrow ends before this returns.
+    let table = unsafe { nonstall_actions_mut() };
+    let before = table.len();
+    table.retain(|e| !gone(e));
+    if table.len() != before {
         NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    if table.is_empty() {
+        table.clear_and_free();
     }
 }
 
@@ -9037,10 +9671,7 @@ fn disp_channel_num(node: &Node, client: u32, h_channel: u32) -> Option<u32> {
         .classes
         .find(client, h_channel)
         .map_or(0, |e| e.instance);
-    if matches!(
-        cls,
-        0xc370 | 0xc570 | 0xc670 | 0xc770 | 0xc970 | 0xca70 | 0xcb70
-    ) {
+    if is_nvdisp_api_class(cls) {
         return Some(0x7f);
     }
     use nv_rs_core::gpu::display::display_channels::{nvdisp_v0300_channel_num, DispChannelClass};
@@ -9094,7 +9725,11 @@ fn disp_instmem_bind(
     let Some(entry) = node.classes.find(client, h_ctxdma) else {
         return ST_INVALID_ARGUMENT;
     };
-    let h_mem = entry.instance;
+    // Only the memory object the context DMA was bound to at construction, not a later object
+    // that reuses the handle.
+    let Some(h_mem) = node.classes.context_dma_memory(client, h_ctxdma) else {
+        return ST_INVALID_ARGUMENT;
+    };
     let ctxdma_flags = entry.ctxdma_flags;
     let ctxdma_offset = entry.ctxdma_offset;
     let ctxdma_limit = entry.ctxdma_limit;
@@ -9383,6 +10018,33 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
     for i in 0..hi {
         let b = g.disp_binds[i];
         if b.used && b.client == client && b.ctxdma == h_ctxdma {
+            clear_disp_bind_slot(g, i);
+            cleared = true;
+        }
+    }
+    if cleared {
+        let _ = g.fb_flush();
+    }
+}
+
+/// Unbinds the display bindings of `client` whose context DMA is gone: neither a context DMA of the
+/// class table (what `disp_instmem_bind` binds) nor a host-only modeset context DMA (the raw bind,
+/// whose memory free `purge_and_unbind_modeset` handles). A free of a memory object frees the
+/// context DMAs naming it as dependants (`ctxdmaConstruct`'s `refAddDependant`), and the bindings
+/// are keyed by those handles, not by the one the free named.
+#[inline(never)]
+fn unbind_freed_ctxdmas(g: &mut Ga10xGpu, node: &Node, client: u32) {
+    if g.disp_instmem_pa == 0 || g.disp_binds_hi == 0 {
+        return;
+    }
+    let mut cleared = false;
+    for i in 0..usize::from(g.disp_binds_hi) {
+        let b = g.disp_binds[i];
+        if b.used
+            && b.client == client
+            && node.classes.find(client, b.ctxdma).is_none()
+            && lookup_modeset_ctxdma(g.gpu_id, client, b.ctxdma).is_none()
+        {
             clear_disp_bind_slot(g, i);
             cleared = true;
         }
@@ -9854,18 +10516,16 @@ pub(crate) fn test_seed_client_root_and_action(
 
 #[cfg(test)]
 pub(crate) fn test_has_nonstall_action(client: u32, source: u32, ev_idx: u32) -> bool {
-    let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-    table
+    // SAFETY: test only, under the tests' serialization of the shared tables.
+    unsafe { nonstall_actions() }
         .iter()
-        .any(|e| e.used && e.client == client && e.source == source && e.ev_idx == ev_idx)
+        .any(|e| e.client == client && e.source == source && e.ev_idx == ev_idx)
 }
 
 #[cfg(test)]
 pub(crate) fn test_clear_fast_nonstall_state() {
-    let actions = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
-    for e in actions.iter_mut() {
-        *e = EMPTY_NONSTALL_ACTION;
-    }
+    // SAFETY: test only, under the tests' serialization of the shared tables.
+    unsafe { nonstall_actions_mut() }.clear_and_free();
     LAST_FAST_EV_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     LAST_FAST_ACT_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     LAST_FAST_ASYNC.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
@@ -12096,11 +12756,14 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         &mut []
     };
     let mut remaining = MAX_MM_OPS_PER_DRAIN;
+    let mut kcb_waiting = false;
     let still_waiting = if !node.is_null() {
         let node = unsafe { &mut *(node as *mut Node) };
         node.classes
             .channels
             .retry_xid_notifications(&mut crate::rmapi_node::memory_os::KernelOs);
+        // Before the semaphore waiters: they may take every free slot of the shared queue in each pass.
+        kcb_waiting = retry_host_engine_notifications(&mut node.classes.events);
         let (_, waiting) = unsafe {
             crate::rmapi_node::with_live_engines_locked(|engine| {
                 poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining)
@@ -12132,11 +12795,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
             }
         });
     }
-    if still_waiting {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_engine_events_later();
-        }
-        unsafe { nv_rs_rmapi_engine_events_later() };
+    if still_waiting || kcb_waiting {
+        schedule_events_later();
     }
     count
 }
@@ -12228,46 +12888,7 @@ unsafe fn gpu_events(
                 if idx == nv_rs_core::gpu::ga10x_gsp::NV2080_NOTIFIERS_HOTPLUG {
                     g.ev.queue_hotplug(pe.ev_data[0], pe.ev_data[1]);
                 }
-                let _ = (pe.data, pe.info16, pe.notify_list);
-                for e in events.events.iter().flatten() {
-                    // `gpu`'s GSP-RM posted the record, so only an event on `gpu` is its target. The same
-                    // (hClient, hEvent) can name another owner's event on another GPU: a client whose free
-                    // this GSP-RM refused keeps its firmware events (and their posts) after `close` forgets
-                    // it, and its handles are free for reuse.
-                    let on_gpu = e.gpu_id == gpu && e.client == pe.client;
-                    let exact = on_gpu && pe.event != 0 && e.handle == pe.event;
-                    let by_idx = on_gpu && pe.event == 0 && (e.notify_index & 0xffff) == idx;
-                    if exact || by_idx {
-                        if e.callback_fn != 0 {
-                            let cb = crate::ga10x_events::PendingKernelCb {
-                                gpu,
-                                client: e.client,
-                                class: e.class,
-                                h_event: e.handle,
-                                data: pe.data,
-                                status: pe.status,
-                                callback_fn: e.callback_fn,
-                                callback_arg: e.callback_arg,
-                                ev_data: pe.ev_data,
-                                ev_data_words: pe.ev_data_words,
-                            };
-                            if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
-                                crate::ga10x_gsp::error(
-                                    g.pci,
-                                    b"kcb: deferred table full (gpu, client, event, status)\0",
-                                    u64::from(gpu),
-                                    u64::from(e.client),
-                                    u64::from(e.handle),
-                                    u64::from(pe.status),
-                                );
-                            }
-                        } else if let Some(os) =
-                            events.os.iter().flatten().find(|o| o.serial == e.record)
-                        {
-                            nv_rs_rmapi_file_post(os.file);
-                        }
-                    }
-                }
+                deliver_gsp_post(g, gpu, &node.classes, &pe, &mut kcb_ring_full);
             }
             if write_rc_notifiers(g, gpu, &node.classes) {
                 g.log_gsp_xids(gpu);
@@ -12309,10 +12930,6 @@ unsafe fn gpu_events(
                             m_src.class,
                             0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d | 0xca7d | 0xcb7d
                         );
-                        let is_disp_obj = matches!(
-                            m_src.class,
-                            0xc370 | 0xc570 | 0xc670 | 0xc770 | 0xc970 | 0xca70 | 0xcb70
-                        );
                         let win_hit =
                             is_win && src_inst < 32 && (awaken_win & (1 << src_inst)) != 0;
                         let core_hit = is_core && awaken_core != 0;
@@ -12346,64 +12963,30 @@ unsafe fn gpu_events(
                                 nv_rs_rmapi_file_post(os.file);
                             }
                         }
-                        if is_disp_obj && win_sem != 0 && nidx == 2 {
-                            if e.callback_fn != 0 {
-                                let cb = crate::ga10x_events::PendingKernelCb {
-                                    gpu,
-                                    client: e.client,
-                                    class: e.class,
-                                    h_event: e.handle,
-                                    data: 0,
-                                    status: 0,
-                                    callback_fn: e.callback_fn,
-                                    callback_arg: e.callback_arg,
-                                    ev_data: [win_sem, 0],
-                                    ev_data_words: 1,
-                                };
-                                if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
-                                    g.ev.requeue_win_sem(win_sem);
-                                    requeue_disp = true;
-                                }
-                            } else if let Some(os) =
-                                events.os.iter().flatten().find(|o| o.serial == e.record)
-                            {
-                                nv_rs_rmapi_file_post(os.file);
-                            }
-                        }
-                        if is_disp_obj && any_rg_sem && nidx == 1 {
-                            for (head, &sem_bits) in rg_sem.iter().enumerate() {
-                                if sem_bits == 0 {
-                                    continue;
-                                }
-                                for sem_idx in 0..6u32 {
-                                    if (sem_bits & (1 << sem_idx)) == 0 {
-                                        continue;
-                                    }
-                                    if e.callback_fn != 0 {
-                                        let cb = crate::ga10x_events::PendingKernelCb {
-                                            gpu,
-                                            client: e.client,
-                                            class: e.class,
-                                            h_event: e.handle,
-                                            data: 0,
-                                            status: 0,
-                                            callback_fn: e.callback_fn,
-                                            callback_arg: e.callback_arg,
-                                            ev_data: [head as u32, sem_idx],
-                                            ev_data_words: 2,
-                                        };
-                                        if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
-                                            g.ev.requeue_rg_sem(head, 1 << sem_idx);
-                                            requeue_disp = true;
-                                        }
-                                    } else if let Some(os) =
-                                        events.os.iter().flatten().find(|o| o.serial == e.record)
-                                    {
-                                        nv_rs_rmapi_file_post(os.file);
-                                    }
-                                }
-                            }
-                        }
+                    }
+                    // `kdispNotifyEvent` (kern_disp.c, 580.178.04 and 615.71.09), once for WIN_SEM and once per
+                    // (head, semaphore) for RG_SEM: [`notify_display_semaphores`]
+                    let is_disp_api = |c: u32, o: u32| {
+                        find(c, o).is_some_and(|m| is_nvdisp_api_class(m.class) && m.gpu == gpu)
+                    };
+                    let refused = notify_display_semaphores(
+                        g,
+                        gpu,
+                        &node.classes,
+                        win_sem,
+                        &rg_sem,
+                        &mut kcb_ring_full,
+                        is_disp_api,
+                    );
+                    if refused != 0 {
+                        crate::ga10x_gsp::error(
+                            g.pci,
+                            b"display semaphore notifications with a refused post (gpu, notifications, win_sem)\0",
+                            u64::from(gpu),
+                            u64::from(refused),
+                            u64::from(win_sem),
+                            0,
+                        );
                     }
                     if requeue_disp {
                         g.ev.requeue_pending(1 << crate::ga10x_events::SLOT_DISP);
@@ -12530,29 +13113,20 @@ pub(crate) fn ga10x_unmap_root(
     }
     let g = ga10x::get(gpu)?;
     if objs::has_vas_root_for_space(g, root, space_id) {
-        if !restore_sparse {
+        let failed = if restore_sparse {
+            g.mem
+                .unmap4k_range_opt(root, va, size.div_ceil(0x1000), true)
+                .is_err()
+        } else {
             // Final teardown/invalidation (including sparse reservation retirement when
             // `pre_free_virtual_sparse` was bypassed): clear any sparse PD1/PD0 directory entries
             // as well as 2 MiB / 64 KiB / 4 KiB leaf PTEs covering `[va, va + size)`.
-            if g.mem.unsparsify_range(root, va, size).is_err() {
-                let _ = g.fb_flush();
-                let _ = g.mem.tlb_invalidate(root);
-                return Some(nv_rs_core::rmapi::status::NO_MEMORY);
-            }
-        } else {
-            let total_pages = size.div_ceil(0x1000);
-            const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
-            let mut done = 0u64;
-            while done < total_pages {
-                let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
-                let cur_va = va + (done << 12);
-                if g.mem.unmap4k_range_opt(root, cur_va, chunk, true).is_err() {
-                    let _ = g.fb_flush();
-                    let _ = g.mem.tlb_invalidate(root);
-                    return Some(nv_rs_core::rmapi::status::NO_MEMORY);
-                }
-                done += chunk;
-            }
+            g.mem.unsparsify_range(root, va, size).is_err()
+        };
+        if failed {
+            let _ = g.fb_flush();
+            let _ = g.mem.tlb_invalidate(root);
+            return Some(nv_rs_core::rmapi::status::NO_MEMORY);
         }
         if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
             return Some(nv_rs_core::rmapi::status::TIMEOUT);
@@ -12605,7 +13179,8 @@ pub(crate) fn ga10x_unmap_default_root(
 /// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
 /// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`), and from Hopper on (`v3`, [`mmu_v3`]) in MMU format
 /// version 3. It reads no GPU state: the UVM page tree, also under `.mmap` without the RM API lock, passes what it
-/// learned of the GPU ([`ga10x_gpu`]) when it was made.
+/// learned of the GPU ([`ga10x_gpu`]) when it was made. Stock leaves the 0xfe of a Volta's memory object as it is
+/// (stock divergence SD-52).
 pub(crate) fn ga10x_kind(pte: u64, v3: bool) -> u64 {
     if pte & 1 == 0 {
         return pte;
@@ -12744,7 +13319,7 @@ pub(crate) use crate::ga10x_mem::PtWindow;
 /// A zeroed 4 KiB UVM page table in `gpu`'s kernel-side video memory ([`nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem`]),
 /// the [`uvm_pt_generation`] of the allocator it came from, and the BAR1 window the tree writes it through
 /// ([`uvm_pt_wr64`], also under `.mmap` without this lock). `None`: `option_sys`, not a GA10x GPU, no BAR1
-/// write-combined window, or past half the area. The caller holds the RM API node's lock.
+/// write-combined window or no free page in it, or past half the area. The caller holds the RM API node's lock.
 pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWindow)> {
     let g = ga10x::get(gpu)?;
     let area = g.mem.int_top - g.mem.int_floor;
@@ -12752,7 +13327,7 @@ pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWi
     if !nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem(option_sys, window.is_some(), g.mem.int_used, area) {
         return None;
     }
-    Some((g.mem.alloc(0x1000, 0x1000)?, g.mem.generation, window?))
+    Some((g.mem.alloc_pt()?, g.mem.generation, window?))
 }
 
 /// The generation of `gpu`'s kernel-side video memory allocator; `None`: it has none now. The caller holds the RM
@@ -14204,6 +14779,149 @@ mod tests {
         assert_eq!(require_copyback(Err(ETIMEDOUT)), Err(ETIMEDOUT));
     }
 
+    /// `0x20800403` (TIMER_GET_TIME, 8 B) is answered on the host from PTIMER like stock
+    /// CPU-RM does on a GSP system (its flags 0x10118 carry no ROUTE_TO_PHYSICAL); a failed
+    /// PTIMER read is not an OK, and `0x20800401` (TIMER_SCHEDULE) is refused.
+    #[test]
+    fn timer_get_time_stays_host_side_and_timer_schedule_is_refused() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        struct RegsFixture;
+        impl Drop for RegsFixture {
+            fn drop(&mut self) {
+                // SAFETY: test-only register fixture state, read only inside this test.
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+
+        let gpu = 0x0007_0e03u32;
+        let client = 0xc1e0_0e03u32;
+        let subdev = 0x2080_0e03u32;
+        let owner = 0x1736_0003u64;
+        let mut node = Node::new();
+        // No GSP-RM reply: a control that reaches the RPC fails with ENODEV, so `pre` returns
+        // `None` for it and the transport's cmdq-write check stays at zero.
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                // SAFETY: test-only register fixture, reset by `_fixture`.
+                unsafe { fixture_gsp_regs(true) };
+                let _fixture = RegsFixture;
+                let g = ga10x::get(gpu).expect("test gpu");
+                let mut get_time = |node: &mut Node, params: &mut [u8; 8]| {
+                    let mut top = [0u8; 32];
+                    wr(&mut top, 0, client);
+                    wr(&mut top, 4, subdev);
+                    wr(&mut top, 8, 0x2080_0403);
+                    wr(&mut top, 24, 8);
+                    assert_eq!(
+                        pre(
+                            node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            params,
+                            &mut []
+                        ),
+                        Some(0),
+                        "0x20800403 is answered on the host"
+                    );
+                    rd(&top, 28)
+                };
+                g.mem.regs.wr(0x9410, 0);
+                g.mem.regs.wr(0x9400, 0x1000);
+                let mut first = [0u8; 8];
+                assert_eq!(get_time(&mut node, &mut first), 0);
+                assert_eq!(u64::from_le_bytes(first), 0x1000);
+                g.mem.regs.wr(0x9400, 0x2000);
+                let mut second = [0u8; 8];
+                assert_eq!(get_time(&mut node, &mut second), 0);
+                assert!(u64::from_le_bytes(second) > u64::from_le_bytes(first));
+                // A PRI error sentinel is a failure, not a time.
+                g.mem.regs.wr(0x9410, u32::MAX);
+                let mut bad = [0u8; 8];
+                assert_eq!(get_time(&mut node, &mut bad), 0xf);
+                assert_eq!(bad, [0xffu8; 8]);
+                // 0x20800401: refused, with the parameters untouched.
+                let mut params = [0xa5u8; 16];
+                let mut top = [0u8; 32];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, subdev);
+                wr(&mut top, 8, 0x2080_0401);
+                wr(&mut top, 24, 16);
+                wr(&mut top, 28, ST_BUSY_RETRY);
+                assert_eq!(
+                    pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut []
+                    ),
+                    Some(0)
+                );
+                assert_eq!(rd(&mut top, 28), 0x56);
+                assert_eq!(params, [0xa5u8; 16]);
+                // Any other length is INVALID_ARGUMENT, as `_rmapiRmControl` answers: refused here,
+                // not sent to GSP-RM (`None`), with the parameters untouched. `validate` answers these
+                // first; the check in the arm is a second barrier that this test cannot separate.
+                for (cmd, len) in [0usize, 1, 4, 7, 9, 12, 16, 24]
+                    .map(|len| (0x2080_0403u32, len))
+                    .into_iter()
+                    .chain([0usize, 8, 15, 17, 24].map(|len| (0x2080_0401, len)))
+                {
+                    let mut params = std::vec![0xa5u8; len];
+                    let mut top = [0u8; 32];
+                    wr(&mut top, 0, client);
+                    wr(&mut top, 4, subdev);
+                    wr(&mut top, 8, cmd);
+                    wr(&mut top, 24, len as u32);
+                    wr(&mut top, 28, ST_BUSY_RETRY);
+                    assert_eq!(
+                        pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut []
+                        ),
+                        Some(0),
+                        "{cmd:#x} with {len} bytes"
+                    );
+                    assert_eq!(rd(&top, 28), 0x1f, "{cmd:#x} with {len} bytes");
+                    assert!(params.iter().all(|&b| b == 0xa5), "{cmd:#x} with {len} bytes");
+                }
+                drop_client(gpu, client);
+            });
+        });
+    }
+
     #[test]
     fn dispatch_scheduling_enodev_respects_publication() {
         use nv_rs_core::rmapi::channel::{NoEngine, CMD_SET_TIMESLICE, ENGINE_GR0};
@@ -14683,6 +15401,137 @@ mod tests {
         drop_client(gpu, client);
         drop_client(gpu, other_client);
         drop_client(other_gpu, client);
+    }
+
+    /// A lost GPU: every channel with a notifier in system memory gets "fallen off the bus", the display module's too,
+    /// and the GPU is not touched: the kernel-unit adapter aborts on a register access through a real handle.
+    #[test]
+    fn channels_of_a_lost_gpu_are_told_without_touching_it() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_remove(pci: *mut core::ffi::c_void);
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+            fn fixture_kernel_write_log(on: bool);
+            fn fixture_kernel_write_take(i: u32, at: *mut u64, bytes: *mut u8) -> u32;
+        }
+        use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT};
+        let (gpu, user, display) = (0xd1d1, 0xc1d1_0001u32, 0xc1d1_0002u32);
+        let (sub, file) = (0xceef_00d1u32, 0xbbbb_00d1u64);
+        let mut node = Node::new();
+        // the program listens for the loss of its GPU on its subdevice
+        insert_test_entry(&mut node.classes, user, gpu, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice);
+        let mut esc = [0u8; 16];
+        (wr(&mut esc, 0, user), wr(&mut esc, 4, 0x0080_0001), wr(&mut esc, 8, 20));
+        node.classes.events.alloc_os_event(file, &mut esc).unwrap();
+        let mut p = [0u8; 24];
+        for (at, v) in [(0, user), (4, sub), (8, CLASS_OS_EVENT), (12, NV2080_NOTIFIERS_GPU_UNAVAILABLE), (16, 20)] {
+            wr(&mut p, at, v);
+        }
+        let mut req = Request {
+            client: user,
+            handle: 0x6001_00d1,
+            class: CLASS_OS_EVENT,
+            kernel: false,
+            kernel_cb_ex: None,
+            params: &mut p,
+        };
+        assert_eq!(node.classes.events.construct(&mut req, &|_| Some((Source::Subdevice, gpu))).0, 0);
+        assert_eq!(record_notify_action(gpu, user, sub, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 2, true), 0);
+        let _ = take_posted_event_data();
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner: KERNEL_MODESET_OWNER,
+                    client: display,
+                    object: display,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                let g = ga10x::get(gpu).unwrap();
+                g.runlist_valid[1] = true;
+                // SAFETY: the fixture's handle is owned here until the close below; the write log is a switch of the
+                // single-threaded test adapter.
+                let pci = unsafe { fixture_pci_create() };
+                g.mem.regs = crate::ga10x_gsp::Regs(pci);
+                unsafe {
+                    fixture_pci_remove(pci);
+                    fixture_kernel_write_log(true);
+                }
+                objs::test_seed_notifiers(g, &[(user, 0x51), (display, 0x52), (user, 0)]);
+                fail_channels(g, Some(&node.classes), ChannelsEnd::Lost);
+                let mut got = std::vec::Vec::new();
+                let (mut at, mut bytes) = (0u64, [0u8; 16]);
+                // SAFETY: `at` and `bytes` have the sizes the adapter fills.
+                while got.len() < unsafe {
+                    fixture_kernel_write_take(got.len() as u32, &mut at, bytes.as_mut_ptr())
+                } as usize
+                {
+                    got.push((at >> 32, at as u32, [0, 4, 8].map(|i| rd(&bytes, i))));
+                }
+                // stock's time of a GPU that is gone and the code first, then the engine (info16) and the status on their own
+                let of = |token| [(token, 0, [u32::MAX, u32::MAX, 79]), (token, 12, [0xffff_0001, 0, 0])];
+                assert_eq!(got, [of(0x51), of(0x52)].concat());
+                assert_eq!(
+                    take_posted_event_data(),
+                    [(file, 0x6001_00d1, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 79, 0)]
+                );
+                clear_nonstall_actions(|a| a.gpu == gpu);
+                g.mem.regs = crate::ga10x_gsp::Regs(core::ptr::null_mut());
+                drop_client(gpu, display);
+                // SAFETY: nothing holds the handle any more.
+                unsafe {
+                    fixture_kernel_write_log(false);
+                    assert_eq!(fixture_pci_close(pci), 0);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn teardown_frees_every_client_of_its_gpu_until_an_rpc_error() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        let gpu = 0xd1d0;
+        let clients = [0xc1d0_0031, 0xc1d0_0032, 0xc1d0_0033];
+        let refused = {
+            let mut b = [0u8; 16];
+            wr(&mut b, 12, nv_rs_core::rmapi::status::BUSY_RETRY.0);
+            b
+        };
+        // SAFETY: a fixture switch; the kernel-unit tests run on one thread
+        unsafe { fixture_gsp_regs(true) };
+        // the first free is refused, the second gets a reply too short to be one
+        let replies: [(u32, &[u8]); 2] = [(fw::function::FREE, &refused), (fw::function::FREE, &[])];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let other = (gpu + 1, 0xc1d0_0030);
+                for (gpu, client) in [other].into_iter().chain(clients.map(|c| (gpu, c))) {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: 1,
+                        client,
+                        object: client,
+                        class: CLASS_ROOT,
+                        ..EMPTY
+                    }));
+                }
+                free_firmware_clients(ga10x::get(gpu).unwrap());
+                for client in clients {
+                    assert!(find_root(gpu, client).is_some(), "the mirrors are forget_gpu's");
+                    drop_client(gpu, client);
+                }
+                drop_client(other.0, other.1);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 2);
+            for (page, client) in [(0, clients[0]), (1, clients[1])] {
+                let sent = gsp.test_cmdq_payload(page, 12);
+                assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, 0, client]);
+            }
+        });
+        // SAFETY: as above
+        unsafe { fixture_gsp_regs(false) };
     }
 
     #[test]
@@ -15814,10 +16663,6 @@ mod tests {
     fn gsp_posts_wake_only_events_on_the_posting_gpu() {
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use nv_rs_core::rmapi::event::{Event, OsEvent, CLASS_OS_EVENT};
-        unsafe extern "C" {
-            fn nv_rs_test_fast_nonstall_clear_posts();
-            fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
-        }
         let gpu = 0x0007_000au32;
         let other_gpu = 0x0007_000bu32;
         let client = 0xc1e0_000au32;
@@ -15847,11 +16692,12 @@ mod tests {
                 callback_arg: 0,
                 nonstall: false,
                 gpu_id,
+                host_trigger_pending: false,
             });
         }
-        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        let _ = (take_posted_files(), take_posted_event_data());
         crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
-            // by handle, then by notifier index (hEvent 0)
+            // by handle; a record with hEvent 0 names no event (`CliGetEventInfo` fails): dropped, as stock
             for e in [stale, live, 0] {
                 gsp.test_post_event(client, e);
             }
@@ -15861,15 +16707,10 @@ mod tests {
                 assert!(!ga10x::get(gpu).unwrap().has_posted_events());
             });
         });
-        let posted = unsafe {
-            [
-                nv_rs_test_fast_nonstall_posted_count(file_other),
-                nv_rs_test_fast_nonstall_posted_count(file_ours),
-            ]
-        };
-        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
-        // `gpu`'s records never reach the event on `other_gpu`; the one on `gpu` gets its own and the by-index one
-        assert_eq!(posted, [0, 2]);
+        // a record without a notify list goes to its event with the event data (`osNotifyEvent`): one data post for
+        // `gpu`'s event, none for `other_gpu`'s, and none for the hEvent-0 record
+        assert!(take_posted_files().is_empty());
+        assert_eq!(take_posted_event_data(), [(file_ours, live, 0, 0, 0)]);
     }
 
     #[test]
@@ -15881,36 +16722,71 @@ mod tests {
             let got = unsafe { &mut *arg.cast::<Got>() };
             got.push((!ev.is_null()).then(|| unsafe { *ev.cast::<[u32; 2]>() }));
         }
-        let (gpu, client, event) = (0x0007_000cu32, 0xc1e0_000cu32, 0x0079_000cu32);
+        let (gpu, client, event, sub) = (0x0007_000cu32, 0xc1e0_000cu32, 0x0079_000cu32, 0x2080_000cu32);
         let mut got = Got::new();
         let mut node = Node::new();
+        // the event is on a subdevice whose CPU-RM action for the index is REPEAT, so a list post reaches it through
+        // `gpuNotifySubDeviceEvent` with the record's eventData (`osEventNotificationWithInfo`)
+        assert!(node
+            .classes
+            .insert_entry(nv_rs_core::rmapi::gpu::Entry {
+                client,
+                handle: sub,
+                parent: client,
+                kind: nv_rs_core::rmapi::gpu::Kind::Subdevice,
+                gpu_id: gpu,
+                instance: 0,
+                cache_instance: None,
+                watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+                resource_locks: [0; 3],
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
+                is_notifier: false,
+            })
+            .is_ok());
+        assert_eq!(record_notify_action(gpu, client, sub, 162, 2, true), 0);
         *node.classes.events.events.ensure_slot().unwrap() = Some(Event {
             client,
             handle: event,
             class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-            source: 0x2080_000c,
+            source: sub,
             notify_index: 162,
             record: 1,
             callback_fn: record as *const () as usize as u64,
             callback_arg: (&raw mut got) as usize as u64,
             nonstall: false,
             gpu_id: gpu,
+            host_trigger_pending: false,
         });
-        let post = |index: u32, data: &[u32]| {
+        let post = |index: u32, list: bool, data: &[u32]| {
             let mut p = std::vec![0u8; 0x1d];
             wr(&mut p, 0x00, client);
             wr(&mut p, 0x04, event);
             wr(&mut p, 0x08, index);
             wr(&mut p, 0x18, data.len() as u32 * 4);
+            p[0x1c] = u8::from(list);
             p.extend(data.iter().flat_map(|w| w.to_le_bytes()));
             p
         };
-        // LPWR_DIFR_PREFETCH_REQUEST (162) carries one word, which stock nvkms reads unchecked
+        // LPWR_DIFR_PREFETCH_REQUEST (162) carries one word, which stock nvkms reads unchecked; a list post without
+        // event data still points at the record's (empty) eventData. A post without bNotifyList is `osNotifyEvent`
+        // on the one event: NULL. A HOTPLUG list post reaches only the subdevice's index-1 events (none here) but
+        // still hands its masks to nvidia-modeset.
         let posts = [
-            post(162, &[0x40_0000]),
-            post(162, &[0]),
-            post(162, &[]),
-            post(1, &[0x100, 0x200]),
+            post(162, true, &[0x40_0000]),
+            post(162, true, &[0]),
+            post(162, true, &[]),
+            post(162, false, &[0x40_0000]),
+            post(1, true, &[0x100, 0x200]),
         ];
         let replies: std::vec::Vec<(u32, &[u8])> = posts
             .iter()
@@ -15928,10 +16804,8 @@ mod tests {
                 assert_eq!((pm.plug_mask, pm.unplug_mask), (0x100, 0x200));
             });
         });
-        assert_eq!(
-            got,
-            [Some([0x40_0000, 0]), Some([0, 0]), None, Some([0x100, 0x200])]
-        );
+        clear_nonstall_actions(|a| a.gpu == gpu && a.client == client && a.source == sub);
+        assert_eq!(got, [Some([0x40_0000, 0]), Some([0, 0]), Some([0, 0]), None]);
     }
 
     #[test]
@@ -16052,6 +16926,7 @@ mod tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .is_ok());
@@ -16294,19 +17169,45 @@ mod tests {
         // a GPU id no other test uses: the action table is shared by the tests
         let (gpu, client, sub) = (0x00de_ad37u32, 0xc1d0_0037u32, 0x5c00_0037u32);
         let rc = NV2080_NOTIFIERS_RC_ERROR;
-        assert_eq!(record_subdevice_action(gpu, client, sub, rc, 2), 0);
+        assert_eq!(record_notify_action(gpu, client, sub, rc, 2, true), 0);
         // SINGLE/REPEAT only from DISABLE (subdeviceCtrlCmdEventSetNotification_IMPL)
-        assert_eq!(record_subdevice_action(gpu, client, sub, rc, 1), ST_INVALID_STATE);
-        assert_eq!(record_subdevice_action(gpu, client, sub, rc, 0), 0);
-        assert_eq!(record_subdevice_action(gpu, client, sub, rc, 1), 0);
-        assert_eq!(record_subdevice_action(gpu, client, sub, rc, 3), ST_INVALID_ARGUMENT);
+        assert_eq!(record_notify_action(gpu, client, sub, rc, 1, true), ST_INVALID_STATE);
+        assert_eq!(record_notify_action(gpu, client, sub, rc, 0, true), 0);
+        assert_eq!(record_notify_action(gpu, client, sub, rc, 1, true), 0);
+        assert_eq!(record_notify_action(gpu, client, sub, rc, 3, true), ST_INVALID_ARGUMENT);
         // the same handles on another GPU are another subdevice
-        assert_eq!(record_subdevice_action(gpu + 1, client, sub, rc, 2), 0);
+        assert_eq!(record_notify_action(gpu + 1, client, sub, rc, 2, true), 0);
         // freeing the subdevice drops its actions: a new one with the same handle starts from DISABLE
         clear_nonstall_actions(|a| a.gpu == gpu && a.client == client && a.source == sub);
-        assert_eq!(record_subdevice_action(gpu, client, sub, rc, 2), 0);
+        assert_eq!(record_notify_action(gpu, client, sub, rc, 2, true), 0);
         clear_nonstall_actions(|a| a.gpu == gpu && a.client == client && a.source == sub);
         clear_nonstall_actions(|a| a.gpu == gpu + 1 && a.client == client && a.source == sub);
+    }
+
+    /// The action table grows with the actions, as stock's per-object arrays never run full: a client arming more
+    /// subdevice indices than the old fixed table's 128 records keeps every one, and the last DISABLE gives the
+    /// table's memory back.
+    #[test]
+    fn subdevice_actions_beyond_the_old_fixed_table_are_kept() {
+        // a GPU id no other test uses: the action table is shared by the tests
+        let (gpu, client) = (0x00de_ad39u32, 0xc1d0_0039u32);
+        let rc = NV2080_NOTIFIERS_RC_ERROR;
+        let subs = 0x5d00_0000..0x5d00_0000 + 300u32;
+        for (n, sub) in subs.clone().enumerate() {
+            let action = if n % 2 == 0 { NOTIFY_ACTION_SINGLE } else { 2 };
+            assert_eq!(record_notify_action(gpu, client, sub, rc, action, true), 0, "subdevice {sub:x}");
+        }
+        for (n, sub) in subs.clone().enumerate() {
+            let action = if n % 2 == 0 { NOTIFY_ACTION_SINGLE } else { 2 };
+            assert_eq!(nonstall_action(gpu, client, sub, rc), action);
+        }
+        // SAFETY: test only; the records of this GPU id are this test's own
+        let held = || unsafe { nonstall_actions() }.iter().filter(|e| e.gpu == gpu).count();
+        assert_eq!(held(), 300);
+        for sub in subs {
+            assert_eq!(record_notify_action(gpu, client, sub, rc, 0, true), 0);
+        }
+        assert_eq!(held(), 0);
     }
 
     /// DISABLE holds none of the shared slots: a DISABLE without a record adds none, and one that ends a SINGLE or
@@ -16318,17 +17219,16 @@ mod tests {
         let rc = NV2080_NOTIFIERS_RC_ERROR;
         let held = |sub: u32| {
             // SAFETY: test only; the records of this GPU id are this test's own
-            let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-            table.iter().any(|e| e.used && e.gpu == gpu && e.client == client && e.source == sub)
+            unsafe { nonstall_actions() }.iter().any(|e| e.gpu == gpu && e.client == client && e.source == sub)
         };
-        for sub in 0x5c00_0000..0x5c00_0000 + 2 * MAX_NONSTALL_ACTIONS as u32 {
-            assert_eq!(record_subdevice_action(gpu, client, sub, rc, 0), 0);
+        for sub in 0x5c00_0000..0x5c00_0000 + 256 {
+            assert_eq!(record_notify_action(gpu, client, sub, rc, 0, true), 0);
             assert!(!held(sub));
         }
         for action in [1, 2] {
-            assert_eq!(record_subdevice_action(gpu, client, 0x5c00_0001, rc, action), 0);
+            assert_eq!(record_notify_action(gpu, client, 0x5c00_0001, rc, action, true), 0);
             assert!(held(0x5c00_0001));
-            assert_eq!(record_subdevice_action(gpu, client, 0x5c00_0001, rc, 0), 0);
+            assert_eq!(record_notify_action(gpu, client, 0x5c00_0001, rc, 0, true), 0);
             assert!(!held(0x5c00_0001));
             assert_eq!(nonstall_action(gpu, client, 0x5c00_0001, rc), NOTIFY_ACTION_DISABLE);
         }
@@ -16337,6 +17237,92 @@ mod tests {
         assert!(held(0x5c00_0002));
         set_nonstall_action(client, gpu, 0x5c00_0002, 0x17, 0);
         assert!(!held(0x5c00_0002));
+    }
+
+    #[test]
+    fn display_api_actions_need_a_bound_event() {
+        let (gpu, client, disp) = (0x00de_ad38u32, 0xc1d0_0038u32, 0xc370_0038u32);
+        let rg = NVC370_NOTIFIERS_RG_SEM;
+        // hEvent not on the display API's list: `bindEventNotificationToSubdevice` fails
+        assert_eq!(record_notify_action(gpu, client, disp, rg, 2, false), ST_INVALID_STATE);
+        assert_eq!(notify_action(gpu, client, disp, rg), NOTIFY_ACTION_DISABLE);
+        assert_eq!(record_notify_action(gpu, client, disp, rg, 2, true), 0);
+        assert_eq!(notify_action(gpu, client, disp, rg), 2);
+        // DISABLE needs no bound event
+        assert_eq!(record_notify_action(gpu, client, disp, rg, 0, false), 0);
+        assert!(is_nvdisp_api_class(0xc770) && !is_nvdisp_api_class(0xc77d));
+        clear_nonstall_actions(|a| a.gpu == gpu && a.client == client && a.source == disp);
+    }
+
+    #[test]
+    fn a_refused_display_semaphore_post_is_neither_repeated_nor_requeued() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        use nv_rs_core::rmapi::event::{Event, OsEvent, CLASS_OS_EVENT};
+        let (gpu, client) = (0x0007_00d1u32, 0xc1e0_00d1u32);
+        let (disp_a, disp_b, disp_c) = (0xc370_00d1u32, 0xc370_00d2u32, 0xc370_00d3u32);
+        let (ev_a, ev_b, ev_c) = (0x0079_00d1u32, 0x0079_00d2u32, 0x0079_00d3u32);
+        let (file_a, file_b, file_c) = (0x77d1u64, 0x77d2u64, 0x77d3u64);
+        let win = NVC370_NOTIFIERS_WIN_SEM;
+        let mut node = Node::new();
+        for (serial, (file, handle, disp)) in [(file_a, ev_a, disp_a), (file_b, ev_b, disp_b), (file_c, ev_c, disp_c)]
+            .into_iter()
+            .enumerate()
+        {
+            let serial = serial as u64 + 1;
+            *node.classes.events.os.ensure_slot().unwrap() = Some(OsEvent {
+                client,
+                fd: serial as u32,
+                file,
+                serial,
+            });
+            *node.classes.events.events.ensure_slot().unwrap() = Some(Event {
+                client,
+                handle,
+                class: CLASS_OS_EVENT,
+                source: disp,
+                notify_index: win,
+                record: serial,
+                callback_fn: 0,
+                callback_arg: 0,
+                nonstall: false,
+                gpu_id: gpu,
+                host_trigger_pending: false,
+            });
+        }
+        // A and B are REPEAT, C is SINGLE; C's file queue refuses the first occurrence, B's the second
+        assert_eq!(record_notify_action(gpu, client, disp_a, win, 2, true), 0);
+        assert_eq!(record_notify_action(gpu, client, disp_b, win, 2, true), 0);
+        assert_eq!(record_notify_action(gpu, client, disp_c, win, 1, true), 0);
+        let is_disp_api = |c: u32, o: u32| c == client && (o == disp_a || o == disp_b || o == disp_c);
+        let _ = (take_posted_files(), take_posted_event_data());
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                let mut ring_full = false;
+                EVENT_DATA_QUEUE_FAIL_OWNER.with(|f| f.set(file_c));
+                let first = notify_display_semaphores(g, gpu, &node.classes, 0x1, &[0; 4], &mut ring_full, is_disp_api);
+                EVENT_DATA_QUEUE_FAIL_OWNER.with(|f| f.set(file_b));
+                let second =
+                    notify_display_semaphores(g, gpu, &node.classes, 0x2, &[0; 4], &mut ring_full, is_disp_api);
+                EVENT_DATA_QUEUE_FAIL_OWNER.with(|f| f.set(0));
+                // one notification each had a post refused
+                assert_eq!((first, second), (1, 1));
+                // nothing goes back to the pending semaphore bits for a later pass
+                assert_eq!(g.ev.take_win_sem(), 0);
+            });
+        });
+        // the first occurrence: A and B once each, C refused; the second: A once, B refused, C (DISABLE) not tried.
+        // No target got an occurrence twice, and the refused ones were not delivered later.
+        assert_eq!(
+            take_posted_event_data(),
+            [(file_a, ev_a, win, 0, 0), (file_b, ev_b, win, 0, 0), (file_a, ev_a, win, 0, 0)]
+        );
+        // C's SINGLE was spent on the refused occurrence (kdispNotifyEvent resets it whatever the post did); the
+        // REPEAT actions stay
+        assert_eq!(notify_action(gpu, client, disp_c, win), NOTIFY_ACTION_DISABLE);
+        assert_eq!(notify_action(gpu, client, disp_a, win), 2);
+        assert_eq!(notify_action(gpu, client, disp_b, win), 2);
+        clear_nonstall_actions(|a| a.gpu == gpu && a.client == client);
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
@@ -16397,6 +17383,7 @@ mod tests {
             callback_arg: 0,
             nonstall: true,
             gpu_id: gpu,
+            host_trigger_pending: false,
         });
         node.classes.events.events.insert(Event {
             client: 1,
@@ -16409,6 +17396,7 @@ mod tests {
             callback_arg: 0,
             nonstall: true,
             gpu_id: gpu,
+            host_trigger_pending: false,
         });
         node.classes.events.events.insert(Event {
             client: 2,
@@ -16421,6 +17409,7 @@ mod tests {
             callback_arg: 0,
             nonstall: true,
             gpu_id: gpu,
+            host_trigger_pending: false,
         });
 
         // Also register an active MemMapper so `has_async_waiters(&node) == true` (live desktop).
@@ -18546,6 +19535,56 @@ mod tests {
         assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 40, 0));
         assert!(has_async_waiters(&node)); // fast surface still published
         assert!(!FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
+
+        // E. The deferred pass shares SEMSURF_KCB between refused HOST engine callbacks and RM
+        //    semaphore waiters. With one free slot the older refusal goes first and the waiter
+        //    stays registered; with two free slots both run in the same pass, also when the HOST
+        //    callback is refused again before every pass.
+        extern "C" fn sem_waiter_cb(
+            _arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h: u32,
+            _d: u32,
+            _s: u32,
+        ) {
+            SEM_WAITER_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+        static SEM_WAITER_CALLS: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        let kcb = &crate::ga10x_events::SEMSURF_KCB;
+        let host_gpu = 0x325u32;
+        add_host_listener(&mut node.classes.events, host_gpu, 0x6000_0325);
+        let _sem = FakeSemMemory::set(1_000);
+        let _ = take_host_trigger_calls();
+        kcb.dispatch();
+        for (round, free) in [1usize, 2, 2, 2].into_iter().enumerate() {
+            let mut waiter = mk_rm_waiter(50 + round as u64, 0);
+            waiter.callback_fn = sem_waiter_cb as *const () as usize as u64;
+            assert_eq!(
+                node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os),
+                status::OK
+            );
+            fill_semsurf_kcb(0);
+            notify_host_engine_list(&mut node.classes.events, host_gpu, 0);
+            kcb.dispatch();
+            fill_semsurf_kcb(free);
+            let _ = take_events_later_calls();
+            later_pass(&mut node);
+            kcb.dispatch();
+            assert_eq!(take_host_trigger_calls(), 1, "round {round}");
+            let sem = SEM_WAITER_CALLS.swap(0, Ordering::AcqRel);
+            if free == 1 {
+                assert_eq!(sem, 0);
+                assert!(node.classes.has_semsurf_waiters());
+                assert!(take_events_later_calls() >= 1);
+                later_pass(&mut node);
+                kcb.dispatch();
+                assert_eq!(SEM_WAITER_CALLS.swap(0, Ordering::AcqRel), 1);
+            } else {
+                assert_eq!(sem, 1, "round {round}");
+            }
+            assert!(!node.classes.has_semsurf_waiters());
+        }
     }
 
     std::thread_local! {
@@ -18554,12 +19593,14 @@ mod tests {
         static POSTED_EVENT_DATA: std::cell::RefCell<std::vec::Vec<(u64, u32, u32, u32, u16)>> =
             const { std::cell::RefCell::new(std::vec::Vec::new()) };
         static EVENT_DATA_QUEUE_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The one file whose event queue refuses a data post (0: none), besides [`EVENT_DATA_QUEUE_FAIL`] for all.
+        static EVENT_DATA_QUEUE_FAIL_OWNER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static EVENTS_LATER_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         static DISABLE_CUDA_P2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    pub(super) fn event_data_queue_fail() -> bool {
-        EVENT_DATA_QUEUE_FAIL.with(|f| f.get())
+    pub(super) fn event_data_queue_fail(owner: u64) -> bool {
+        EVENT_DATA_QUEUE_FAIL.with(|f| f.get()) || EVENT_DATA_QUEUE_FAIL_OWNER.with(|f| owner != 0 && f.get() == owner)
     }
 
     pub(super) fn disable_cuda_p2() -> bool {
@@ -18613,18 +19654,72 @@ mod tests {
         EVENTS_LATER_CALLS.with(|n| n.replace(0))
     }
 
+    /// A native free whose dependants included context DMAs (a memory object's) clears their display
+    /// bindings: a binding whose context DMA is neither in the class table nor a host-only modeset
+    /// record goes, while a live context DMA's binding and another client's stay.
+    #[test]
+    fn display_bindings_of_freed_context_dmas_are_cleared() {
+        let gpu = 0xd07;
+        let (client, other) = (0xc1d0_0070, 0xc1d0_0071);
+        let (live, gone) = (0x5c00_0c01, 0x5c00_0c02);
+        let mut node = Node::new();
+        insert_test_ctxdma(&mut node.classes, client, gpu, live);
+        insert_test_ctxdma(&mut node.classes, other, gpu, gone);
+        const CTRL_HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let flush_reply = [0u8; CTRL_HDR];
+        let bound = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &flush_reply)],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.mem.zero_fb = true;
+                    g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                    g.disp_instmem_pa = 0x10_0000;
+                    for (i, (c, h)) in [(client, live), (client, gone), (other, gone)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        g.disp_binds[i] = crate::ga10x::DispInstBind {
+                            used: true,
+                            client: c,
+                            ctxdma: h,
+                            chn_num: 1,
+                            hash_slot: i as u16,
+                            inst_32b_idx: i as u16,
+                        };
+                    }
+                    g.disp_binds_hi = 3;
+                    unbind_freed_ctxdmas(g, &node, client);
+                    [g.disp_binds[0].used, g.disp_binds[1].used, g.disp_binds[2].used]
+                })
+            },
+        );
+        assert_eq!(bound, [true, false, true]);
+    }
+
     fn insert_test_ctxdma<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         classes: &mut nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
         client: u32,
         gpu: u32,
         handle: u32,
     ) -> u64 {
+        insert_test_entry(classes, client, gpu, handle, nv_rs_core::rmapi::gpu::Kind::ContextDma);
+        classes.context_dma_object_id(client, handle).unwrap()
+    }
+
+    fn insert_test_entry<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+        classes: &mut nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+        client: u32,
+        gpu: u32,
+        handle: u32,
+        kind: nv_rs_core::rmapi::gpu::Kind,
+    ) {
         classes
             .insert_entry(nv_rs_core::rmapi::gpu::Entry {
                 client,
                 handle,
                 parent: client,
-                kind: nv_rs_core::rmapi::gpu::Kind::ContextDma,
+                kind,
                 gpu_id: gpu,
                 instance: 0,
                 cache_instance: None,
@@ -18639,11 +19734,11 @@ mod tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
                 resource_locks: [0; 3],
             })
             .unwrap();
-        classes.context_dma_object_id(client, handle).unwrap()
     }
 
     #[test]
@@ -18655,6 +19750,10 @@ mod tests {
         let (sub, other_sub) = (0xceef_0000u32, 0xceef_0001u32);
         let (file, other_file) = (0xbbbb_0001u64, 0xbbbb_0002u64);
         let mut node = Node::new();
+        // the armed sources are subdevices of the GPU ([`notify_subdevices`] posts only those)
+        for (c, h) in [(client, sub), (other, other_sub)] {
+            insert_test_entry(&mut node.classes, c, gpu, h, nv_rs_core::rmapi::gpu::Kind::Subdevice);
+        }
         for (c, fd, f) in [(client, 20u32, file), (other, 21, other_file)] {
             let mut esc = [0u8; 16];
             wr(&mut esc, 0, c);
@@ -18688,7 +19787,7 @@ mod tests {
             let mut params = [0u8; 20];
             wr(&mut params, 0, NOTIFIER_NVPCF_EVENTS);
             wr(&mut params, 4, action);
-            assert_eq!(record_subdevice_action(gpu, c, s, rd(&params, 0), rd(&params, 4)), 0);
+            assert_eq!(record_notify_action(gpu, c, s, rd(&params, 0), rd(&params, 4), true), 0);
         };
         let _ = take_posted_event_data();
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
@@ -18707,13 +19806,28 @@ mod tests {
                 assert!(take_posted_event_data().is_empty());
                 // The disarmed SINGLE frees its record: DISABLE holds none.
                 // SAFETY: the test thread is the only user of `NONSTALL_ACTIONS` here.
-                let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-                assert!(!table.iter().any(|e| e.used && e.gpu == gpu && e.client == client && e.source == sub));
+                assert!(!unsafe { nonstall_actions() }
+                    .iter()
+                    .any(|e| e.gpu == gpu && e.client == client && e.source == sub));
                 // REPEAT stays armed across notifies.
                 arm(client, sub, 2);
                 post_nvpcf_events(&node);
                 post_nvpcf_events(&node);
                 assert_eq!(take_posted_event_data().len(), 2);
+                // A notification that arrived before the action was armed (a record handled late) is not its own:
+                // it posts nothing and leaves the SINGLE action armed for the next one.
+                assert_eq!(record_notify_action(gpu, client, sub, NOTIFIER_NVPCF_EVENTS, 0, true), 0);
+                let arrived = crate::ga10x_gsp::next_event_order();
+                arm(client, sub, 1);
+                let mut ring_full = false;
+                let g = ga10x::get(gpu).unwrap();
+                let d = Delivery::list(0, 0);
+                let _ = notify_subdevices(g, gpu, &node.classes, NOTIFIER_NVPCF_EVENTS, &d, &mut ring_full, arrived);
+                assert!(take_posted_event_data().is_empty());
+                assert_eq!(nonstall_action(gpu, client, sub, NOTIFIER_NVPCF_EVENTS), NOTIFY_ACTION_SINGLE);
+                post_nvpcf_events(&node);
+                assert_eq!(take_posted_event_data().len(), 1);
+                assert_eq!(nonstall_action(gpu, client, sub, NOTIFIER_NVPCF_EVENTS), NOTIFY_ACTION_DISABLE);
                 // Freeing the subdevice drops its action: a same-handle subdevice starts disarmed.
                 let m = Mirror { used: true, gpu, client, parent: client, object: sub, class: 0x2080, ..EMPTY };
                 assert!(add(m));
@@ -19038,8 +20152,7 @@ mod tests {
                     gpu,
                     &node.classes.events,
                     &kcb_event,
-                    0,
-                    (0, 0),
+                    &Delivery::list(0, 0),
                     &mut ring_full,
                     &mut queued,
                 ));
@@ -20186,6 +21299,10 @@ mod tests {
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_a610));
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_a61f));
         assert!(!gsp_not_supported_is_final(0x2080, 0x2080_a613));
+        // GSP-RM's NOT_SUPPORTED for FB_GET_OFFLINED_PAGES is final so R610 NVML shows
+        // Retired Pages as N/A (stock) instead of the CPU-RM zero fallback (0/0/No).
+        assert!(gsp_not_supported_is_final(0x2080, 0x2080_1322));
+        assert!(!gsp_not_supported_is_final(0x0080, 0x2080_1322));
     }
 
     #[test]
@@ -20468,6 +21585,434 @@ mod tests {
         assert_eq!(&params[..], &want_params[..], "refused request left untouched");
         assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
         assert_eq!(&sent[H..H + 12], &want_params[..]);
+    }
+
+    /// End-to-end regression test for Vulkan `SIGKILL` (`vk_trace.err`):
+    /// - `fd=3` (`owner_fd3`) owns TWO live RM clients (`cl_a` creator of the kernel-managed
+    ///   `0x90f1` VAS + `cl_b` sibling client — multi-client-per-FD).
+    /// - `fd=13` (`owner_fd13`) owns `cl_c`, which holds a duped reference to the same
+    ///   allocator-driven `0x90f1` VAS (real production tables from `vas_server_pdes`, 2 MiB maps,
+    ///   demotions, and sparse splits), an active channel, and a 32 MiB `CLASS_LOCAL` VRAM
+    ///   allocation in `Node.classes.memory`.
+    /// On abnormal exit closing `fd=3` then `fd=13`, `gsp_route::close` frees all tracked page
+    /// tables in RAM with zero PT reads and `Node::close_full` reclaims 100% of VRAM.
+    #[test]
+    fn vulkan_sigkill_multi_fd_large_vas_reclaims_all_client_vram_immediately() {
+        use nv_rs_abi::{CardInfo, PciInfo};
+        use nv_rs_core::gpu::gsp_rpc::FREE_PAYLOAD_BYTES;
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            client::UserWrites,
+            gpu::GpuFacts,
+            memory::{CLASS_VIDEO, Extent, NoOs, PARAMS, VideoRegion},
+            node::Call,
+            server::Caller,
+            system::Gpu,
+        };
+
+        let gpu_id = 0x0007_1b01u32;
+        let owner_fd3 = 0x3333_0003u64;
+        let owner_fd13 = 0x3333_0013u64;
+        let vram_size = 0x0800_0000u64; // 128 MiB
+        let vram_region = Extent {
+            base: 0x1000_0000,
+            last: 0x1000_0000 + vram_size - 1,
+        };
+        let alloc_bytes = 0x0200_0000u64; // 32 MiB
+        const TOTAL_PT_PAGES: usize = 256;
+
+        let mut node = Box::new(Node::new());
+        let mut facts = GpuFacts::new(0x1920_00a1, 0x2684_10de, 0x10de_1660, 0xa1);
+        facts.video = Some(VideoRegion {
+            base: vram_region.base,
+            last: vram_region.last,
+        });
+        let gpu_desc = Gpu {
+            card: CardInfo {
+                valid: 0,
+                pci_info: PciInfo {
+                    domain: 0,
+                    bus: 0,
+                    slot: 0,
+                    function: 0,
+                    vendor_id: 0x10de,
+                    device_id: 0x2684,
+                },
+                gpu_id,
+                interrupt_line: 0,
+                reg_address: 0xde00_0000,
+                reg_size: 0x100_0000,
+                fb_address: 0x40_0000_0000,
+                fb_size: vram_region.last + 1,
+                minor_number: 0,
+                dev_name: [0; 10],
+            },
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(facts),
+            opens: 0,
+        };
+        node.gpus.add(gpu_desc).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let mut os = NoOs;
+        let mut eng = NoEngine;
+        let mk_caller = |owner: u64| Caller {
+            owner,
+            pid: 0,
+            admin: true,
+            gpu_access: 1,
+            pinned: false,
+        };
+        let who_fd3 = mk_caller(owner_fd3);
+        let who_fd13 = mk_caller(owner_fd13);
+
+        let mut alloc_root = |who: Caller| -> u32 {
+            let mut top = [0u8; 0x30];
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &Call {
+                        caller: who,
+                        escape: 0x2b,
+                        control_node: true,
+                    },
+                    &mut top,
+                    &mut [],
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(rd(&top, 40), 0);
+            rd(&top, 8)
+        };
+        // fd=3 allocates two clients (`cl_a` + `cl_b`); fd=13 allocates `cl_c`.
+        let cl_a = alloc_root(who_fd3);
+        let cl_b = alloc_root(who_fd3);
+        let cl_c = alloc_root(who_fd13);
+
+        let mut alloc_dev = |who: Caller, cl: u32| -> u32 {
+            let mut top = [0u8; 0x30];
+            wr(&mut top, 0, cl);
+            wr(&mut top, 4, cl);
+            wr(&mut top, 12, 0x0080);
+            wr(&mut top, 16, 0x1000);
+            let mut dev_p = [0u8; 56];
+            wr(&mut dev_p, 4, cl);
+            dev_p[48] = 2;
+            wr(&mut top, 24, dev_p.len() as u32);
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &Call {
+                        caller: who,
+                        escape: 0x2b,
+                        control_node: true,
+                    },
+                    &mut top,
+                    &mut dev_p,
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(rd(&top, 40), 0);
+            rd(&top, 8)
+        };
+        let dev_a = alloc_dev(who_fd3, cl_a);
+        let dev_b = alloc_dev(who_fd3, cl_b);
+        let dev_c = alloc_dev(who_fd13, cl_c);
+
+        // Allocate 32 MiB `DEVICE_LOCAL` VRAM on `cl_c` (fd=13) via `RM_ALLOC CLASS_LOCAL`.
+        let h_vram = 0x0000_005eu32;
+        {
+            let mut top = [0u8; 0x30];
+            wr(&mut top, 0, cl_c);
+            wr(&mut top, 4, dev_c);
+            wr(&mut top, 8, h_vram);
+            wr(&mut top, 12, CLASS_VIDEO);
+            wr(&mut top, 16, 0x1000);
+            let mut mem_p = [0u8; PARAMS];
+            mem_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+            mem_p[24..28].copy_from_slice(&(2u32 << 27).to_le_bytes());
+            mem_p[64..72].copy_from_slice(&alloc_bytes.to_le_bytes());
+            wr(&mut top, 24, mem_p.len() as u32);
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &Call {
+                        caller: who_fd13,
+                        escape: 0x2b,
+                        control_node: true,
+                    },
+                    &mut top,
+                    &mut mem_p,
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(rd(&top, 40), 0);
+        }
+        let (used_before, _) = node
+            .classes
+            .memory
+            .video_heap_stats(gpu_id, vram_region)
+            .unwrap();
+        assert_eq!(used_before, alloc_bytes);
+
+        let free_reply = [0u8; FREE_PAYLOAD_BYTES];
+        let replies = [
+            (fw::function::FREE, &free_reply[..]),
+            (fw::function::FREE, &free_reply[..]),
+            (fw::function::FREE, &free_reply[..]),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            drop_client(gpu_id, cl_a);
+            drop_client(gpu_id, cl_b);
+            drop_client(gpu_id, cl_c);
+            for (owner, cl, dev) in [
+                (owner_fd3, cl_a, dev_a),
+                (owner_fd3, cl_b, dev_b),
+                (owner_fd13, cl_c, dev_c),
+            ] {
+                assert!(add(Mirror {
+                    used: true,
+                    gpu: gpu_id,
+                    owner,
+                    client: cl,
+                    parent: 0,
+                    object: cl,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    used: true,
+                    gpu: gpu_id,
+                    owner,
+                    client: cl,
+                    parent: cl,
+                    object: dev,
+                    class: 0x0080,
+                    ..EMPTY
+                }));
+            }
+
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = ga10x::get(gpu_id).unwrap();
+                let mut bitmap = [0u64; TOTAL_PT_PAGES / 64];
+                let mut ram = vec![0u8; TOTAL_PT_PAGES * 0x1000];
+                let base = 0x200_0000u64;
+                g.mem.test_set_ram_backing(
+                    base,
+                    TOTAL_PT_PAGES,
+                    bitmap.as_mut_ptr(),
+                    ram.as_mut_ptr(),
+                    false,
+                );
+
+                // Allocate real page tables through production `vas_server_pdes()` and map the
+                // actual allocated 32 MiB `CLASS_VIDEO` extent (`vram_mem`, inside the configured
+                // `0x1000_0000..=0x17ff_ffff` video heap) via `visit_video_range` +
+                // `map4k_range_vram_flags_tracked`, exercising 2 MiB -> 4 KiB demotion + sparse
+                // splits (zero `test_register_vas_pages()` injection).
+                let vram_mem = node
+                    .classes
+                    .memory
+                    .find(cl_c, h_vram)
+                    .expect("allocated CLASS_VIDEO memory object");
+                let (vram_pa_start, _) = node
+                    .classes
+                    .memory
+                    .video_phys_at(&vram_mem, 0)
+                    .expect("video physical address");
+                assert!(
+                    (0x1000_0000..0x1800_0000).contains(&vram_pa_start),
+                    "allocated extent {vram_pa_start:#x} must lie inside configured video heap"
+                );
+                let mut vas_p = [0u8; 0xb8];
+                let root = g.mem.vas_server_pdes(&mut vas_p).expect("vas_server_pdes");
+                let map_va_base = 0x1_0000_0000u64;
+                let mut mapped_bytes = 0u64;
+                node.classes
+                    .memory
+                    .visit_video_range(&vram_mem, 0, alloc_bytes, |delta, phys, chunk| {
+                        assert!(
+                            phys >= 0x1000_0000 && phys + chunk <= 0x1800_0000,
+                            "mapped chunk {phys:#x}+{chunk:#x} must lie inside configured video heap"
+                        );
+                        g.mem
+                            .map4k_range_vram_flags_tracked(
+                                root,
+                                map_va_base + delta,
+                                phys,
+                                chunk / 0x1000,
+                                0,
+                                false,
+                                false,
+                            )
+                            .map_err(|_| nv_rs_abi::NvStatus(ST_NO_MEMORY))?;
+                        mapped_bytes += chunk;
+                        Ok(())
+                    })
+                    .expect("map allocated CLASS_VIDEO extent into tracked VAS");
+                assert_eq!(mapped_bytes, alloc_bytes);
+                for k in 0..(alloc_bytes / 0x20_0000) {
+                    let va = map_va_base + k * 0x20_0000;
+                    g.mem
+                        .unmap4k_range(root, va + 0x1000, 1)
+                        .expect("demote 2 MiB -> 4 KiB Small-PT");
+                }
+                g.mem
+                    .sparsify_range(root, 0x2_0000_0000, 0x1_2000)
+                    .expect("allocate sparse tables");
+                let pt_used_bytes = g.mem.int_used;
+                let pt_used_pages = (pt_used_bytes / 0x1000) as usize;
+                assert!(
+                    pt_used_pages > 20,
+                    "expected > 20 production-allocated tables, got {pt_used_pages}"
+                );
+                assert_eq!(g.mem.test_vas_page_count(root), Some(pt_used_pages));
+                let (_, pte_before, _) = g.mem.probe4k(root, map_va_base);
+                assert_ne!(pte_before & 1, 0, "mapped CLASS_VIDEO page 0 must be valid");
+                assert_eq!(
+                    ((pte_before >> 8) & ((1 << 46) - 1)) << 12,
+                    vram_pa_start,
+                    "mapped PTE must point to allocated CLASS_VIDEO physical base"
+                );
+
+                // `cl_a` (fd=3) creates the VAS; `cl_c` (fd=13) holds a duped handle + active chan.
+                let vas_src = 0xfade_0003u32;
+                let vas_dup_h = 0xbeef_0300u32;
+                let space_id = 777u64;
+                objs::seed_test_vas_auto(g, cl_a, dev_a, vas_src, root, space_id);
+                assert_eq!(objs::vas_dup(g, cl_a, vas_src, cl_c, dev_c, vas_dup_h), Ok(()));
+                objs::seed_test_channel(g, cl_c, 0xbeef_0100, 0, 0);
+                objs::test_set_tlb_inval_ok(Some(true));
+
+                // Close `fd=3` first (frees `cl_a` and `cl_b`, keeps `root` and `cl_c` VRAM +
+                // its mapped PTEs live).
+                close(&mut node.gpu_nice, owner_fd3);
+                let _ = node.close_full(&mut os, &mut eng, owner_fd3);
+                assert_eq!(
+                    node.classes
+                        .memory
+                        .video_heap_stats(gpu_id, vram_region)
+                        .unwrap()
+                        .0,
+                    alloc_bytes,
+                    "closing fd=3 must leave fd=13 client VRAM intact"
+                );
+                let g_mid = ga10x::get(gpu_id).unwrap();
+                assert_eq!(g_mid.mem.int_used, pt_used_bytes);
+                let (_, pte_mid, _) = g_mid.mem.probe4k(root, map_va_base);
+                assert_ne!(pte_mid & 1, 0, "mapped CLASS_VIDEO PTE must remain live after fd=3 close");
+                assert_eq!(((pte_mid >> 8) & ((1 << 46) - 1)) << 12, vram_pa_start);
+
+                // Close `fd=13` next (last holder of `root` + 32 MiB VRAM + active channel).
+                crate::ga10x_mem::test_reset_pt_counters();
+                close(&mut node.gpu_nice, owner_fd13);
+                let _ = node.close_full(&mut os, &mut eng, owner_fd13);
+
+                let (used_after, free_after) = node
+                    .classes
+                    .memory
+                    .video_heap_stats(gpu_id, vram_region)
+                    .unwrap();
+                assert_eq!(used_after, 0, "100% of Vulkan client VRAM must be reclaimed immediately");
+                assert_eq!(free_after, vram_size);
+
+                let g_end = ga10x::get(gpu_id).unwrap();
+                assert_eq!(
+                    crate::ga10x_mem::test_rd64_calls(),
+                    0,
+                    "tracked teardown must perform zero PT reads"
+                );
+                assert_eq!(crate::ga10x_mem::test_free_calls(), pt_used_pages as u64);
+                assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+                assert_eq!(g_end.mem.int_used, 0);
+                assert_eq!(g_end.mem.test_tracked_vas_count(), 0);
+                assert!(g_end.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+
+                objs::test_set_tlb_inval_ok(None);
+                g_end.mem.test_set_ram_backing(
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    false,
+                );
+            });
+            drop_client(gpu_id, cl_a);
+            drop_client(gpu_id, cl_b);
+            drop_client(gpu_id, cl_c);
+        });
+    }
+
+    /// Both callers unmap a range of more than 4 GiB in one call. When there is no room for the table that the large
+    /// page at the range's end needs, the pages before and after the first 4 GiB stay mapped, and the repeated unmap
+    /// works.
+    #[test]
+    fn unmap_across_4g_without_room_for_the_split_at_its_end_leaves_the_range_mapped() {
+        const VA: u64 = 0x2_0000_0000;
+        const HUGE: u64 = 0x20_0000;
+        const CUT: u64 = VA + (4 << 30);
+        const END: u64 = CUT + HUGE - 0x3000;
+        const PA: u64 = 0x2000_0000;
+        let (gpu, client, vas, space_id) = (0x0007_007au32, 0xc1d0_6001u32, 0x6001_0001u32, 9301u64);
+        // `ga10x_unmap_root` with sparse entries put back, or the RM API's unmap
+        for restore_sparse in [false, true] {
+            objs::tests::with_ram_backed_test_pool(gpu, 0x940_0000, 64, false, || {
+                // `ga10x_unmap_root` looks the GPU up itself, so no reference to it lives across a step
+                let g = || ga10x::get(gpu).unwrap();
+                let root = g().mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                objs::seed_test_vas(g(), 0, client, 0, vas, root, space_id);
+                let mapped = [VA, CUT - HUGE, CUT];
+                for (va, pa) in mapped.into_iter().zip((PA..).step_by(HUGE as usize)) {
+                    g().mem.map4k_range_vram(root, va, pa, 512, 0).expect("map 2 MiB");
+                }
+                let entries = || {
+                    let g = g();
+                    mapped.map(|va| {
+                        let pd0 = g.mem.test_find_pd0(root, va).expect("PD0");
+                        g.mem.rd64(pd0 + ((va >> 21) & 0xff) * 16)
+                    })
+                };
+                let before = entries();
+                assert!(before.iter().all(|e| e & 1 != 0), "mapped with 2 MiB pages");
+
+                let unmap = || {
+                    if restore_sparse {
+                        // for the flush and the TLB invalidation
+                        let _regs = objs::tests::TestGspRegsGuard::enable();
+                        ga10x_unmap_root(gpu, root, space_id, VA, END - VA, true).expect("the space is live").0
+                    } else {
+                        let range = Ga10xDmaUnmap { root, space_id, va: VA, end: END, sparse: false };
+                        unmap_dma_ga10x_no_flush(g(), &range).map_or(ST_NO_MEMORY, |()| 0)
+                    }
+                };
+                let full: Vec<u64> = core::iter::from_fn(|| g().mem.alloc(0x1000, 0x1000)).collect();
+                assert_eq!(unmap(), ST_NO_MEMORY);
+                assert_eq!(entries(), before, "restore_sparse={restore_sparse}: the whole range is still mapped");
+
+                for p in full {
+                    g().mem.free(p, 0x1000);
+                }
+                assert_eq!(unmap(), 0, "the repeated unmap");
+                let cleared = if restore_sparse { crate::ga10x_mem::SPARSE_PTE } else { 0 };
+                assert_eq!(entries(), [cleared, cleared, 0]);
+                assert_eq!(g().mem.probe4k(root, END - 0x1000).1, cleared);
+                assert_eq!((g().mem.probe4k(root, END).1 >> 8) << 12, PA + 3 * HUGE - 0x3000, "the rest of the cut page");
+            });
+        }
     }
 
     fn tsg_sched_ok_replies(hdr: usize) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
@@ -21101,6 +22646,7 @@ mod tests {
                     )
                     .expect("init test page-table pool");
                 let root_pa = g.mem.alloc(0x1000, 0x1000).expect("alloc test root pd3");
+                g.mem.test_register_vas_pages(root_pa, &[root_pa]).expect("register test root");
                 g.mem
                     .sparsify_range(root_pa, base_va, len)
                     .expect("sparsify test range");
@@ -21753,5 +23299,600 @@ mod tests {
                 expected_ga100.bytes[0],
             ]
         );
+    }
+
+    /// `_gpuEngineEventNotificationListNotify` (`event_notification.c:279-443`) on a
+    /// pre-GSP GPU: `hEvent` 0 posts every index-35 non-stall listener of the GPU, a
+    /// non-zero one only the events with that handle - the owning client is not compared,
+    /// as stock does not. Another index, a listener without the non-stall flag, another
+    /// GPU's listener and an unknown handle are not posted.
+    #[test]
+    fn host_engine_trigger_wakes_fifo_nonstall_listeners_by_handle_only() {
+        use nv_rs_core::rmapi::event::{
+            Event, Table, CLASS_OS_EVENT, FLAG_NONSTALL_INTR, FLAG_WITHOUT_EVENT_DATA,
+        };
+        use crate::rmapi_node::kernel_alloc::KernelAlloc;
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        let _ = take_posted_files();
+        let _ = take_posted_event_data();
+
+        let gpu = 1u32;
+        let (client_a, client_b) = (0xc1d0_0001u32, 0xc1d0_0002u32);
+        let (file_a, file_b, file_c, file_d) =
+            (0xaaaa_0001u64, 0xaaaa_0002, 0xaaaa_0003, 0xaaaa_0004);
+        let mut events = Table::<KernelAlloc>::new();
+        for (client, fd, file) in [
+            (client_a, 10u32, file_a),
+            (client_a, 11, file_b),
+            (client_b, 10, file_c),
+            (client_a, 12, file_d),
+        ] {
+            let mut esc = [0u8; 16];
+            wr(&mut esc, 0, client);
+            wr(&mut esc, 8, fd);
+            events.alloc_os_event(file, &mut esc).unwrap();
+        }
+        let serial = |events: &Table<KernelAlloc>, file: u64| {
+            events
+                .os
+                .iter()
+                .flatten()
+                .find(|o| o.file == file)
+                .unwrap()
+                .serial
+        };
+        let (sa, sb, sc, sd) = (
+            serial(&events, file_a),
+            serial(&events, file_b),
+            serial(&events, file_c),
+            serial(&events, file_d),
+        );
+        for (client, handle, notify_index, nonstall, gpu_id, record) in [
+            // two listeners on index 35 of this GPU
+            (client_a, 0x6000_0001u32, FLAG_NONSTALL_INTR | 35, true, gpu, sa),
+            (client_a, 0x6000_0002, FLAG_NONSTALL_INTR | 35, true, gpu, sb),
+            // the same handle in another client is on the same per-GPU list
+            (client_b, 0x6000_0001, FLAG_NONSTALL_INTR | 35, true, gpu, sc),
+            // another index
+            (client_a, 0x6000_0003, FLAG_NONSTALL_INTR | 34, true, gpu, sa),
+            // index 35 but no non-stall flag: not on the engine list
+            (client_a, 0x6000_0004, 35, false, gpu, sa),
+            // another GPU's list
+            (client_a, 0x6000_0005, FLAG_NONSTALL_INTR | 35, true, gpu + 1, sa),
+            // a listener that asked for no event data
+            (
+                client_a,
+                0x6000_0006,
+                FLAG_NONSTALL_INTR | FLAG_WITHOUT_EVENT_DATA | 35,
+                true,
+                gpu,
+                sd,
+            ),
+        ] {
+            *events.events.ensure_slot().unwrap() = Some(Event {
+                client,
+                handle,
+                class: CLASS_OS_EVENT,
+                source: 0xceef_0000,
+                notify_index,
+                record,
+                callback_fn: 0,
+                callback_arg: 0,
+                nonstall,
+                gpu_id,
+                host_trigger_pending: false,
+            });
+        }
+
+        // hEvent 0: every listener of this GPU's HOST list, in table order.
+        notify_host_engine_list(&mut events, gpu, 0);
+        assert_eq!(
+            take_posted_event_data().as_slice(),
+            &[
+                (file_a, 0x6000_0001, 35, 0, 0),
+                (file_b, 0x6000_0002, 35, 0, 0),
+                (file_c, 0x6000_0001, 35, 0, 0),
+            ][..]
+        );
+        assert_eq!(take_posted_files().as_slice(), &[file_d][..]);
+
+        // one specific hEvent: both events with that handle, whichever client owns them
+        notify_host_engine_list(&mut events, gpu, 0x6000_0001);
+        assert_eq!(
+            take_posted_event_data().as_slice(),
+            &[(file_a, 0x6000_0001, 35, 0, 0), (file_c, 0x6000_0001, 35, 0, 0)][..]
+        );
+        assert!(take_posted_files().is_empty());
+
+        // an unknown hEvent posts nothing
+        notify_host_engine_list(&mut events, gpu, 0x6000_ffff);
+        assert!(take_posted_event_data().is_empty());
+        assert!(take_posted_files().is_empty());
+    }
+
+    /// A kernel callback on index 35 is delivered for a pre-GSP GPU through the
+    /// GPU-independent `SEMSURF_KCB` queue, with stock's arguments
+    /// (`osNotifyEvent`: hEvent, data 0, status NV_OK).
+    #[test]
+    fn host_engine_trigger_queues_kernel_callback_without_ga10x_slot() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use nv_rs_core::rmapi::event::{
+            Event, Table, CLASS_KERNEL_CALLBACK_EX, FLAG_NONSTALL_INTR,
+        };
+        use crate::rmapi_node::kernel_alloc::KernelAlloc;
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        let _ = take_events_later_calls();
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        static H_EVENT: AtomicU32 = AtomicU32::new(0);
+        static DATA: AtomicU32 = AtomicU32::new(0);
+        static STATUS: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn record_cb(
+            _arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            h_event: u32,
+            data: u32,
+            status: u32,
+        ) {
+            H_EVENT.store(h_event, Ordering::Release);
+            DATA.store(data, Ordering::Release);
+            STATUS.store(status, Ordering::Release);
+            CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let gpu = 1u32;
+        let mut events = Table::<KernelAlloc>::new();
+        *events.events.ensure_slot().unwrap() = Some(Event {
+            client: 0xc1d0_0001,
+            handle: 0x6000_0010,
+            class: CLASS_KERNEL_CALLBACK_EX,
+            source: 0xceef_0000,
+            notify_index: FLAG_NONSTALL_INTR | 35,
+            record: 0,
+            callback_fn: record_cb as *const () as usize as u64,
+            callback_arg: 0,
+            nonstall: true,
+            gpu_id: gpu,
+            host_trigger_pending: false,
+        });
+
+        // More triggers than the queue has slots leave one pending callback.
+        let free = crate::ga10x_events::SEMSURF_KCB.free_slots();
+        for _ in 0..free + 8 {
+            notify_host_engine_list(&mut events, gpu, 0);
+        }
+        assert_eq!(crate::ga10x_events::SEMSURF_KCB.free_slots(), free - 1);
+        assert!(take_events_later_calls() >= 1);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(H_EVENT.load(Ordering::Acquire), 0x6000_0010);
+        // A trigger after the callback ran queues it again.
+        notify_host_engine_list(&mut events, gpu, 0);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(CALLS.load(Ordering::Acquire), 2);
+        assert_eq!(DATA.load(Ordering::Acquire), 0);
+        assert_eq!(STATUS.load(Ordering::Acquire), 0);
+    }
+
+    /// Calls of the HOST engine listener below, across the tests that use it (they hold
+    /// `FastSemSurfTestGuard`).
+    static HOST_TRIGGER_CALLS: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+
+    extern "C" fn host_trigger_record_cb(
+        _arg: *mut core::ffi::c_void,
+        _ev: *mut core::ffi::c_void,
+        _h: u32,
+        _d: u32,
+        _s: u32,
+    ) {
+        HOST_TRIGGER_CALLS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn take_host_trigger_calls() -> u32 {
+        HOST_TRIGGER_CALLS.swap(0, core::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// A HOST engine `0x7e` listener for `gpu` in `events`, delivering
+    /// [`host_trigger_record_cb`].
+    fn add_host_listener(
+        events: &mut nv_rs_core::rmapi::event::Table<crate::rmapi_node::kernel_alloc::KernelAlloc>,
+        gpu: u32,
+        handle: u32,
+    ) {
+        *events.events.ensure_slot().unwrap() = Some(nv_rs_core::rmapi::event::Event {
+            client: 0xc1d0_0321,
+            handle,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+            source: 0xceef_0321,
+            notify_index: nv_rs_core::rmapi::event::FLAG_NONSTALL_INTR
+                | nv_rs_core::rmapi::event::FIFO_EVENT_MTHD,
+            record: 0,
+            callback_fn: host_trigger_record_cb as *const () as usize as u64,
+            callback_arg: 0,
+            nonstall: true,
+            gpu_id: gpu,
+            host_trigger_pending: false,
+        });
+    }
+
+    /// Makes the kernel memory reads of `KernelOs` return one value on this thread and accepts its
+    /// writes, for the semaphore waiters of the deferred event pass.
+    struct FakeSemMemory;
+
+    impl FakeSemMemory {
+        fn set(value: u64) -> Self {
+            // SAFETY: tests/kernel-unit/ffi.c stores the value in a thread-local.
+            unsafe { nv_rs_test_fake_sem_memory(true, value) };
+            Self
+        }
+    }
+
+    impl Drop for FakeSemMemory {
+        fn drop(&mut self) {
+            // SAFETY: as in `set`.
+            unsafe { nv_rs_test_fake_sem_memory(false, 0) };
+        }
+    }
+
+    unsafe extern "C" {
+        fn nv_rs_test_fake_sem_memory(on: bool, value: u64);
+    }
+
+    /// Fills `SEMSURF_KCB` with inert entries (`callback_fn` 0: dispatch skips them) until `free`
+    /// unreserved slots are left.
+    fn fill_semsurf_kcb(free: usize) -> usize {
+        let mut n = 0usize;
+        while crate::ga10x_events::SEMSURF_KCB.free_slots() > free {
+            let cb = crate::ga10x_events::PendingKernelCb {
+                gpu: 0x3f0,
+                client: 0x3f0_0000,
+                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+                h_event: 0x3f00_0000 | n as u32,
+                data: 0,
+                status: 0,
+                callback_fn: 0,
+                callback_arg: 0,
+                ev_data: [0, 0],
+                ev_data_words: 0,
+            };
+            assert!(crate::ga10x_events::SEMSURF_KCB.queue(cb));
+            n += 1;
+        }
+        n
+    }
+
+    /// The deferred event pass (`rmapi_node.c` `nv_rs_rmapi_events_retry_fn`, under the RM
+    /// lock) on `node`.
+    fn later_pass(node: &mut Node) {
+        // SAFETY: `node` is a live Node and the pass takes the pointer the C shim passes.
+        unsafe {
+            nv_rs_gpu_events_retry(
+                node as *mut Node as *mut core::ffi::c_void,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+    }
+
+    /// A HOST engine trigger whose kernel callback the full `SEMSURF_KCB` refuses is marked
+    /// on its event and queued by the deferred event pass once a slot is free: it runs
+    /// exactly once.
+    #[test]
+    fn host_engine_trigger_refused_by_full_semsurf_runs_once_after_later_pass() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        let _ = take_events_later_calls();
+        let _ = take_host_trigger_calls();
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        let gpu = 0x321u32;
+        let mut node = Node::new();
+        add_host_listener(&mut node.classes.events, gpu, 0x6000_0321);
+
+        assert!(fill_semsurf_kcb(0) > 0);
+        assert_eq!(crate::ga10x_events::SEMSURF_KCB.free_slots(), 0);
+        notify_host_engine_list(&mut node.classes.events, gpu, 0);
+        assert_eq!(take_host_trigger_calls(), 0);
+        assert!(take_events_later_calls() >= 1);
+
+        // the post-lock dispatch drains the ring; the next pass queues the marked callback
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        later_pass(&mut node);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(take_host_trigger_calls(), 1);
+
+        // no mark is left: one more pass delivers nothing
+        later_pass(&mut node);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(take_host_trigger_calls(), 0);
+    }
+
+    /// While the mark cannot be queued the pass schedules another one, and coalesces
+    /// repeated triggers: two triggers while full give one call.
+    #[test]
+    fn host_engine_marks_reschedule_and_two_triggers_coalesce() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        let _ = take_events_later_calls();
+        let _ = take_host_trigger_calls();
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        let gpu = 0x322u32;
+        let mut node = Node::new();
+        add_host_listener(&mut node.classes.events, gpu, 0x6000_0322);
+
+        assert!(fill_semsurf_kcb(0) > 0);
+        notify_host_engine_list(&mut node.classes.events, gpu, 0);
+        notify_host_engine_list(&mut node.classes.events, gpu, 0);
+        assert!(take_events_later_calls() >= 1);
+
+        // still full: the retry keeps the mark and asks for another pass
+        later_pass(&mut node);
+        assert_eq!(take_host_trigger_calls(), 0);
+        assert!(take_events_later_calls() >= 1);
+
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        later_pass(&mut node);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(take_host_trigger_calls(), 1);
+
+        later_pass(&mut node);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(take_host_trigger_calls(), 0);
+    }
+
+    /// The mark is in the event record: freeing the event before the retry leaves nothing
+    /// to call.
+    #[test]
+    fn host_engine_mark_goes_away_with_the_freed_event() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        let _ = take_events_later_calls();
+        let _ = take_host_trigger_calls();
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        let gpu = 0x323u32;
+        let (client, handle) = (0xc1d0_0321u32, 0x6000_0323u32);
+        let mut node = Node::new();
+        add_host_listener(&mut node.classes.events, gpu, handle);
+        assert!(fill_semsurf_kcb(0) > 0);
+        notify_host_engine_list(&mut node.classes.events, gpu, 0);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        node.classes.events.release(client, handle, 0).unwrap();
+        later_pass(&mut node);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(take_host_trigger_calls(), 0);
+    }
+
+    /// A removed GPU clears its marks: the deferred pass never calls a callback of a GPU
+    /// that is gone.
+    #[test]
+    fn host_engine_mark_goes_away_with_the_gpu() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        let _ = take_events_later_calls();
+        let _ = take_host_trigger_calls();
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        let gpu = 0x324u32;
+        let mut node = Node::new();
+        add_host_listener(&mut node.classes.events, gpu, 0x6000_0324);
+        assert!(fill_semsurf_kcb(0) > 0);
+        notify_host_engine_list(&mut node.classes.events, gpu, 0);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        node.classes.remove_gpu(gpu);
+        assert!(
+            !node
+                .classes
+                .events
+                .events
+                .iter()
+                .flatten()
+                .any(|e| e.host_trigger_pending)
+        );
+        later_pass(&mut node);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(take_host_trigger_calls(), 0);
+    }
+
+    /// `NV2080_CTRL_CMD_EVENT_SET_TRIGGER_FIFO` through `nv_rs_rmapi_execute` (the user
+    /// ioctl path): on a pre-GSP subdevice it wakes the HOST non-stall listeners and
+    /// answers NV_OK with the parameters untouched; a wrong parameter length is refused by
+    /// the server before the handler, and a control on the device object wakes nobody.
+    #[test]
+    fn event_set_trigger_fifo_wakes_listeners_through_the_ioctl_path() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::escape;
+        use nv_rs_core::rmapi::event::{Event, CLASS_OS_EVENT, FLAG_NONSTALL_INTR};
+        use nv_rs_core::rmapi::memory::NoOs;
+        use nv_rs_core::rmapi::node::Call;
+        use nv_rs_core::rmapi::server::Caller;
+
+        const OWNER: u64 = 0xdead_0308;
+        const UNTOUCHED: u32 = 0xeeee_eeee;
+        const CLIENT: u32 = 0xc1d0_0309;
+        const DEV: u32 = 0x0080_0309;
+        const SUB: u32 = 0x2080_0309;
+        const FILE: u64 = 0xbbbb_0308;
+        const CMD: u32 = 0x2080_0308;
+
+        unsafe extern "C" {
+            fn nv_rs_test_set_current_task(
+                active: bool,
+                tgid: u32,
+                start_time: u64,
+                uid: u32,
+                nice: i32,
+                has_desktop_cap: bool,
+            );
+        }
+        // SAFETY: the test-only current-task stub; the tests run one at a time.
+        unsafe { nv_rs_test_set_current_task(true, 4244, 1, 1000, 0, false) };
+
+        let mut node = std::boxed::Box::new(Node::new());
+        let gpu = crate::rmapi_node::RmapiGpu {
+            domain: 0,
+            bus: 7,
+            slot: 0,
+            function: 0,
+            reserved: 0,
+            vendor: 0x10de,
+            device: 0x1db4,
+            irq: 0,
+            bar0: 0,
+            bar0_size: 0,
+            bar1: 0,
+            bar1_size: 0,
+            bar2: 0,
+            bar2_size: 0,
+            subsystem_vendor: 0x10de,
+            subsystem: 0,
+            revision: 0xa2,
+            boot0: 0x1400_00a1,
+            pci_class: 0x30000,
+        };
+        // SAFETY: `node` is a live node and `gpu` a live local of the call.
+        assert!(unsafe { crate::rmapi_node::nv_rs_rmapi_gpu_add(&mut *node, &gpu) } >= 0);
+        node.gpu_open(0).unwrap();
+
+        let call = Call {
+            caller: Caller {
+                owner: OWNER,
+                pid: 4244,
+                admin: false,
+                gpu_access: u32::MAX,
+                pinned: false,
+            },
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        {
+            let mut writes = nv_rs_core::rmapi::client::UserWrites::default();
+            let mut alloc = |client: u32, parent: u32, new: u32, class: u32, params: &mut [u8]| {
+                let mut top = [0u8; 48];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, parent);
+                wr(&mut top, 8, new);
+                wr(&mut top, 12, class);
+                if !params.is_empty() {
+                    wr(&mut top, 16, 0x7000_0100);
+                }
+                assert_eq!(
+                    node.execute_full(
+                        &mut NoOs,
+                        &mut NoEngine,
+                        &call,
+                        &mut top,
+                        params,
+                        &mut [],
+                        &mut writes
+                    ),
+                    0
+                );
+                assert_eq!(rd(&top, 40), 0);
+            };
+            alloc(CLIENT, 0, CLIENT, 0x41, &mut []);
+            let mut dp = [0u8; 56];
+            wr(&mut dp, 0, 0);
+            wr(&mut dp, 4, CLIENT);
+            dp[48] = 2;
+            alloc(CLIENT, CLIENT, DEV, 0x80, &mut dp);
+            alloc(CLIENT, DEV, SUB, 0x2080, &mut [0u8; 4]);
+        }
+        let gpu_id = node.classes.find(CLIENT, SUB).unwrap().gpu_id;
+
+        let mut esc = [0u8; 16];
+        wr(&mut esc, 0, CLIENT);
+        wr(&mut esc, 8, 9);
+        node.classes.events.alloc_os_event(FILE, &mut esc).unwrap();
+        let serial = node
+            .classes
+            .events
+            .os
+            .iter()
+            .flatten()
+            .find(|o| o.file == FILE)
+            .unwrap()
+            .serial;
+        *node.classes.events.events.ensure_slot().unwrap() = Some(Event {
+            client: CLIENT,
+            handle: 0x6000_0308,
+            class: CLASS_OS_EVENT,
+            source: SUB,
+            notify_index: FLAG_NONSTALL_INTR | 35,
+            record: serial,
+            callback_fn: 0,
+            callback_arg: 0,
+            nonstall: true,
+            gpu_id,
+            host_trigger_pending: false,
+        });
+        let _ = take_posted_event_data();
+
+        let run = |node: &mut Node, object: u32, flags: u32, size: u32, params: &mut [u8]| -> (i32, u32) {
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, CLIENT);
+            wr(&mut top, 4, object);
+            wr(&mut top, 8, CMD);
+            wr(&mut top, 12, flags);
+            wr(&mut top, 16, 0x1000);
+            wr(&mut top, 24, size);
+            wr(&mut top, 28, UNTOUCHED);
+            // SAFETY: RmapiWrite is plain old data; all-zero is a valid value.
+            let mut w: [crate::rmapi_node::RmapiWrite; 3] = unsafe { core::mem::zeroed() };
+            let mut wc = 0u32;
+            let mut bm = 0u32;
+            // SAFETY: every pointer is a live local of the stated length.
+            let rc = unsafe {
+                crate::rmapi_node::nv_rs_rmapi_execute(
+                    node,
+                    OWNER,
+                    OWNER,
+                    false,
+                    true,
+                    u32::MAX,
+                    escape::RM_CONTROL,
+                    top.as_mut_ptr(),
+                    top.len(),
+                    params.as_mut_ptr(),
+                    params.len(),
+                    core::ptr::null_mut(),
+                    0,
+                    w.as_mut_ptr(),
+                    &mut wc,
+                    core::ptr::null_mut(),
+                    &mut bm,
+                )
+            };
+            (rc, rd(&top, 28))
+        };
+
+        // the 4-byte hEvent: listener woken, status NV_OK, parameters unchanged
+        let mut params = 0x6000_0308u32.to_le_bytes();
+        assert_eq!(run(&mut node, SUB, 0, 4, &mut params), (0, 0));
+        assert_eq!(params, 0x6000_0308u32.to_le_bytes());
+        assert_eq!(
+            take_posted_event_data().as_slice(),
+            &[(FILE, 0x6000_0308, 35, 0, 0)][..]
+        );
+
+        // a wrong parameter length is refused before the handler: nothing is posted
+        let mut long = [0u8; 8];
+        assert_eq!(run(&mut node, SUB, 0, 8, &mut long), (1, 0x1f));
+        assert!(take_posted_event_data().is_empty());
+
+        // serialized parameters (flag 4) are refused by the core: nothing is posted
+        let mut params = 0x6000_0308u32.to_le_bytes();
+        assert_eq!(
+            run(&mut node, SUB, 4, 4, &mut params),
+            (0, 0x6a)
+        );
+        assert!(take_posted_event_data().is_empty());
+
+        // the device object is not the subdevice class: the core answers as before
+        let mut params = 0x6000_0308u32.to_le_bytes();
+        assert_eq!(run(&mut node, DEV, 0, 4, &mut params), (0, 0x56));
+        assert!(take_posted_event_data().is_empty());
     }
 }

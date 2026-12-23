@@ -1233,6 +1233,8 @@ pub(crate) fn run_runtime_hold(
         if !use_dynamic {
             io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
         }
+        // SAFETY: The runtime lease keeps `pci` live. The caller holds the RM API lock
+        // and activation acquires the node lock in that order.
         let startup = unsafe {
             crate::rmapi_node::activate_runtime(
                 pci,

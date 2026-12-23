@@ -60,10 +60,12 @@ pub const CMD_GSYNC_GET_ATTACHED_IDS: u32 = CMD_GSYNC_ATTACHED_IDS;
 pub const CMD_BOOST_GROUP_INFO: u32 = 0xa04;
 pub const CMD_GET_ACCOUNTING_STATE: u32 = 0xb02;
 pub const CMD_GET_ACCOUNTING_PIDS: u32 = 0xb04;
+/// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO` (48 bytes).
+pub const CMD_GET_PROC_ACCOUNTING_INFO: u32 = 0x0b03;
 pub const CMD_SET_INHERITED_SHARE_POLICY: u32 = 0xd04;
 
 /// Client-object commands with a body in this module.
-pub const IMPLEMENTED: [u32; 21] = [
+pub const IMPLEMENTED: [u32; 22] = [
     CMD_FABRIC_STATUS,
     CMD_P2P_GET_CAPS_V2,
     CMD_P2P_CAPS_MATRIX,
@@ -84,6 +86,7 @@ pub const IMPLEMENTED: [u32; 21] = [
     CMD_BOOST_GROUP_INFO,
     CMD_GET_ACCOUNTING_STATE,
     CMD_GET_ACCOUNTING_PIDS,
+    CMD_GET_PROC_ACCOUNTING_INFO,
     CMD_SET_INHERITED_SHARE_POLICY,
 ];
 
@@ -1378,6 +1381,23 @@ pub fn get_accounting_state(system: &dyn SystemView, params: &mut [u8]) -> NvSta
     }
     put(params, 8, 1); // Disabled
     status::OK
+}
+
+/// 0x0b03 `_nv019614rm` (`NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO`, 48 bytes): `gpuId` (+0), `pid` (+4).
+/// Accounting is always disabled here, so no process has an entry: `OBJECT_NOT_FOUND`, parameters untouched, as stock
+/// 580.178.04 answers on a Quadro RTX 6000 with accounting disabled [O].
+pub fn get_proc_accounting_info(system: &dyn SystemView, params: &[u8]) -> NvStatus {
+    if params.len() != 48 {
+        return status::INVALID_ARGUMENT;
+    }
+    let gpu_id = get(params, 0);
+    let attached = (0..MAX_GPUS)
+        .filter_map(|i| system.attached(i))
+        .any(|g| g.gpu_id == gpu_id);
+    if !attached {
+        return status::INVALID_ARGUMENT;
+    }
+    status::OBJECT_NOT_FOUND
 }
 
 /// 0x0b04 `_nv019612rm` (`NV0000_CTRL_CMD_GPU_GET_ACCOUNTING_PIDS`, 16012 bytes):

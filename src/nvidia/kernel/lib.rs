@@ -372,8 +372,18 @@ pub extern "C" fn nv_rs_pci_admitted(
     device: u16,
     subvendor: u16,
     subdevice: u16,
+    named: bool,
 ) -> bool {
-    nv_rs_core::hardware::pci_admitted(class, subclass, vendor, device, subvendor, subdevice)
+    if !nv_rs_core::hardware::pci_admitted(class, subclass, vendor, device, subvendor, subdevice) {
+        return false;
+    }
+    unsafe extern "C" {
+        fn nv_rs_hardware_inventory() -> bool;
+    }
+    // SAFETY: gpu_owner.c defines this with the same signature; it takes no arguments and
+    // only returns a module parameter that is fixed at load.
+    let inventory = unsafe { nv_rs_hardware_inventory() };
+    nv_rs_core::hardware::claim_allowed(device, inventory, named)
 }
 
 /// CPU manager startup precedes PCI registration; shutdown follows all owner

@@ -118,6 +118,10 @@ const READBACK: () = ();
 impl Notes {
     fn note(&self, code: u32, _: u32) {
         assert_ne!(code, NOTE_BUDGET);
+        assert_ne!(
+            code, 0x504d_0088,
+            "video setup emitted a synthetic VFE-loaded note"
+        );
     }
     fn registers(&self, _: &Registers, _: &(), _: u32) {}
 }
