@@ -241,6 +241,21 @@ class MclkPrerequisiteTests(unittest.TestCase):
         self.assertEqual(rows, [["R", 0x88150, 0xE0000195],
                                 ["W", 0x88150, 0xE0000195]])
 
+        # A malformed map-ID token must not hide an in-window access from the
+        # address-recovery check: the strict parser rejects the line, and the
+        # loose address parse still marks the witness malformed.
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "mmiotrace.txt"
+            path.write_text("\n".join(head + [
+                "R 4 1.25 bad 0x%x 0xZZZZ" % (base + 0x88150),
+                "W 4 1.3 1 0x%x 0x00000000" % (base + 0x137300),
+            ]) + "\n")
+            rows, complete, well_formed = oracle.witness_from_trace(path)
+        self.assertTrue(complete)
+        self.assertFalse(well_formed)
+        self.assertEqual(rows, [["R", 0x88150, 0xE0000195],
+                                ["W", 0x88150, 0xE0000195]])
+
     def test_unreadable_witness_is_a_prerequisite_gap(self):
         oracle = load_oracle()
         if oracle._MISSING_IMPORT:

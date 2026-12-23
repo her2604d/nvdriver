@@ -316,9 +316,11 @@ def witness_from_trace(path):
     import re
     pat = re.compile(r"^([RW]) 4 ([0-9.]+) \d+ (0x[0-9a-fA-F]+) (0x[0-9a-fA-F]+)(?=\s|$)")
     access = re.compile(r"^[RW] 4\s")
-    # Address-only parse for an access line whose strict value token is malformed:
-    # the window check must run before deciding the line makes the witness bad.
-    address_only = re.compile(r"^[RW] 4\s+\S+\s+\d+\s+(0x[0-9a-fA-F]+)\b")
+    # Address-only parse for an access line whose strict value or map-ID token
+    # is malformed: the window check must run before deciding the line makes the
+    # witness bad. The map-ID field is accepted as any token so a bad map ID
+    # cannot hide an in-window address from this check.
+    address_only = re.compile(r"^[RW] 4\s+\S+\s+\S+\s+(0x[0-9a-fA-F]+)\b")
     phase = None
     rows = []
     complete = False
