@@ -10,8 +10,13 @@ Reference binary: set NV_RS_GP106_MCLK_BINARY (or NV_RS_ORIGINAL) to an
 uncompressed stock nvidia.ko / nv-kernel.o_binary. The default path is
 target/reference-580.196.07-nvidia.ko. NV_RS_ORIGINAL and NV_RS_580_BINARY are
 shared with the 580.178.04 oracles, so a binary from them is accepted only when
-it carries the 580.196.07 version string. Exit status 2 means prerequisites are
-missing (validate_all reports SKIP), 1 means a real oracle mismatch.
+it carries the 580.196.07 version string. Use the shared variables for standalone
+runs of this oracle only: carrying NV_RS_ORIGINAL into validate_all.sh makes the
+legacy GM200/GV100 clock-gating checks select this 580.196.07 object and fail on
+their pinned 580.178.04 digest; for a full validation run pass this oracle's own
+NV_RS_GP106_MCLK_BINARY and leave the legacy variables for the 580.178.04 object.
+Exit status 2 means prerequisites are missing (validate_all reports SKIP), 1
+means a real oracle mismatch.
 """
 import hashlib
 import json
@@ -69,6 +74,9 @@ MASK64 = (1 << 64) - 1
 
 
 REFERENCE_VERSION = b"580.196.07"
+# Upper bound for one emulated stock call (instructions); a looping entry stops
+# at this limit and fails the STOP-sentinel check instead of blocking.
+EMU_INSTRUCTION_LIMIT = 5_000_000
 
 
 def find_binary():
@@ -77,7 +85,10 @@ def find_binary():
     NV_RS_GP106_MCLK_BINARY names this oracle's own reference and is used as
     given. NV_RS_ORIGINAL and NV_RS_580_BINARY are shared with the 580.178.04
     oracles (the all-run gate resolves its object through them), so a binary
-    from them must carry the 580.196.07 version string.
+    from them must carry the 580.196.07 version string. Scope those shared
+    variables to standalone runs of this oracle; a full validation run should
+    set NV_RS_GP106_MCLK_BINARY here and keep the shared variables pointing at
+    the 580.178.04 object for the legacy checks.
     """
     explicit = os.environ.get("NV_RS_GP106_MCLK_BINARY")
     if explicit:
@@ -265,7 +276,10 @@ class Oracle:
         self.cpu.reg_write(UC_X86_REG_RBP, STACK + 0x80000)
         self.wq(rsp, STOP)
         try:
-            self.cpu.emu_start(self.by_name[name], STOP)
+            # Bound the emulated call so a looping case entry returns control to the
+            # checker instead of blocking; the sentinel check below still rejects any
+            # call that stopped at the instruction limit rather than at STOP.
+            self.cpu.emu_start(self.by_name[name], STOP, 0, EMU_INSTRUCTION_LIMIT)
         except UcError as error:
             pc = self.cpu.reg_read(UC_X86_REG_RIP)
             raise OracleMismatch((str(error), hex(pc), name)) from error
@@ -286,11 +300,17 @@ class Oracle:
 
 
 def witness_from_trace(path):
-    """Extract the stock P8->P0 clock-latch host accesses from mmiotrace."""
+    """Extract the stock P8->P0 clock-latch host accesses from mmiotrace.
+
+    Returns `(rows, complete)`, where `complete` is True only when the closing
+    SEQ trigger write (`0x137300`) was seen. A capture that ends before the
+    trigger is truncated and must not be accepted as a full witness block.
+    """
     import re
     pat = re.compile(r"^([RW]) 4 ([0-9.]+) \d+ (0x[0-9a-f]+) (0x[0-9a-f]+)")
     phase = None
     rows = []
+    complete = False
     offsets = {0x88150, 0x8b980, 0x8b900, 0x88a10, 0x88a20}
     for line in path.open(errors="ignore"):
         if line.startswith("MARK "):
@@ -312,10 +332,11 @@ def witness_from_trace(path):
         # The first SEQ trigger (0x137300) closes the latch block; check it
         # before the latch-offset filter, which does not include that register.
         if rw == "W" and offset == 0x137300:
+            complete = True
             break
         if offset in offsets:
             rows.append([rw, offset, int(value, 16)])
-    return rows
+    return rows, complete
 
 
 def main():
@@ -323,13 +344,14 @@ def main():
         print(f"SKIP: {_MISSING_IMPORT}", file=sys.stderr)
         return 2
     binary, shared_override = find_binary()
-    if not binary.is_file():
-        print(f"SKIP: reference stock nvidia.ko not found at {binary} "
-              "(set NV_RS_GP106_MCLK_BINARY)", file=sys.stderr)
-        return 2
     try:
-        # The version scan opens the file; keep it inside the prerequisite
-        # handler so an unreadable override is a SKIP, not a traceback.
+        # The file status and version scan touch the reference path; keep both
+        # inside the prerequisite handler so an unreadable override (missing,
+        # permission error) is a SKIP, not a traceback.
+        if not binary.is_file():
+            print(f"SKIP: reference stock nvidia.ko not found at {binary} "
+                  "(set NV_RS_GP106_MCLK_BINARY)", file=sys.stderr)
+            return 2
         if shared_override and not has_version_string(binary):
             print(f"SKIP: {binary} is not the 580.196.07 reference "
                   "(set NV_RS_GP106_MCLK_BINARY to run)", file=sys.stderr)
@@ -392,8 +414,9 @@ def main():
     trace_path = ROOT.parent / "mmiotrace-p106-p0/mmiotrace.txt"
     witness = {"path": str(trace_path), "available": trace_path.is_file()}
     if trace_path.is_file():
-        rows = witness_from_trace(trace_path)
+        rows, complete = witness_from_trace(trace_path)
         witness["accesses"] = rows
+        witness["complete"] = complete
         expected = [
             ["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195],
             ["R", 0x8B980, 0x0200A043], ["W", 0x8B980, 0x0200A043],
@@ -403,9 +426,11 @@ def main():
             ["R", 0x88A20, 0x00000600], ["W", 0x88A20, 0x00000601],
             ["R", 0x88A20, 0x00000600],
         ]
-        witness["matches"] = rows == expected
+        # A truncated capture that ends before the closing SEQ trigger is not a
+        # complete witness, even if the rows seen so far match the prefix.
+        witness["matches"] = complete and rows == expected
         if not witness["matches"]:
-            raise OracleMismatch(("trace witness", rows))
+            raise OracleMismatch(("trace witness", complete, rows))
 
     output = ROOT / "target/gp106-mclk"
     output.mkdir(parents=True, exist_ok=True)

@@ -163,5 +163,57 @@ class MclkPrerequisiteTests(unittest.TestCase):
             oracle.load_elf(valid)
 
 
+    def test_witness_requires_the_closing_seq_trigger(self):
+        oracle = load_oracle()
+        base = 0x81000000
+        head = [
+            "MARK 4 1.0 workload start",
+            "R 4 1.1 1 0x%x 0xe0000195" % (base + 0x88150),
+            "W 4 1.2 1 0x%x 0xe0000195" % (base + 0x88150),
+        ]
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "mmiotrace.txt"
+            path.write_text("\n".join(head) + "\n")
+            rows, complete = oracle.witness_from_trace(path)
+        self.assertEqual(
+            rows, [["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195]])
+        self.assertFalse(complete)
+
+        # With the closing SEQ trigger the block is complete and later accesses
+        # (after the trigger) are not part of the witness.
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "mmiotrace.txt"
+            path.write_text("\n".join(head + [
+                "W 4 1.3 1 0x%x 0x00000000" % (base + 0x137300),
+                "W 4 1.4 1 0x%x 0x00000001" % (base + 0x88150),
+            ]) + "\n")
+            rows, complete = oracle.witness_from_trace(path)
+        self.assertTrue(complete)
+        self.assertEqual(
+            rows, [["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195]])
+
+    def test_unreadable_binary_path_reports_skip(self):
+        oracle = load_oracle()
+        if oracle._MISSING_IMPORT:
+            self.skipTest(f"reference imports unavailable: {oracle._MISSING_IMPORT}")
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root can stat a mode-000 directory")
+        with tempfile.TemporaryDirectory() as work:
+            locked = Path(work) / "locked"
+            locked.mkdir()
+            binary = locked / "nv-kernel.o_binary"
+            binary.write_bytes(b"580.196.07")
+            locked.chmod(0)
+            try:
+                with mock.patch.dict(
+                        os.environ, {"NV_RS_GP106_MCLK_BINARY": str(binary)},
+                        clear=True):
+                    with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                        self.assertEqual(oracle.main(), 2)
+            finally:
+                locked.chmod(0o700)
+        self.assertIn("SKIP:", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
