@@ -324,6 +324,13 @@ pub trait Engine {
         false
     }
 
+    /// Whether the signed Pascal runtime's PMU CUDA boost can be requested for this GPU.
+    /// Kept separate from the RAMFC layout choice so the new pre-Volta RAMFC path can
+    /// still use the runtime clock controller.
+    fn supports_gp107_cuda_boost(&self, gpu: u32) -> bool {
+        self.uses_gp107_ramfc(gpu)
+    }
+
     /// Route a CUDA boost acquire, clear or subdevice destruction to the live GP107 PMU.
     fn gp107_cuda_boost(
         &mut self,

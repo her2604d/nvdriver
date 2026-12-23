@@ -13230,6 +13230,81 @@ impl Engine for LiveEngine {
         self.arch_mode.is_legacy_8b_runlist()
     }
 
+    fn supports_gp107_cuda_boost(&self, _gpu: u32) -> bool {
+        self.active
+            && self.has_gp107_graphics()
+            && matches!(
+                self.arch_mode,
+                EngineArchMode::Pascal(
+                    ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107
+                )
+            )
+    }
+
+    fn gp107_cuda_boost(
+        &mut self,
+        gpu: u32,
+        client: u32,
+        handle: u32,
+        flags: u32,
+        duration: u32,
+        destroy: bool,
+    ) -> NvStatus {
+        if !self.present(gpu)
+            || !matches!(
+                self.arch_mode,
+                EngineArchMode::Pascal(
+                    ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107
+                )
+            )
+            || !self.has_gp107_graphics()
+        {
+            return NvStatus::NOT_SUPPORTED;
+        }
+        if !destroy {
+            if let Err(status) = nv_rs_core::gpu::gp107_boost::validate_control(flags, duration) {
+                return status;
+            }
+        }
+        let wait_sync = match self.arch_mode {
+            EngineArchMode::Pascal(chip) => {
+                nv_rs_core::gpu::gp107_boost::waits_for_clock_transition(chip)
+            }
+            _ => false,
+        };
+        NvStatus(unsafe {
+            nv_rs_runtime_request_clock(
+                self.pci, client, handle, flags, duration, destroy, wait_sync,
+            )
+        })
+    }
+
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
+        if !self.present(gpu) || !self.has_gp107_graphics() {
+            return Err(status::NOT_SUPPORTED);
+        }
+        Ok(self.tsg_gr_ctxs.iter().any(|ctx| ctx.active && ctx.group_id == group))
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        if !self.present(gpu) || !self.has_gp107_graphics() {
+            return status::NOT_SUPPORTED;
+        }
+        let Some(ctx) = self.tsg_gr_ctxs.iter().find(|ctx| ctx.active && ctx.group_id == group)
+        else {
+            return status::INVALID_STATE;
+        };
+        if !self.gp107_program_main_compute_preemption(ctx.vram, mode) {
+            return status::INVALID_STATE;
+        }
+        status::OK
+    }
+
     fn timestamp(&mut self, _gpu: u32) -> [u32; 2] {
         for _ in 0..8 {
             let hi1 = self.rd32(TIMER_HI_REG);

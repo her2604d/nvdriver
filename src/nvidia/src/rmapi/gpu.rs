@@ -12440,7 +12440,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             .classes
             .find(object.client, object.handle)
             .filter(|entry| {
-                entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id)
+                entry.kind == Kind::Subdevice && self.engine.supports_gp107_cuda_boost(entry.gpu_id)
             })
         {
             let _ = self.engine.gp107_cuda_boost(
@@ -13696,7 +13696,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_PERF_BOOST
-                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+                if entry.kind == Kind::Subdevice && self.engine.supports_gp107_cuda_boost(entry.gpu_id) =>
             {
                 if params.len() != 8 {
                     return status::INVALID_PARAM_STRUCT;
@@ -14440,7 +14440,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_SET_CTXSW_PREEMPTION_MODE
-                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+                if entry.kind == Kind::Subdevice && self.engine.supports_gp107_cuda_boost(entry.gpu_id) =>
             {
                 self.classes.channels.set_gp107_compute_preemption(
                     &mut *self.engine,

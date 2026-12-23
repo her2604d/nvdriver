@@ -3323,9 +3323,32 @@ fn try_gp107_signed_runtime_with_pcie(
                 return Err(-6);
             }
         }
+        // The signed runtime returns before the legacy #1930 latch path; apply the
+        // same opt-in PCIe Gen2 declaration/retrain here so the CUDA runtime is not
+        // left at Gen1 2.5 GT/s. The pending record lives on the lease and is restored
+        // after the runtime retires below.
+        if profile.id.is_pascal() && unsafe { nv_rs_pcie_gen2_unlock() } != 0 {
+            if !apply_opt_in_pcie_gen2_unlock(pci, &mut guard)
+                && guard.pcie_gen2_retained().is_some()
+            {
+                return Err(-5);
+            }
+        }
     }
     let result = try_gp107_signed_runtime(lease, profile);
+    let mut restore_err: Option<i32> = None;
+    if lease.pcie_gen2_backup_pending() {
+        match unsafe { lease.lock_register_io() } {
+            Ok(mut guard) => {
+                if !restore_pcie_gen2_unlock(pci, &mut guard) {
+                    restore_err = Some(-5);
+                }
+            }
+            Err(err) => restore_err = Some(err),
+        }
+    }
     if crate::gp107_firmware::is_quarantined(pci) { return result.and(Err(-16)); }
+    if let Some(err) = restore_err { return result.and(Err(err)); }
     result
 }
 
