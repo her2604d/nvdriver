@@ -6107,7 +6107,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(
                 crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
             }
         }
-        if poll_outcome == crate::rmapi_engine::PfifoPollOutcome::RetryableIoError {
+        if poll_outcome.needs_retry() {
             eng_runtime_gen
         } else {
             0

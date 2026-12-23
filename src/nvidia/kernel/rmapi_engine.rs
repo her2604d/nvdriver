@@ -1219,13 +1219,16 @@ static LIVE_PFIFO_DEFERRED_POLL_RGEN: [AtomicU64; MAX_LIVE_GPUS] =
     [const { AtomicU64::new(0) }; MAX_LIVE_GPUS];
 static NEXT_PFIFO_IRQ_CLAIM_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Outcome of synchronous/deferred PFIFO/runlist/PBDMA interrupt polling.
+/// Outcome of synchronous/deferred PFIFO/runlist/PBDMA/PGRAPH interrupt polling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PfifoPollOutcome {
-    /// All checked PFIFO/runlist/PBDMA servicing completed cleanly.
+    /// All checked PFIFO/runlist/PBDMA/PGRAPH servicing completed cleanly.
     Complete,
     /// Deferred on an existing path (bridge-busy or sink-capacity) or inactive/removed GPU.
     Deferred,
+    /// The bounded 64-pass PGRAPH drain exhausted its budget while PGRAPH status remains
+    /// pending on a present GPU; caller schedules a bounded, generation-scoped follow-up poll.
+    BudgetExhausted,
     /// Retryable MMIO/service I/O failure on an active, present GPU; caller routes to
     /// the bounded, generation-scoped retry path after submitting any captured faults.
     RetryableIoError,
@@ -1234,6 +1237,10 @@ pub(crate) enum PfifoPollOutcome {
 impl PfifoPollOutcome {
     const fn is_complete(self) -> bool {
         matches!(self, Self::Complete)
+    }
+
+    pub(crate) const fn needs_retry(self) -> bool {
+        matches!(self, Self::BudgetExhausted | Self::RetryableIoError)
     }
 }
 
@@ -11739,6 +11746,7 @@ impl LiveEngine {
         }
         let mut io_err = false;
         let mut deferred = false;
+        let mut retry_pending = false;
         let fifo = match self.pci_read32_checked(0x2100) {
             Ok(v) if !is_pri_fault_word(v) => v,
             _ => {
@@ -11762,6 +11770,7 @@ impl LiveEngine {
             match self.clear_pfifo_pbdma_intrs_outcome(Some(batch)) {
                 PfifoPollOutcome::Complete => {}
                 PfifoPollOutcome::Deferred => deferred = true,
+                PfifoPollOutcome::BudgetExhausted => retry_pending = true,
                 PfifoPollOutcome::RetryableIoError => io_err = true,
             }
         }
@@ -11769,13 +11778,18 @@ impl LiveEngine {
             io_err = true;
         }
         let mut trap_failed = false;
+        let mut budget_exhausted = true;
         for _ in 0..64 {
             // A successful BAR read can still return a PRI error word.
             let gr_intr = match self.pci_read32_checked(0x40_0100) {
-                Ok(0) => break,
+                Ok(0) => {
+                    budget_exhausted = false;
+                    break;
+                }
                 Ok(value) if !is_pri_fault_word(value) => value,
                 _ => {
                     io_err = true;
+                    budget_exhausted = false;
                     break;
                 }
             };
@@ -11887,18 +11901,29 @@ impl LiveEngine {
             if ack_mask != 0 {
                 if self.pci_write32_checked(0x40_0100, ack_mask).is_err() {
                     io_err = true;
+                    budget_exhausted = false;
                     break;
                 }
             } else if !method_serviced {
+                budget_exhausted = false;
                 break;
             }
             if !self.restore_pgraph_fifo_access() {
                 io_err = true;
             }
         }
+        if budget_exhausted {
+            match self.pci_read32_checked(0x40_0100) {
+                Ok(0) => {}
+                Ok(value) if !is_pri_fault_word(value) => retry_pending = true,
+                _ => io_err = true,
+            }
+        }
         if io_err && !pci_is_removed(self.pci) {
             PfifoPollOutcome::RetryableIoError
-        } else if deferred || io_err {
+        } else if retry_pending && !pci_is_removed(self.pci) {
+            PfifoPollOutcome::BudgetExhausted
+        } else if deferred || io_err || retry_pending {
             PfifoPollOutcome::Deferred
         } else {
             PfifoPollOutcome::Complete
@@ -16815,6 +16840,7 @@ mod tests {
         fail_pmc_en_set: bool,
         drop_pmc_en_set_bits: u32,
         pgraph_intr_val: u32,
+        pgraph_intr_sticky_passes: u32,
         pmc_nonstall_cleared: u32,
         extra_regs: BTreeMap<u64, u32>,
     }
@@ -16897,6 +16923,7 @@ mod tests {
                 fail_pmc_en_set: false,
                 drop_pmc_en_set_bits: 0,
                 pgraph_intr_val: 0,
+                pgraph_intr_sticky_passes: 0,
                 pmc_nonstall_cleared: 0,
                 extra_regs: BTreeMap::new(),
             }
@@ -17072,7 +17099,11 @@ mod tests {
                 return Ok(());
             }
             if offset == 0x40_0100 {
-                self.pgraph_intr_val &= !val;
+                if self.pgraph_intr_sticky_passes > 0 {
+                    self.pgraph_intr_sticky_passes -= 1;
+                } else {
+                    self.pgraph_intr_val &= !val;
+                }
                 return Ok(());
             }
             if offset >= 0x4_0108 && offset < 0x4_0108 + 14 * 0x2000 {
@@ -30731,6 +30762,48 @@ mod tests {
         assert!(pbdma_poll_gate_for_bar0(bar0, false));
         clear_deferred_pfifo_poll_for_gpu(gpu_id);
 
+        // (3d) Exhausting the 64-pass PGRAPH budget while `0x40_0100` remains pending reports
+        //      `BudgetExhausted` and returns `rgen` through the FFI poll entry so polling-only
+        //      GPUs schedule a follow-up poll instead of consuming the unfinished work; draining
+        //      on the 64th pass returns `Complete` / `0`.
+        mock.with(|m| {
+            m.fail_reg_write = None;
+            m.extra_regs.clear();
+            m.pgraph_intr_val = 0x200;
+            m.pgraph_intr_sticky_passes = 64;
+        });
+        let mut budget_batch = FatalFaultBatch::new(gpu_id);
+        assert_eq!(
+            pool.service_interrupts_for_gpu_outcome(gpu_id, &mut budget_batch),
+            PfifoPollOutcome::BudgetExhausted,
+            "unfinished PGRAPH work after 64 passes must report BudgetExhausted"
+        );
+        mock.with(|m| {
+            m.pgraph_intr_val = 0x200;
+            m.pgraph_intr_sticky_passes = 64;
+        });
+        // SAFETY: `UvmFfiFixture` serializes exclusive access to `LIVE_ENGINES`.
+        assert_eq!(
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen) },
+            rgen,
+            "PGRAPH budget exhaustion must return rgen through FFI to schedule follow-up poll"
+        );
+        // Draining the final pending PGRAPH bit on pass 64 completes cleanly (`0`).
+        mock.with(|m| {
+            m.pgraph_intr_val = 0x200;
+            m.pgraph_intr_sticky_passes = 63;
+        });
+        // SAFETY: `UvmFfiFixture` serializes exclusive access to `LIVE_ENGINES`.
+        assert_eq!(
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen) },
+            0,
+            "PGRAPH work cleared on the 64th pass must complete cleanly (return 0)"
+        );
+        mock.with(|m| {
+            m.pgraph_intr_val = 0;
+            m.pgraph_intr_sticky_passes = 0;
+        });
+
         // (4) Synchronous PBDMA poll records `LIVE_PFIFO_DEFERRED_POLL` + runtime_gen when
         //     fatal PBDMA work defers for a full sink, while still acknowledging DEVICE.
         mock.with(|m| {
@@ -30872,6 +30945,48 @@ mod tests {
         );
         assert!(pbdma_poll_gate_for_bar0(bar0, false));
         clear_deferred_pfifo_poll_for_gpu(gpu_id);
+
+        // (3d) Exhausting the 64-pass PGRAPH budget while `0x40_0100` remains pending reports
+        //      `BudgetExhausted` and returns `rgen` through the FFI poll entry so polling-only
+        //      GPUs schedule a follow-up poll instead of consuming the unfinished work; draining
+        //      on the 64th pass returns `Complete` / `0`.
+        mock.with(|m| {
+            m.fail_reg_write = None;
+            m.extra_regs.clear();
+            m.pgraph_intr_val = 0x200;
+            m.pgraph_intr_sticky_passes = 64;
+        });
+        let mut budget_batch = FatalFaultBatch::new(gpu_id);
+        assert_eq!(
+            pool.service_interrupts_for_gpu_outcome(gpu_id, &mut budget_batch),
+            PfifoPollOutcome::BudgetExhausted,
+            "unfinished PGRAPH work after 64 passes must report BudgetExhausted"
+        );
+        mock.with(|m| {
+            m.pgraph_intr_val = 0x200;
+            m.pgraph_intr_sticky_passes = 64;
+        });
+        // SAFETY: `UvmFfiFixture` serializes exclusive access to `LIVE_ENGINES`.
+        assert_eq!(
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen) },
+            rgen,
+            "PGRAPH budget exhaustion must return rgen through FFI to schedule follow-up poll"
+        );
+        // Draining the final pending PGRAPH bit on pass 64 completes cleanly (`0`).
+        mock.with(|m| {
+            m.pgraph_intr_val = 0x200;
+            m.pgraph_intr_sticky_passes = 63;
+        });
+        // SAFETY: `UvmFfiFixture` serializes exclusive access to `LIVE_ENGINES`.
+        assert_eq!(
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen) },
+            0,
+            "PGRAPH work cleared on the 64th pass must complete cleanly (return 0)"
+        );
+        mock.with(|m| {
+            m.pgraph_intr_val = 0;
+            m.pgraph_intr_sticky_passes = 0;
+        });
         mock.with(|m| {
             m.fail_reg_write = None;
             m.extra_regs.clear();
