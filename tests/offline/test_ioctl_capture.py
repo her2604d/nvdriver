@@ -223,6 +223,34 @@ int main(void) {
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(baseline.read_text()), [])
 
+    def test_baseline_counts_new_and_fixed_occurrences(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw = root / "candidate.jsonl"
+            golden = root / "golden.json"
+            baseline = root / "baseline.json"
+            good = _make_rm_control_record("/dev/nvidiactl", 0x20800101, 16, 0)
+            bad = _make_rm_control_record("/dev/nvidiactl", 0x20800101, 16, 0x56)
+            steps = [replay_diff.step_of(good)] * 3
+            golden.write_text(json.dumps({"workloads": {"sample": steps}}))
+            args = ["diff", str(golden), "sample", str(raw), "--baseline", str(baseline)]
+
+            raw.write_text("\n".join(map(json.dumps, [bad, bad, good])))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(replay_diff.main([*args, "--update-baseline"]), 0)
+            accepted = json.loads(baseline.read_text())
+            self.assertEqual(len(accepted), 2)
+            self.assertEqual(accepted[0], accepted[1])
+
+            for count, report, code in [(3, "new 1, fixed 0", 1), (1, "new 0, fixed 1", 0)]:
+                with self.subTest(count=count):
+                    raw.write_text("\n".join(map(json.dumps, [bad] * count + [good] * (3 - count))))
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        self.assertEqual(replay_diff.main(args), code)
+                    self.assertIn(report, output.getvalue())
+                    self.assertEqual(json.loads(baseline.read_text()), accepted)
+
     def test_capture_uvm_status_uses_selected_abi(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

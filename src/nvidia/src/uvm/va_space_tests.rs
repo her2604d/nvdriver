@@ -5364,12 +5364,24 @@ fn uvm_open_charges_the_file_state_to_the_openers_memcg() {
     let adapter = include_str!("../../../../kernel-open/nvidia/uvm_node.c");
     assert!(adapter.contains("handle = kzalloc(sizeof(*handle), GFP_KERNEL_ACCOUNT);"));
     assert!(
-        adapter.contains("handle->state = kvzalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);")
+        adapter.contains("handle->state = kvmalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);")
     );
 }
 
+/// The file state is large: `nv_rs_uvm_open` fills all of it, and does so before it takes the RM node
+/// lock, which every other RM call waits for.
+#[test]
+fn uvm_open_fills_the_file_state_before_it_takes_the_node_lock() {
+    let adapter = include_str!("../../../../kernel-open/nvidia/uvm_node.c");
+    let open = adapter.split("static int nv_rs_uvm_open(").nth(1).unwrap();
+    let copy = open
+        .find("memcpy(handle->state, nv_rs_uvm_file_template(), nv_rs_uvm_file_size());")
+        .unwrap();
+    assert!(copy < open.find("nv_rs_rmapi_node_lock();").unwrap());
+}
+
 /// Issue #412: the kernel file holds more than 4,096 external mappings, and still fits the
-/// adapter's 4 MiB `kvzalloc` cap (`uvm_node.c` `nv_rs_uvm_open`).
+/// adapter's 4 MiB `kvmalloc` cap (`uvm_node.c` `nv_rs_uvm_open`).
 #[test]
 fn the_kernel_file_holds_more_than_4096_external_mappings() {
     assert!(core::mem::size_of::<KernelFile<FILE_RANGES, FILE_CHANNELS>>() <= 4 << 20);

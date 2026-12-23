@@ -69,9 +69,8 @@ updating the baseline. For extra or missing UVM calls with a successful ioctl,
 the signature includes `rm_status` when the trace recorded it. A baseline
 entry without that field matches only another call without it.
 
-Baseline matching ignores occurrence counts. One accepted extra control
-can suppress multiple identical extras, so a passing comparison may miss
-additional occurrences of an accepted divergence.
+Baseline matching counts occurrences. If a baseline accepts one occurrence
+and the candidate contains two, the additional occurrence is new.
 Input errors can also return nonzero; read the diagnostic before treating a
 failure as a driver regression.
 

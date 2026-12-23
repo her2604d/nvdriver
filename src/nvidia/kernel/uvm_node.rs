@@ -5453,19 +5453,21 @@ pub extern "C" fn nv_rs_uvm_file_align() -> usize {
     mem::align_of::<UvmFile>()
 }
 
+/// The initial contents of a `UvmFile`, `nv_rs_uvm_file_size()` bytes. It is large (1.9 MB), so the C
+/// adapter copies it before it takes a lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_file_template() -> *const UvmFile {
+    ptr::addr_of!(EMPTY)
+}
+
 /// # Safety
-/// `file` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes; caller holds
+/// `file` is an exclusive copy of `nv_rs_uvm_file_template()`; caller holds
 /// `nv_rs_rmapi_node_lock()` so the process's negotiated RM version can be latched once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
     unsafe {
         if !valid(file) {
             return EINVAL;
-        }
-        let src = ptr::addr_of!(EMPTY).cast::<mem::MaybeUninit<u8>>();
-        let dst = file.cast::<mem::MaybeUninit<u8>>();
-        for i in 0..mem::size_of::<UvmFile>() {
-            ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
         }
         #[cfg(not(nv_rs_edu_guest))]
         let pid = {

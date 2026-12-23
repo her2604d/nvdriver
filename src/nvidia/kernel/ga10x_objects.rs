@@ -2944,6 +2944,8 @@ fn gone_channel(c: &Chan) -> crate::ga10x_gsp::GoneChannel {
         client: c.client,
         tsg: c.tsg,
         backed: slot0_notifier_backed(c),
+        err_ctxdma: c.err_ctxdma,
+        err_ctxdma_id: c.err_ctxdma_id,
     }
 }
 
@@ -3401,6 +3403,12 @@ pub(crate) fn rc_triggered(
         if st != 0 {
             return RcOutcome::Stopped(st);
         }
+    }
+    // The channel the record named was freed or retired while it waited: stock handled the record with the channel
+    // still there and woke its error context DMA too. A DMA that outlives the channel is still woken (`wake_ctxdma`
+    // checks the object id); the channel's own RC event went with it.
+    if found.is_none() && rc.gone.err_ctxdma != 0 {
+        let _ = wake_ctxdma(g, client, rc.gone.err_ctxdma, rc.gone.err_ctxdma_id);
     }
     // krcErrorSendEventNotificationsCtxDma_FWCLIENT: the scope's channels in list order
     let mut notify = |g: &Ga10xGpu, i: usize| {
@@ -4860,7 +4868,8 @@ mod tests {
                 // an earlier pass already went past B
                 assert_eq!(run(g, 2, 2), (0, 3, std::vec![0xc36f_0003], std::vec![0x2003]));
 
-                // what a release keeps of a channel: its TSG, its place, and whether slot 0 has backing
+                // what a release keeps of a channel: its TSG, its place, whether slot 0 has backing, and its error
+                // context DMA, which the record still wakes while the DMA lives
                 let mut ch = g.objs.chan[0];
                 assert!(!slot0_notifier_backed(&ch));
                 ch.err = 0x4000;
@@ -4869,6 +4878,9 @@ mod tests {
                 assert!(!slot0_notifier_backed(&ch));
                 let gone = gone_channel(&g.objs.chan[2]);
                 assert_eq!((gone.client, gone.tsg, gone.backed), (client, tsg, false));
+                g.objs.chan[2].err_ctxdma_id = 0x77;
+                let gone = gone_channel(&g.objs.chan[2]);
+                assert_eq!((gone.err_ctxdma, gone.err_ctxdma_id), (0x2003, 0x77));
             });
         });
     }

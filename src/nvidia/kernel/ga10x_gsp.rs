@@ -841,6 +841,10 @@ pub(crate) struct GoneChannel {
     /// Slot 0 of its error notifier had backing: `krcErrorSetNotifier` would have written it rather than stopping
     /// with `NV_ERR_OBJECT_NOT_FOUND`.
     pub backed: bool,
+    /// Its error context DMA (handle and object id, 0 without one): stock would have woken that DMA's events for the
+    /// record, and a DMA that outlives the channel still gets the wake (the id tells a reused handle apart).
+    pub err_ctxdma: u32,
+    pub err_ctxdma_id: u64,
 }
 
 /// How long a GPU's Xid lines have waited for a busy RC notifier ([`Ga10xGsp::rc_busy_holds_xids`]): the first pass
@@ -7259,7 +7263,7 @@ fn rc_notify_of_a_freed_channel_keeps_its_records_without_a_channel() {
     });
     // a VF's record with the same ChID is the VF's channel's
     gsp.push_rc_notify(RcNotify { gfid: 1, ..by_chid(4) });
-    let a = GoneChannel { client: 0xc1d0_0001, tsg: 0xa06c_0001, backed: true };
+    let a = GoneChannel { client: 0xc1d0_0001, tsg: 0xa06c_0001, backed: true, ..GoneChannel::default() };
     let b = GoneChannel { client: 0xc1d0_0002, ..GoneChannel::default() };
     gsp.release_rc_notify(4, 0x7_0000_9000, a);
     gsp.release_rc_notify(5, 0x7_0000_4000, b);
