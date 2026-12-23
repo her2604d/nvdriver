@@ -30,6 +30,9 @@ unsafe extern "C" {
     /// HMM (`uvm_node.c`): the tree `(gpu_id, va_space)` is kept whole from now on, so the HMM blocks mapped in it hold
     /// their pages instead of unmapping them, until [`nv_rs_uvm_hmm_tree_gone`].
     fn nv_rs_uvm_hmm_tree_held(gpu_id: u32, va_space: u64);
+    /// HMM (`uvm_node.c`): pages of the tree `(gpu_id, va_space)` in `[start, end]` that the pageable-fault service
+    /// mapped are retired, under `nv_rs_hmm_lock`: a VA range takes the addresses.
+    fn nv_rs_uvm_hmm_range_taken(gpu_id: u32, va_space: u64, start: u64, end: u64);
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
     fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
     fn nv_rs_uvm_alloc_pt_page_for_dev(
@@ -3684,6 +3687,20 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
+    fn pageable_range_taken(&mut self, start: u64, end: u64) {
+        // the trees of the file whose ioctl creates the range: a page HMM mapped in one of them gives its PTE up
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        if owner == 0 {
+            return;
+        }
+        // SAFETY: the ioctl holds `nv_rs_uvm_lock`, under which alone the trees change; the RM API node lock is held
+        // too, which `nv_rs_uvm_hmm_range_taken`'s TLB invalidate needs.
+        let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+        for tree in trees.iter().filter(|t| t.active && t.owner == owner && !t.vid_lost) {
+            unsafe { nv_rs_uvm_hmm_range_taken(tree.gpu_id, tree.va_space_key(), start, end) };
+        }
+    }
+
     fn hold_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
         // A channel with an unconfirmed stop may still reach this tree's semaphore pools.
         if let Some(tree) = find_tree_mut(gpu_va_space) {
@@ -3699,9 +3716,13 @@ impl Backend for KernelUvmBackend {
         // UNSET, unmap or free, as for a failed UNSET above. Token 0 (no RM client handle is 0) keeps any later
         // lookup or `alloc_tree` from finding it again; `Kept` prevents changes to its mappings.
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            // its HMM pages stay as they are too: an invalidation holds them instead of clearing their PTEs
-            // SAFETY: the caller holds `nv_rs_uvm_lock`, as `nv_rs_uvm_hmm_tree_held` requires.
-            unsafe { nv_rs_uvm_hmm_tree_held(tree.gpu_id, tree.va_space_key()) };
+            // its HMM pages stay as they are too: an invalidation holds them instead of clearing their PTEs. A tree
+            // that lost its video memory has no HMM slots left (`nv_rs_uvm_hmm_tree_gone` forgot them), and its root
+            // address may be a newer tree's: it marks nothing
+            if !tree.vid_lost {
+                // SAFETY: the caller holds `nv_rs_uvm_lock`, as `nv_rs_uvm_hmm_tree_held` requires.
+                unsafe { nv_rs_uvm_hmm_tree_held(tree.gpu_id, tree.va_space_key()) };
+            }
             tree.token = 0;
             tree.hold = TreeHold::Kept;
             tree.quarantine_unset_pending = false;
@@ -5733,14 +5754,25 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_prepare(gpu_id: u32, va_space: u64, addre
     }
 }
 
-/// The tree of the GPU VA space `va_space` on `gpu_id`, if it is live and `page` still is a pageable address of its
-/// owner's VA space: the worker dropped the UVM lock while it resolved the page, and a range (an external mapping, say)
-/// may own the address now, whose PTEs are not this page's to change.
+/// The tree of the GPU VA space `va_space` on `gpu_id`, if it is live, the worker's deferred page there is still the
+/// one it took (`Resolving`), and `page` still is a pageable address of its owner's VA space. The worker dropped the
+/// UVM lock while it resolved the page: the tree may have gone meanwhile (its entries go with it,
+/// `DeferredPages::forget_va_space`) and a new tree of another process got the same root address, or a range (an
+/// external mapping, say) may own the address now, whose PTEs are not this page's to change.
 ///
 /// # Safety
 /// The caller holds `nv_rs_uvm_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn hmm_page_tree(gpu_id: u32, va_space: u64, page: u64) -> Option<&'static mut SysmemPageTree> {
+    let key = nv_rs_core::uvm::hmm_faults::PageKey {
+        gpu: gpu_id,
+        va_space,
+        page,
+    };
+    // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the deferred pages change.
+    if unsafe { (*ptr::addr_of!(HMM_DEFERRED)).state(&key) } != Some(nv_rs_core::uvm::hmm_faults::State::Resolving) {
+        return None;
+    }
     // SAFETY: the caller holds `nv_rs_uvm_lock`; an active tree's owner other than `KEPT_OWNER` is a live file (as in
     // `r620_hmm_fault`).
     let (tree, file) = unsafe { hmm_tree(gpu_id, va_space) }?;

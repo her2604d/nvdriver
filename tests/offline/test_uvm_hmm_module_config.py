@@ -29,6 +29,9 @@ typedef uint32_t u32;
 #ifndef FIXTURE_MMU_NOTIFIER
 #define FIXTURE_MMU_NOTIFIER 0
 #endif
+#ifndef PAGE_SIZE
+#define PAGE_SIZE 4096UL
+#endif
 #define IS_ENABLED(option) FIXTURE_##option
 #define FIXTURE_CONFIG_MMU_NOTIFIER FIXTURE_MMU_NOTIFIER
 typedef unsigned short umode_t;
@@ -84,6 +87,8 @@ KERNELS = {
     "hmm": HMM_SYMBOLS,
     "both": ["-DFIXTURE_MMU_NOTIFIER=1"] + HMM_SYMBOLS,
     "hmm_without_migrate": HMM_SYMBOLS[:2],
+    # a kernel with 64 KiB pages: nvidia_rs's pageable service maps 4 KiB pages only, so no CONFIG_HMM bit
+    "hmm_64k_pages": HMM_SYMBOLS + ["-DPAGE_SIZE=65536UL"],
 }
 
 
@@ -115,7 +120,7 @@ class UvmHmmModuleConfig(unittest.TestCase):
     def test_kernel_configuration_reaches_its_bits(self):
         # CONFIG_MMU_NOTIFIER -> 0x1; CONFIG_HMM_MIRROR + CONFIG_DEVICE_PRIVATE + migrate_device_range() -> 0x2
         for kernel, bits in (("none", 0x4), ("notifiers", 0x5), ("hmm", 0x6), ("both", 0x7),
-                             ("hmm_without_migrate", 0x4)):
+                             ("hmm_without_migrate", 0x4), ("hmm_64k_pages", 0x4)):
             self.assertEqual(self.run_init(1, False, kernel), {"rc": 0, "bits": bits, "notices": 0}, kernel)
         self.assertEqual(self.run_init(0, True, "both"), {"rc": 0, "bits": 0xb, "notices": 0})
 

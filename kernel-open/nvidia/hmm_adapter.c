@@ -186,6 +186,7 @@ void nv_rs_hmm_pfn_put(u64 hmm_pfn)
 u64 nv_rs_hmm_dma_map(u32 gpu_id, u64 hmm_pfn, void **dev_out)
 {
     struct device *dev;
+    struct page *page;
     dma_addr_t dma;
 
     if (!dev_out || !(hmm_pfn & HMM_PFN_VALID))
@@ -194,7 +195,14 @@ u64 nv_rs_hmm_dma_map(u32 gpu_id, u64 hmm_pfn, void **dev_out)
     dev = nv_rs_uvm_dev_get(gpu_id);
     if (!dev)
         return 0;
-    dma = dma_map_page(dev, hmm_pfn_to_page((unsigned long)hmm_pfn), 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+    page = hmm_pfn_to_page((unsigned long)hmm_pfn);
+    /* the GPU writes the page itself and nothing syncs it for the CPU: a page swiotlb would bounce is not mapped (the
+     * page-table pages follow the same rule, nv_rs_uvm_alloc_pt_page_for_dev) */
+    if (!nv_rs_uvm_dma_maps_directly(dev, (u64)page_to_phys(page))) {
+        put_device(dev);
+        return 0;
+    }
+    dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
     if (dma_mapping_error(dev, dma)) {
         put_device(dev);
         return 0;

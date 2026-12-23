@@ -486,6 +486,12 @@ pub trait Backend {
     /// mapping in it may reach is not freed (`semaphore_pool_free` leaves the pool allocated)
     /// until `keep_gpu_va_space` keeps it whole. Not in stock (see `channel_stop`).
     fn hold_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
+    /// nvidia_rs (HMM H3): a VA range now holds `[start, end]` of this file's VA space. A page the pageable-fault
+    /// service mapped there gives its GPU PTE up first (retired: cleared and TLB-invalidated, or its page held), so
+    /// the range's own mappings are not undone by a later CPU invalidation of the pageable page. Nothing by default.
+    fn pageable_range_taken(&mut self, start: u64, end: u64) {
+        let _ = (start, end);
+    }
     /// Instead of the teardown of a GPU VA space in which a channel was not confirmed
     /// stopped ([`ChannelStop::Unconfirmed`]): no `UnsetPageDirectory`, unmap or free. The
     /// page tree and every mapping in it stay, nothing finds or reuses the tree again, and
@@ -1471,6 +1477,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Err(status::UVM_ADDRESS_IN_USE);
         }
         self.insert_range(index, Range { start, end, kind });
+        backend.pageable_range_taken(start, end);
         Ok(index)
     }
 

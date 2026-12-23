@@ -6,6 +6,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/log2.h>
+#include <linux/memcontrol.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
@@ -383,6 +384,22 @@ void nv_rs_uvm_dev_put(void *dev_ptr)
         put_device(dev_ptr);
 }
 
+/* The highest address `dev` reaches by direct streaming DMA (its mask, clipped to the bus limit). */
+static u64 nv_rs_uvm_dma_limit(struct device *dev)
+{
+    u64 mask = dma_get_mask(dev);
+
+    return dev->bus_dma_limit ? min(mask, dev->bus_dma_limit) : mask;
+}
+
+/* Whether a streaming dma_map_page of the page at `phys` reaches it directly: swiotlb would otherwise bounce it
+ * (swiotlb=force, confidential computing, or a page above the device's direct DMA limit), and the device would then see
+ * a copy that nothing here syncs. */
+bool nv_rs_uvm_dma_maps_directly(struct device *dev, u64 phys)
+{
+    return !is_swiotlb_force_bounce(dev) && phys + PAGE_SIZE - 1 <= nv_rs_uvm_dma_limit(dev);
+}
+
 int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
                                     bool *coherent_out)
 {
@@ -395,8 +412,7 @@ int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
         return -EINVAL;
     *coherent_out = false;
     if (dev) {
-        u64 mask = dma_get_mask(dev);
-        u64 limit = dev->bus_dma_limit ? min(mask, dev->bus_dma_limit) : mask;
+        u64 limit = nv_rs_uvm_dma_limit(dev);
 
         /* Prefer normal-memory streaming DMA under the widened DMA mask rather
          * than dma_alloc_coherent(). Probe keeps coherent_dma_mask at 32 bits
@@ -407,11 +423,11 @@ int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
          * direct DMA limit), because dma_sync_single_for_device() copies into
          * a bounce buffer with memcpy (which is not guaranteed atomic for 8B
          * GPU PTE/PDE updates) and fall back to dma_alloc_coherent() instead. */
-        if (!is_swiotlb_force_bounce(dev) && limit > DMA_BIT_MASK(32)) {
+        if (limit > DMA_BIT_MASK(32)) {
             page = alloc_page(GFP_KERNEL | __GFP_ZERO);
             if (!page)
                 return -ENOMEM;
-            if ((u64)PFN_PHYS(page_to_pfn(page)) + PAGE_SIZE - 1 <= limit) {
+            if (nv_rs_uvm_dma_maps_directly(dev, (u64)PFN_PHYS(page_to_pfn(page)))) {
                 dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_TO_DEVICE);
                 if (!dma_mapping_error(dev, dma)) {
                     *dma_out = (u64)dma;
@@ -991,6 +1007,8 @@ struct nv_rs_hmm_block {
     /* the tree's GPU VA space is kept whole or held (an unconfirmed channel stop): its PTEs are not changed, so its
      * pages are held instead of unmapped (nv_rs_uvm_hmm_tree_held) */
     bool kept;
+    /* nv_rs_uvm_hmm_blocks_free: the pages it cleared, waiting for the one TLB invalidate of their GPU */
+    DECLARE_BITMAP(releasing, NV_RS_HMM_BLOCK_PAGES);
 };
 
 extern bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot);
@@ -1009,8 +1027,9 @@ static void nv_rs_uvm_hmm_stale_drop(struct nv_rs_hmm_block *block, u64 i)
 }
 
 /* Page i's PTE now points at a new page, but its TLB invalidate was not confirmed: the page it replaced (`dma`,
- * `pfn`) stays referenced and mapped as page i's stale page until the next confirmed retirement of page i. An older
- * stale page there is kept for good (the GPU may still reach either). Under nv_rs_hmm_lock. */
+ * `pfn`) stays referenced and mapped as page i's stale page until the next confirmed retirement of page i. A page is
+ * not replaced again while it has one (nv_rs_uvm_hmm_map retires it first), so an older one is only met when that
+ * order is broken, and then kept for good rather than reused. Under nv_rs_hmm_lock. */
 static void nv_rs_uvm_hmm_page_replaced(struct nv_rs_hmm_block *block, u64 i, u64 dma, u64 pfn)
 {
     nv_rs_hmm_pfn_get(pfn);
@@ -1049,14 +1068,13 @@ static void nv_rs_uvm_hmm_page_hold(struct nv_rs_hmm_block *block, u64 i)
  * nv_rs_hmm_lock held: the recorded PTEs cleared, one TLB invalidate of the GPU, then the pages' dma unmapped. A page
  * whose PTE could not be cleared, or whose clear the TLB invalidate did not confirm, or a page of a kept tree, is held
  * instead (nv_rs_uvm_hmm_page_hold): the caller may let the CPU side reuse the range once this returns. */
-static void nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 last)
+/* The first half of retiring pages [first, last] of block: the recorded PTEs cleared into `cleared`, and a page whose
+ * PTE could not be cleared, or a page of a kept tree, held. True when a TLB invalidate must follow. */
+static bool nv_rs_uvm_hmm_retire_clear(struct nv_rs_hmm_block *block, u64 first, u64 last, unsigned long *cleared)
 {
-    DECLARE_BITMAP(cleared, NV_RS_HMM_BLOCK_PAGES);
     bool any = false;
     u64 i;
 
-    bitmap_zero(cleared, NV_RS_HMM_BLOCK_PAGES);
-    last = min_t(u64, last, NV_RS_HMM_BLOCK_PAGES - 1);
     for (i = first; i <= last; i++) {
         if (!test_bit(i, block->mapped))
             continue;
@@ -1067,22 +1085,41 @@ static void nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 l
         set_bit(i, cleared);
         any = true;
     }
-    if (any && !nv_rs_uvm_hmm_tlb_invalidate(block->gpu_id)) {
-        /* the GPU may still translate to these pages: they stay, rather than the IOMMU entry and the page going back */
-        pr_err_ratelimited("nvidia_rs: UVM: HMM invalidate: TLB invalidate of GPU %x failed; pages kept\n",
-                           block->gpu_id);
-        for (i = first; i <= last; i++) {
-            if (test_bit(i, cleared)) {
-                clear_bit(i, block->mapped);
-                nv_rs_uvm_hmm_page_hold(block, i);
-            }
-        }
-        return;
-    }
+    return any;
+}
+
+/* The second half, once the TLB invalidate after the clears answered `flushed`: the cleared pages and the unmapped ones
+ * dropped, or, when it failed, the cleared pages held (the GPU may still translate to them). */
+static void nv_rs_uvm_hmm_retire_finish(struct nv_rs_hmm_block *block, u64 first, u64 last,
+                                        const unsigned long *cleared, bool flushed)
+{
+    u64 i;
+
     for (i = first; i <= last; i++) {
-        if (test_bit(i, cleared) || (!test_bit(i, block->mapped) && !test_bit(i, block->held) && block->dma[i]))
+        if (test_bit(i, cleared) && !flushed) {
+            clear_bit(i, block->mapped);
+            nv_rs_uvm_hmm_page_hold(block, i);
+        } else if (test_bit(i, cleared) ||
+                   (!test_bit(i, block->mapped) && !test_bit(i, block->held) && block->dma[i])) {
             nv_rs_uvm_hmm_page_drop(block, i);
+        }
     }
+}
+
+static void nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 last)
+{
+    DECLARE_BITMAP(cleared, NV_RS_HMM_BLOCK_PAGES);
+    bool flushed = true;
+
+    bitmap_zero(cleared, NV_RS_HMM_BLOCK_PAGES);
+    last = min_t(u64, last, NV_RS_HMM_BLOCK_PAGES - 1);
+    if (nv_rs_uvm_hmm_retire_clear(block, first, last, cleared)) {
+        flushed = nv_rs_uvm_hmm_tlb_invalidate(block->gpu_id);
+        if (!flushed)
+            pr_err_ratelimited("nvidia_rs: UVM: HMM invalidate: TLB invalidate of GPU %x failed; pages kept\n",
+                               block->gpu_id);
+    }
+    nv_rs_uvm_hmm_retire_finish(block, first, last, cleared, flushed);
 }
 
 /* hmm_invalidate's GPU side (uvm_hmm.c [OGKM 615]: the block's pages in the range unmapped from every GPU, and the
@@ -1106,10 +1143,20 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
 }
 
 /* No lock that the notifier's invalidate takes may be held: mmu_interval_notifier_remove waits for it. */
+/* GPUs whose blocks one release retires at once: their TLB invalidates (a GPU beyond these gets none, and its cleared
+ * pages are held) */
+#define NV_RS_UVM_HMM_RELEASE_GPUS 32
+
 static void nv_rs_uvm_hmm_blocks_free(struct nv_rs_uvm_handle *va)
 {
+    static struct {
+        u32 gpu_id;
+        bool used;
+        bool flushed;
+    } gpus[NV_RS_UVM_HMM_RELEASE_GPUS];
     struct nv_rs_hmm_block *block, *next;
     LIST_HEAD(blocks);
+    u32 g;
     u64 i;
 
     /* uvm_hmm_va_space_destroy: the GPU unmaps every page first, as an invalidation does, while the blocks are still
@@ -1118,8 +1165,34 @@ static void nv_rs_uvm_hmm_blocks_free(struct nv_rs_uvm_handle *va)
      * reference and dma, leaked with the block rather than reused. Then the list is emptied under the same lock: no
      * slot of a spliced block is written again. */
     nv_rs_hmm_lock();
-    list_for_each_entry(block, &va->hmm_blocks, link)
-        nv_rs_uvm_hmm_retire(block, 0, NV_RS_HMM_BLOCK_PAGES - 1);
+    /* every block's PTEs cleared first, then one TLB invalidate per GPU (none more once one of a GPU failed), then each
+     * block's pages dropped or held as that invalidate answered */
+    for (g = 0; g < NV_RS_UVM_HMM_RELEASE_GPUS; g++)
+        gpus[g].used = false;
+    list_for_each_entry(block, &va->hmm_blocks, link) {
+        bitmap_zero(block->releasing, NV_RS_HMM_BLOCK_PAGES);
+        if (!nv_rs_uvm_hmm_retire_clear(block, 0, NV_RS_HMM_BLOCK_PAGES - 1, block->releasing))
+            continue;
+        for (g = 0; g < NV_RS_UVM_HMM_RELEASE_GPUS && gpus[g].used && gpus[g].gpu_id != block->gpu_id; g++)
+            ;
+        if (g < NV_RS_UVM_HMM_RELEASE_GPUS && !gpus[g].used) {
+            gpus[g].used = true;
+            gpus[g].gpu_id = block->gpu_id;
+            gpus[g].flushed = nv_rs_uvm_hmm_tlb_invalidate(block->gpu_id);
+        }
+    }
+    list_for_each_entry(block, &va->hmm_blocks, link) {
+        bool flushed = false;
+
+        for (g = 0; g < NV_RS_UVM_HMM_RELEASE_GPUS && gpus[g].used; g++) {
+            if (gpus[g].gpu_id == block->gpu_id)
+                flushed = gpus[g].flushed;
+        }
+        nv_rs_uvm_hmm_retire_finish(block, 0, NV_RS_HMM_BLOCK_PAGES - 1, block->releasing, flushed);
+        /* from here on no slot of the block is written: a CPU invalidation before the notifier goes finds nothing
+         * mapped (a page still mapped is held) */
+        bitmap_zero(block->mapped, NV_RS_HMM_BLOCK_PAGES);
+    }
     list_splice_init(&va->hmm_blocks, &blocks);
     nv_rs_hmm_unlock();
     /* mmu_interval_notifier_remove waits for a running invalidate, which takes nv_rs_hmm_lock: after it is dropped */
@@ -1176,6 +1249,31 @@ void nv_rs_uvm_hmm_tree_held(u32 gpu_id, u64 va_space)
     nv_rs_hmm_unlock();
 }
 
+/* A VA range now holds [start, end] (inclusive) of the VA space the tree (gpu_id, va_space) belongs to: pages the
+ * pageable-fault service mapped there are retired (nv_rs_uvm_hmm_retire), before the range writes its own PTEs, so a
+ * later CPU invalidation of those pageable pages does not clear the range's mappings. The caller holds the RM API node
+ * lock and nv_rs_uvm_lock (a UVM ioctl), which keeps the handle list. */
+void nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
+{
+    struct nv_rs_uvm_handle *handle;
+    struct nv_rs_hmm_block *block;
+
+    nv_rs_hmm_lock();
+    list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
+        list_for_each_entry(block, &handle->hmm_blocks, link) {
+            u64 base = block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1), lo, hi;
+
+            if (block->gpu_id != gpu_id || block->va_space != va_space || end < block->start ||
+                start >= block->end)
+                continue;
+            lo = max(start, block->start);
+            hi = min(end, block->end - 1);
+            nv_rs_uvm_hmm_retire(block, (lo - base) >> PAGE_SHIFT, (hi - base) >> PAGE_SHIFT);
+        }
+    }
+    nv_rs_hmm_unlock();
+}
+
 /* GA10x end (ga10x.rs), right after the GPU's record left its slot: an HMM invalidation that got the record before
  * holds nv_rs_hmm_lock until it is done with it, so taking the lock once waits for it before the record is freed;
  * later ones find no GPU (their TLB invalidate fails, and their pages are held). */
@@ -1184,6 +1282,23 @@ void nv_rs_uvm_gpu_unpublished(u32 gpu_id)
     (void)gpu_id;
     nv_rs_hmm_lock();
     nv_rs_hmm_unlock();
+}
+
+/* A new block, charged to the memory cgroup of the process whose mm it serves: the fault worker allocates it, and
+ * GFP_KERNEL_ACCOUNT alone would charge the worker (uvm_mem.c's rule: UVM kernel memory goes to its user). */
+static struct nv_rs_hmm_block *nv_rs_uvm_hmm_block_alloc(struct mm_struct *mm)
+{
+    struct nv_rs_hmm_block *block;
+#if IS_ENABLED(CONFIG_MEMCG)
+    struct mem_cgroup *memcg = get_mem_cgroup_from_mm(mm), *old = set_active_memcg(memcg);
+
+    block = kvzalloc(sizeof(*block), GFP_KERNEL_ACCOUNT);
+    set_active_memcg(old);
+    mem_cgroup_put(memcg);
+#else
+    block = kvzalloc(sizeof(*block), GFP_KERNEL_ACCOUNT);
+#endif
+    return block;
 }
 
 /* The block of gpu_id that covers addr, created over the hole around it when there is none (uvm_hmm.c's
@@ -1217,7 +1332,7 @@ static struct nv_rs_hmm_block *nv_rs_uvm_hmm_block(struct nv_rs_uvm_handle *va, 
      * (uvm_va_space_mm_register), as in the module */
     if (!READ_ONCE(va->mm_notifier) || start >= end)
         return NULL;
-    block = kvzalloc(sizeof(*block), GFP_KERNEL_ACCOUNT);
+    block = nv_rs_uvm_hmm_block_alloc(mm);
     if (!block)
         return NULL;
     block->start = start;
@@ -1365,6 +1480,15 @@ static u64 nv_rs_uvm_hmm_map(struct nv_rs_uvm_deferred *d)
     if (test_bit(page, block->held)) {
         nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, NULL);
         return 0;
+    }
+    /* a page whose earlier replacement is still unconfirmed is not replaced again before that one is retired: a TLB
+     * invalidate first, and while it fails the page waits for the next pass */
+    if ((block->stale_dma[page] || block->stale_pfn[page]) && block->pfn[page] != d->pfn) {
+        if (!nv_rs_uvm_hmm_tlb_invalidate(block->gpu_id)) {
+            nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, true, NULL);
+            return 0;
+        }
+        nv_rs_uvm_hmm_stale_drop(block, page);
     }
     old_dma = block->dma[page];
     old_pfn = block->pfn[page];
@@ -1929,7 +2053,10 @@ static u32 nv_rs_uvm_module_config(void)
         bits |= NV_RS_UVM_CFG_MMU_NOTIFIERS;
     /* UVM_IS_CONFIG_HMM() (uvm_linux.h:90-94); migrate_device_range() probed by kernel-open/compat_probes.mk */
 #if defined(CONFIG_HMM_MIRROR) && defined(CONFIG_DEVICE_PRIVATE) && defined(NV_RS_HAVE_MIGRATE_DEVICE_RANGE)
-    bits |= NV_RS_UVM_CFG_CONFIG_HMM;
+    /* nvidia_rs's pageable-fault service maps 4 KiB host pages (hmm_range_fault on one PAGE_SIZE page, a 4 KiB GPU
+     * PTE): on a kernel with bigger pages it does not advertise HMM at all */
+    if (PAGE_SIZE == 4096)
+        bits |= NV_RS_UVM_CFG_CONFIG_HMM;
 #endif
     if (uvm_enable_va_space_mm)
         bits |= NV_RS_UVM_CFG_ENABLE_VA_SPACE_MM;

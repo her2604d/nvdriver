@@ -11,6 +11,8 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev);
 void nv_rs_uvm_retire_pci_dma(struct device *dev);
 void nv_rs_uvm_vid_area_ending(unsigned int gpu_id);
 void nv_rs_uvm_schedule_deferred_drain(void);
+/* Whether a streaming DMA mapping of the page at `phys` reaches it without a swiotlb bounce buffer. */
+bool nv_rs_uvm_dma_maps_directly(struct device *dev, u64 phys);
 /* HMM H3a (uvm_node.c): the bound mm of a VA-space file for the pageable-fault service, and whether a VMA is one of
  * this module's mappings (uvm_vma_is_managed) */
 struct mm_struct *nv_rs_uvm_mm_retain(struct nv_rs_uvm_handle *va);
