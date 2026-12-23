@@ -586,6 +586,108 @@ fn rom_with_p(p_size: u16) -> Vec<u8> {
 }
 
 #[test]
+fn gpu_thermal_rom_preserves_group_slots_and_last_adjustment() {
+    const BASE: u32 = 0x100;
+    const EXPANSION: u32 = 0x20;
+    const DEVICES: usize = 0x160;
+    const CHANNELS: usize = 0x180;
+    const ADJUSTMENTS: usize = 0x260;
+    let mut rom = rom_with_p(0x50);
+    rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+    for (field, offset) in [(0x54, DEVICES), (0x88, CHANNELS), (0x8c, ADJUSTMENTS)] {
+        rom[field..field + 4].copy_from_slice(&(offset as u32 - EXPANSION).to_le_bytes());
+    }
+    rom[DEVICES..DEVICES + 10].copy_from_slice(&[0x10, 4, 3, 2, 1, 0, 0, 0x70, 0, 0]);
+    rom[CHANNELS..CHANNELS + 4].copy_from_slice(&[0x10, 9, 5, 21]);
+    for (slot, bytes) in [
+        (0, [1, 1, 5, 0, 0]),     // Another thermal device.
+        (18, [1, 0, 2, 1, 0]),    // A sparse device-0 slot above the legacy 16.
+        (19, [1, 0, 5, 0x80, 0]), // Invalid target.
+        (20, [1, 0, 10, 0, 0]),   // Invalid GPU provider.
+    ] {
+        let at = CHANNELS + 9 + slot * 5;
+        rom[at..at + 5].copy_from_slice(&bytes);
+    }
+    rom[ADJUSTMENTS..ADJUSTMENTS + 14]
+        .copy_from_slice(&[0x10, 4, 5, 2, 18, 2, 1, 0, 0, 18, 0, 1, 0x80, 0xff]);
+
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    let channels = vb.gv100_gpu_thermal_channels().unwrap();
+    let sentinel = [0x5a; THERM_CHANNEL_ENTRY_BYTES];
+    let mut row = sentinel;
+    for slot in [0, 1, 17, 21, u8::MAX] {
+        assert_eq!(channels.write_group_slot(slot, &mut row), Some(false));
+        assert_eq!(row, sentinel);
+    }
+    for slot in [19, 20] {
+        assert_eq!(channels.write_group_slot(slot, &mut row), None);
+        assert_eq!(row, sentinel);
+    }
+    assert_eq!(channels.write_group_slot(18, &mut row), Some(true));
+    assert_eq!((row[0x04], row[0x0a], row[0x1c], row[0x25]), (1, 1, 1, 2));
+    assert_eq!(le::idx::u16(&row, 0x06), 0x0100);
+    assert_eq!(le::idx::u16(&row, 0x08), 0xff80);
+    assert_eq!(le::idx::u32(&row, 0x0c) as i32, (-256 << 8) - 128);
+    assert_eq!(le::idx::u32(&row, 0x10), 0xfff8 - 128);
+
+    // Stock requires the 20-dword layout even when the channel pointer fits.
+    rom[14] = 0x4c;
+    rom[0x8c..0x90].fill(0);
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    assert!(
+        vb.gv100_gpu_thermal_channels().is_none(),
+        "short thermal token"
+    );
+
+    // A later short token shadows a full one. A full later token with a zero
+    // adjustment pointer uses defaults even if the earlier table is malformed.
+    rom[14] = 0x50;
+    rom.copy_within(0x40..0x90, 0x90);
+    rom[0x8c..0x90].copy_from_slice(&(ADJUSTMENTS as u32 - EXPANSION).to_le_bytes());
+    rom[10] = 2;
+    rom[11] = rom[11].wrapping_sub(1);
+    rom[18..24].copy_from_slice(&[b'P', 2, 0x4f, 0, 0x90, 0]);
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    assert!(
+        vb.gv100_gpu_thermal_channels().is_none(),
+        "shadowed thermal token"
+    );
+
+    rom[20] = 0x50;
+    for pointer in [0, rom.len() - 0x4f, rom.len()] {
+        rom[22..24].copy_from_slice(&(pointer as u16).to_le_bytes());
+        let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+        assert!(
+            vb.gv100_gpu_thermal_channels().is_none(),
+            "inadmissible thermal token at {pointer:#x}"
+        );
+    }
+    rom[22..24].copy_from_slice(&0x90u16.to_le_bytes());
+    rom[ADJUSTMENTS] = 0xff;
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    let channels = vb.gv100_gpu_thermal_channels().unwrap();
+    assert_eq!(channels.write_group_slot(18, &mut row), Some(true));
+    assert_eq!((row[0x04], le::idx::u16(&row, 0x08)), (0, 0));
+
+    rom[10] = 1;
+    rom[11] = rom[11].wrapping_add(1);
+    // The first row matches slot 18, but four bytes cannot hold its offset.
+    rom[ADJUSTMENTS..ADJUSTMENTS + 4].copy_from_slice(&[0x10, 4, 4, 1]);
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    assert!(
+        vb.gv100_gpu_thermal_channels().is_none(),
+        "adjustment stride"
+    );
+    rom[ADJUSTMENTS..ADJUSTMENTS + 4].copy_from_slice(&[0xff, 4, 5, 2]);
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    assert!(vb.gv100_gpu_thermal_channels().is_none());
+    rom[0x8c..0x90].fill(0);
+    rom[CHANNELS + 3] = 0xff;
+    let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+    assert!(vb.gv100_gpu_thermal_channels().is_none());
+}
+
+#[test]
 fn table_slots_past_the_declared_p_data_are_absent() {
     let mut rom = rom_with_p(4);
     // Slot 0x3c holds a plausible in-ROM pointer, but the token declares 4 data bytes.

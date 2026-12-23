@@ -4501,6 +4501,43 @@ mod fan_session_tests {
         assert_eq!(session_tuple(&gs, &t_gated, &gated), FREE_UNCONFIRMED);
     }
 
+    #[test]
+    fn orphaned_fan_load_timeout_retains_ownership_after_falcon_halt() {
+        let (mut model, mut transport) = {
+            let (mut model, mut transport, mut startup) =
+                new_configured_session(ACTIVE_SCI_SUMMARY);
+            model.checks = vec![TIMEOUT.0];
+            assert_eq!(
+                startup.load_pmu_fan(&mut transport, &mut model),
+                PmuFanLoadReply::Uncertain(0x8000_0000 | TIMEOUT.0)
+            );
+            assert_eq!(model.published_lpq, [(0x12, 1, 1)]);
+            (model, transport)
+        };
+        let cancelled = transport.cancelled_offset(1).expect("published fan load");
+        let free_before = command_free(&transport);
+
+        // The startup handle is gone. A halt is not a clean fan unload or reply retirement.
+        transport.mark_falcon_halted();
+        assert!(transport.is_falcon_halted());
+        let mut rollback = Gv100CoolingSession::new(&mut transport, &model).unwrap();
+        assert_eq!(session_tuple(&rollback, &transport, &model), HELD_UNCERTAIN);
+        model.trace.clear();
+        assert_eq!(
+            rollback.unload_pmu_fan(&mut transport, &mut model),
+            Err(INVALID_STATE.0)
+        );
+        assert!(model.trace.is_empty());
+        assert_eq!(transport.cancelled_offset(1), Some(cancelled));
+        assert_eq!(command_free(&transport), free_before);
+        assert_eq!(session_tuple(&rollback, &transport, &model), HELD_UNCERTAIN);
+
+        transport.shut_down();
+        let newer = bound_model(&transport, 1, 2);
+        assert!(Gv100CoolingSession::new(&mut transport, &newer).is_none());
+        assert_eq!(session_tuple(&rollback, &transport, &model), HELD_UNCERTAIN);
+    }
+
     /// Peers, transport identity (including pointer-ignoring providers and same-storage
     /// `*transport = Transport::default()` rollover), live/failed conflict rejection,
     /// `shut_down()`/`receive_init()` (`Ok` and `Err` `init_done`) boundaries, immediate

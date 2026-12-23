@@ -509,6 +509,8 @@ pub(crate) mod test_oom {
 
     std::thread_local! {
         static FAIL_REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
+        static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+        static FREE_COUNT: Cell<usize> = const { Cell::new(0) };
         static ALLOC_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -527,6 +529,18 @@ pub(crate) mod test_oom {
 
     pub(crate) fn record_success() {
         FAIL_REMAINING.with(|cell| cell.set(cell.get().map(|remaining| remaining - 1)));
+        ALLOC_COUNT.with(|cell| cell.set(cell.get().saturating_add(1)));
+    }
+
+    pub(crate) fn record_free() {
+        FREE_COUNT.with(|cell| cell.set(cell.get().saturating_add(1)));
+    }
+
+    pub(crate) fn alloc_free_counts() -> (usize, usize) {
+        (
+            ALLOC_COUNT.with(|cell| cell.get()),
+            FREE_COUNT.with(|cell| cell.get()),
+        )
     }
 
     pub(crate) struct FailAfterGuard(Option<usize>);
@@ -585,6 +599,7 @@ mod tests {
         if p.is_null() {
             return;
         }
+        test_oom::record_free();
         unsafe {
             let base = p.cast::<u8>().sub(HDR);
             let total = *(base.cast::<usize>());

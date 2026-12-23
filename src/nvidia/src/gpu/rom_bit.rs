@@ -783,8 +783,29 @@ impl BitDirHeader {
         self,
         read: &mut impl FnMut(usize) -> Option<u8>,
         rom_len: usize,
+        token: (BitTokenId, u8),
+        min_size: usize,
+    ) -> Option<(usize, usize)> {
+        self.select_token(read, rom_len, token, min_size, false)
+    }
+
+    /// Selects the last matching entry before applying payload admission.
+    pub(crate) fn find_last_token(
+        self,
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        rom_len: usize,
+        token: (BitTokenId, u8),
+    ) -> Option<(usize, usize)> {
+        self.select_token(read, rom_len, token, 0, true)
+    }
+
+    fn select_token(
+        self,
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        rom_len: usize,
         (id, version): (BitTokenId, u8),
         min_size: usize,
+        stop_at_match: bool,
     ) -> Option<(usize, usize)> {
         if self.token_size < 6 {
             return None;
@@ -797,19 +818,29 @@ impl BitDirHeader {
             self.token_count,
         )?;
         let dir = self.offset + self.header_size;
-        (0..self.token_count).rev().find_map(|i| {
-            let entry = dir + i * self.token_size;
-            if read(entry)? != id as u8 || read(entry + 1)? != version {
-                return None;
-            }
-            let size = usize::from(read_bit_word(read, entry + 2)?);
-            if size < min_size {
-                return None;
-            }
-            let ptr = read_bit_token_pointer_with(read, entry, self.token_size)? as usize;
-            // Stock divergence SD-87 (null pointers) and SD-86 (declared extent).
-            (ptr != 0 && ptr < rom_len && size <= rom_len - ptr).then_some((ptr, size))
-        })
+        (0..self.token_count)
+            .rev()
+            .find_map(|i| {
+                let entry = dir + i * self.token_size;
+                if read(entry)? != id as u8 || read(entry + 1)? != version {
+                    return None;
+                }
+                let payload = (|| {
+                    let size = usize::from(read_bit_word(read, entry + 2)?);
+                    if size < min_size {
+                        return None;
+                    }
+                    let ptr = read_bit_token_pointer_with(read, entry, self.token_size)? as usize;
+                    // Stock divergence SD-87 (null pointers) and SD-86 (declared extent).
+                    (ptr != 0 && ptr < rom_len && size <= rom_len - ptr).then_some((ptr, size))
+                })();
+                if stop_at_match || payload.is_some() {
+                    Some(payload)
+                } else {
+                    None
+                }
+            })
+            .flatten()
     }
 
     /// Requires the full directory extent and an 8-bit wrapping header sum of zero.

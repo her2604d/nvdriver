@@ -260,7 +260,11 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
             "NVIDIA_GRANT_PERMISSIONS": "nv_drm_grant_permission_ioctl",
             "NVIDIA_REVOKE_PERMISSIONS": "nv_drm_revoke_permission_ioctl",
         }
+        # The ledger maps 580 handlers; these two ioctls exist only since 620.
+        only_620 = {"NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT", "NVIDIA_SYNCOBJ_GET_SYNCFD"}
         for macro in re.findall(r"DRM_IOCTL_DEF_DRV\((NVIDIA_[A-Z0-9_]+)\s*,", drm_c):
+            if macro in only_620:
+                continue
             sym = aliases.get(macro, f"nv_drm_{macro[len('NVIDIA_'):].lower()}_ioctl")
             self.assertIn(
                 sym,

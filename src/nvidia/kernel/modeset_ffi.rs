@@ -3299,6 +3299,36 @@ pub extern "C" fn nv_rs_drm_validate_gem_prime_fence_attach(
     }
 }
 
+/// FFI entry point for `nvidia_rs_drm.ko`: validates
+/// `DRM_IOCTL_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_semsurf_export_to_syncobj_point(
+    modeset_enabled: u8,
+    ctx_type: u32,
+    syncobj_found: u8,
+) -> i32 {
+    match nv_rs_core::drm::validate_semsurf_export_to_syncobj_point(
+        modeset_enabled != 0,
+        gem_type_from_u32(ctx_type),
+        syncobj_found != 0,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_syncobj_get_syncfd(
+    modeset_enabled: u8,
+    syncobj_found: u8,
+) -> i32 {
+    match nv_rs_core::drm::validate_syncobj_get_syncfd(modeset_enabled != 0, syncobj_found != 0) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
 // =========================================================================
 // Stage 2 Standalone NVKMS Stateful Backend FFI Exports
 // (All mutations serialized under `nv_rs_modeset_owner_lock` in C.)

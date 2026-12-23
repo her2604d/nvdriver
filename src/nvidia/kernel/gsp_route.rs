@@ -6496,17 +6496,9 @@ fn prepare_ga10x_dma_unmap(
 
 #[inline(never)]
 fn unmap_dma_ga10x_no_flush(g: &mut Ga10xGpu, unmap: &Ga10xDmaUnmap) -> Result<(), i32> {
-    const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
-    let total_pages = (unmap.end - unmap.va).div_ceil(0x1000);
-    let mut done = 0u64;
-    while done < total_pages {
-        let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
-        let cur_va = unmap.va + (done << 12);
-        g.mem
-            .unmap4k_range_opt(unmap.root, cur_va, chunk, unmap.sparse)?;
-        done += chunk;
-    }
-    Ok(())
+    // In one call: a failed unmap leaves the whole range mapped.
+    let pages = (unmap.end - unmap.va).div_ceil(0x1000);
+    g.mem.unmap4k_range_opt(unmap.root, unmap.va, pages, unmap.sparse)
 }
 
 /// Unmaps `hMemory` pages from the GA10x kernel-managed `0x90f1` VA space (or implicit device
@@ -12211,7 +12203,7 @@ pub(crate) fn pump_fast_semsurf_waiters(gpu: u32) {
     );
 }
 
-/// Lock-decoupled fast path for `nv_rs_modeset_semsurf_read` (wired once PR #1233 merges).
+/// Lock-decoupled fast path for `nv_rs_modeset_semsurf_read`.
 #[cfg(test)]
 #[allow(dead_code)]
 #[inline(never)]
@@ -13121,29 +13113,20 @@ pub(crate) fn ga10x_unmap_root(
     }
     let g = ga10x::get(gpu)?;
     if objs::has_vas_root_for_space(g, root, space_id) {
-        if !restore_sparse {
+        let failed = if restore_sparse {
+            g.mem
+                .unmap4k_range_opt(root, va, size.div_ceil(0x1000), true)
+                .is_err()
+        } else {
             // Final teardown/invalidation (including sparse reservation retirement when
             // `pre_free_virtual_sparse` was bypassed): clear any sparse PD1/PD0 directory entries
             // as well as 2 MiB / 64 KiB / 4 KiB leaf PTEs covering `[va, va + size)`.
-            if g.mem.unsparsify_range(root, va, size).is_err() {
-                let _ = g.fb_flush();
-                let _ = g.mem.tlb_invalidate(root);
-                return Some(nv_rs_core::rmapi::status::NO_MEMORY);
-            }
-        } else {
-            let total_pages = size.div_ceil(0x1000);
-            const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
-            let mut done = 0u64;
-            while done < total_pages {
-                let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
-                let cur_va = va + (done << 12);
-                if g.mem.unmap4k_range_opt(root, cur_va, chunk, true).is_err() {
-                    let _ = g.fb_flush();
-                    let _ = g.mem.tlb_invalidate(root);
-                    return Some(nv_rs_core::rmapi::status::NO_MEMORY);
-                }
-                done += chunk;
-            }
+            g.mem.unsparsify_range(root, va, size).is_err()
+        };
+        if failed {
+            let _ = g.fb_flush();
+            let _ = g.mem.tlb_invalidate(root);
+            return Some(nv_rs_core::rmapi::status::NO_MEMORY);
         }
         if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
             return Some(nv_rs_core::rmapi::status::TIMEOUT);
@@ -21604,6 +21587,434 @@ mod tests {
         assert_eq!(&sent[H..H + 12], &want_params[..]);
     }
 
+    /// End-to-end regression test for Vulkan `SIGKILL` (`vk_trace.err`):
+    /// - `fd=3` (`owner_fd3`) owns TWO live RM clients (`cl_a` creator of the kernel-managed
+    ///   `0x90f1` VAS + `cl_b` sibling client — multi-client-per-FD).
+    /// - `fd=13` (`owner_fd13`) owns `cl_c`, which holds a duped reference to the same
+    ///   allocator-driven `0x90f1` VAS (real production tables from `vas_server_pdes`, 2 MiB maps,
+    ///   demotions, and sparse splits), an active channel, and a 32 MiB `CLASS_LOCAL` VRAM
+    ///   allocation in `Node.classes.memory`.
+    /// On abnormal exit closing `fd=3` then `fd=13`, `gsp_route::close` frees all tracked page
+    /// tables in RAM with zero PT reads and `Node::close_full` reclaims 100% of VRAM.
+    #[test]
+    fn vulkan_sigkill_multi_fd_large_vas_reclaims_all_client_vram_immediately() {
+        use nv_rs_abi::{CardInfo, PciInfo};
+        use nv_rs_core::gpu::gsp_rpc::FREE_PAYLOAD_BYTES;
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            client::UserWrites,
+            gpu::GpuFacts,
+            memory::{CLASS_VIDEO, Extent, NoOs, PARAMS, VideoRegion},
+            node::Call,
+            server::Caller,
+            system::Gpu,
+        };
+
+        let gpu_id = 0x0007_1b01u32;
+        let owner_fd3 = 0x3333_0003u64;
+        let owner_fd13 = 0x3333_0013u64;
+        let vram_size = 0x0800_0000u64; // 128 MiB
+        let vram_region = Extent {
+            base: 0x1000_0000,
+            last: 0x1000_0000 + vram_size - 1,
+        };
+        let alloc_bytes = 0x0200_0000u64; // 32 MiB
+        const TOTAL_PT_PAGES: usize = 256;
+
+        let mut node = Box::new(Node::new());
+        let mut facts = GpuFacts::new(0x1920_00a1, 0x2684_10de, 0x10de_1660, 0xa1);
+        facts.video = Some(VideoRegion {
+            base: vram_region.base,
+            last: vram_region.last,
+        });
+        let gpu_desc = Gpu {
+            card: CardInfo {
+                valid: 0,
+                pci_info: PciInfo {
+                    domain: 0,
+                    bus: 0,
+                    slot: 0,
+                    function: 0,
+                    vendor_id: 0x10de,
+                    device_id: 0x2684,
+                },
+                gpu_id,
+                interrupt_line: 0,
+                reg_address: 0xde00_0000,
+                reg_size: 0x100_0000,
+                fb_address: 0x40_0000_0000,
+                fb_size: vram_region.last + 1,
+                minor_number: 0,
+                dev_name: [0; 10],
+            },
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(facts),
+            opens: 0,
+        };
+        node.gpus.add(gpu_desc).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let mut os = NoOs;
+        let mut eng = NoEngine;
+        let mk_caller = |owner: u64| Caller {
+            owner,
+            pid: 0,
+            admin: true,
+            gpu_access: 1,
+            pinned: false,
+        };
+        let who_fd3 = mk_caller(owner_fd3);
+        let who_fd13 = mk_caller(owner_fd13);
+
+        let mut alloc_root = |who: Caller| -> u32 {
+            let mut top = [0u8; 0x30];
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &Call {
+                        caller: who,
+                        escape: 0x2b,
+                        control_node: true,
+                    },
+                    &mut top,
+                    &mut [],
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(rd(&top, 40), 0);
+            rd(&top, 8)
+        };
+        // fd=3 allocates two clients (`cl_a` + `cl_b`); fd=13 allocates `cl_c`.
+        let cl_a = alloc_root(who_fd3);
+        let cl_b = alloc_root(who_fd3);
+        let cl_c = alloc_root(who_fd13);
+
+        let mut alloc_dev = |who: Caller, cl: u32| -> u32 {
+            let mut top = [0u8; 0x30];
+            wr(&mut top, 0, cl);
+            wr(&mut top, 4, cl);
+            wr(&mut top, 12, 0x0080);
+            wr(&mut top, 16, 0x1000);
+            let mut dev_p = [0u8; 56];
+            wr(&mut dev_p, 4, cl);
+            dev_p[48] = 2;
+            wr(&mut top, 24, dev_p.len() as u32);
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &Call {
+                        caller: who,
+                        escape: 0x2b,
+                        control_node: true,
+                    },
+                    &mut top,
+                    &mut dev_p,
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(rd(&top, 40), 0);
+            rd(&top, 8)
+        };
+        let dev_a = alloc_dev(who_fd3, cl_a);
+        let dev_b = alloc_dev(who_fd3, cl_b);
+        let dev_c = alloc_dev(who_fd13, cl_c);
+
+        // Allocate 32 MiB `DEVICE_LOCAL` VRAM on `cl_c` (fd=13) via `RM_ALLOC CLASS_LOCAL`.
+        let h_vram = 0x0000_005eu32;
+        {
+            let mut top = [0u8; 0x30];
+            wr(&mut top, 0, cl_c);
+            wr(&mut top, 4, dev_c);
+            wr(&mut top, 8, h_vram);
+            wr(&mut top, 12, CLASS_VIDEO);
+            wr(&mut top, 16, 0x1000);
+            let mut mem_p = [0u8; PARAMS];
+            mem_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+            mem_p[24..28].copy_from_slice(&(2u32 << 27).to_le_bytes());
+            mem_p[64..72].copy_from_slice(&alloc_bytes.to_le_bytes());
+            wr(&mut top, 24, mem_p.len() as u32);
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &Call {
+                        caller: who_fd13,
+                        escape: 0x2b,
+                        control_node: true,
+                    },
+                    &mut top,
+                    &mut mem_p,
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(rd(&top, 40), 0);
+        }
+        let (used_before, _) = node
+            .classes
+            .memory
+            .video_heap_stats(gpu_id, vram_region)
+            .unwrap();
+        assert_eq!(used_before, alloc_bytes);
+
+        let free_reply = [0u8; FREE_PAYLOAD_BYTES];
+        let replies = [
+            (fw::function::FREE, &free_reply[..]),
+            (fw::function::FREE, &free_reply[..]),
+            (fw::function::FREE, &free_reply[..]),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            drop_client(gpu_id, cl_a);
+            drop_client(gpu_id, cl_b);
+            drop_client(gpu_id, cl_c);
+            for (owner, cl, dev) in [
+                (owner_fd3, cl_a, dev_a),
+                (owner_fd3, cl_b, dev_b),
+                (owner_fd13, cl_c, dev_c),
+            ] {
+                assert!(add(Mirror {
+                    used: true,
+                    gpu: gpu_id,
+                    owner,
+                    client: cl,
+                    parent: 0,
+                    object: cl,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    used: true,
+                    gpu: gpu_id,
+                    owner,
+                    client: cl,
+                    parent: cl,
+                    object: dev,
+                    class: 0x0080,
+                    ..EMPTY
+                }));
+            }
+
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = ga10x::get(gpu_id).unwrap();
+                let mut bitmap = [0u64; TOTAL_PT_PAGES / 64];
+                let mut ram = vec![0u8; TOTAL_PT_PAGES * 0x1000];
+                let base = 0x200_0000u64;
+                g.mem.test_set_ram_backing(
+                    base,
+                    TOTAL_PT_PAGES,
+                    bitmap.as_mut_ptr(),
+                    ram.as_mut_ptr(),
+                    false,
+                );
+
+                // Allocate real page tables through production `vas_server_pdes()` and map the
+                // actual allocated 32 MiB `CLASS_VIDEO` extent (`vram_mem`, inside the configured
+                // `0x1000_0000..=0x17ff_ffff` video heap) via `visit_video_range` +
+                // `map4k_range_vram_flags_tracked`, exercising 2 MiB -> 4 KiB demotion + sparse
+                // splits (zero `test_register_vas_pages()` injection).
+                let vram_mem = node
+                    .classes
+                    .memory
+                    .find(cl_c, h_vram)
+                    .expect("allocated CLASS_VIDEO memory object");
+                let (vram_pa_start, _) = node
+                    .classes
+                    .memory
+                    .video_phys_at(&vram_mem, 0)
+                    .expect("video physical address");
+                assert!(
+                    (0x1000_0000..0x1800_0000).contains(&vram_pa_start),
+                    "allocated extent {vram_pa_start:#x} must lie inside configured video heap"
+                );
+                let mut vas_p = [0u8; 0xb8];
+                let root = g.mem.vas_server_pdes(&mut vas_p).expect("vas_server_pdes");
+                let map_va_base = 0x1_0000_0000u64;
+                let mut mapped_bytes = 0u64;
+                node.classes
+                    .memory
+                    .visit_video_range(&vram_mem, 0, alloc_bytes, |delta, phys, chunk| {
+                        assert!(
+                            phys >= 0x1000_0000 && phys + chunk <= 0x1800_0000,
+                            "mapped chunk {phys:#x}+{chunk:#x} must lie inside configured video heap"
+                        );
+                        g.mem
+                            .map4k_range_vram_flags_tracked(
+                                root,
+                                map_va_base + delta,
+                                phys,
+                                chunk / 0x1000,
+                                0,
+                                false,
+                                false,
+                            )
+                            .map_err(|_| nv_rs_abi::NvStatus(ST_NO_MEMORY))?;
+                        mapped_bytes += chunk;
+                        Ok(())
+                    })
+                    .expect("map allocated CLASS_VIDEO extent into tracked VAS");
+                assert_eq!(mapped_bytes, alloc_bytes);
+                for k in 0..(alloc_bytes / 0x20_0000) {
+                    let va = map_va_base + k * 0x20_0000;
+                    g.mem
+                        .unmap4k_range(root, va + 0x1000, 1)
+                        .expect("demote 2 MiB -> 4 KiB Small-PT");
+                }
+                g.mem
+                    .sparsify_range(root, 0x2_0000_0000, 0x1_2000)
+                    .expect("allocate sparse tables");
+                let pt_used_bytes = g.mem.int_used;
+                let pt_used_pages = (pt_used_bytes / 0x1000) as usize;
+                assert!(
+                    pt_used_pages > 20,
+                    "expected > 20 production-allocated tables, got {pt_used_pages}"
+                );
+                assert_eq!(g.mem.test_vas_page_count(root), Some(pt_used_pages));
+                let (_, pte_before, _) = g.mem.probe4k(root, map_va_base);
+                assert_ne!(pte_before & 1, 0, "mapped CLASS_VIDEO page 0 must be valid");
+                assert_eq!(
+                    ((pte_before >> 8) & ((1 << 46) - 1)) << 12,
+                    vram_pa_start,
+                    "mapped PTE must point to allocated CLASS_VIDEO physical base"
+                );
+
+                // `cl_a` (fd=3) creates the VAS; `cl_c` (fd=13) holds a duped handle + active chan.
+                let vas_src = 0xfade_0003u32;
+                let vas_dup_h = 0xbeef_0300u32;
+                let space_id = 777u64;
+                objs::seed_test_vas_auto(g, cl_a, dev_a, vas_src, root, space_id);
+                assert_eq!(objs::vas_dup(g, cl_a, vas_src, cl_c, dev_c, vas_dup_h), Ok(()));
+                objs::seed_test_channel(g, cl_c, 0xbeef_0100, 0, 0);
+                objs::test_set_tlb_inval_ok(Some(true));
+
+                // Close `fd=3` first (frees `cl_a` and `cl_b`, keeps `root` and `cl_c` VRAM +
+                // its mapped PTEs live).
+                close(&mut node.gpu_nice, owner_fd3);
+                let _ = node.close_full(&mut os, &mut eng, owner_fd3);
+                assert_eq!(
+                    node.classes
+                        .memory
+                        .video_heap_stats(gpu_id, vram_region)
+                        .unwrap()
+                        .0,
+                    alloc_bytes,
+                    "closing fd=3 must leave fd=13 client VRAM intact"
+                );
+                let g_mid = ga10x::get(gpu_id).unwrap();
+                assert_eq!(g_mid.mem.int_used, pt_used_bytes);
+                let (_, pte_mid, _) = g_mid.mem.probe4k(root, map_va_base);
+                assert_ne!(pte_mid & 1, 0, "mapped CLASS_VIDEO PTE must remain live after fd=3 close");
+                assert_eq!(((pte_mid >> 8) & ((1 << 46) - 1)) << 12, vram_pa_start);
+
+                // Close `fd=13` next (last holder of `root` + 32 MiB VRAM + active channel).
+                crate::ga10x_mem::test_reset_pt_counters();
+                close(&mut node.gpu_nice, owner_fd13);
+                let _ = node.close_full(&mut os, &mut eng, owner_fd13);
+
+                let (used_after, free_after) = node
+                    .classes
+                    .memory
+                    .video_heap_stats(gpu_id, vram_region)
+                    .unwrap();
+                assert_eq!(used_after, 0, "100% of Vulkan client VRAM must be reclaimed immediately");
+                assert_eq!(free_after, vram_size);
+
+                let g_end = ga10x::get(gpu_id).unwrap();
+                assert_eq!(
+                    crate::ga10x_mem::test_rd64_calls(),
+                    0,
+                    "tracked teardown must perform zero PT reads"
+                );
+                assert_eq!(crate::ga10x_mem::test_free_calls(), pt_used_pages as u64);
+                assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+                assert_eq!(g_end.mem.int_used, 0);
+                assert_eq!(g_end.mem.test_tracked_vas_count(), 0);
+                assert!(g_end.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+
+                objs::test_set_tlb_inval_ok(None);
+                g_end.mem.test_set_ram_backing(
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    false,
+                );
+            });
+            drop_client(gpu_id, cl_a);
+            drop_client(gpu_id, cl_b);
+            drop_client(gpu_id, cl_c);
+        });
+    }
+
+    /// Both callers unmap a range of more than 4 GiB in one call. When there is no room for the table that the large
+    /// page at the range's end needs, the pages before and after the first 4 GiB stay mapped, and the repeated unmap
+    /// works.
+    #[test]
+    fn unmap_across_4g_without_room_for_the_split_at_its_end_leaves_the_range_mapped() {
+        const VA: u64 = 0x2_0000_0000;
+        const HUGE: u64 = 0x20_0000;
+        const CUT: u64 = VA + (4 << 30);
+        const END: u64 = CUT + HUGE - 0x3000;
+        const PA: u64 = 0x2000_0000;
+        let (gpu, client, vas, space_id) = (0x0007_007au32, 0xc1d0_6001u32, 0x6001_0001u32, 9301u64);
+        // `ga10x_unmap_root` with sparse entries put back, or the RM API's unmap
+        for restore_sparse in [false, true] {
+            objs::tests::with_ram_backed_test_pool(gpu, 0x940_0000, 64, false, || {
+                // `ga10x_unmap_root` looks the GPU up itself, so no reference to it lives across a step
+                let g = || ga10x::get(gpu).unwrap();
+                let root = g().mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                objs::seed_test_vas(g(), 0, client, 0, vas, root, space_id);
+                let mapped = [VA, CUT - HUGE, CUT];
+                for (va, pa) in mapped.into_iter().zip((PA..).step_by(HUGE as usize)) {
+                    g().mem.map4k_range_vram(root, va, pa, 512, 0).expect("map 2 MiB");
+                }
+                let entries = || {
+                    let g = g();
+                    mapped.map(|va| {
+                        let pd0 = g.mem.test_find_pd0(root, va).expect("PD0");
+                        g.mem.rd64(pd0 + ((va >> 21) & 0xff) * 16)
+                    })
+                };
+                let before = entries();
+                assert!(before.iter().all(|e| e & 1 != 0), "mapped with 2 MiB pages");
+
+                let unmap = || {
+                    if restore_sparse {
+                        // for the flush and the TLB invalidation
+                        let _regs = objs::tests::TestGspRegsGuard::enable();
+                        ga10x_unmap_root(gpu, root, space_id, VA, END - VA, true).expect("the space is live").0
+                    } else {
+                        let range = Ga10xDmaUnmap { root, space_id, va: VA, end: END, sparse: false };
+                        unmap_dma_ga10x_no_flush(g(), &range).map_or(ST_NO_MEMORY, |()| 0)
+                    }
+                };
+                let full: Vec<u64> = core::iter::from_fn(|| g().mem.alloc(0x1000, 0x1000)).collect();
+                assert_eq!(unmap(), ST_NO_MEMORY);
+                assert_eq!(entries(), before, "restore_sparse={restore_sparse}: the whole range is still mapped");
+
+                for p in full {
+                    g().mem.free(p, 0x1000);
+                }
+                assert_eq!(unmap(), 0, "the repeated unmap");
+                let cleared = if restore_sparse { crate::ga10x_mem::SPARSE_PTE } else { 0 };
+                assert_eq!(entries(), [cleared, cleared, 0]);
+                assert_eq!(g().mem.probe4k(root, END - 0x1000).1, cleared);
+                assert_eq!((g().mem.probe4k(root, END).1 >> 8) << 12, PA + 3 * HUGE - 0x3000, "the rest of the cut page");
+            });
+        }
+    }
+
     fn tsg_sched_ok_replies(hdr: usize) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
         use nv_rs_core::gpu_nice::{CMD_TSG_SET_INTERLEAVE_LEVEL, CMD_TSG_SET_TIMESLICE};
         let mut il_ok = std::vec![0u8; hdr + 4];
@@ -22235,6 +22646,7 @@ mod tests {
                     )
                     .expect("init test page-table pool");
                 let root_pa = g.mem.alloc(0x1000, 0x1000).expect("alloc test root pd3");
+                g.mem.test_register_vas_pages(root_pa, &[root_pa]).expect("register test root");
                 g.mem
                     .sparsify_range(root_pa, base_va, len)
                     .expect("sparsify test range");
