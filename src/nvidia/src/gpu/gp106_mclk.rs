@@ -2233,7 +2233,7 @@ fn run_shadow_op<I: RegisterIo>(
     let old = io.read_reg(selector)?;
     io.write_reg(
         selector,
-        (old & !FBIO_PRIV_MASK) | ((u32::from(op.priv_index) & 0x0f) << 4),
+        (old & !FBIO_PRIV_MASK) | (u32::from(op.priv_index) << 4),
     )?;
     let res = execute_bios_script(rom, plan, op.ptr, io);
     let restore = io.write_reg(selector, old);
@@ -2250,6 +2250,17 @@ pub fn init_memory_clock_hardware<I: RegisterIo>(
 ) -> Result<(), NvStatus> {
     if plan.op_count > MAX_SHADOW_OPS {
         return Err(invalid());
+    }
+    // Validate every active op's shadow-bank selector before the first register
+    // write: a caller-built plan must not mask an out-of-range index (`& 0x0f`) to
+    // another row's bank. Delay banks cover 0..=DELAY_PRIV_MAX, command banks
+    // 0..=CMD_PRIV_MAX (inactive op slots are not inspected).
+    for index in 0..plan.op_count {
+        let op = plan.ops[index];
+        let max = if op.cmd { CMD_PRIV_MAX } else { DELAY_PRIV_MAX };
+        if usize::from(op.priv_index) > max {
+            return Err(invalid());
+        }
     }
     io.write_reg(FBPA_FBIO_IREF_BYTE_RX_CTRL, FBPA_GAIN_WAR)?;
     for index in 0..plan.op_count {
@@ -2521,6 +2532,46 @@ mod tests {
             self.writes += 1;
             Ok(())
         }
+    }
+
+    #[test]
+    fn out_of_range_shadow_bank_index_is_rejected_before_any_register_write() {
+        // A caller-built plan with an out-of-range priv_index must be refused rather
+        // than masked to another bank (`& 0x0f`). Every active op is validated before
+        // the first register write, including ops after a valid one.
+        for (cmd, bad) in [
+            (false, super::DELAY_PRIV_MAX + 1),
+            (true, super::CMD_PRIV_MAX + 1),
+            (false, 0x0f),
+            (true, 0x10),
+        ] {
+            let mut plan = super::empty_plan();
+            plan.ops[0] = super::ShadowScript {
+                ptr: 0,
+                cmd: !cmd,
+                priv_index: 0,
+            };
+            plan.ops[1] = super::ShadowScript {
+                ptr: 0,
+                cmd,
+                priv_index: bad as u8,
+            };
+            plan.op_count = 2;
+            let mut io = CountingIo { writes: 0 };
+            assert_eq!(
+                super::init_memory_clock_hardware(&[], &plan, &mut io),
+                Err(super::NvStatus::INVALID_ARGUMENT)
+            );
+            assert_eq!(io.writes, 0);
+        }
+        // An inactive op slot with a bad index is not inspected.
+        let mut plan = super::empty_plan();
+        plan.ops[0].priv_index = 0x0f;
+        plan.op_count = 0;
+        let mut io = CountingIo { writes: 0 };
+        // Reaches the training/trim writes with op_count 0 -> no INVALID_ARGUMENT.
+        assert!(super::init_memory_clock_hardware(&[], &plan, &mut io).is_ok());
+        assert!(io.writes > 0);
     }
 
     #[test]
