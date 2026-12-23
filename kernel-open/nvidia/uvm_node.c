@@ -1064,10 +1064,6 @@ static void nv_rs_uvm_hmm_page_hold(struct nv_rs_hmm_block *block, u64 i)
         nv_rs_hmm_pfn_get(block->pfn[i]);
 }
 
-/* The GPU side of retiring pages [first, last] of block (hmm_invalidate's unmap, uvm_hmm.c [OGKM 615]), with
- * nv_rs_hmm_lock held: the recorded PTEs cleared, one TLB invalidate of the GPU, then the pages' dma unmapped. A page
- * whose PTE could not be cleared, or whose clear the TLB invalidate did not confirm, or a page of a kept tree, is held
- * instead (nv_rs_uvm_hmm_page_hold): the caller may let the CPU side reuse the range once this returns. */
 /* The first half of retiring pages [first, last] of block: the recorded PTEs cleared into `cleared`, and a page whose
  * PTE could not be cleared, or a page of a kept tree, held. True when a TLB invalidate must follow. */
 static bool nv_rs_uvm_hmm_retire_clear(struct nv_rs_hmm_block *block, u64 first, u64 last, unsigned long *cleared)
@@ -1106,6 +1102,10 @@ static void nv_rs_uvm_hmm_retire_finish(struct nv_rs_hmm_block *block, u64 first
     }
 }
 
+/* The GPU side of retiring pages [first, last] of block (hmm_invalidate's unmap, uvm_hmm.c [OGKM 615]), with
+ * nv_rs_hmm_lock held: the recorded PTEs cleared, one TLB invalidate of the GPU, then the pages' dma unmapped. A page
+ * whose PTE could not be cleared, or whose clear the TLB invalidate did not confirm, or a page of a kept tree, is held
+ * instead (nv_rs_uvm_hmm_page_hold): the caller may let the CPU side reuse the range once this returns. */
 static void nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 last)
 {
     DECLARE_BITMAP(cleared, NV_RS_HMM_BLOCK_PAGES);
