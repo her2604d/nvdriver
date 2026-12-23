@@ -4300,7 +4300,7 @@ mod fan_session_tests {
             fail_surface_write: true,
             fail_bus_flush: false,
         };
-        let sequence = transport.last_sequence;
+        let mut sequence = transport.last_sequence;
         let head = transport.command_head(Queue::Low);
         let index = broken.inner.registers[&head];
         for _ in 0..128 {
@@ -4309,6 +4309,7 @@ mod fan_session_tests {
                 transport.execute(&mut broken, &mut request),
                 Err(NvStatus(0x40))
             );
+            sequence = (sequence + 1) % SEQUENCES;
             assert_eq!(transport.pending, None);
             assert!(!transport.has_failed());
             assert_eq!(transport.last_sequence, sequence);

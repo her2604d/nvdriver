@@ -2331,6 +2331,7 @@ void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p)
 {
     if (p)
         mutex_unlock(&p->pramin_lock);
+}
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     int error = 0;

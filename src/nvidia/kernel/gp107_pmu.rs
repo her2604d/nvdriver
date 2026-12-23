@@ -1320,16 +1320,8 @@ impl SessionStorage {
     #[inline(never)]
     pub(super) fn allocate(framebuffer: Framebuffer) -> Result<Self, i32> {
         let storage = ImageBuffer::allocate(core::mem::size_of::<Session>())?;
-        let session = core::mem::ManuallyDrop::new(Session::new(framebuffer));
         unsafe {
-            unsafe extern "C" {
-                fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
-            }
-            nv_rs_copy_owned(
-                storage.ptr.as_ptr().cast(),
-                (&*session as *const Session).cast(),
-                core::mem::size_of::<Session>(),
-            );
+            Session::write_new_in_place(storage.ptr.as_ptr().cast(), framebuffer);
         }
         Ok(Self(storage))
     }
@@ -1346,6 +1338,23 @@ impl Drop for SessionStorage {
 }
 
 impl Session {
+    /// Initialise an empty `Session` directly in its allocated storage. Building the
+    /// aggregate on the stack and copying it lowers to a forbidden `memcpy` call in
+    /// the kernel Rust object.
+    #[inline(never)]
+    pub(super) unsafe fn write_new_in_place(dst: *mut Self, framebuffer: Framebuffer) {
+        unsafe {
+            core::ptr::write(core::ptr::addr_of_mut!((*dst).framebuffer), framebuffer);
+            (&mut (*dst).transport).reset_for_gp107();
+            let gating = core::ptr::addr_of_mut!((*dst).gating).cast::<u32>();
+            for i in 0..GATING_REGISTERS.len() {
+                core::ptr::write_volatile(gating.add(i), 0);
+            }
+            core::ptr::write(core::ptr::addr_of_mut!((*dst).reset_on_stop), false);
+            core::ptr::write(core::ptr::addr_of_mut!((*dst).fan_loaded), false);
+        }
+    }
+
     pub(super) fn new(framebuffer: Framebuffer) -> Self {
         Self {
             framebuffer,

@@ -11671,6 +11671,50 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 }
 
+#[inline(never)]
+fn destruct_channel_bound<const N: usize, A: RmAlloc>(
+    node: &mut Bound<'_, N, A>,
+    object: &ObjectRef,
+) {
+    let channel = node.classes.channels.channel(object.client, object.handle);
+    let channel_gpu = channel.map_or(0, |c| c.gpu);
+    let os = &mut *node.os;
+    node.classes
+        .memory
+        .drop_mappings(object.client, object.handle, |mapping| {
+            if mapping.userd_cookie != 0 {
+                os.unmap_pascal_userd(mapping.userd_cookie);
+            } else if mapping.video || mapping.kernel_io || mapping.bar1_cookie != 0 {
+                memory::release_video_mapping(os, channel_gpu, mapping);
+            }
+        });
+    node.classes.channels.channel_free_with_memory(
+        &mut *node.engine,
+        &mut node.classes.memory,
+        node.os,
+        object.client,
+        object.handle,
+    );
+    // The channel held a reference on the descriptor of its USERD memory: an
+    // object that was freed meanwhile gives its frames back with the last
+    // such channel.
+    if let Some(channel) = channel {
+        if channel.userd_aperture != Aperture::Video
+            || (!channel.internal_userd && channel.userd_memory == 0)
+        {
+            channel::release_userd_orphan(
+                &node.classes.channels,
+                &mut node.classes.memory,
+                node.os,
+                channel.gpu,
+                channel.userd_aperture,
+                channel.userd_base,
+                channel.userd_pages,
+            );
+        }
+    }
+}
+
 impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     fn construct(
         &mut self,
@@ -12310,45 +12354,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     object.handle,
                 );
             }
-            Some(Kind::Channel) => {
-                let channel = self.classes.channels.channel(object.client, object.handle);
-                let channel_gpu = channel.map_or(0, |c| c.gpu);
-                let os = &mut *self.os;
-                self.classes
-                    .memory
-                    .drop_mappings(object.client, object.handle, |mapping| {
-                        if mapping.userd_cookie != 0 {
-                            os.unmap_pascal_userd(mapping.userd_cookie);
-                        } else if mapping.video || mapping.kernel_io || mapping.bar1_cookie != 0 {
-                            memory::release_video_mapping(os, channel_gpu, mapping);
-                        }
-                    });
-                self.classes.channels.channel_free_with_memory(
-                    &mut *self.engine,
-                    &mut self.classes.memory,
-                    self.os,
-                    object.client,
-                    object.handle,
-                );
-                // The channel held a reference on the descriptor of its USERD memory: an
-                // object that was freed meanwhile gives its frames back with the last
-                // such channel.
-                if let Some(channel) = channel {
-                    if channel.userd_aperture != Aperture::Video
-                        || (!channel.internal_userd && channel.userd_memory == 0)
-                    {
-                        channel::release_userd_orphan(
-                            &self.classes.channels,
-                            &mut self.classes.memory,
-                            self.os,
-                            channel.gpu,
-                            channel.userd_aperture,
-                            channel.userd_base,
-                            channel.userd_pages,
-                        );
-                    }
-                }
-            }
+            Some(Kind::Channel) => destruct_channel_bound(self, object),
             Some(Kind::ContextShare) => self
                 .classes
                 .channels

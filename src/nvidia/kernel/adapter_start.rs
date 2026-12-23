@@ -2864,6 +2864,7 @@ pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) 
     {
         false
     }
+}
 
 #[cfg(not(nv_rs_edu_guest))]
 enum LegacyIna3221Poll {
@@ -2906,7 +2907,7 @@ fn park_legacy_runtime(
                 1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                 2 => {
                     if nv_rs_rmapi_node_trylock() != 0 {
-                        crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+                        crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, false);
                         nv_rs_rmapi_node_unlock();
                     }
                 }

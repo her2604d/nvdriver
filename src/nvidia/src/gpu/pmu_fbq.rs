@@ -660,6 +660,65 @@ impl Transport {
         Self::with_command_heads([GP107_HPQ_HEAD, GP107_LPQ_HEAD])
     }
 
+    /// Reset `self` in place to `Transport::default()`. Assigning field by field
+    /// avoids materialising an aggregate temporary that copy lowering can turn into
+    /// a `memcpy` call in the kernel object.
+    pub fn reset_default(&mut self) {
+        self.reset_with_heads([HPQ_HEAD, LPQ_HEAD]);
+    }
+
+    /// Reset `self` in place to `Transport::for_gp107()` (see `reset_default`).
+    pub fn reset_for_gp107(&mut self) {
+        self.reset_with_heads([GP107_HPQ_HEAD, GP107_LPQ_HEAD]);
+    }
+
+    fn reset_with_heads(&mut self, command_heads: [u32; 2]) {
+        self.command_heads = command_heads;
+        self.transport_id = NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed);
+        self.memory = None;
+        self.ready = false;
+        self.failed = false;
+        self.falcon_value = 0;
+        self.last_sequence = 0;
+        self.next_number = 1;
+        self.irregular_messages = 0;
+        self.pending = None;
+        self.cancelled_mask = 0;
+        self.cancelled_off = [core::hint::black_box(0); SEQUENCES as usize];
+        self.cancelled_element = [core::hint::black_box(0); SEQUENCES as usize];
+        self.fixed_surface_owners = u32::MAX;
+        self.elements = [
+            Elements {
+                in_use: core::hint::black_box(0),
+                tail: core::hint::black_box(0),
+            },
+            Elements {
+                in_use: core::hint::black_box(0),
+                tail: core::hint::black_box(0),
+            },
+        ];
+        self.region_sent = false;
+        self.build = [[core::hint::black_box(0); BUILD_FIELD_BYTES]; 2];
+        self.message = [core::hint::black_box(0); MESSAGE_ELEMENT as usize];
+        self.statistics = pmu_events::Statistics {
+            count: 0,
+            total: 0,
+            shortest: u32::MAX,
+            longest: 0,
+        };
+        self.rejected_messages = 0;
+        self.detach_pending = false;
+        self.interrupt_entry = None;
+        self.last_execute_published = false;
+        self.execute_irregular = false;
+        self.fan_cooling = TransportFanCooling {
+            bound: None,
+            rollover_allowed: false,
+            vbios_summary: None,
+            ownership: super::fan_cooler::PmuFanOwnership::default(),
+        };
+    }
+
     fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
             command_heads,
@@ -1362,11 +1421,7 @@ impl Transport {
                 .ok_or(INVALID_STATE)?;
         io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
         io.bus_flush()?;
-        if let Err(error) = io.write32(head, (index + 1) % ELEMENTS) {
-            // The write may have reached the GPU despite the error.
-            self.failed = true;
-            return Err(error);
-        }
+        io.write32(head, (index + 1) % ELEMENTS)?;
         Ok(Some(Slot {
             queue,
             index,

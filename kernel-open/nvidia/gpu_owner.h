@@ -169,7 +169,6 @@ u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
 void nv_rs_runtime_set_fast_tick(struct nv_rs_pci *pci, bool fast);
-void nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);

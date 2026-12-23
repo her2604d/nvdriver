@@ -660,7 +660,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_flush_gpu_cache, void)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_flush_gpu_cache, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_free_pages, u64)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_rmapi_os_kernel_address, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_cmpxchg_u32, u32, u64, u64, u32, u32, u32 *)
@@ -821,4 +821,32 @@ bool nv_rs_pci_relaxed_ordering_active(void *pci)
 {
     (void)pci;
     return false;
+}
+
+/* Host-test stubs for symbols introduced by the Pascal runtime paths. */
+u32 nv_rs_force_pcie_gen(void) { return 0; }
+size_t nv_rs_force_pcie_gen_map_copy(unsigned char *out, size_t cap)
+{
+    (void)out;
+    (void)cap;
+    return 0;
+}
+bool nv_rs_pci_bdf(void *pci, unsigned short *domain, unsigned char *bus, unsigned char *dev, unsigned char *func)
+{
+    (void)pci; (void)domain; (void)bus; (void)dev; (void)func;
+    return false;
+}
+int nv_rs_pci_upstream_set_target_gen(void *pci, u32 target_gen)
+{
+    (void)pci; (void)target_gen;
+    return -95;
+}
+void nv_rs_pci_pramin_lock(void *pci) { (void)pci; }
+void nv_rs_pci_pramin_unlock(void *pci) { (void)pci; }
+u32 nv_rs_runtime_request_clock(void *pci, u32 client, u32 handle, u32 flags,
+                                u32 duration, bool destroy, bool wait_sync)
+{
+    (void)pci; (void)client; (void)handle; (void)flags; (void)duration;
+    (void)destroy; (void)wait_sync;
+    return 0x56;
 }

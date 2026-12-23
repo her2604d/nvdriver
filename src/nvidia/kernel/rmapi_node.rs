@@ -1739,36 +1739,6 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
     }
 }
 
-/// Cross-node lookup of a `0x3e` sysmem or `0x40` video memory object for `/dev/nvidia-rs-uvm`.
-/// Returns `(is_video, mem_gpu_id, token_or_vram_offset, size, pte_kind, gpu_cacheable)`.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn lookup_memory(
-    client: u32,
-    handle: u32,
-) -> Option<(bool, u32, u64, u64, u8, bool)> {
-    unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() {
-            return None;
-        }
-        let obj = (&*ptr).classes.memory.find(client, handle)?;
-        match obj.backing {
-            nv_rs_core::rmapi::memory::Backing::System {
-                pages,
-                gpu_cacheable,
-                ..
-            } => Some((false, obj.gpu, pages, obj.size, 0, gpu_cacheable)),
-            nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
-                Some((false, obj.gpu, pages, obj.size, 0, false))
-            }
-            nv_rs_core::rmapi::memory::Backing::Video {
-                offset, pte_kind, ..
-            } => Some((true, obj.gpu, offset, obj.size, pte_kind, true)),
-            _ => None,
-        }
-    }
-}
-
 /// [`nv_rs_core::rmapi::gpu::GpuClasses::uvm_space_on_gpu`]: the `0x90f1` space `(client, handle)`
 /// is on GPU `gpu_id`, else `OTHER_DEVICE_FOUND`. The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -4079,7 +4049,7 @@ pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
             .by_gpu(gpu_id)
             .map_or(ptr::null_mut(), |e| e.pci);
         if !pci.is_null() {
-            update_live_telemetry(pci, 0, None, None, None);
+            update_live_telemetry(pci, 0, None, None, None, false);
         }
     }
 }
@@ -5172,13 +5142,15 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             }
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let gp107 = engines.by_gpu(gpu_id).is_some_and(|engine| engine.has_gp107_graphics());
-            let stopped = if lost {
+            let stopped: Result<(), i32> = if lost {
                 if let Some(engine) = engines.by_gpu_mut(gpu_id) {
                     engine.active = false;
                 }
                 Err(-19)
+            } else if engines.deactivate_gpu(gpu_id) {
+                Ok(())
             } else {
-                engines.deactivate_gpu(gpu_id)
+                Err(-5)
             };
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
@@ -5231,8 +5203,8 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                 return Err(-5);
             }
             crate::uvm_interface_ffi::reclaim_retired_engine_backings();
+            return Ok(());
         }
-        Ok(())
     }
     Err(-19)
 }

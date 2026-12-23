@@ -31,6 +31,12 @@
 #include "pci_adapter.h"
 #include "nv_rs_wq.h"
 #include "gpu_owner.h"
+#define NV_RS_CLOCK_QUEUE_CAP 64
+struct nv_rs_clock_req {
+    u32 args[5];
+    struct completion *done;
+    u32 *status_out;
+};
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
@@ -235,6 +241,18 @@ static bool runtime_engines = true;
 module_param(runtime_engines, bool, 0400);
 MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
+static bool gp107_pmu_runtime_clock_control = true;
+module_param(gp107_pmu_runtime_clock_control, bool, 0400);
+MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable signed-PMU runtime clock control (CUDA boost) on Pascal GP102/GP104/GP106/GP107; 0 keeps boot clocks and starts the runtime without clock control");
+bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
+static bool gp104_runtime_boost = false;
+module_param(gp104_runtime_boost, bool, 0400);
+MODULE_PARM_DESC(gp104_runtime_boost, "Opt the GP104 GTX 1070 Ti (10de:1b82) and GTX 1080 (10de:1b80) into the signed-PMU CUDA boost path (default: 0)");
+bool nv_rs_gp104_runtime_boost(void) { return gp104_runtime_boost; }
+static unsigned int gp102_events = 3;
+module_param(gp102_events, uint, 0444);
+MODULE_PARM_DESC(gp102_events, "Global GP102 (and GP104 with gp104_runtime_boost=1) runtime interrupts on each card's MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled; applies to all GP102 cards and to opted-in GP104 cards)");
+unsigned int nv_rs_gp102_events(void) { return gp102_events; }
 static bool pascal_cold_post_unverified;
 module_param(pascal_cold_post_unverified, bool, 0400);
 MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
@@ -1703,6 +1721,12 @@ static struct nv_rs_gpu_owner *find_runtime_owner(struct nv_rs_pci *pci)
     return owner;
 }
 
+bool nv_rs_runtime_is_current(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    return owner && READ_ONCE(owner->runtime_task) == current;
+}
+
 static void nv_rs_runtime_publish_ready_cb(void *ctx)
 {
     struct nv_rs_gpu_owner *owner = ctx;
@@ -2572,6 +2596,31 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
         return;
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
+
+void nv_rs_fan_dry_run_log(struct nv_rs_pci *pci, u32 pci_id, u32 pwm_cfg0, u32 therm_ref,
+                           u8 class_id, u32 surface_offset, const u8 *data, size_t len)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    size_t nonzero_len = len;
+    size_t off;
+
+    if (!dev || !data)
+        return;
+    while (nonzero_len > 0 && data[nonzero_len - 1] == 0)
+        nonzero_len--;
+    dev_info(dev,
+             "gp10x_fan dry-run (unit 0x12 skipped): pci=0x%08x pwm_cfg0=0x%08x therm_ref=0x%08x class=0x%02x surface=0x%06x bytes=0x%zx nonzero=0x%zx\n",
+             pci_id, pwm_cfg0, therm_ref, class_id, surface_offset, len, nonzero_len);
+    for (off = 0; off < nonzero_len; off += 16) {
+        size_t chunk = (len - off < 16) ? (len - off) : 16;
+        dev_info(dev, "gp10x_fan 0x%02x +%04zx: %*ph\n",
+                 class_id, off, (int)chunk, data + off);
+    }
+    if (off < len) {
+        dev_info(dev, "gp10x_fan 0x%02x +%04zx..+%04zx: all zero\n",
+                 class_id, off, len);
+    }
+}
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
 {
     dev_err(nv_rs_pci_device(pci), "GSP Falcon stop failed (NvStatus 0x%08x)\n", status);
@@ -2910,12 +2959,13 @@ void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner)
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 {
-    bool quarantined;
+    bool quarantined = false;
 
     if (!owner)
         return;
     nv_rs_gpu_mark_removed(owner->gpu);
     nv_rs_gpu_owner_unregister_open(owner);
+    quarantined = owner->gp107 && !nv_rs_gpu_owner_runtime_stop_for_remove(owner);
     if (owner->registered) {
         int error=nv_rs_gpu_registry_retire(owner->gpu,&owner->key);
         if (error) {
@@ -2944,7 +2994,16 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
-    if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
+    if (quarantined) {
+        /* The quarantined firmware retains the GPU lease and pins the
+         * module when it is still live. During module exit the joined
+         * worker still leaves the backing pinned for reboot. */
+        owner->reboot_retained = true;
+        owner_cleanup_finished();
+        dev_err(nv_rs_pci_device(owner->pci),
+                "nvidia_rs: GP107 retirement failed, reboot required before reuse or unload\n");
+        nv_rs_gpu_release_driver(owner->gpu);
+    } else if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
         owner->retiring_dma = true;
         schedule_retry(owner);
     } else {

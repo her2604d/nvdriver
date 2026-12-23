@@ -28214,8 +28214,12 @@ fn gp102_recorded_engine_list_is_board_scoped() {
                 status::OK
             );
         } else {
-            let stage = node.gpus.facts(0xb300).unwrap().engine_stage().unwrap();
-            assert_eq!(kernel_ce::engines(stage, &mut expected), status::OK);
+            let facts = node.gpus.facts(0xb300).unwrap();
+            let stage = facts.engine_stage().unwrap();
+            assert_eq!(
+                kernel_ce::engines_for_arch(facts.arch(), stage, &mut expected),
+                status::OK
+            );
         }
         let who = caller(0, false, 1);
         let client = root(&mut node, &who);
