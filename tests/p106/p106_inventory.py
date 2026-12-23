@@ -242,7 +242,11 @@ def gpu_entry(bdf: str, sys_root: Path, proc_root: Path,
 
 
 def collect(sys_root: Path = Path("/sys"), proc_root: Path = Path("/proc"),
-            with_smi: bool = False, lspci: bool = True) -> dict:
+            with_smi: bool = False, lspci: bool = True,
+            smi_bdfs: list[str] | None = None) -> dict:
+    """Read-only inventory. When `with_smi` is requested, `smi_bdfs` restricts
+    the query to the named PCI BDFs (nvidia-smi -i ...) so a caller that
+    selected one card never touches other visible GPUs."""
     devices = sys_root / "bus/pci/devices"
     names = product_names()
     gpus: list[dict] = []
@@ -269,8 +273,11 @@ def collect(sys_root: Path = Path("/sys"), proc_root: Path = Path("/proc"),
     }
     if with_smi:
         smi = {"command": None, "returncode": None, "stderr": None, "by_bdf": {}}
-        command = ["nvidia-smi", "--query-gpu=" + ",".join(SMI_QUERY_FIELDS),
-                   "--format=csv,noheader,nounits"]
+        command = ["nvidia-smi"]
+        if smi_bdfs:
+            command += ["-i", ",".join(smi_bdfs)]
+        command += ["--query-gpu=" + ",".join(SMI_QUERY_FIELDS),
+                    "--format=csv,noheader,nounits"]
         smi["command"] = " ".join(command)
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=15)

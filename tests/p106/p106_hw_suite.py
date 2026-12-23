@@ -3,8 +3,10 @@
 
 Subcommands:
   plan       Print the full 3-card P106 test matrix (no hardware touched).
-  health     Pre-flight safety gate: tainted bits, D-state NVIDIA tasks,
-             /dev/nvidia* holders. Exit 3 on STOP. Never opens a GPU node.
+  health     Pre-flight safety gate: reports tainted bits, D-state NVIDIA tasks
+             and /dev/nvidia* holders (the holder scan is reported, not part of
+             ok). Exit 3 on STOP. Never opens a GPU node. baseline and three-card
+             additionally require verified absence of holders (exit 3).
   inventory  Read-only sysfs inventory of the NVIDIA GPUs (calls p106_inventory.py).
   offline    Pre-hardware offline gate: `tools/validate_all.sh --offline`, build
              cuda-parity-suite, check the sm_61 PTX, build the RMAPI probe.
@@ -420,6 +422,18 @@ def cmd_offline(args) -> int:
     report: dict = {"schema": "p106-hw-offline-v1", "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     ok = True
 
+    def save(passed: bool) -> None:
+        report["passed"] = bool(passed)
+        (out_dir / "offline.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    def stop_interrupted(result: dict) -> bool:
+        if not result.get("interrupted"):
+            return False
+        report["interrupted"] = True
+        print("INTERRUPTED: partial offline report written", file=sys.stderr)
+        save(False)
+        return True
+
     if not args.no_gate:
         gate = run_cmd(["bash", "tools/validate_all.sh", "--offline"], timeout=args.gate_timeout)
         (out_dir / "validate_all_offline.log").write_text(
@@ -432,6 +446,8 @@ def cmd_offline(args) -> int:
         ok &= gate_ok
         print(f"validate_all --offline: rc={gate['rc']} pass={len(parsed['passed'])} "
               f"fail={len(parsed['failed'])} skip={len(parsed['skipped'])}")
+        if stop_interrupted(gate):
+            return 130
     else:
         report["gate"] = {"skipped_by_flag": True, "ok": True}
 
@@ -444,6 +460,9 @@ def cmd_offline(args) -> int:
         build = run_cmd(["cc", "-O2", "-Wall", "-Wextra", str(PARITY_SUITE_SRC), "-ldl",
                          "-o", str(PARITY_SUITE_BIN)], timeout=120)
         suite.update({"rc": build["rc"], "stderr": build["stderr"][-2000:], "ok": build["rc"] == 0})
+        if stop_interrupted(build):
+            report["parity_suite"] = suite
+            return 130
     else:
         suite["error"] = "missing tools/cuda_parity_suite.c"
     suite["sha256"] = sha256_file(PARITY_SUITE_BIN)
@@ -467,13 +486,15 @@ def cmd_offline(args) -> int:
                       "ok": build["rc"] == 0 and PROBE_BIN.is_file()})
         if probe["ok"] is False:
             ok = False
+        if stop_interrupted(build):
+            report["rmapi_probe"] = probe
+            return 130
     else:
         probe["status"] = "absent (probe crate not in this tree)"
     report["rmapi_probe"] = probe
     print(f"nv-rs-rmapi-probe: {probe.get('status') or ('ok=' + str(probe['ok']))}")
 
-    report["passed"] = bool(ok)
-    (out_dir / "offline.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    save(ok)
     print(f"OFFLINE: {'PASS' if ok else 'FAIL'} ({out_dir / 'offline.json'})")
     return 0 if ok else 1
 
@@ -494,12 +515,17 @@ def cmd_baseline(args) -> int:
               f"(verified={holders.get('verified')} has_holders={holders.get('has_holders')}); "
               "the stock baseline needs an idle host", file=sys.stderr)
         return 3
-    inventory = inv.collect(with_smi=True, lspci=False)
-    by_bdf = {g["bdf"]: g for g in inventory["gpus"]}
-    bdfs = [inv.normalize_bdf(b) for b in args.bdf] if args.bdf else list(inventory["p106_cards"])
-    if any(b is None for b in bdfs):
+    requested = [inv.normalize_bdf(b) for b in args.bdf] if args.bdf else None
+    if requested is not None and any(b is None for b in requested):
         print("STOP: invalid --bdf", file=sys.stderr)
         return 2
+    if requested is not None:
+        requested = list(dict.fromkeys(requested))
+    # The explicit card selection also filters the first live operation: the
+    # inventory's nvidia-smi query is limited to the requested BDFs.
+    inventory = inv.collect(with_smi=True, lspci=False, smi_bdfs=requested)
+    by_bdf = {g["bdf"]: g for g in inventory["gpus"]}
+    bdfs = requested if requested is not None else list(inventory["p106_cards"])
     if not bdfs:
         print("STOP: no P106 cards found (10de:1c09 / 10de:1c07)", file=sys.stderr)
         return 2
@@ -694,13 +720,23 @@ def cmd_three_card(args) -> int:
     A card's launcher is started only after the previous card's bench wrote its
     `--ready-file` (device open + CUDA context established); if a launcher fails
     or its open does not report within `--open-timeout`, every running launcher
-    group is killed and no further card is opened. Each log goes into a fresh
-    `--out-dir` (a new timestamped directory by default), and the verdict needs
-    exactly one passing log per expected BDF with distinct BDFs and UUIDs.
+    group is killed and no further card is opened. A fresh `--out-dir` is
+    required (a new timestamped directory by default), the run requires
+    verified absence of `/dev/nvidia*` holders, and the verdict needs exactly
+    one passing log per expected BDF with distinct BDFs and UUIDs. All
+    launchers share one fixed post-open deadline, and the run fails if a card
+    is no longer open when the last card reports ready (the stage-6 overlap
+    claim would not be established).
     """
     health = health_report()
     if not health["ok"]:
         print("STOP: health gate failed (run `p106_hw_suite.py health`)", file=sys.stderr)
+        return 3
+    holders = health["holders"]
+    if not (holders.get("verified") and holders.get("has_holders") is False):
+        print("STOP: /dev/nvidia* holders not verified absent "
+              f"(verified={holders.get('verified')} has_holders={holders.get('has_holders')}); "
+              "three-card needs an idle host", file=sys.stderr)
         return 3
     if args.expect_bdf:
         bdfs = [b.lower() for b in args.expect_bdf]
@@ -710,8 +746,16 @@ def cmd_three_card(args) -> int:
     if len(bdfs) < 2:
         print("STOP: need at least two P106 cards for the three-card matrix", file=sys.stderr)
         return 2
-    out_dir = Path(args.out_dir) if args.out_dir else REPORT_ROOT / now_stamp() / "three-card"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if len(set(bdfs)) != len(bdfs):
+        print("STOP: duplicate --expect-bdf values", file=sys.stderr)
+        return 2
+    out_dir = (Path(args.out_dir) if args.out_dir else REPORT_ROOT / now_stamp() / "three-card").resolve()
+    try:
+        out_dir.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        print(f"STOP: output directory already exists: {out_dir} "
+              "(use a fresh --out-dir)", file=sys.stderr)
+        return 2
     nodes: dict[str, str] = {}
     for bdf in bdfs:
         minor = device_minor_for_bdf(bdf)
@@ -727,17 +771,47 @@ def cmd_three_card(args) -> int:
         "nodes": nodes,
         "health": health,
         "cards": {},
+        "overlap_established": None,
         "passed": False,
     }
     procs: list[tuple[str, subprocess.Popen, object]] = []
     launcher = ROOT / "tools/rmapi_namespace_launcher.py"
     launched_all = True
+    all_rc_ok = False
+    overlap_established = None
+    stop_reason = None
+    interrupted = False
+    run_deadline = None
+
+    def kill_group(proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+
     try:
         for bdf in bdfs:
             entry: dict = {"bdf": bdf, "node": nodes[bdf]}
             report["cards"][bdf] = entry
             if not launched_all:
                 entry["skipped"] = "hardware session stopped before this card's open"
+                continue
+            # Check every already-started launcher before opening another card.
+            failed_prior = None
+            for pbdf, pproc, _ in procs:
+                rc = pproc.poll()
+                if rc is not None:
+                    failed_prior = (pbdf, rc)
+                    break
+            if failed_prior is not None:
+                pbdf, rc = failed_prior
+                stop_reason = f"{pbdf}: launcher exited rc={rc} before all cards were open"
+                report["cards"][pbdf].setdefault("error", stop_reason)
+                entry["skipped"] = f"hardware session stopped after: {stop_reason}"
+                launched_all = False
+                for _, pproc, _ in procs:
+                    kill_group(pproc)
                 continue
             ready = out_dir / f"card-{bdf}.ready"
             log_path = out_dir / f"card-{bdf}.log"
@@ -746,81 +820,128 @@ def cmd_three_card(args) -> int:
                    sys.executable, str(BENCH), "--bdf", bdf, "--runs", str(args.runs),
                    "--ready-file", str(ready)]
             log = log_path.open("w", encoding="utf-8")
+            started = time.time()
             try:
                 proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                         start_new_session=True)
             except OSError as exc:
                 log.close()
                 entry["error"] = f"cannot start launcher: {type(exc).__name__}: {exc}"
+                stop_reason = entry["error"]
                 launched_all = False
+                for _, pproc, _ in procs:
+                    kill_group(pproc)
                 continue
             procs.append((bdf, proc, log))
             entry["pid"] = proc.pid
-            deadline = time.time() + args.open_timeout
-            while not ready.exists() and proc.poll() is None and time.time() < deadline:
+            open_deadline = started + args.open_timeout
+            while not ready.exists() and time.time() < open_deadline:
+                failed = None
+                for pbdf, pproc, _ in procs:
+                    rc = pproc.poll()
+                    if rc is not None and not (out_dir / f"card-{pbdf}.ready").exists():
+                        failed = (pbdf, rc)
+                        break
+                if failed is not None:
+                    pbdf, rc = failed
+                    stop_reason = f"{pbdf}: launcher exited rc={rc} before the card reported open"
+                    report["cards"][pbdf].setdefault("error", stop_reason)
+                    entry["error"] = f"hardware session stopped after: {stop_reason}"
+                    launched_all = False
+                    for _, pproc, _ in procs:
+                        kill_group(pproc)
+                    break
                 time.sleep(0.2)
+            if not launched_all:
+                continue
             if not ready.exists():
                 rc = proc.poll()
                 if rc is None:
                     # Open did not report within the bound (possibly wedged in the
                     # kernel): kill the group and open no further card.
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except OSError:
-                        pass
+                    kill_group(proc)
                     entry["error"] = f"no open reported within {args.open_timeout}s"
                 else:
                     entry["error"] = f"launcher exited rc={rc} before the card reported open"
-                for _, other, _ in procs:
-                    if other.poll() is None:
-                        try:
-                            os.killpg(other.pid, signal.SIGKILL)
-                        except OSError:
-                            pass
+                stop_reason = entry["error"]
                 launched_all = False
+                for _, pproc, _ in procs:
+                    kill_group(pproc)
+                continue
+        if launched_all and procs:
+            # Stage 6 is a simultaneous-load test: every card must still be open
+            # once the last one reports ready, otherwise success would not prove
+            # concurrent execution.
+            overlap_established = all(proc.poll() is None for _, proc, _ in procs)
+            if not overlap_established:
+                stop_reason = "not all launchers remained open concurrently after the last card opened"
+                report["overlap_error"] = stop_reason
+                launched_all = False
+            run_deadline = time.time() + args.timeout
         all_rc_ok = launched_all
-        for bdf, proc, log in procs:
+        for bdf, proc, _ in procs:
             entry = report["cards"][bdf]
             entry.setdefault("timed_out", False)
-            try:
-                rc = proc.wait(timeout=args.timeout)
-            except subprocess.TimeoutExpired:
+            if not launched_all:
+                kill_group(proc)
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
+                    proc.wait(timeout=10)
+                except Exception:
                     pass
+                entry["rc"] = proc.poll()
+                all_rc_ok = False
+                continue
+            # One fixed deadline for all launchers: an earlier wait must not
+            # grant a later launcher a fresh full timeout.
+            remaining = max(0.0, (run_deadline or time.time()) - time.time())
+            try:
+                rc = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                kill_group(proc)
                 try:
                     rc = proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     rc = None
                 entry["timed_out"] = True
+                stop_reason = stop_reason or f"{bdf}: launcher timed out"
             entry["rc"] = rc
             if rc != 0 or entry["timed_out"]:
                 all_rc_ok = False
+                stop_reason = stop_reason or f"{bdf}: launcher failed (rc={rc})"
+    except KeyboardInterrupt:
+        interrupted = True
+        launched_all = False
+        all_rc_ok = False
+        stop_reason = "interrupted (Ctrl-C)"
     finally:
         for _, proc, log in procs:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=10)
-                except Exception:
-                    pass
+            kill_group(proc)
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
             try:
                 log.close()
             except Exception:
                 pass
     verdict = verdict_from_dir(out_dir, len(bdfs), "card-*.log", bdfs)
     report["verdict"] = verdict
-    report["passed"] = bool(launched_all and all_rc_ok and verdict["passed"])
-    report["verdict"]["launch_ok"] = bool(launched_all and all_rc_ok)
+    report["overlap_established"] = overlap_established
+    if stop_reason:
+        report["stopped_after"] = stop_reason
+    if interrupted:
+        report["interrupted"] = True
+    report["passed"] = bool(not interrupted and launched_all and all_rc_ok
+                            and overlap_established is True and verdict["passed"])
+    report["verdict"]["launch_ok"] = bool(not interrupted and launched_all and all_rc_ok)
     report["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     (out_dir / "three-card.json").write_text(
         json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2, sort_keys=True))
     print(f"THREE-CARD: {'PASS' if report['passed'] else 'FAIL'} ({out_dir / 'three-card.json'})")
+    if interrupted:
+        print("INTERRUPTED: partial report written", file=sys.stderr)
+        return 130
     return 0 if report["passed"] else 1
 
 def self_test() -> int:
@@ -1017,6 +1138,9 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=lambda args: self_test())
 
     args = ap.parse_args(argv)
+    # Turn SIGTERM into SystemExit so run_cmd and cmd_three_card kill their
+    # session-isolated child groups instead of leaving them running on the GPU.
+    signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
     return args.func(args)
 
 

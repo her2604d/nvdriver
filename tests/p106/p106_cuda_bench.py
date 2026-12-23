@@ -173,117 +173,147 @@ def main(argv: list[str] | None = None) -> int:
     launched_precheck = args.blocks * args.threads
     if launched_precheck > size_max // 4:
         raise SystemExit("--blocks*--threads output floats must fit c_size_t")
+    # The FMA kernel writes 4 bytes per launched thread into buffer `a`; the
+    # output clear/read must stay inside the allocation.
+    if 4 * launched_precheck > size:
+        raise SystemExit("--blocks*--threads*4 output bytes must fit --size-mib")
 
-    cuda = load_cuda()
-    cu_init = bind(cuda, "cuInit", C.c_int, [C.c_uint])
-    ck(cu_init(0), "cuInit")
-    dev = select_device(cuda, args.bdf)
-    result["device"] = device_name(cuda, dev)
-    result["bdf"] = (args.bdf or "").lower() or None
-    # Read the selected device's PCI bus id and UUID back: the launch then proves
-    # which physical card ran (a namespace launcher passes a node and a BDF
-    # separately, and the driver owns the BDF->node mapping).
-    get_pci_id = bind(cuda, "cuDeviceGetPCIBusId", C.c_int, [C.c_char_p, C.c_int, C.c_int])
-    pci_buf = C.create_string_buffer(32)
-    ck(get_pci_id(pci_buf, 32, dev), "cuDeviceGetPCIBusId")
-    actual_bdf = pci_buf.value.decode(errors="replace").lower()
-    result["pci_bdf"] = actual_bdf
-    result["bdf_verified"] = bool(args.bdf) and actual_bdf == args.bdf.lower()
-    if args.bdf and not result["bdf_verified"]:
-        raise RuntimeError(
-            f"--bdf {args.bdf} but the selected CUDA device reports PCI {actual_bdf}")
-    uuid_buf = (C.c_ubyte * 16)()
-    try:
-        get_uuid = bind(cuda, "cuDeviceGetUuid", C.c_int, [C.POINTER(C.c_ubyte), C.c_int])
-        if get_uuid(uuid_buf, dev) == 0:
-            raw = bytes(uuid_buf).hex()
-            result["uuid"] = (f"{raw[0:8]}-{raw[8:12]}-{raw[12:16]}-"
-                              f"{raw[16:20]}-{raw[20:32]}")
-    except AttributeError:
-        pass
-    for attr, key in ((75, "cc_major"), (76, "cc_minor"), (16, "sm_count")):
-        val = C.c_int()
-        get_attr = bind(cuda, "cuDeviceGetAttribute", C.c_int, [C.POINTER(C.c_int), C.c_int, C.c_int])
-        if get_attr(C.byref(val), attr, dev) == 0:
-            result[key] = val.value
-    total = C.c_size_t()
-    ck(bind(cuda, "cuDeviceTotalMem_v2", C.c_int, [C.POINTER(C.c_size_t), C.c_int])(C.byref(total), dev),
-       "cuDeviceTotalMem_v2")
-    result["total_mib"] = total.value // (1024 * 1024)
-    print(f"[p106-bench] device={result['device']} cc={result.get('cc_major')}.{result.get('cc_minor')} "
-          f"sm={result.get('sm_count')} vram={result['total_mib']}MiB", file=out, flush=True)
-
+    cuda = None
     ctx = C.c_void_p()
-    ck(bind(cuda, "cuCtxCreate_v2", C.c_int, [C.POINTER(C.c_void_p), C.c_uint, C.c_int])(
-        C.byref(ctx), 0, dev), "cuCtxCreate_v2")
-    result["context_created"] = True
-    if args.ready_file:
-        # The device is open and its context exists: let a multi-card runner start
-        # the next card only now (stop rule enforced between GPU opens).
-        try:
-            ready = Path(args.ready_file)
-            ready.parent.mkdir(parents=True, exist_ok=True)
-            ready.write_text(f"{os.getpid()}\n", encoding="utf-8")
-        except OSError as exc:
-            raise RuntimeError(f"cannot write --ready-file {args.ready_file}: {exc}") from exc
-    alloc = bind(cuda, "cuMemAlloc_v2", C.c_int, [C.POINTER(C.c_uint64), C.c_size_t])
-    free = bind(cuda, "cuMemFree_v2", C.c_int, [C.c_uint64])
-    d2d = bind(cuda, "cuMemcpyDtoD_v2", C.c_int, [C.c_uint64, C.c_uint64, C.c_size_t])
-    d2h = bind(cuda, "cuMemcpyDtoH_v2", C.c_int, [C.c_void_p, C.c_uint64, C.c_size_t])
-    h2d = bind(cuda, "cuMemcpyHtoD_v2", C.c_int, [C.c_uint64, C.c_void_p, C.c_size_t])
-    mset = bind(cuda, "cuMemsetD8_v2", C.c_int, [C.c_uint64, C.c_ubyte, C.c_size_t])
-    sync = bind(cuda, "cuCtxSynchronize", C.c_int, [])
-    mod_load = bind(cuda, "cuModuleLoadData", C.c_int, [C.POINTER(C.c_void_p), C.c_void_p])
-    get_fn = bind(cuda, "cuModuleGetFunction", C.c_int, [C.POINTER(C.c_void_p), C.c_void_p, C.c_char_p])
-    launch = bind(cuda, "cuLaunchKernel", C.c_int, [
-        C.c_void_p, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint,
-        C.c_void_p, C.POINTER(C.c_void_p), C.c_void_p])
-
+    ctx_destroy = None
+    ctx_created = False
+    ctx_destroyed = False
     a = C.c_uint64()
     b = C.c_uint64()
     held = {"a": False, "b": False}
-    ctx_destroy = bind(cuda, "cuCtxDestroy_v2", C.c_int, [C.c_void_p])
+    alloc = None
+    free = None
     failure = None
+    cleanup_errors: list[str] = []
     try:
+        cuda = load_cuda()
+        cu_init = bind(cuda, "cuInit", C.c_int, [C.c_uint])
+        ck(cu_init(0), "cuInit")
+        dev = select_device(cuda, args.bdf)
+        result["device"] = device_name(cuda, dev)
+        result["bdf"] = (args.bdf or "").lower() or None
+        # Read the selected device's PCI bus id and UUID back: the launch then proves
+        # which physical card ran (a namespace launcher passes a node and a BDF
+        # separately, and the driver owns the BDF->node mapping).
+        get_pci_id = bind(cuda, "cuDeviceGetPCIBusId", C.c_int, [C.c_char_p, C.c_int, C.c_int])
+        pci_buf = C.create_string_buffer(32)
+        ck(get_pci_id(pci_buf, 32, dev), "cuDeviceGetPCIBusId")
+        actual_bdf = pci_buf.value.decode(errors="replace").lower()
+        result["pci_bdf"] = actual_bdf
+        result["bdf_verified"] = bool(args.bdf) and actual_bdf == args.bdf.lower()
+        if args.bdf and not result["bdf_verified"]:
+            raise RuntimeError(
+                f"--bdf {args.bdf} but the selected CUDA device reports PCI {actual_bdf}")
+        uuid_buf = (C.c_ubyte * 16)()
+        try:
+            get_uuid = bind(cuda, "cuDeviceGetUuid", C.c_int, [C.POINTER(C.c_ubyte), C.c_int])
+            if get_uuid(uuid_buf, dev) == 0:
+                raw = bytes(uuid_buf).hex()
+                result["uuid"] = (f"{raw[0:8]}-{raw[8:12]}-{raw[12:16]}-"
+                                  f"{raw[16:20]}-{raw[20:32]}")
+        except AttributeError:
+            pass
+        for attr, key in ((75, "cc_major"), (76, "cc_minor"), (16, "sm_count")):
+            val = C.c_int()
+            get_attr = bind(cuda, "cuDeviceGetAttribute", C.c_int, [C.POINTER(C.c_int), C.c_int, C.c_int])
+            if get_attr(C.byref(val), attr, dev) == 0:
+                result[key] = val.value
+        total = C.c_size_t()
+        ck(bind(cuda, "cuDeviceTotalMem_v2", C.c_int, [C.POINTER(C.c_size_t), C.c_int])(C.byref(total), dev),
+           "cuDeviceTotalMem_v2")
+        result["total_mib"] = total.value // (1024 * 1024)
+        print(f"[p106-bench] device={result['device']} cc={result.get('cc_major')}.{result.get('cc_minor')} "
+              f"sm={result.get('sm_count')} vram={result['total_mib']}MiB", file=out, flush=True)
+
+        ck(bind(cuda, "cuCtxCreate_v2", C.c_int, [C.POINTER(C.c_void_p), C.c_uint, C.c_int])(
+            C.byref(ctx), 0, dev), "cuCtxCreate_v2")
+        ctx_created = True
+        result["context_created"] = True
+        if args.ready_file:
+            # The device is open and its context exists: let a multi-card runner start
+            # the next card only now (stop rule enforced between GPU opens).
+            try:
+                ready = Path(args.ready_file)
+                ready.parent.mkdir(parents=True, exist_ok=True)
+                ready.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            except OSError as exc:
+                raise RuntimeError(f"cannot write --ready-file {args.ready_file}: {exc}") from exc
+        alloc = bind(cuda, "cuMemAlloc_v2", C.c_int, [C.POINTER(C.c_uint64), C.c_size_t])
+        free = bind(cuda, "cuMemFree_v2", C.c_int, [C.c_uint64])
+        d2d = bind(cuda, "cuMemcpyDtoD_v2", C.c_int, [C.c_uint64, C.c_uint64, C.c_size_t])
+        d2h = bind(cuda, "cuMemcpyDtoH_v2", C.c_int, [C.c_void_p, C.c_uint64, C.c_size_t])
+        h2d = bind(cuda, "cuMemcpyHtoD_v2", C.c_int, [C.c_uint64, C.c_void_p, C.c_size_t])
+        mset = bind(cuda, "cuMemsetD8_v2", C.c_int, [C.c_uint64, C.c_ubyte, C.c_size_t])
+        sync = bind(cuda, "cuCtxSynchronize", C.c_int, [])
+        mod_load = bind(cuda, "cuModuleLoadData", C.c_int, [C.POINTER(C.c_void_p), C.c_void_p])
+        get_fn = bind(cuda, "cuModuleGetFunction", C.c_int, [C.POINTER(C.c_void_p), C.c_void_p, C.c_char_p])
+        launch = bind(cuda, "cuLaunchKernel", C.c_int, [
+            C.c_void_p, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint,
+            C.c_void_p, C.POINTER(C.c_void_p), C.c_void_p])
+
+        ctx_destroy = bind(cuda, "cuCtxDestroy_v2", C.c_int, [C.c_void_p])
+
         stage("alloc", out)
         ck(alloc(C.byref(a), size), "alloc a")
         held["a"] = True
         ck(alloc(C.byref(b), size), "alloc b")
         held["b"] = True
 
-        def timed(fn):
+        def timed(fn, prepare, verify):
             samples = []
+            ok = True
             for _ in range(args.runs):
+                prepare()
+                ck(sync(), "sync prepare")
                 t = time.perf_counter()
                 fn()
                 ck(sync(), "sync")
                 samples.append(time.perf_counter() - t)
-            return samples
+                ok = verify() and ok
+            return samples, ok
 
-        # D2D copy + correctness: dst is poisoned first; a 64 KiB head sample and a
-        # 64 KiB tail sample of the copied bytes must both equal the source byte 0x5A.
+        # D2D copy + correctness: dst is poisoned before every timed sample and
+        # the copied head and tail are verified after it, outside the measured
+        # interval, so skipped work cannot pass on an earlier sample's output.
         stage("d2d", out)
-        ck(mset(a, 0x5A, size), "memset a")
-        ck(mset(b, 0x00, size), "memset b")
-        d2d_samples = timed(lambda: ck(d2d(b, a, size), "d2d copy"))
-        # Verify the head before reading the tail into a separate buffer: reading the
-        # tail into the same buffer would overwrite the head before it is checked.
         sample_head = (C.c_ubyte * 65536)()
-        ck(d2h(sample_head, b, len(sample_head)), "d2h check head")
-        d2d_head_ok = all(v == 0x5A for v in sample_head)
         sample_tail = (C.c_ubyte * 65536)()
-        ck(d2h(sample_tail, b.value + size - len(sample_tail), len(sample_tail)), "d2h check tail")
-        d2d_tail_ok = all(v == 0x5A for v in sample_tail)
-        d2d_ok = d2d_head_ok and d2d_tail_ok
+
+        def d2d_prepare():
+            ck(mset(a, 0x5A, size), "memset a")
+            ck(mset(b, 0x00, size), "memset b")
+
+        def d2d_verify():
+            # Verify the head before reading the tail into a separate buffer.
+            ck(d2h(sample_head, b, len(sample_head)), "d2h check head")
+            head_ok = all(v == 0x5A for v in sample_head)
+            ck(d2h(sample_tail, b.value + size - len(sample_tail), len(sample_tail)), "d2h check tail")
+            tail_ok = all(v == 0x5A for v in sample_tail)
+            return head_ok and tail_ok
+
+        d2d_samples, d2d_ok = timed(lambda: ck(d2d(b, a, size), "d2d copy"),
+                                    d2d_prepare, d2d_verify)
         result["d2d_samples_gbps"] = [round(size / s / 1e9, 3) for s in d2d_samples]
         result["d2d_gbps"] = round(statistics.median(size / s for s in d2d_samples) / 1e9, 3)
         result["d2d_verified"] = d2d_ok
 
         stage("memset", out)
-        memset_samples = timed(lambda: ck(mset(a, 0x22, size), "memset"))
         sample2 = (C.c_ubyte * 4096)()
-        ck(d2h(sample2, a, len(sample2)), "d2h memset check")
-        memset_ok = all(v == 0x22 for v in sample2)
+
+        def memset_prepare():
+            ck(mset(a, 0, size), "memset clear")
+
+        def memset_verify():
+            ck(d2h(sample2, a, len(sample2)), "d2h memset check")
+            return all(v == 0x22 for v in sample2)
+
+        memset_samples, memset_ok = timed(lambda: ck(mset(a, 0x22, size), "memset"),
+                                          memset_prepare, memset_verify)
         result["memset_samples_gbps"] = [round(size / s / 1e9, 3) for s in memset_samples]
         result["memset_gbps"] = round(statistics.median(size / s for s in memset_samples) / 1e9, 3)
         result["memset_verified"] = memset_ok
@@ -305,20 +335,31 @@ def main(argv: list[str] | None = None) -> int:
         # an untouched 0x22 memset pattern can never satisfy the FMA checks.
         launched = args.blocks * args.threads
         checked = min(4096, launched)
-        ck(mset(a, 0, 4 * launched), "clear fma output")
+        host_out = (C.c_float * checked)()
+        fma_flags = {"nonzero": True, "finite": True}
+
+        def fma_prepare():
+            ck(mset(a, 0, 4 * launched), "clear fma output")
+
+        def fma_verify():
+            ck(d2h(host_out, a, C.sizeof(host_out)), "d2h fma output")
+            nonzero = all(v != 0.0 for v in host_out)
+            finite = all(v == v and abs(v) != float("inf") for v in host_out)
+            fma_flags["nonzero"] &= nonzero
+            fma_flags["finite"] &= finite
+            return nonzero and finite
+
+        fma_prepare()
+        ck(sync(), "sync prepare fma")
         run_fma()
         ck(sync(), "sync warmup fma")
-        fma_samples = timed(run_fma)
+        fma_samples, _ = timed(run_fma, fma_prepare, fma_verify)
         flops = launched * args.iters * 8 * 2
-        host_out = (C.c_float * checked)()
-        ck(d2h(host_out, a, C.sizeof(host_out)), "d2h fma output")
         result["fma_samples_tflops"] = [round(flops / s / 1e12, 3) for s in fma_samples]
         result["fma_tflops"] = round(statistics.median(flops / s for s in fma_samples) / 1e12, 3)
-        # Every launched thread writes a positive FP32 value; any zero in the
-        # sampled output means a thread did not run (a partial launch must fail).
         result["fma_checked"] = checked
-        result["fma_nonzero"] = all(v != 0.0 for v in host_out)
-        result["fma_finite"] = all(v == v and abs(v) != float("inf") for v in host_out)
+        result["fma_nonzero"] = fma_flags["nonzero"]
+        result["fma_finite"] = fma_flags["finite"]
     except Exception as exc:
         failure = f"{type(exc).__name__}: {exc}"
         result["error"] = failure
@@ -327,29 +368,32 @@ def main(argv: list[str] | None = None) -> int:
         # Release every acquired resource even when an earlier step failed; a
         # failing free never prevents the remaining cleanup.
         stage("cleanup", out)
-        cleanup_errors = []
-        for name, ptr in (("a", a), ("b", b)):
-            if not held[name]:
-                continue
+        if free is not None:
+            for name, ptr in (("a", a), ("b", b)):
+                if not held[name]:
+                    continue
+                try:
+                    rc = free(ptr)
+                    if rc != 0:
+                        cleanup_errors.append(f"cuMemFree({name}) rc={rc}")
+                except Exception as exc:
+                    cleanup_errors.append(f"cuMemFree({name}) raised {exc}")
+        if ctx_destroy is not None and ctx_created:
             try:
-                rc = free(ptr)
-                if rc != 0:
-                    cleanup_errors.append(f"cuMemFree({name}) rc={rc}")
+                rc = ctx_destroy(ctx)
+                if rc == 0:
+                    ctx_destroyed = True
+                else:
+                    cleanup_errors.append(f"cuCtxDestroy_v2 rc={rc}")
             except Exception as exc:
-                cleanup_errors.append(f"cuMemFree({name}) raised {exc}")
-        try:
-            rc = ctx_destroy(ctx)
-            if rc != 0:
-                cleanup_errors.append(f"cuCtxDestroy_v2 rc={rc}")
-        except Exception as exc:
-            cleanup_errors.append(f"cuCtxDestroy_v2 raised {exc}")
+                cleanup_errors.append(f"cuCtxDestroy_v2 raised {exc}")
         result["cleanup_errors"] = cleanup_errors
-        result["context_destroyed"] = not cleanup_errors
+        result["context_destroyed"] = ctx_destroyed
         stop_dump.set()
     result["passed"] = bool(
         failure is None and result.get("d2d_verified") and result.get("memset_verified")
         and result.get("fma_nonzero") and result.get("fma_finite")
-        and result.get("context_destroyed")
+        and ctx_destroyed and not cleanup_errors
     )
     result["runs"] = args.runs
     result["size_mib"] = args.size_mib
