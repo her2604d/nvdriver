@@ -766,6 +766,28 @@ static int nv_rs_pci_link_program_target(struct nv_rs_pci *pci, u32 gpu_tls,
             upstream_tls > (lnkcap & PCI_EXP_LNKCAP_SLS))
             return -EINVAL;
     }
+    /* Restore mode: the two targets are independent obligations. Attempt both
+     * writes and both strobes even when one fails, so a captured upstream target
+     * is never left on the port just because the endpoint write failed. */
+    if (!bridge_cap_clamp) {
+        int err_gpu, err_bridge = 0, first;
+
+        err_gpu = nv_rs_pci_write_lnkctl2_tls(pdev, gpu_tls);
+        if (has_bridge)
+            err_bridge = nv_rs_pci_write_lnkctl2_tls(bridge, upstream_tls);
+        first = err_gpu ? err_gpu : err_bridge;
+        if (!err_gpu) {
+            err = nv_rs_pci_retrain_link(pdev);
+            if (!first)
+                first = err;
+        }
+        if (has_bridge && !err_bridge) {
+            err = nv_rs_pci_retrain_link(bridge);
+            if (!first)
+                first = err;
+        }
+        return first;
+    }
     err = nv_rs_pci_write_lnkctl2_tls(pdev, gpu_tls);
     if (err)
         return err;

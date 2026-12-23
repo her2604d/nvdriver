@@ -1183,17 +1183,20 @@ impl LockedGpuRegisters {
     /// exactly as the pre-latch backup, the endpoint target equals the recorded one,
     /// the bridge (for a record that captured one) is the same DSN-verified bridge
     /// still reading its recorded target, and the link is settled at the original
-    /// speed. A changed PCI address alone is never treated as restoration; without
-    /// that readback proof the record stays waiting with its module pin held.
-    /// Independent of `pcie_gen2_unlock`; returns true only when a record was retired.
-    pub(crate) fn retire_pcie_gen2_recovery_if_gone(&mut self) -> bool {
+    /// speed. A changed PCI address alone is never treated as restoration. Returns a
+    /// [`Gen2RetireVerdict`]: `CardUnrestored` means a record of this card exists but
+    /// the card still reads back as latched, so the caller must fail bring-up closed;
+    /// `BridgeUnverifiable` means the card side verified restored but the recorded
+    /// bridge could not be verified, and the record was retired on the card-side
+    /// proof. Independent of `pcie_gen2_unlock`.
+    pub(crate) fn retire_pcie_gen2_recovery_if_gone(&mut self) -> Gen2RetireVerdict {
         use nv_rs_core::gpu::pcie_bif::gen2_declaration_is_restored;
         // SAFETY: the locked register guard pins this instance's live `KernelGpu`
         // storage; the PCI helpers only read the DSN, bridge identity and targets.
         unsafe {
             let raw = self.registers.gpu.raw.as_ptr();
             let Some(id) = (*raw).pci_identity else {
-                return false;
+                return Gen2RetireVerdict::NotOurs;
             };
             let pci = self.pci_token();
             let dsn = if (*raw).pci_dsn != 0 {
@@ -1207,25 +1210,29 @@ impl LockedGpuRegisters {
                 (*raw).boot.boot0,
                 (*raw).device,
             ) else {
-                return false;
+                return Gen2RetireVerdict::NotOurs;
             };
             let (mut gpu_tls, mut upstream_tls) = (0u32, 0u32);
             if nv_rs_pci_link_get_target_gen(pci, &mut gpu_tls, &mut upstream_tls) != 0 {
-                return false;
+                // A record of this card exists and the targets could not be read:
+                // do not let bring-up continue on an unverified state.
+                return Gen2RetireVerdict::CardUnrestored;
             }
-            if gpu_tls != candidate.gpu_tls {
-                return false;
+            let same_bridge = nv_rs_pci_upstream_bridge_key(pci) == candidate.upstream_key;
+            let readback_restored =
+                gen2_declaration_is_restored(self, &candidate.backup, candidate.orig_speed);
+            let verdict =
+                verify_gen2_retirement(&candidate, gpu_tls, upstream_tls, same_bridge, readback_restored);
+            match verdict {
+                Gen2RetireVerdict::Retire | Gen2RetireVerdict::BridgeUnverifiable => {
+                    if retire_waiting_gen2_slot(&candidate, real_gv100_module_put) {
+                        verdict
+                    } else {
+                        Gen2RetireVerdict::NotOurs
+                    }
+                }
+                other => other,
             }
-            if candidate.upstream_tls != 0
-                && (nv_rs_pci_upstream_bridge_key(pci) != candidate.upstream_key
-                    || upstream_tls != candidate.upstream_tls)
-            {
-                return false;
-            }
-            if !gen2_declaration_is_restored(self, &candidate.backup, candidate.orig_speed) {
-                return false;
-            }
-            retire_waiting_gen2_slot(&candidate, real_gv100_module_put)
         }
     }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
@@ -2287,9 +2294,19 @@ fn adopt_retained_pcie_gen2_verified(
         if !(slot.occupied && !slot.reserved && slot.module_pinned) || slot.bdf_key != id_key {
             continue;
         }
-        // A known-field mismatch already identifies a different device/bridge at this
-        // address; it must neither adopt nor block on DSN readability.
-        if slot.boot0 != boot0 || slot.device != device || slot.upstream_key != upstream_key {
+        // Known-field mismatches already identify a different device/bridge at this
+        // address; they must neither adopt nor block on DSN readability. One case is
+        // special: the record's bridge key carries the bridge's own DSN, but this probe
+        // could not read a bridge DSN (key unverified). A changed bridge key then cannot
+        // rule out adoption on its own; for the same card identity that is unresolved
+        // (fail closed), not "not ours".
+        let bridge_unverified = slot.upstream_key != upstream_key
+            && (slot.upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) != 0
+            && (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0;
+        if slot.boot0 != boot0
+            || slot.device != device
+            || (slot.upstream_key != upstream_key && !bridge_unverified)
+        {
             continue;
         }
         // Only DSN-identified records may be replayed across removal. A slot without a
@@ -2308,6 +2325,13 @@ fn adopt_retained_pcie_gen2_verified(
             continue;
         }
         if dsn != slot.dsn {
+            continue;
+        }
+        if bridge_unverified {
+            // Same card, but the bridge identity this time is unverified: the record
+            // cannot be replayed without a verified bridge, and silently continuing
+            // would run the card with the declaration still latched.
+            unresolved = true;
             continue;
         }
         slot.reserved = true;
@@ -2383,9 +2407,60 @@ fn release_pcie_gen2_recovery_for_owner(owner_gen: u64, module_put: fn()) -> boo
     found
 }
 
+/// Decision on a waiting Gen2 recovery record of this card found at another PCI address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gen2RetireVerdict {
+    /// No waiting record of this card exists at another PCI address.
+    NotOurs,
+    /// Readback of the card's own declaration registers equals the pre-latch backup
+    /// at the settled original speed, and the recorded targets read back restored:
+    /// the record was retired (slot cleared, module pin released).
+    Retire,
+    /// The record's card side verified restored, but the recorded upstream bridge
+    /// target could not be verified (different bridge); the record was retired on
+    /// the card-side proof and the caller reports the unverified bridge.
+    BridgeUnverifiable,
+    /// The record belongs to this card but its own hardware state does not prove the
+    /// obligation is gone: bring-up must fail closed with the record still waiting.
+    CardUnrestored,
+}
+
+/// Pure decision for retiring a waiting Gen2 record from the readback values.
+///
+/// - `gpu_tls`/`upstream_tls`: the endpoint and upstream bridge LnkCtl2 targets read
+///   now; `same_bridge`: whether the current upstream bridge key equals the recorded
+///   one; `readback_restored`: [`nv_rs_core::gpu::pcie_bif::gen2_declaration_is_restored`].
+///
+/// A changed PCI address is never proof by itself: the card's declaration readback
+/// and endpoint target must show the pre-latch state, otherwise `CardUnrestored`
+/// (fail closed). With the card side verified, a recorded bridge target must read
+/// back restored on the same bridge, else `BridgeUnverifiable` (the card is clean;
+/// the bridge is reported, not guessed at).
+fn verify_gen2_retirement(
+    candidate: &WaitingGen2AtOtherAddress,
+    gpu_tls: u32,
+    upstream_tls: u32,
+    same_bridge: bool,
+    readback_restored: bool,
+) -> Gen2RetireVerdict {
+    if !readback_restored || gpu_tls != candidate.gpu_tls {
+        return Gen2RetireVerdict::CardUnrestored;
+    }
+    if candidate.upstream_tls == 0 {
+        return Gen2RetireVerdict::Retire;
+    }
+    if same_bridge && upstream_tls == candidate.upstream_tls {
+        Gen2RetireVerdict::Retire
+    } else {
+        Gen2RetireVerdict::BridgeUnverifiable
+    }
+}
+
 /// A waiting (handed-off), module-pinned Gen2 recovery record of the probing card's
-/// verified DSN captured at another PCI address. Only records whose bridge-side
-/// obligation can be verified from the current bridge are candidates.
+/// verified DSN captured at another PCI address. The record is selected on identity
+/// alone; [`verify_gen2_retirement`] then decides from the card's own readback
+/// whether it may be retired (a recorded bridge target on a different bridge is
+/// reported as unverifiable rather than guessed at).
 #[derive(Clone, Copy)]
 struct WaitingGen2AtOtherAddress {
     owner_gen: u64,
@@ -3200,10 +3275,17 @@ unsafe fn restore_gen2_snapshot_direct(
             return false;
         }
         let mut io = DirectPciRegIo(pci);
-        if nv_rs_core::gpu::pcie_bif::restore_gen2_unlock(&mut io, &retained.backup).is_err() {
-            return false;
-        }
-        if nv_rs_pci_link_restore_target_and_retrain(pci, retained.gpu_tls, retained.upstream_tls) != 0 {
+        // Restore the saved link targets even when the BAR0 readback fails: the
+        // upstream port must not keep the opt-in target for a later occupant. Both
+        // steps must be confirmed before the snapshot may be cleared.
+        let bar0_ok =
+            nv_rs_core::gpu::pcie_bif::restore_gen2_unlock(&mut io, &retained.backup).is_ok();
+        let tls_ok = nv_rs_pci_link_restore_target_and_retrain(
+            pci,
+            retained.gpu_tls,
+            retained.upstream_tls,
+        ) == 0;
+        if !bar0_ok || !tls_ok {
             return false;
         }
         if !wait_gen2_link_settled_direct(&mut io, retained.orig_speed) {
@@ -4952,6 +5034,84 @@ mod gen2_retention_tests {
         assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
         assert_eq!(PUTS.load(Ordering::SeqCst), 1);
         assert!(!reserved_pcie_gen2_recovery_for_owner(owner));
+    }
+
+    #[test]
+    fn gen2_retirement_verdict_requires_card_readback_and_bridge_verification() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x4111_2222_3333_4444u64;
+        let old_key = 0x8000_0000_0000_0000u64 | 0x9c00;
+        let dsn = 0x1234_5678_9abc_def1u64;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0xc000_0000_0001_0000u64;
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            owner, old_key, dsn, boot0, DEVICE, bridge, hook_get, hook_put
+        ));
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &sample(bridge)));
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+
+        // Probe-time: the same card at the same address whose bridge DSN is now
+        // unreadable is unresolved (fail closed), not silently "not ours".
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, old_key, dsn, boot0, DEVICE, 0),
+            Gen2Adopt::Unresolved
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, old_key, dsn, boot0, DEVICE, 0x8000_0000_0001_0000),
+            Gen2Adopt::Unresolved
+        ));
+        // A different card (different DSN) behind an unreadable bridge is not ours.
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, old_key, dsn ^ 1, boot0, DEVICE, 0),
+            Gen2Adopt::None
+        ));
+        // A different verified bridge key is a genuine mismatch, not unresolved.
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, old_key, dsn, boot0, DEVICE, bridge ^ 1),
+            Gen2Adopt::None
+        ));
+
+        let candidate = waiting_gen2_at_other_address(old_key ^ 0x40, dsn, boot0, DEVICE)
+            .expect("candidate");
+        // Unrestored declaration readback or endpoint target: fail closed, never retire.
+        assert_eq!(
+            verify_gen2_retirement(&candidate, 1, 4, true, false),
+            Gen2RetireVerdict::CardUnrestored
+        );
+        assert_eq!(
+            verify_gen2_retirement(&candidate, 2, 4, true, true),
+            Gen2RetireVerdict::CardUnrestored
+        );
+        // Restored card + restored bridge target on the captured bridge: retire.
+        assert_eq!(
+            verify_gen2_retirement(&candidate, 1, 4, true, true),
+            Gen2RetireVerdict::Retire
+        );
+        // Restored card, changed bridge or changed bridge target: bridge unverifiable.
+        assert_eq!(
+            verify_gen2_retirement(&candidate, 1, 4, false, true),
+            Gen2RetireVerdict::BridgeUnverifiable
+        );
+        assert_eq!(
+            verify_gen2_retirement(&candidate, 1, 1, true, true),
+            Gen2RetireVerdict::BridgeUnverifiable
+        );
+        // A record without a captured bridge target retires on the card-side proof only.
+        let mut no_bridge = candidate;
+        no_bridge.upstream_tls = 0;
+        assert_eq!(
+            verify_gen2_retirement(&no_bridge, 1, 0, false, true),
+            Gen2RetireVerdict::Retire
+        );
+        assert_eq!(
+            verify_gen2_retirement(&no_bridge, 1, 0, false, false),
+            Gen2RetireVerdict::CardUnrestored
+        );
+        // Leave the table clean for the other tests.
+        assert!(retire_waiting_gen2_slot(&candidate, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
     }
 
     #[test]
