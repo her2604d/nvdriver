@@ -47,9 +47,15 @@ const GP106_GPC_CONTROLLERS: [(u8, u32); 2] = [(3, 0x1e0200), (4, 0x1e0600)];
 pub(super) fn gp106_gpc_fll_controller(
     guard: &mut LockedGpuRegisters,
 ) -> Result<(u8, u32), NvStatus> {
+    let pci = guard.pci_token();
+    // Diagnostic: raw reads of both GPC FLL control bases, then the choice.
     for (id, base) in GP106_GPC_CONTROLLERS {
-        if let Ok(value) = guard.read(base) {
+        let value = guard.read(base);
+        let note = if id == 3 { 0x4c47_01fd } else { 0x4c47_01fe };
+        unsafe { nv_rs_bringup_note(pci, note, value.unwrap_or(u32::MAX)) };
+        if let Ok(value) = value {
             if value != u32::MAX && value & 0xfff0_0000 != 0xbad0_0000 {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01ff, u32::from(id)) };
                 return Ok((id, base));
             }
         }
