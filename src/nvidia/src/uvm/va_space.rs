@@ -4687,15 +4687,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU => {
                 // uvm_api_pageable_mem_access_on_gpu (uvm_gpu.c:3848; 620.73.04 uvm_gpu.c:4241).
-                if self.gpu_by_uuid(&uuid(block, 0)).is_none() {
-                    status::INVALID_DEVICE
-                } else {
+                if let Some(gpu) = self.gpu_by_uuid(&uuid(block, 0)) {
                     // the GPU must service the faults itself ([`GpuProperties::pageable_faults`])
-                    let gpu = self.gpu_by_uuid(&uuid(block, 0)).expect("checked above");
                     block[16] = u8::from(
                         self.pageable_access(environment) && gpu.properties.pageable_faults,
                     );
                     status::OK
+                } else {
+                    status::INVALID_DEVICE
                 }
             }
             ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS | ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS => {

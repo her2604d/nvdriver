@@ -79,27 +79,28 @@ impl DeferredPages {
     ///   replay, tries again.
     pub fn on_fault(&mut self, key: PageKey, write: bool) -> Serviced {
         if let Some(i) = self.find(&key) {
-            let e = self.entries[i].as_mut().expect("found");
-            return match e.state {
-                State::Mapped if write && !e.write => {
-                    // mapped read-only: resolved again for the write
-                    e.write = true;
-                    e.state = State::Queued;
-                    Serviced::Deferred
-                }
-                State::Mapped => {
-                    self.entries[i] = None;
-                    Serviced::Mapped
-                }
-                State::Failed => {
-                    self.entries[i] = None;
-                    Serviced::NotManaged
-                }
-                State::Queued | State::Resolving => {
-                    e.write |= write;
-                    Serviced::Deferred
-                }
-            };
+            if let Some(e) = self.entries[i].as_mut() {
+                return match e.state {
+                    State::Mapped if write && !e.write => {
+                        // mapped read-only: resolved again for the write
+                        e.write = true;
+                        e.state = State::Queued;
+                        Serviced::Deferred
+                    }
+                    State::Mapped => {
+                        self.entries[i] = None;
+                        Serviced::Mapped
+                    }
+                    State::Failed => {
+                        self.entries[i] = None;
+                        Serviced::NotManaged
+                    }
+                    State::Queued | State::Resolving => {
+                        e.write |= write;
+                        Serviced::Deferred
+                    }
+                };
+            }
         }
         let free = self.entries.iter().position(|e| e.is_none()).or_else(|| {
             self.entries
@@ -134,7 +135,9 @@ impl DeferredPages {
         let Some(i) = self.find(&key) else {
             return;
         };
-        let e = self.entries[i].as_mut().expect("found");
+        let Some(e) = self.entries[i].as_mut() else {
+            return;
+        };
         if e.state != State::Resolving {
             return;
         }
