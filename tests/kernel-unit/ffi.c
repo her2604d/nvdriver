@@ -932,6 +932,15 @@ void fixture_gen2_link_fail_tls_readback(int fail)
     fixture_gen2_link_tls_readback_ok = !fail;
 }
 int fixture_gen2_link_calls(void) { return fixture_gen2_link_tls_calls; }
+int nv_rs_pci_link_get_target_gen(void *pci, u32 *gpu_tls, u32 *upstream_tls)
+{
+    (void)pci;
+    if (!gpu_tls || !upstream_tls)
+        return -EINVAL;
+    *gpu_tls = 1;
+    *upstream_tls = 0;
+    return 0;
+}
 int nv_rs_pci_link_set_target_and_retrain(void *pci, u32 gpu_tls, u32 upstream_tls)
 {
     (void)pci;

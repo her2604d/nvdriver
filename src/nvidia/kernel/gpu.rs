@@ -1273,9 +1273,12 @@ impl LockedGpuRegisters {
                                 && upstream_now == candidate.upstream_tls
                             {
                                 // Bounded settlement check after the retrain: the record
-                                // and its pin are only released once the link settled at
-                                // the captured pre-latch speed with training clear.
-                                if !wait_gen2_link_settled_io(self, candidate.orig_speed) {
+                                // and its pin are only released once training clears at a
+                                // speed the endpoint/bridge target pair can negotiate.
+                                if !wait_gen2_link_settled_at_most_io(
+                                    self,
+                                    candidate.gpu_tls.min(candidate.upstream_tls),
+                                ) {
                                     return Gen2RetireVerdict::BridgeUnverifiable;
                                 }
                                 // SAFETY: `pci` is the lease's live PCI token; the note
@@ -1340,7 +1343,7 @@ impl LockedGpuRegisters {
         unsafe {
             let pci = self.pci_token();
             let bridge_key = nv_rs_pci_upstream_bridge_key(pci);
-            let Some((saved_tls, orig_speed)) = pending_gen2_bridge_obligation(bridge_key) else {
+            let Some((saved_tls, _orig_speed)) = pending_gen2_bridge_obligation(bridge_key) else {
                 return Gen2BridgeObligationState::NothingPending;
             };
             let (mut gpu_tls, mut upstream_tls) = (0u32, 0u32);
@@ -1366,11 +1369,15 @@ impl LockedGpuRegisters {
                 nv_rs_bringup_note(pci, 0x4c47_0025, 5);
             }
             // The targets read as saved; the retrain still needs a bounded settlement
-            // check before the obligation (and its pin) may be released. If the link is
-            // not yet settled, one restore-helper retrain is attempted first.
-            if !wait_gen2_link_settled_io(self, orig_speed) {
+            // check before the obligation (and its pin) may be released. A replacement
+            // endpoint keeps its own `gpu_tls`, so the link can legitimately settle at
+            // any speed up to min(gpu_tls, saved_tls) rather than the predecessor's
+            // effective speed. If the link is not yet settled, one restore-helper
+            // retrain is attempted first.
+            let settle_max = gpu_tls.min(saved_tls);
+            if !wait_gen2_link_settled_at_most_io(self, settle_max) {
                 if nv_rs_pci_link_restore_target_and_retrain(pci, gpu_tls, saved_tls) != 0
-                    || !wait_gen2_link_settled_io(self, orig_speed)
+                    || !wait_gen2_link_settled_at_most_io(self, settle_max)
                 {
                     return Gen2BridgeObligationState::Failed;
                 }
@@ -2882,6 +2889,32 @@ fn wait_gen2_link_settled_io<R: nv_rs_core::gpu::registers::RegisterIo>(
     for _ in 0..100 {
         if let Ok(status) = io.read32(NV_XVE_LINK_CONTROL_STATUS) {
             if (status & LINK_STATUS_TRAINING_BIT) == 0 && ((status >> 16) & 0xf) == want_speed {
+                return true;
+            }
+        }
+        // SAFETY: `nv_rs_os_busy_us` takes only a scalar microsecond count.
+        unsafe { nv_rs_os_busy_us(1000) };
+    }
+    false
+}
+
+/// Bounded wait for the link to settle with training clear at a speed no higher than
+/// `max_speed` after a retrain issued by a bridge-obligation recovery path. The
+/// endpoint and bridge may negotiate any legitimate speed up to the lower of their
+/// targets; requiring the predecessor's exact effective speed strands a replacement
+/// endpoint whose own target is lower.
+fn wait_gen2_link_settled_at_most_io<R: nv_rs_core::gpu::registers::RegisterIo>(
+    io: &mut R,
+    max_speed: u32,
+) -> bool {
+    use nv_rs_core::gpu::pcie_bif::{LINK_STATUS_TRAINING_BIT, NV_XVE_LINK_CONTROL_STATUS};
+    if !(1..=5).contains(&max_speed) {
+        return false;
+    }
+    for _ in 0..100 {
+        if let Ok(status) = io.read32(NV_XVE_LINK_CONTROL_STATUS) {
+            let speed = (status >> 16) & 0xf;
+            if (status & LINK_STATUS_TRAINING_BIT) == 0 && (1..=max_speed).contains(&speed) {
                 return true;
             }
         }
@@ -5201,6 +5234,39 @@ mod gen2_retention_tests {
             orig_speed: 1,
             upstream_key,
         }
+    }
+
+    struct StatusMock(u32);
+    impl nv_rs_core::gpu::registers::RegisterIo for StatusMock {
+        fn read32(&mut self, _offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            Ok(self.0)
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bridge_obligation_settlement_accepts_any_speed_up_to_target_pair_minimum() {
+        // A replacement endpoint may negotiate any speed up to min(gpu_tls, saved_tls),
+        // not the predecessor's exact effective speed.
+        assert!(wait_gen2_link_settled_at_most_io(
+            &mut StatusMock((1 << 16) | (4 << 20)),
+            3
+        ));
+        assert!(wait_gen2_link_settled_at_most_io(
+            &mut StatusMock((2 << 16) | (4 << 20)),
+            3
+        ));
+        assert!(wait_gen2_link_settled_at_most_io(
+            &mut StatusMock((3 << 16) | (4 << 20)),
+            3
+        ));
+        // Invalid cap never counts as settled.
+        assert!(!wait_gen2_link_settled_at_most_io(
+            &mut StatusMock((1 << 16) | (4 << 20)),
+            0
+        ));
     }
 
     #[test]
