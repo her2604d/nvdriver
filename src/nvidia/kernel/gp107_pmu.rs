@@ -1613,6 +1613,7 @@ impl Session {
             if let Ok(head) = io.read32(transport.command_head(Queue::Low)) {
                 io.note(0x4c47_01fc, head);
             }
+            note_pmu_halt(io);
             return Err(status);
         }
         io.surface_read(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_OFFSET, status_buf.bytes_mut())?;
@@ -2282,6 +2283,9 @@ impl ClockHardware {
                 unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), true) };
             }
         }
+        if self.gp106 {
+            note_pll_readback(io, 0x4c47_01af, 0x4c47_01b0);
+        }
         io.note(0x4c47_01b3, self.peak.clocks.gpc_khz);
         Ok(())
     }
@@ -2335,6 +2339,7 @@ impl ClockHardware {
             if self.mclk_p0_active {
                 self.raised = false;
                 self.restore_mclk_p8(io, transport)?;
+                note_pll_readback(io, 0x4c47_01b1, 0x4c47_01b2);
             }
         }
         if !self.voltage_changed && !self.clock_changed {
@@ -3187,6 +3192,9 @@ impl ClockHardware {
         io.note(0x4c47_0206, (sequence << 16) | res.unwrap_or_else(|status| status).0);
         let packed = u32::from(rpc[5]) | (u32::from(rpc[4]) << 8) | ((byte_len as u32) << 16);
         io.note(0x4c47_01dc, packed);
+        if res.is_err() {
+            note_pmu_halt(io);
+        }
         let status = res?;
         if status != NvStatus::OK {
             return Err(status);
@@ -3994,6 +4002,34 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
         } else {
             self.hardware.restore(self.io, self.transport)
         }
+    }
+}
+
+/// Diagnostic: the PMU word at `0x10a14c` after a timed-out SEQ or PMGR RPC.
+///
+/// Upstream issue #1186 reads the same word from a stock P40 dump: it carries
+/// the IMEM address where the PMU stopped (`0x5cfb` there = the command
+/// element's size field was refused before the SEQ handler). A direct BAR0
+/// read, safe after the transport has failed.
+#[inline(never)]
+fn note_pmu_halt(io: &mut PmuIo<'_, '_>) {
+    if let Ok(value) = io.register(0x0010_a14c) {
+        io.note(0x4c47_01c9, value);
+    }
+}
+
+/// Diagnostic: read back the memory PLL control word `0x13_2000` and the
+/// reference PLL coefficient `0x13_2024` (`gm107_clock::REFERENCE_PLL_COEFF`).
+///
+/// The reviewed `mclk_at_p8`/P0 words are hardware readbacks (the scripts
+/// write the opposite bit 17), so the P0 raise and the P8 restore record both.
+#[inline(never)]
+fn note_pll_readback(io: &mut PmuIo<'_, '_>, pll_note: u32, coeff_note: u32) {
+    if let Ok(pll) = io.register(0x0013_2000) {
+        io.note(pll_note, pll);
+    }
+    if let Ok(coeff) = io.register(0x0013_2024) {
+        io.note(coeff_note, coeff);
     }
 }
 
