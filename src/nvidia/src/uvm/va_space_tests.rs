@@ -48,6 +48,8 @@ struct Mock {
     arch: u32,
     /// GPUs (by UUID) that do not service pageable faults (`GpuProperties::pageable_faults`).
     no_pageable: Vec<[u8; 16]>,
+    /// The ranges `pageable_range_taken` was told about (kept apart from `log`, which the call-order tests compare).
+    taken: Vec<(u64, u64)>,
     /// `PMC_BOOT_0` implementation for `GpuProperties::for_arch_impl`. `0` matches `for_arch`.
     implementation: u32,
     /// Fault injection for `stop_channel`: the answers GSP-RM gives STOP_CHANNEL and the
@@ -251,8 +253,7 @@ impl Backend for Mock {
         Ok(())
     }
     fn pageable_range_taken(&mut self, start: u64, end: u64) {
-        self.log
-            .push(format!("pageable_range_taken {start:x}-{end:x}"));
+        self.taken.push((start, end));
     }
     fn hold_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("hold_gpu_va_space {token:x}"));
@@ -1348,7 +1349,6 @@ fn an_external_range_over_a_deferred_pageable_page_takes_the_page_over() {
     let mut range = [0u8; 0x18];
     range[..8].copy_from_slice(&0x4000_0000u64.to_le_bytes());
     range[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
-    mock.log.clear();
     assert_eq!(
         target.ioctl(
             &MM_ENV,
@@ -1363,13 +1363,7 @@ fn an_external_range_over_a_deferred_pageable_page_takes_the_page_over() {
         Ok(0)
     );
     assert_eq!(ioctl::get32(&range, 16), 0);
-    assert!(
-        mock.log
-            .iter()
-            .any(|l| l == "pageable_range_taken 40000000-401fffff"),
-        "{:?}",
-        mock.log
-    );
+    assert_eq!(mock.taken, [(0x4000_0000, 0x401f_ffff)]);
     // the worker's commit: no longer a pageable page, so it writes no PTE
     assert!(!target.pageable_fault(&MM_ENV, PAGE));
     // past the range it still is one
