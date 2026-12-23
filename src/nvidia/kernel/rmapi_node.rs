@@ -6233,6 +6233,22 @@ unsafe fn rc_recover_fault_inner(
         if ptr.is_null() || inst_ptr == 0 {
             return 0;
         }
+        // Reject stale deferred records BEFORE looking up or quiescing any live IRQ handle,
+        // so a deferred fault dequeued from an old runtime generation cannot interrupt or
+        // quiesce a replacement runtime's IRQ on the same `gpu_id`.
+        if deferred {
+            // SAFETY: caller holds `nv_rs_rmapi_node_lock` (`nv_rs_rm_api_lock` -> node lock);
+            // this read-only snapshot of `runtime_gen` ends before any IRQ quiesce or mutable borrow.
+            let current_gen = (&*ptr::addr_of!(LIVE_ENGINES))
+                .by_gpu(gpu_id)
+                .map(|eng| eng.runtime_gen);
+            if current_gen.is_none_or(|g| expected_runtime_gen == 0 || g != expected_runtime_gen) {
+                if !stale_out.is_null() {
+                    ptr::write(stale_out, true);
+                }
+                return 0;
+            }
+        }
         // Quiesce any bound Linux IRQ handle (`ops.mask` + `disable_irq` + `synchronize_irq`)
         // BEFORE borrowing `&mut LiveEngine` so neither an active IRQ callback nor the
         // adapter's `mask` callback can alias `&mut LiveEngine`.
