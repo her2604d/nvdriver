@@ -1,0 +1,17 @@
+{
+ "firmware": {
+  "gsp_ga10x.bin": {
+   "bytes": 18290840,
+   "sha256": "2da65872affcb63ff5e72277e56aef1ccb879112c94c9dbade924690caf8e422"
+  },
+  "ucodes_ga10x.bin": {
+   "bytes": 56128512,
+   "sha256": "2104976ffcb0104362fd0c2b7738bb1a5c5ad17e3903adcf05f1609906a92b64"
+  }
+ },
+ "nv_kernel_sha256": "4c9883c8e9939fcbabcc4d6a3489dc79318584284011e5472477adffd01432e4",
+ "ogkm": "open-gpu-kernel-modules@620.85.02",
+ "run": "NVIDIA-Linux-x86_64-620.85.02.run",
+ "run_sha256": "7e4d8a1e690ca3d4b9bd5650d19450b864ef970eb4d0a8b3a74dfcb84395e534",
+ "version": "620.85.02"
+}

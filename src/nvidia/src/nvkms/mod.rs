@@ -4,6 +4,9 @@
 //! Reference table verified directly from `target/stock-580-kmods/nvidia-modeset.ko`
 //! (`nvKmsIoctl` `.rodata+0x25ee0`, 66 entries, stride 72, `paramsSize` at `+0x18`).
 
+pub mod modes;
+pub mod state;
+
 pub const EINVAL: i32 = -22;
 pub const EPERM: i32 = -1;
 pub const EBUSY: i32 = -16;
@@ -61,9 +64,9 @@ pub const fn validate_free_device(address: u64, size: u32, device_handle: u32) -
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_QUERY_DISP` (`cmd = 2`, 172 bytes) on a headless
-/// device (`numDisps == 0`): validates buffer size/alignment and rejects unknown
-/// `dispHandle` with `-EINVAL` (matching stock `nvKmsQueryDisp`).
+/// Validates `NVKMS_IOCTL_QUERY_DISP` (`cmd = 2`, 172 bytes): validates buffer
+/// size/alignment and rejects unknown `dispHandle` with `-EINVAL` (matching
+/// stock `nvKmsQueryDisp`).
 pub const fn validate_query_disp(
     address: u64,
     size: u32,
@@ -71,7 +74,13 @@ pub const fn validate_query_disp(
     disp_handle: u32,
     num_disps: u32,
 ) -> Result<(), i32> {
-    if address == 0 || size != 172 || !device_exists || disp_handle == 0 || num_disps == 0 {
+    if address == 0
+        || size != 172
+        || !device_exists
+        || disp_handle == 0
+        || num_disps == 0
+        || disp_handle > num_disps
+    {
         return Err(EINVAL);
     }
     Ok(())
@@ -470,7 +479,10 @@ impl SurfaceRegistry {
         if !use_fd || plane0_fd < 0 {
             return Err(EINVAL);
         }
-        if width == 0 || width > MAX_SURFACE_DIM_PX || height == 0 || height > MAX_SURFACE_DIM_PX {
+        if (width == 0) != (height == 0)
+            || width > MAX_SURFACE_DIM_PX
+            || height > MAX_SURFACE_DIM_PX
+        {
             return Err(EINVAL);
         }
         if layout > 1 {
@@ -579,6 +591,39 @@ impl SurfaceRegistry {
             format,
             0,
         )
+    }
+
+    /// Returns `true` if `surface_handle` is a live owned or acquired surface for `(file_id, device_handle)`.
+    pub fn exists(&self, file_id: u64, device_handle: u32, surface_handle: u32) -> bool {
+        if file_id == 0 || device_handle == 0 || surface_handle == 0 {
+            return false;
+        }
+        let mut i = 0;
+        while i < MAX_SURFACES {
+            let s = &self.surfaces[i];
+            if s.in_use
+                && !s.orphaned
+                && s.owner_file_id == file_id
+                && s.owner_device_handle == device_handle
+                && s.owner_surface_handle == surface_handle
+            {
+                return true;
+            }
+            i += 1;
+        }
+        let mut a = 0;
+        while a < MAX_SURFACE_ACQUIRES {
+            let ac = &self.acquires[a];
+            if ac.in_use
+                && ac.acquirer_file_id == file_id
+                && ac.acquirer_device_handle == device_handle
+                && ac.acquirer_surface_handle == surface_handle
+            {
+                return true;
+            }
+            a += 1;
+        }
+        false
     }
 
     /// Unregisters a surface owned by `(file_id, device_handle, surface_handle)`.
@@ -997,20 +1042,17 @@ pub const fn validate_check_lut_notifier(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_IDLE_BASE_CHANNEL` (`cmd = 14`, 36 bytes).
+/// Validates `NVKMS_IOCTL_IDLE_BASE_CHANNEL` (`cmd = 14`, 36 bytes). [D] stock 580.178.04 table entry:
+/// paramSize 0x24, copy-in 0x14 at +0 (`deviceHandle`, `subDevicesPerHead[4]`), copy-out 0x10 at +0x14
+/// (`stopSubDevicesPerHead[4]`); there is no disp handle and no mask range check. A zero `deviceHandle` is not
+/// refused here: stock's handle lookup fails and the ioctl returns `-EPERM` from the owner gate.
 pub const fn validate_idle_base_channel(
     address: u64,
     size: u32,
     device_handle: u32,
-    disp_handle: u32,
-    head_mask: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 36).is_err()
-        || device_handle == 0
-        || disp_handle == 0
-        || head_mask == 0
-        || (head_mask & !((1u32 << MAX_HEADS_PER_DISP) - 1)) != 0
-    {
+    let _ = device_handle;
+    if check_addr_and_size(address, size, 36).is_err() {
         return Err(EINVAL);
     }
     Ok(())
@@ -1035,7 +1077,7 @@ pub const fn validate_declare_dynamic_dpy_interest(
 }
 
 /// Validates `NVKMS_IOCTL_GRANT_PERMISSIONS` (`cmd = 40`, 144 bytes).
-/// `perm_type`: 0 = ADMIN, 1 = MODESET, 2 = SUB_OWNER.
+/// Stock 580.178.04 `NvKmsPermissionsType`: `1 = FLIPPING`, `2 = MODESET`, `3 = SUB_OWNER`.
 pub const fn validate_grant_permissions(
     address: u64,
     size: u32,
@@ -1046,7 +1088,8 @@ pub const fn validate_grant_permissions(
     if check_addr_and_size(address, size, 144).is_err()
         || device_handle == 0
         || fd < 0
-        || perm_type > 2
+        || perm_type == 0
+        || perm_type > 3
     {
         return Err(EINVAL);
     }
@@ -1067,30 +1110,36 @@ pub const fn validate_acquire_permissions(
 }
 
 /// Validates `NVKMS_IOCTL_REVOKE_PERMISSIONS` (`cmd = 42`, 144 bytes).
+/// Stock 580.178.04 `nvkms-api.h`: `typeMask == 0` selects explicit `NvKmsPermissions` record
+/// revocation; non-zero `typeMask` valid bits are `(1<<1)|(1<<2)|(1<<3) = 0x0e`.
 pub const fn validate_revoke_permissions(
     address: u64,
     size: u32,
     device_handle: u32,
-    perm_type: u32,
+    type_mask: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 144).is_err() || device_handle == 0 || perm_type > 2 {
+    if check_addr_and_size(address, size, 144).is_err()
+        || device_handle == 0
+        || (type_mask & !0x0e) != 0
+    {
         return Err(EINVAL);
     }
     Ok(())
 }
 
 /// Validates `NVKMS_IOCTL_QUERY_DPY_CRC32` (`cmd = 43`, 36 bytes).
+/// Stock 580.178.04 `_nv000711kms`: `+0x08` is `head` (`0..=3`), not `dpyId`.
 pub const fn validate_query_dpy_crc32(
     address: u64,
     size: u32,
     device_handle: u32,
     disp_handle: u32,
-    dpy_id: u32,
+    head: u32,
 ) -> Result<(), i32> {
     if check_addr_and_size(address, size, 36).is_err()
         || device_handle == 0
         || disp_handle == 0
-        || dpy_id == 0
+        || head >= 4
     {
         return Err(EINVAL);
     }
@@ -1333,6 +1382,26 @@ pub const fn validate_flip(
     disp_handle: u32,
 ) -> Result<(), i32> {
     if check_addr_and_size(address, size, 3_112).is_err() || device_handle == 0 || disp_handle == 0
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Validates exact 580.178.04 `NVKMS_IOCTL_FLIP` (`cmd = 15`, 3,112 bytes, REA `_nv000399kms`):
+/// `+0x00 deviceHandle`, `+0x08 pFlipHead`, `+0x10 numFlipHeads`, `+0x14 commit`.
+pub const fn validate_flip_580(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    p_flip_head: u64,
+    num_flip_heads: u32,
+) -> Result<(), i32> {
+    if check_addr_and_size(address, size, 3_112).is_err()
+        || device_handle == 0
+        || p_flip_head == 0
+        || num_flip_heads == 0
+        || num_flip_heads > (MAX_HEADS_PER_DISP * 8)
     {
         return Err(EINVAL);
     }
@@ -1785,6 +1854,7 @@ mod tests {
         assert_eq!(validate_query_disp(0x1000, 172, false, 1, 1), Err(EINVAL));
         assert_eq!(validate_query_disp(0x1000, 172, true, 0, 1), Err(EINVAL));
         assert_eq!(validate_query_disp(0x1000, 172, true, 1, 0), Err(EINVAL));
+        assert_eq!(validate_query_disp(0x1000, 172, true, 2, 1), Err(EINVAL));
         assert_eq!(validate_query_disp(0x1000, 172, true, 1, 1), Ok(()));
     }
 
@@ -1882,8 +1952,16 @@ mod tests {
         let h2 = reg
             .register(1, 10, 0, true, 4, 1024, 16, 263168, 256, 256, 0, 4)
             .expect("valid block-linear surface");
+        let h3 = reg
+            .register(1, 10, 0, true, 5, 0, 4096, 4096, 0, 0, 1, 0)
+            .expect("valid 0x0 notifier surface");
+        assert_eq!(
+            reg.register(1, 10, 0, true, 5, 0, 4096, 4096, 0, 64, 1, 0),
+            Err(EINVAL)
+        );
         assert_ne!(h1, 0);
         assert_ne!(h2, h1);
+        assert_ne!(h3, h2);
     }
 
     #[test]
@@ -2003,19 +2081,9 @@ mod tests {
 
     #[test]
     fn test_idle_base_channel() {
-        assert_eq!(validate_idle_base_channel(0x1000, 36, 1, 1, 0x1), Ok(()));
-        assert_eq!(
-            validate_idle_base_channel(0x1000, 36, 1, 1, 0x100),
-            Err(EINVAL)
-        );
-        assert_eq!(
-            validate_idle_base_channel(0x1000, 32, 1, 1, 0x1),
-            Err(EINVAL)
-        );
-        assert_eq!(
-            validate_idle_base_channel(0x1000, 36, 0, 1, 0x1),
-            Err(EINVAL)
-        );
+        assert_eq!(validate_idle_base_channel(0x1000, 36, 1), Ok(()));
+        assert_eq!(validate_idle_base_channel(0x1000, 32, 1), Err(EINVAL));
+        assert_eq!(validate_idle_base_channel(0x1000, 36, 0), Ok(()));
     }
 
     #[test]
@@ -2036,18 +2104,22 @@ mod tests {
 
     #[test]
     fn test_grant_permissions() {
-        assert_eq!(validate_grant_permissions(0x1000, 144, 1, 3, 0), Ok(()));
-        assert_eq!(validate_grant_permissions(0x1000, 144, 1, 3, 2), Ok(()));
+        assert_eq!(validate_grant_permissions(0x1000, 144, 1, 3, 1), Ok(()));
+        assert_eq!(validate_grant_permissions(0x1000, 144, 1, 3, 3), Ok(()));
         assert_eq!(
-            validate_grant_permissions(0x1000, 144, 1, -1, 0),
+            validate_grant_permissions(0x1000, 144, 1, -1, 1),
             Err(EINVAL)
         );
         assert_eq!(
-            validate_grant_permissions(0x1000, 144, 1, 3, 3),
+            validate_grant_permissions(0x1000, 144, 1, 3, 0),
             Err(EINVAL)
         );
         assert_eq!(
-            validate_grant_permissions(0x1000, 140, 1, 3, 0),
+            validate_grant_permissions(0x1000, 144, 1, 3, 4),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_grant_permissions(0x1000, 140, 1, 3, 1),
             Err(EINVAL)
         );
     }
@@ -2065,17 +2137,27 @@ mod tests {
 
     #[test]
     fn test_revoke_permissions() {
+        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0x02), Ok(()));
+        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0x0e), Ok(()));
+        // typeMask == 0 selects explicit NvKmsPermissions record revocation.
         assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 0), Ok(()));
-        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 2), Ok(()));
-        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 3), Err(EINVAL));
-        assert_eq!(validate_revoke_permissions(0x1000, 140, 1, 0), Err(EINVAL));
+        assert_eq!(validate_revoke_permissions(0x1000, 144, 1, 1), Err(EINVAL));
+        assert_eq!(
+            validate_revoke_permissions(0x1000, 144, 1, 0x10),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_revoke_permissions(0x1000, 140, 1, 0x02),
+            Err(EINVAL)
+        );
     }
 
     #[test]
     fn test_query_dpy_crc32() {
-        assert_eq!(validate_query_dpy_crc32(0x1000, 36, 1, 1, 1), Ok(()));
-        assert_eq!(validate_query_dpy_crc32(0x1000, 36, 1, 1, 0), Err(EINVAL));
-        assert_eq!(validate_query_dpy_crc32(0x1000, 32, 1, 1, 1), Err(EINVAL));
+        assert_eq!(validate_query_dpy_crc32(0x1000, 36, 1, 1, 0), Ok(()));
+        assert_eq!(validate_query_dpy_crc32(0x1000, 36, 1, 1, 3), Ok(()));
+        assert_eq!(validate_query_dpy_crc32(0x1000, 36, 1, 1, 4), Err(EINVAL));
+        assert_eq!(validate_query_dpy_crc32(0x1000, 32, 1, 1, 0), Err(EINVAL));
     }
 
     #[test]

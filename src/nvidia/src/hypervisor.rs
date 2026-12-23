@@ -73,6 +73,59 @@ const _: () = {
     assert!(core::mem::offset_of!(VgpuVfPciInfo, is_mdev_attached) == 8);
 };
 
+/// Result of `_nv036615rm`: detected hypervisor type (`+0x4c`), HVM flag (`+0x49`),
+/// and passthrough capability (`+0x4a`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HypervisorDetection {
+    pub kind: HypervisorType,
+    pub is_hvm: bool,
+    pub is_passthru_capable: bool,
+}
+
+impl HypervisorDetection {
+    /// Builds a detection record from a bare `HypervisorType` without probing Hyper-V leaves.
+    pub const fn from_kind(kind: HypervisorType) -> Self {
+        let detected = !matches!(kind, HypervisorType::Unknown);
+        Self {
+            kind,
+            is_hvm: detected,
+            is_passthru_capable: detected,
+        }
+    }
+
+    /// Whether `_nv031028rm` sees both `is_hvm` (`+0x49`) and `is_passthru_capable` (`+0x4a`).
+    pub const fn allows_passthru(self) -> bool {
+        self.is_hvm && self.is_passthru_capable
+    }
+}
+
+/// Exact `_nv012298rm` (`0xc7530`) Hyper-V passthrough-capability check from
+/// CPUID leaves `0x4000_0000` (max leaf), `0x4000_0003.ebx`, and `0x4000_0004.eax`.
+/// Returns `(is_hvm, is_passthru_capable)`.
+pub const fn hyperv_passthru_capable(
+    max_hv_leaf: u32,
+    cpuid_40000003_ebx: u32,
+    cpuid_40000004_eax: u32,
+) -> (bool, bool) {
+    if max_hv_leaf < 0x4000_0004 {
+        return (false, false);
+    }
+    let capable = (cpuid_40000003_ebx & 0x1001) == 1
+        || (cpuid_40000003_ebx & 0x1000) == 0
+        || (cpuid_40000004_eax & 0x1000) != 0;
+    (true, capable)
+}
+
+fn hypervisor_kind_from_signature(signature: &[u8; 12]) -> Option<HypervisorType> {
+    match signature {
+        b"XenVMMXenVMM" => Some(HypervisorType::Xen),
+        b"VMwareVMware" => Some(HypervisorType::VMware),
+        b"Microsoft Hv" => Some(HypervisorType::HyperV),
+        b"KVMKVMKVM\0\0\0" => Some(HypervisorType::Kvm),
+        _ => None,
+    }
+}
+
 /// Initial type detection in _nv036615rm. The highest recognized leaf takes
 /// precedence when a hypervisor exposes more than one vendor interface.
 pub fn detect_x86(vgx_build: bool, mut signature: impl FnMut(u32) -> [u8; 12]) -> HypervisorType {
@@ -81,15 +134,68 @@ pub fn detect_x86(vgx_build: bool, mut signature: impl FnMut(u32) -> [u8; 12]) -
     }
     let mut detected = HypervisorType::Unknown;
     for leaf in (0x4000_0000..0x4000_1000).step_by(0x100) {
-        detected = match &signature(leaf) {
-            b"XenVMMXenVMM" => HypervisorType::Xen,
-            b"VMwareVMware" => HypervisorType::VMware,
-            b"Microsoft Hv" => HypervisorType::HyperV,
-            b"KVMKVMKVM\0\0\0" => HypervisorType::Kvm,
-            _ => continue,
-        };
+        if let Some(kind) = hypervisor_kind_from_signature(&signature(leaf)) {
+            detected = kind;
+        }
     }
     detected
+}
+
+/// Full `_nv036615rm` hypervisor and passthrough capability probe on x86-64.
+pub fn detect_with_passthru_x86(
+    vgx_build: bool,
+    mut cpuid: impl FnMut(u32) -> [u32; 4],
+) -> HypervisorDetection {
+    if vgx_build {
+        // `_nv036615rm`: `os_is_vgx_hyper()` sets `+0x49` (`is_hvm`), leaves `+0x4c` at default,
+        // and never sets `+0x4a` (`is_passthru_capable = false`).
+        return HypervisorDetection {
+            kind: HypervisorType::Unknown,
+            is_hvm: true,
+            is_passthru_capable: false,
+        };
+    }
+    let mut detected = HypervisorType::Unknown;
+    let mut base_max_leaf = 0u32;
+    for leaf in (0x4000_0000..0x4000_1000).step_by(0x100) {
+        let regs = cpuid(leaf);
+        if leaf == 0x4000_0000 {
+            base_max_leaf = regs[0];
+        }
+        let mut signature = [0u8; 12];
+        signature[..4].copy_from_slice(&regs[1].to_le_bytes());
+        signature[4..8].copy_from_slice(&regs[2].to_le_bytes());
+        signature[8..].copy_from_slice(&regs[3].to_le_bytes());
+        if let Some(kind) = hypervisor_kind_from_signature(&signature) {
+            detected = kind;
+        }
+    }
+    match detected {
+        HypervisorType::Unknown => HypervisorDetection {
+            kind: HypervisorType::Unknown,
+            is_hvm: false,
+            is_passthru_capable: false,
+        },
+        HypervisorType::Xen | HypervisorType::VMware | HypervisorType::Kvm => HypervisorDetection {
+            kind: detected,
+            is_hvm: true,
+            is_passthru_capable: true,
+        },
+        HypervisorType::HyperV => {
+            let (is_hvm, is_passthru_capable) = if base_max_leaf < 0x4000_0004 {
+                (false, false)
+            } else {
+                let ebx3 = cpuid(0x4000_0003)[1];
+                let eax4 = cpuid(0x4000_0004)[0];
+                hyperv_passthru_capable(base_max_leaf, ebx3, eax4)
+            };
+            HypervisorDetection {
+                kind: HypervisorType::HyperV,
+                is_hvm,
+                is_passthru_capable,
+            }
+        }
+    }
 }
 
 /// Read the x86-64 CPU signatures at module startup, before PCI registration.
@@ -106,11 +212,30 @@ pub fn detect_current_x86(vgx_build: bool) -> HypervisorType {
     })
 }
 
+/// Read the x86-64 hypervisor type and passthrough capability at module startup.
+#[cfg(target_arch = "x86_64")]
+pub fn detect_current_with_passthru_x86(vgx_build: bool) -> HypervisorDetection {
+    detect_with_passthru_x86(vgx_build, |leaf| {
+        let r = core::arch::x86_64::__cpuid_count(leaf, 0);
+        [r.eax, r.ebx, r.ecx, r.edx]
+    })
+}
+
 /// Non-x86_64 fallback (e.g., ARM64/AArch64): CPUID hypervisor leaf probing
 /// does not exist outside x86_64.
 #[cfg(not(target_arch = "x86_64"))]
 pub fn detect_current_x86(_vgx_build: bool) -> HypervisorType {
     HypervisorType::Unknown
+}
+
+/// Non-x86_64 fallback for hypervisor + passthrough capability detection.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn detect_current_with_passthru_x86(vgx_build: bool) -> HypervisorDetection {
+    HypervisorDetection {
+        kind: HypervisorType::Unknown,
+        is_hvm: vgx_build,
+        is_passthru_capable: false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -143,6 +268,20 @@ pub const NV_XVE_SRIOV_CTRL_VFM: u16 = 1 << 1;
 pub const NV_XVE_SRIOV_CTRL_VFMIE: u16 = 1 << 2;
 pub const NV_XVE_SRIOV_CTRL_MSE: u16 = 1 << 3;
 pub const NV_XVE_SRIOV_CTRL_ARI: u16 = 1 << 4;
+
+/// Verified GA10x / GA106 (e.g. RTX 3060 `10de:2504`) hidden PCIe capability offsets
+/// where ReBAR (`0xbb0`, Next=`0xc1c`) skips hardware SR-IOV (`0xbcc`) and ARI (`0xc14`),
+/// and `NV_XVE_PRIV_MISC_1` (`0x41c` bit 29) hides MSI-X (`0xc8`).
+pub const GA10X_REBAR_CAP_OFFSET: u16 = 0x0bb0;
+pub const GA10X_HIDDEN_SRIOV_CAP_OFFSET: u16 = 0x0bcc;
+pub const GA10X_HIDDEN_ARI_CAP_OFFSET: u16 = 0x0c14;
+pub const GA10X_HIDDEN_MSIX_CAP_OFFSET: u16 = 0x00c8;
+pub const GA10X_SRIOV_MAX_VFS: u16 = 16;
+pub const GA10X_SRIOV_FIRST_VF_OFFSET: u16 = 4;
+pub const GA10X_SRIOV_VF_STRIDE: u16 = 1;
+pub const GA10X_NON_ARI_MAX_VFS: u16 = 4;
+pub const NV_XVE_PRIV_MISC_1_OFFSET: u16 = 0x041c;
+pub const NV_XVE_PRIV_MISC_1_CYA_HIDE_MSIX_CAP: u32 = 1 << 29;
 
 /// vGPU RPC version bounds verified against `_nv019736rm` (`0x00000137`), `_nv042348rm`,
 /// and `_nv042372rm` in `nv-kernel.o_binary` 580.178.04.
@@ -391,6 +530,87 @@ impl SriovCapConfig {
             idx.saturating_mul(self.vf_bar1_bytes),
             idx.saturating_mul(self.vf_bar2_bytes),
         ))
+    }
+
+    /// Computes the maximum safe VF count given hardware SR-IOV topology and
+    /// upstream bridge ARI forwarding support. Without `ARIFwd`, PCIe only
+    /// decodes 3 function bits `[2:0]`, so e.g. `first_vf_offset = 4`,
+    /// `vf_stride = 1` can address at most functions `.4..7` (4 VFs).
+    pub const fn clamp_vfs_for_topology(
+        requested_vfs: u16,
+        hw_total_vfs: u16,
+        first_vf_offset: u16,
+        vf_stride: u16,
+        ari_forwarding: bool,
+    ) -> u16 {
+        let mut cap = if hw_total_vfs as usize > MAX_VF_COUNT_PER_GPU {
+            MAX_VF_COUNT_PER_GPU as u16
+        } else {
+            hw_total_vfs
+        };
+        if !ari_forwarding {
+            let non_ari_limit = if first_vf_offset >= 8 || vf_stride == 0 {
+                0
+            } else {
+                1 + (7 - first_vf_offset) / vf_stride
+            };
+            if non_ari_limit < cap {
+                cap = non_ari_limit;
+            }
+        }
+        if cap == 0 {
+            return 0;
+        }
+        if requested_vfs == 0 {
+            1
+        } else if requested_vfs > cap {
+            cap
+        } else {
+            requested_vfs
+        }
+    }
+
+    /// Clamps `requested_vfs` for GA10x (`0xbcc`, `TotalVFs=16`,
+    /// `FirstVFOffset=4`, `VFStride=1`), capping to 4 without ARI forwarding.
+    pub const fn clamp_ga10x_vfs(requested_vfs: u16, ari_forwarding: bool) -> u16 {
+        Self::clamp_vfs_for_topology(
+            requested_vfs,
+            GA10X_SRIOV_MAX_VFS,
+            GA10X_SRIOV_FIRST_VF_OFFSET,
+            GA10X_SRIOV_VF_STRIDE,
+            ari_forwarding,
+        )
+    }
+
+    /// Builds a `SriovCapConfig` for a GA10x PF whose hardware SR-IOV capability
+    /// is hidden at `0xbcc` (`FirstVFOffset=4`, `VFStride=1`, `TotalVFs=16`).
+    pub const fn ga10x_hidden(
+        ari_forwarding: bool,
+        requested_max_vfs: u16,
+        vf_bar1_bytes: u64,
+        vf_bar2_bytes: u64,
+    ) -> Self {
+        let clamped_total = Self::clamp_ga10x_vfs(requested_max_vfs, ari_forwarding);
+        Self {
+            cap_offset: GA10X_HIDDEN_SRIOV_CAP_OFFSET,
+            total_vfs: clamped_total,
+            num_vfs: 0,
+            first_vf_offset: GA10X_SRIOV_FIRST_VF_OFFSET,
+            vf_stride: GA10X_SRIOV_VF_STRIDE,
+            vf_bar1_bytes,
+            vf_bar2_bytes,
+            ctrl_reg: 0,
+        }
+    }
+
+    /// Returns `true` if `NV_XVE_PRIV_MISC_1` (`0x41c`) currently hides MSI-X (`0xc8`).
+    pub const fn is_msix_hidden_priv_misc_1(reg_val: u32) -> bool {
+        (reg_val & NV_XVE_PRIV_MISC_1_CYA_HIDE_MSIX_CAP) != 0
+    }
+
+    /// Clears `NV_XVE_PRIV_MISC_1_CYA_HIDE_MSIX_CAP` (`0x41c` bit 29) to unhide MSI-X.
+    pub const fn unhide_msix_priv_misc_1(reg_val: u32) -> u32 {
+        reg_val & !NV_XVE_PRIV_MISC_1_CYA_HIDE_MSIX_CAP
     }
 }
 
@@ -809,6 +1029,83 @@ mod tests {
     }
 
     #[test]
+    fn detect_with_passthru_matches_580_rm_hypervisor_rules() {
+        let leaf_sig = |sig: &[u8; 12], max_leaf: u32| -> [u32; 4] {
+            [
+                max_leaf,
+                u32::from_le_bytes(sig[0..4].try_into().unwrap()),
+                u32::from_le_bytes(sig[4..8].try_into().unwrap()),
+                u32::from_le_bytes(sig[8..12].try_into().unwrap()),
+            ]
+        };
+
+        // Bare metal / VGX host build.
+        let bare = detect_with_passthru_x86(false, |_| [0; 4]);
+        assert!(!bare.is_hvm && !bare.is_passthru_capable && !bare.allows_passthru());
+        assert_eq!(bare.kind, HypervisorType::Unknown);
+
+        let vgx = detect_with_passthru_x86(true, |_| panic!("VGX must skip CPUID"));
+        assert!(vgx.is_hvm && !vgx.is_passthru_capable && !vgx.allows_passthru());
+        assert_eq!(vgx.kind, HypervisorType::Unknown);
+
+        // KVM / Xen / VMware always advertise passthrough capability in 580.178.04.
+        for (sig, kind) in [
+            (b"XenVMMXenVMM", HypervisorType::Xen),
+            (b"VMwareVMware", HypervisorType::VMware),
+            (b"KVMKVMKVM\0\0\0", HypervisorType::Kvm),
+        ] {
+            let det = detect_with_passthru_x86(false, |leaf| match leaf {
+                0x4000_0000 => leaf_sig(sig, 0x4000_0001),
+                _ => [0; 4],
+            });
+            assert_eq!(det.kind, kind);
+            assert!(det.allows_passthru());
+        }
+
+        // Hyper-V `_nv012298rm` (`0xc7530`) rules:
+        // 1. max_leaf < 0x4000_0004 fails CPUID check -> neither HVM nor passthru.
+        let hv_short = detect_with_passthru_x86(false, |leaf| match leaf {
+            0x4000_0000 => leaf_sig(b"Microsoft Hv", 0x4000_0003),
+            _ => [0; 4],
+        });
+        assert_eq!(hv_short.kind, HypervisorType::HyperV);
+        assert!(!hv_short.is_hvm && !hv_short.allows_passthru());
+
+        // 2. Non-isolated partition (`ebx & 0x1000 == 0`): passthru capable.
+        let hv_plain = detect_with_passthru_x86(false, |leaf| match leaf {
+            0x4000_0000 => leaf_sig(b"Microsoft Hv", 0x4000_0005),
+            _ => [0; 4],
+        });
+        assert!(hv_plain.is_hvm && hv_plain.allows_passthru());
+
+        // 3. Isolated partition without enlightened device-passthru bit (`eax4 & 0x1000 == 0`): not capable.
+        let hv_isolated = detect_with_passthru_x86(false, |leaf| match leaf {
+            0x4000_0000 => leaf_sig(b"Microsoft Hv", 0x4000_0005),
+            0x4000_0003 => [0, 0x1000, 0, 0],
+            0x4000_0004 => [0, 0, 0, 0],
+            _ => [0; 4],
+        });
+        assert!(hv_isolated.is_hvm && !hv_isolated.allows_passthru());
+
+        // 4. Isolated partition with enlightened passthru bit (`0x4000_0004.eax & 0x1000 != 0`): capable.
+        let hv_iso_vpci = detect_with_passthru_x86(false, |leaf| match leaf {
+            0x4000_0000 => leaf_sig(b"Microsoft Hv", 0x4000_0005),
+            0x4000_0003 => [0, 0x1000, 0, 0],
+            0x4000_0004 => [0x1000, 0, 0, 0],
+            _ => [0; 4],
+        });
+        assert!(hv_iso_vpci.is_hvm && hv_iso_vpci.allows_passthru());
+
+        // 5. `0x4000_0003.ebx & 0x1001 == 1` (`CreatePartitions`, not `Isolation`): capable.
+        let hv_root = detect_with_passthru_x86(false, |leaf| match leaf {
+            0x4000_0000 => leaf_sig(b"Microsoft Hv", 0x4000_0005),
+            0x4000_0003 => [0, 0x0001, 0, 0],
+            _ => [0; 4],
+        });
+        assert!(hv_root.is_hvm && hv_root.allows_passthru());
+    }
+
+    #[test]
     fn sriov_mode_and_vf_bar_partitioning_match_580_rm() {
         let cfg = SriovModeConfig::resolve(SriovModeInput {
             sriov_capable: true,
@@ -950,6 +1247,48 @@ mod tests {
 
         assert_eq!(mgr.detach_vgpu(&u1), NvStatus::OK);
         assert_eq!(mgr.detach_vgpu(&u1), NvStatus(0x57));
+    }
+
+    #[test]
+    fn ga10x_hidden_sriov_clamping_and_msix_unhide() {
+        assert_eq!(GA10X_HIDDEN_SRIOV_CAP_OFFSET, 0x0bcc);
+        assert_eq!(GA10X_HIDDEN_ARI_CAP_OFFSET, 0x0c14);
+        assert_eq!(GA10X_HIDDEN_MSIX_CAP_OFFSET, 0x00c8);
+        assert_eq!(NV_XVE_PRIV_MISC_1_OFFSET, 0x041c);
+        assert_eq!(NV_XVE_PRIV_MISC_1_CYA_HIDE_MSIX_CAP, 1 << 29);
+
+        // Without upstream ARIFwd, GA106 FirstVFOffset=4/Stride=1 only reaches .4..7 -> max 4 VFs.
+        assert_eq!(SriovCapConfig::clamp_ga10x_vfs(16, false), 4);
+        assert_eq!(SriovCapConfig::clamp_ga10x_vfs(8, false), 4);
+        assert_eq!(SriovCapConfig::clamp_ga10x_vfs(4, false), 4);
+        assert_eq!(SriovCapConfig::clamp_ga10x_vfs(2, false), 2);
+        assert_eq!(SriovCapConfig::clamp_ga10x_vfs(0, false), 1);
+
+        // With upstream ARIFwd, up to hardware TotalVFs=16 are addressable.
+        assert_eq!(SriovCapConfig::clamp_ga10x_vfs(32, true), 16);
+        assert_eq!(SriovCapConfig::clamp_ga10x_vfs(16, true), 16);
+        assert_eq!(SriovCapConfig::clamp_ga10x_vfs(6, true), 6);
+        assert_eq!(SriovCapConfig::clamp_ga10x_vfs(0, true), 1);
+
+        let mut ga106 = SriovCapConfig::ga10x_hidden(false, 16, 256u64 << 20, 32u64 << 20);
+        assert_eq!(ga106.cap_offset, 0x0bcc);
+        assert_eq!(ga106.total_vfs, 4);
+        assert_eq!(ga106.first_vf_offset, 4);
+        assert_eq!(ga106.vf_stride, 1);
+        assert_eq!(ga106.enable_vfs(5, false), NvStatus(0x1f));
+        assert_eq!(ga106.enable_vfs(4, false), NvStatus::OK);
+        assert_eq!(
+            ga106.ctrl_reg,
+            NV_XVE_SRIOV_CTRL_VFE | NV_XVE_SRIOV_CTRL_MSE
+        );
+        ga106.disable_vfs();
+        assert_eq!(ga106.num_vfs, 0);
+
+        let hidden_val = 0x2000_0042u32;
+        assert!(SriovCapConfig::is_msix_hidden_priv_misc_1(hidden_val));
+        let unhidden = SriovCapConfig::unhide_msix_priv_misc_1(hidden_val);
+        assert!(!SriovCapConfig::is_msix_hidden_priv_misc_1(unhidden));
+        assert_eq!(unhidden, 0x0000_0042u32);
     }
 
     #[cfg(not(target_arch = "x86_64"))]

@@ -61,24 +61,26 @@ impl PcieSpeed {
     }
 
     pub const fn from_u32(raw: u32) -> Option<Self> {
-        match raw {
-            1 => Some(Self::Gen1),
-            2 => Some(Self::Gen2),
-            3 => Some(Self::Gen3),
-            4 => Some(Self::Gen4),
-            5 => Some(Self::Gen5),
-            _ => None,
+        if raw > u8::MAX as u32 {
+            return None;
+        }
+        Self::from_raw(raw as u8)
+    }
+
+    /// Raw transfer rate per lane in MT/s.
+    pub const fn mega_transfers_per_second(self) -> u32 {
+        match self {
+            Self::Gen1 => 2_500,
+            Self::Gen2 => 5_000,
+            Self::Gen3 => 8_000,
+            Self::Gen4 => 16_000,
+            Self::Gen5 => 32_000,
         }
     }
 
+    /// Whole GT/s per lane, rounded down. Use `mega_transfers_per_second` for Gen1's 2.5 GT/s.
     pub const fn gts(self) -> u8 {
-        match self {
-            Self::Gen1 => 2, // 2.5 GT/s
-            Self::Gen2 => 5,
-            Self::Gen3 => 8,
-            Self::Gen4 => 16,
-            Self::Gen5 => 32,
-        }
+        (self.mega_transfers_per_second() / 1_000) as u8
     }
 }
 
@@ -490,44 +492,120 @@ impl PcieBifState {
         io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)
     }
 
+    fn wait_for_link_training_clear(
+        io: &mut impl RegisterIo,
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<(), NvStatus> {
+        for _ in 0..200 {
+            let st = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+            if (st & LINK_STATUS_TRAINING_BIT) == 0 {
+                return Ok(());
+            }
+            delay_us(500);
+        }
+        Err(NvStatus(0x65)) // NV_ERR_TIMEOUT
+    }
+
+    fn retrain_to_effective_speed(
+        &self,
+        io: &mut impl RegisterIo,
+        before: PcieSpeed,
+        effective: PcieSpeed,
+        mut delay_us: impl FnMut(u32),
+    ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
+        let orig_lcs2 = io.read32(NV_XVE_LINK_CONTROL_STATUS_2)?;
+        io.write32(
+            NV_XVE_LINK_CONTROL_STATUS_2,
+            (orig_lcs2 & !0xf) | (effective as u32),
+        )?;
+        let mut retrain_triggered = false;
+        let result = (|| {
+            let cur1 = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+            io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
+            retrain_triggered = true;
+            Self::wait_for_link_training_clear(io, &mut delay_us)?;
+            let after = self.read_link_status(io)?.speed;
+            Ok((before, after))
+        })();
+        if result.is_err() {
+            // Once the target write succeeds, restore the original target on
+            // any subsequent error; issue a rollback retrain strobe only if
+            // restoring `orig_lcs2` succeeded and a retrain was already kicked off.
+            if io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2).is_ok() && retrain_triggered {
+                if let Ok(cur1) = io.read32(NV_XVE_LINK_CONTROL_STATUS) {
+                    let _ = io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT);
+                }
+            }
+        }
+        result
+    }
+
     /// Forces a target PCIe generation (`#168`: mining card Gen1->Gen2 / legacy host Gen3),
     /// clamping to `min(self.max_speed, upstream_max)`, polling `LINK_STATUS_TRAINING_BIT` to
-    /// completion, and rolling back to the original target speed if training times out.
+    /// completion, and attempting to restore the original target on subsequent failure.
     pub fn force_link_speed_with_retrain(
         &self,
         io: &mut impl RegisterIo,
         requested: PcieSpeed,
         upstream_max: PcieSpeed,
-        mut delay_us: impl FnMut(u32),
+        delay_us: impl FnMut(u32),
     ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
         let before = self.read_link_status(io)?.speed;
         let effective = requested.min(self.max_speed).min(upstream_max);
         if before >= effective {
             return Ok((before, before));
         }
-        let orig_lcs2 = io.read32(NV_XVE_LINK_CONTROL_STATUS_2)?;
-        io.write32(
-            NV_XVE_LINK_CONTROL_STATUS_2,
-            (orig_lcs2 & !0xf) | (effective as u32),
-        )?;
-        let cur1 = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
-        io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
-        let mut trained = false;
-        for _ in 0..200 {
-            let st = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
-            if (st & LINK_STATUS_TRAINING_BIT) == 0 {
-                trained = true;
-                break;
-            }
-            delay_us(500);
+        self.retrain_to_effective_speed(io, before, effective, delay_us)
+    }
+
+    /// Transitions the PCIe link in EITHER direction (`Gen3 -> Gen1` on P8 idle or
+    /// `Gen1 -> Gen3` on wake, `#397`), clamping to `min(self.max_speed, upstream_max)`.
+    /// Also returns the single baseline speed read on entry (`Some(before)`) when a
+    /// subsequent step fails so callers never lose the restoration baseline.
+    pub fn transition_link_speed_with_retrain_tracked(
+        &self,
+        io: &mut impl RegisterIo,
+        requested: PcieSpeed,
+        upstream_max: PcieSpeed,
+        mut delay_us: impl FnMut(u32),
+    ) -> Result<(PcieSpeed, PcieSpeed), (NvStatus, Option<PcieSpeed>)> {
+        let lcs0 = io
+            .read32(NV_XVE_LINK_CONTROL_STATUS)
+            .map_err(|st| (st, None))?;
+        let entry_speed =
+            PcieSpeed::from_raw(((lcs0 >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1);
+        let effective = requested.min(self.max_speed).min(upstream_max);
+        let before = if (lcs0 & LINK_STATUS_TRAINING_BIT) != 0 {
+            // Never report a no-op match or mid-training baseline while an earlier
+            // (e.g. rollback) retrain is still in flight: wait for training to settle
+            // and use the settled pre-change speed as `before`.
+            Self::wait_for_link_training_clear(io, &mut delay_us)
+                .map_err(|st| (st, Some(entry_speed)))?;
+            self.read_link_status(io)
+                .map_err(|st| (st, Some(entry_speed)))?
+                .speed
+        } else {
+            entry_speed
+        };
+        if before == effective {
+            return Ok((before, before));
         }
-        if !trained {
-            // Roll back target link speed on training timeout.
-            let _ = io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2);
-            return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
-        }
-        let after = self.read_link_status(io)?.speed;
-        Ok((before, after))
+        self.retrain_to_effective_speed(io, before, effective, delay_us)
+            .map(|(_, after)| (before, after))
+            .map_err(|st| (st, Some(before)))
+    }
+
+    /// Transitions the PCIe link in EITHER direction (`Gen3 -> Gen1` on P8 idle or
+    /// `Gen1 -> Gen3` on wake, `#397`), clamping to `min(self.max_speed, upstream_max)`.
+    pub fn transition_link_speed_with_retrain(
+        &self,
+        io: &mut impl RegisterIo,
+        requested: PcieSpeed,
+        upstream_max: PcieSpeed,
+        delay_us: impl FnMut(u32),
+    ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
+        self.transition_link_speed_with_retrain_tracked(io, requested, upstream_max, delay_us)
+            .map_err(|(st, _)| st)
     }
 
     /// Switches PCIe Gen1–Gen3 link speed through the GPU's XP physical layer
@@ -683,6 +761,20 @@ impl PcieBifState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn transfer_rates_preserve_gen1_precision_and_whole_gts() {
+        for (speed, mt_s, gt_s) in [
+            (PcieSpeed::Gen1, 2_500, 2),
+            (PcieSpeed::Gen2, 5_000, 5),
+            (PcieSpeed::Gen3, 8_000, 8),
+            (PcieSpeed::Gen4, 16_000, 16),
+            (PcieSpeed::Gen5, 32_000, 32),
+        ] {
+            assert_eq!(speed.mega_transfers_per_second(), mt_s);
+            assert_eq!(speed.gts(), gt_s);
+        }
+    }
+
     struct MockBifRegs {
         lcs: u32,
         lcs2: u32,
@@ -704,6 +796,127 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    struct FaultBifRegs {
+        inner: MockBifRegs,
+        fail_at: usize,
+        calls: usize,
+        rollback_writes: usize,
+        fail_rollback: bool,
+    }
+
+    impl FaultBifRegs {
+        fn new(fail_at: usize) -> Self {
+            Self {
+                inner: MockBifRegs {
+                    lcs: (16 << 20) | (1 << 16),
+                    lcs2: 0xa1,
+                },
+                fail_at,
+                calls: 0,
+                rollback_writes: 0,
+                fail_rollback: false,
+            }
+        }
+        fn check(&mut self) -> Result<(), NvStatus> {
+            self.calls += 1;
+            if self.calls == self.fail_at {
+                Err(NvStatus(0x56))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl RegisterIo for FaultBifRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.check()?;
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.check()?;
+            if offset == NV_XVE_LINK_CONTROL_STATUS_2 && value == 0xa1 {
+                self.rollback_writes += 1;
+                if self.fail_rollback {
+                    return Err(NvStatus(0x1f));
+                }
+            }
+            self.inner.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn retrain_restores_endpoint_target_after_register_errors() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        // LCS read, retrain write, first poll read, final status read.
+        for fail_at in 4..=7 {
+            let mut regs = FaultBifRegs::new(fail_at);
+            assert_eq!(
+                bif.force_link_speed_with_retrain(
+                    &mut regs,
+                    PcieSpeed::Gen3,
+                    PcieSpeed::Gen3,
+                    |_| {},
+                ),
+                Err(NvStatus(0x56)),
+            );
+            assert_eq!(regs.inner.lcs2, 0xa1, "failure at operation {fail_at}");
+            assert_eq!(regs.rollback_writes, 1);
+        }
+    }
+
+    #[test]
+    fn retrain_preserves_original_error_if_rollback_also_fails() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = FaultBifRegs::new(6);
+        regs.fail_rollback = true;
+        assert_eq!(
+            bif.force_link_speed_with_retrain(&mut regs, PcieSpeed::Gen3, PcieSpeed::Gen3, |_| {},),
+            Err(NvStatus(0x56)),
+        );
+        assert_eq!(regs.rollback_writes, 1);
+    }
+
+    #[test]
+    fn retrain_does_not_rollback_before_target_write_succeeds() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        for fail_at in 1..=3 {
+            let mut regs = FaultBifRegs::new(fail_at);
+            assert_eq!(
+                bif.force_link_speed_with_retrain(
+                    &mut regs,
+                    PcieSpeed::Gen3,
+                    PcieSpeed::Gen3,
+                    |_| {},
+                ),
+                Err(NvStatus(0x56)),
+            );
+            assert_eq!(regs.inner.lcs2, 0xa1);
+            assert_eq!(regs.rollback_writes, 0);
+        }
+    }
+
+    #[test]
+    fn retrain_register_failure_restores_endpoint_and_bridge_targets() {
+        let mut regs = FaultBifRegs::new(7);
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, None);
+        assert_eq!(bridge_tls, 1);
+        assert_eq!(regs.inner.lcs2, 0xa1);
+        assert_eq!(regs.rollback_writes, 1);
     }
 
     #[test]
@@ -1711,5 +1924,84 @@ mod tests {
             restore_xp_pcie_link_with_upstream(saved, PcieSpeed::Gen3, |_| 0, &mut regs, |_| {},),
             Err(NvStatus(0x5b))
         );
+    }
+
+    #[test]
+    fn transition_checks_training_bit_and_skips_rollback_strobe_on_restore_error() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        // 1. Even when speed transiently reports Gen3, active training must fail closed
+        //    on timeout and preserve `Some(Gen3)` as the recorded baseline.
+        let mut training_stuck = MockBifRegs {
+            lcs: LINK_STATUS_TRAINING_BIT | (3 << 16),
+            lcs2: 3,
+        };
+        let res = bif.transition_link_speed_with_retrain_tracked(
+            &mut training_stuck,
+            PcieSpeed::Gen3,
+            PcieSpeed::Gen3,
+            |_| {},
+        );
+        assert_eq!(res, Err((NvStatus(0x65), Some(PcieSpeed::Gen3))));
+
+        // 2. If LCS2 restore write fails during rollback, do NOT issue a second retrain strobe.
+        struct RestoreFailRegs {
+            lcs: u32,
+            lcs2: u32,
+            lcs2_writes: u32,
+            retrain_strobes: u32,
+            post_strobe_lcs_reads: u32,
+        }
+        impl RegisterIo for RestoreFailRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if self.retrain_strobes > 0 {
+                            self.post_strobe_lcs_reads += 1;
+                            if self.post_strobe_lcs_reads == 1 {
+                                return Err(NvStatus(0x20));
+                            }
+                        }
+                        Ok(self.lcs)
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.lcs2_writes += 1;
+                        if self.lcs2_writes >= 2 {
+                            return Err(NvStatus(0x20));
+                        }
+                        self.lcs2 = value;
+                        Ok(())
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if (value & LINK_CTRL_RETRAIN_BIT) != 0 {
+                            self.retrain_strobes += 1;
+                        }
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+        }
+        let mut rf = RestoreFailRegs {
+            lcs: 3 << 16,
+            lcs2: 3,
+            lcs2_writes: 0,
+            retrain_strobes: 0,
+            post_strobe_lcs_reads: 0,
+        };
+        let err = bif.transition_link_speed_with_retrain_tracked(
+            &mut rf,
+            PcieSpeed::Gen1,
+            PcieSpeed::Gen3,
+            |_| {},
+        );
+        assert_eq!(err, Err((NvStatus(0x20), Some(PcieSpeed::Gen3))));
+        assert_eq!(rf.lcs2_writes, 2);
+        assert_eq!(rf.retrain_strobes, 1);
     }
 }

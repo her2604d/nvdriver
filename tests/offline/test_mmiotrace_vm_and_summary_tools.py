@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
@@ -23,6 +24,23 @@ def load_module(name: str, rel_path: str):
 
 
 class TestAnalyzeMmiotrace(unittest.TestCase):
+    def test_only_assigned_memory_bars_can_own_mmio_accesses(self):
+        mod = load_module("analyze_mmiotrace", "tools/analyze_mmiotrace.py")
+        with tempfile.TemporaryDirectory() as td:
+            resource, trace = Path(td) / "resource", Path(td) / "trace"
+            resource.write_text(
+                "0x1000 0x10ff 0x101\n"       # BAR0, I/O ports
+                "0x1000 0x1fff 0x40200\n"     # BAR1, memory
+                "0x0000 0x3fff 0x20000200\n"  # BAR2, unassigned memory
+                "0x3000 0x3fff 0x10000200\n"  # BAR3, disabled memory
+            )
+            trace.write_text("W 4 1.0 1 0x1010 0xff 0x0 1\nR 4 2.0 1 0x3010 0x0 0x0 1\n")
+            result = mod.summarize(trace, "0000:01:00.0", 4, resource_file=resource)
+            self.assertEqual(result["bars"], ["BAR1 0x1000-0x1fff"])
+            phase = result["phases"]["before-first-marker"]
+            self.assertEqual(phase["other_bars"], {"BAR1 W": 1})
+            self.assertEqual(phase["writes"], {})
+
     def test_skips_corrupt_lines_and_handles_uppercase_find_and_empty_pattern(self) -> None:
         mod = load_module("analyze_mmiotrace", "tools/analyze_mmiotrace.py")
         with tempfile.TemporaryDirectory() as td:
@@ -156,10 +174,94 @@ class TestVmTools(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 mod._parse_ram_mb(bad)
 
+    def test_verify_rust_guest_resolves_compiler_like_the_build(self) -> None:
+        from unittest.mock import patch
+
+        mod = load_module("verify_rust_guest", "tools/vm/verify_rust_guest.py")
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td)
+            compiler = bin_dir / "compiler-launcher"
+            compiler.write_text("#!/bin/sh\nexit 0\n")
+            compiler.chmod(0o700)
+            rustc = bin_dir / "rustc"
+            rustc.symlink_to(compiler.name)
+            for setting in (None, "rustc", str(rustc)):
+                with self.subTest(RUSTC=setting):
+                    env = {"PATH": td}
+                    if setting is not None:
+                        env["RUSTC"] = setting
+                    with patch.dict(os.environ, env, clear=True):
+                        self.assertEqual(mod.resolve_rustc(), rustc)
+            with patch.dict(os.environ, {"PATH": td, "RUSTC": "missing-rustc"}, clear=True):
+                with self.assertRaisesRegex(SystemExit, "missing-rustc"):
+                    mod.resolve_rustc()
+
     def test_verify_rust_guest_symbol_matching(self) -> None:
         mod = load_module("verify_rust_guest", "tools/vm/verify_rust_guest.py")
         self.assertTrue(mod.has_defined_symbol("0000000000000000 T vm_rust_backing\n", "vm_rust_backing"))
         self.assertFalse(mod.has_defined_symbol("0000000000000000 T my_vm_rust_backing_helper\n", "vm_rust_backing"))
+
+    def test_guest_report_records_build_flags_only_when_supplied(self) -> None:
+        from unittest.mock import patch
+
+        mod = load_module("verify_rust_guest", "tools/vm/verify_rust_guest.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            artifacts = root / "target/vm-module"
+            artifacts.mkdir(parents=True)
+            for name in ("rust_backing.o_binary", "nv_rs_edu_test.ko"):
+                (artifacts / name).touch()
+            build_script = root / "tools/vm/build_guest_test.sh"
+            build_script.parent.mkdir(parents=True)
+            build_script.write_text('RUSTFLAGS="base flags"\n')
+            kernel = root / "kernel"
+            kernel.mkdir()
+            config = kernel / ".config"
+            config.write_text("")
+            actual = "-C opt-level=2 -Z cf-protection=branch"
+            with (
+                patch.object(mod, "R", root),
+                patch.object(mod, "run", return_value="0 T vm_rust_backing"),
+                patch.object(mod, "resolve_rustc", return_value=build_script),
+                patch.dict(os.environ, {"KERNEL_OUTPUT": str(kernel)}),
+            ):
+                for args, expected in (([f"--build-flags={actual}"], actual), ([], None)):
+                    with self.subTest(args=args), patch.object(sys, "argv", ["verify_rust_guest.py", *args]):
+                        self.assertEqual(mod.main(), 0)
+                        report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                        self.assertEqual(report["flags"], expected)
+
+                for option in ("CONFIG_SLS", "CONFIG_MITIGATION_SLS"):
+                    config.write_text(f"{option}=y\n")
+                    both = "-C target-feature=+harden-sls-ret,+harden-sls-ijmp"
+                    for flags, rc in (("", 1), ("-Ctarget-feature=+harden-sls-ret", 1),
+                                      (both, 0), (both + " -Ctarget-feature=-harden-sls-ijmp", 1)):
+                        with self.subTest(option=option, flags=flags):
+                            self.assertEqual(mod.main([f"--build-flags={flags}"]), rc)
+                config.write_text("CONFIG_X86_KERNEL_IBT=y\n")
+                self.assertEqual(mod.main([f"--build-flags={actual}"]), 1)
+                self.assertEqual(mod.main([f"--build-flags={actual} -C jump-tables=no"]), 0)
+                config.unlink()
+                self.assertEqual(mod.main([]), 1)
+                for option, instruction, check in (
+                    ("CONFIG_MITIGATION_RETHUNK", "retq", "no_naked_ret_under_rethunk"),
+                    ("CONFIG_RETHUNK", "repz ret", "no_naked_ret_under_rethunk"),
+                    ("CONFIG_RETPOLINE", "call *%rax", "no_bare_indirect_branch_under_retpoline"),
+                    ("CONFIG_MITIGATION_RETPOLINE", "notrack jmp *%rax", "no_bare_indirect_branch_under_retpoline"),
+                ):
+                    with self.subTest(option=option), patch.object(
+                        mod, "run", return_value=f"0 T vm_rust_backing\n\t{instruction}"
+                    ):
+                        config.write_text(f"{option}=y\n")
+                        self.assertEqual(mod.main([]), 1)
+                        report = json.loads((root / "reports/vm-rust-object-validation.json").read_text())
+                        self.assertFalse(report["checks"][check])
+                        config.write_text(f"# {option}=y\n")
+                        self.assertEqual(mod.main([]), 0)
+                config.write_text("CONFIG_RETHUNK=y\nCONFIG_RETPOLINE=y\n")
+                direct = "0 T vm_rust_backing\n\tjmp __x86_return_thunk\n\tcall __x86_indirect_thunk_rax"
+                with patch.object(mod, "run", return_value=direct):
+                    self.assertEqual(mod.main([]), 0)
 
 
 class TestCaptureOriginalInitKernel(unittest.TestCase):

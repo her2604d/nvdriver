@@ -4,8 +4,8 @@
  *   1. 4.5 GiB Multi-Buffer VRAM Allocation (3 x 1.5 GiB) + SM70 full-range
  *      pattern fill + 512 MiB cuMemcpyDtoD_v2 + sampled 64 KiB window digest
  *      at logical offsets 0, 512 MiB, 1.5 GiB, 3.0 GiB, 4.4 GiB.
- *   2. 2048x2048x2048 FP16->FP32 Tensor Core cublasGemmEx via libcublas.so.11.
- *   3. 64x64x64 3D C2C cufftPlan3d forward + inverse round-trip via libcufft.so.10.
+ *   2. 2048x2048x2048 FP16->FP32 Tensor Core cublasGemmEx via cuBLAS.
+ *   3. 64x64x64 3D C2C cufftPlan3d forward + inverse round-trip via cuFFT.
  *   4. 512-Node chained kernel + D2D memcpy CUDA Graph.
  *
  * Build:
@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_ptx_target.h"
+#include "cuda_parity_math_libs.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -110,7 +112,7 @@ static uint32_t expected_vram_word(uint32_t buf_id, uint32_t idx) {
  * 2) graph_lcg_step(const uint32_t *src, uint32_t *dst, uint32_t count, uint32_t step):
  *    dst[i] = (src[i] * 1664525u + 1013904223u) ^ step
  */
-static const char PTX_KERNELS[] =
+static char PTX_KERNELS[] =
     ".version 6.0\n"
     ".target sm_70\n"
     ".address_size 64\n"
@@ -191,6 +193,17 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    void *cublas = open_parity_cublas();
+    if (!cublas) {
+        fprintf(stderr, "dlopen cuBLAS failed: %s\n", dlerror());
+        return 2;
+    }
+    void *cufft = open_toolkit_library("libcufft.so.10", "libcufft.so.11", "libcufft.so.12", NULL);
+    if (!cufft) {
+        fprintf(stderr, "dlopen cuFFT failed: %s\n", dlerror());
+        return 2;
+    }
+
     CUresult (*cuInit)(unsigned int) = must_sym(libcuda, "cuInit");
     CUresult (*cuDeviceGet)(CUdevice *, int) = must_sym(libcuda, "cuDeviceGet");
     CUresult (*cuCtxCreate)(CUcontext *, unsigned int, CUdevice) = must_sym(libcuda, "cuCtxCreate_v2");
@@ -227,6 +240,7 @@ int main(int argc, char **argv) {
     CHECK_CU(cuInit(0));
     CUdevice dev = 0;
     CHECK_CU(cuDeviceGet(&dev, 0));
+    ptx_retarget_for_device(PTX_KERNELS, dev);
     CUcontext ctx = NULL;
     CHECK_CU(cuCtxCreate(&ctx, 0, dev));
 
@@ -249,81 +263,82 @@ int main(int argc, char **argv) {
     size_t free_before = 0, total_vram = 0;
     CHECK_CU(cuMemGetInfo(&free_before, &total_vram));
 
-    CUdeviceptr bufs[3] = {0, 0, 0};
-    for (int i = 0; i < 3; i++) {
-        CHECK_CU(cuMemAlloc(&bufs[i], BUF_BYTES));
-    }
-
-    size_t free_after = 0, total_vram2 = 0;
-    CHECK_CU(cuMemGetInfo(&free_after, &total_vram2));
-    int vram_drop_ok = (free_before >= free_after) && ((free_before - free_after) >= 3ULL * BUF_BYTES);
-
-    for (uint32_t i = 0; i < 3; i++) {
-        CUdeviceptr dst = bufs[i];
-        uint64_t cnt = BUF_WORDS;
-        uint32_t bid = i;
-        void *params[] = { &dst, &cnt, &bid };
-        CHECK_CU(cuLaunchKernel(fn_fill, 4096, 1, 1, 256, 1, 1, 0, NULL, params, NULL));
-    }
-    CHECK_CU(cuCtxSynchronize());
-
-    /* 512 MiB D2D copy from buf[2] + 512 MiB (logical 3.5 GiB) -> buf[0] + 512 MiB */
-    CHECK_CU(cuMemcpyDtoD(bufs[0] + D2D_OFF, bufs[2] + D2D_OFF, D2D_BYTES));
-    CHECK_CU(cuCtxSynchronize());
-
-    /* Sample 64 KiB windows at logical offsets: 0, 512 MiB, 1.5 GiB, 3.0 GiB, 4.4 GiB */
-    struct {
-        int buf_idx;
-        uint64_t byte_off;
-        uint32_t expected_buf_id;
-    } windows[5] = {
-        { 0, 0ULL,                               0u }, /* 0 */
-        { 0, 512ULL * 1024ULL * 1024ULL,         2u }, /* 512 MiB (copied from buf 2 + 512 MiB) */
-        { 1, 0ULL,                               1u }, /* 1.5 GiB */
-        { 2, 0ULL,                               2u }, /* 3.0 GiB */
-        { 2, 1434ULL * 1024ULL * 1024ULL,        2u }, /* 4.4 GiB (3.0 GiB + 1434 MiB) */
-    };
-
-    uint32_t *h_win = malloc(WIN_BYTES);
-    if (!h_win) {
-        fprintf(stderr, "malloc(WIN_BYTES) failed\n");
-        return 2;
-    }
-
-    int vram_pattern_ok = 1;
+    /* Cards that cannot hold the 4.5 GiB skip Test 1 and still run Tests 2..4. */
+    const int vram_4g_skipped = free_before < 3ULL * BUF_BYTES + 64ULL * 1024ULL * 1024ULL;
+    size_t free_after = free_before;
     uint32_t vram_4g_digest = 2166136261u;
-    for (int w = 0; w < 5; w++) {
-        memset(h_win, 0, WIN_BYTES);
-        CHECK_CU(cuMemcpyDtoH(h_win, bufs[windows[w].buf_idx] + windows[w].byte_off, WIN_BYTES));
-        uint32_t base_word_idx = (uint32_t)(windows[w].byte_off / sizeof(uint32_t));
-        for (size_t j = 0; j < WIN_WORDS; j++) {
-            uint32_t got = h_win[j];
-            uint32_t exp = expected_vram_word(windows[w].expected_buf_id, base_word_idx + (uint32_t)j);
-            if (got != exp) {
-                if (vram_pattern_ok) {
-                    fprintf(stderr, "VRAM mismatch win=%d j=%zu got=0x%08x exp=0x%08x\n",
-                            w, j, got, exp);
-                }
-                vram_pattern_ok = 0;
-            }
-            vram_4g_digest = fnv1a_update_u32(vram_4g_digest, got);
+    int vram_4g_ok = 0;
+    if (!vram_4g_skipped) {
+        CUdeviceptr bufs[3] = {0, 0, 0};
+        for (int i = 0; i < 3; i++) {
+            CHECK_CU(cuMemAlloc(&bufs[i], BUF_BYTES));
         }
-    }
-    free(h_win);
 
-    for (int i = 0; i < 3; i++) {
-        CHECK_CU(cuMemFree(bufs[i]));
+        size_t total_vram2 = 0;
+        CHECK_CU(cuMemGetInfo(&free_after, &total_vram2));
+        int vram_drop_ok = (free_before >= free_after) && ((free_before - free_after) >= 3ULL * BUF_BYTES);
+
+        for (uint32_t i = 0; i < 3; i++) {
+            CUdeviceptr dst = bufs[i];
+            uint64_t cnt = BUF_WORDS;
+            uint32_t bid = i;
+            void *params[] = { &dst, &cnt, &bid };
+            CHECK_CU(cuLaunchKernel(fn_fill, 4096, 1, 1, 256, 1, 1, 0, NULL, params, NULL));
+        }
+        CHECK_CU(cuCtxSynchronize());
+
+        /* 512 MiB D2D copy from buf[2] + 512 MiB (logical 3.5 GiB) -> buf[0] + 512 MiB */
+        CHECK_CU(cuMemcpyDtoD(bufs[0] + D2D_OFF, bufs[2] + D2D_OFF, D2D_BYTES));
+        CHECK_CU(cuCtxSynchronize());
+
+        /* Sample 64 KiB windows at logical offsets: 0, 512 MiB, 1.5 GiB, 3.0 GiB, 4.4 GiB */
+        struct {
+            int buf_idx;
+            uint64_t byte_off;
+            uint32_t expected_buf_id;
+        } windows[5] = {
+            { 0, 0ULL,                               0u }, /* 0 */
+            { 0, 512ULL * 1024ULL * 1024ULL,         2u }, /* 512 MiB (copied from buf 2 + 512 MiB) */
+            { 1, 0ULL,                               1u }, /* 1.5 GiB */
+            { 2, 0ULL,                               2u }, /* 3.0 GiB */
+            { 2, 1434ULL * 1024ULL * 1024ULL,        2u }, /* 4.4 GiB (3.0 GiB + 1434 MiB) */
+        };
+
+        uint32_t *h_win = malloc(WIN_BYTES);
+        if (!h_win) {
+            fprintf(stderr, "malloc(WIN_BYTES) failed\n");
+            return 2;
+        }
+
+        int vram_pattern_ok = 1;
+        for (int w = 0; w < 5; w++) {
+            memset(h_win, 0, WIN_BYTES);
+            CHECK_CU(cuMemcpyDtoH(h_win, bufs[windows[w].buf_idx] + windows[w].byte_off, WIN_BYTES));
+            uint32_t base_word_idx = (uint32_t)(windows[w].byte_off / sizeof(uint32_t));
+            for (size_t j = 0; j < WIN_WORDS; j++) {
+                uint32_t got = h_win[j];
+                uint32_t exp = expected_vram_word(windows[w].expected_buf_id, base_word_idx + (uint32_t)j);
+                if (got != exp) {
+                    if (vram_pattern_ok) {
+                        fprintf(stderr, "VRAM mismatch win=%d j=%zu got=0x%08x exp=0x%08x\n",
+                                w, j, got, exp);
+                    }
+                    vram_pattern_ok = 0;
+                }
+                vram_4g_digest = fnv1a_update_u32(vram_4g_digest, got);
+            }
+        }
+        free(h_win);
+
+        for (int i = 0; i < 3; i++) {
+            CHECK_CU(cuMemFree(bufs[i]));
+        }
+        vram_4g_ok = vram_drop_ok && vram_pattern_ok;
     }
-    int vram_4g_ok = vram_drop_ok && vram_pattern_ok;
 
     /* =========================================================================
      * Test 2: 2048x2048x2048 FP16->FP32 Tensor Core cublasGemmEx
      * ========================================================================= */
-    void *cublas = dlopen("libcublas.so.11", RTLD_NOW);
-    if (!cublas) {
-        fprintf(stderr, "dlopen(libcublas.so.11) failed: %s\n", dlerror());
-        return 2;
-    }
     typedef void *cublasHandle_t;
     int (*cublasCreate)(cublasHandle_t *) = must_sym(cublas, "cublasCreate_v2");
     int (*cublasDestroy)(cublasHandle_t) = must_sym(cublas, "cublasDestroy_v2");
@@ -431,11 +446,6 @@ int main(int argc, char **argv) {
     /* =========================================================================
      * Test 3: 64x64x64 3D C2C cufftPlan3d Forward + Inverse Round-Trip
      * ========================================================================= */
-    void *cufft = dlopen("libcufft.so.10", RTLD_NOW);
-    if (!cufft) {
-        fprintf(stderr, "dlopen(libcufft.so.10) failed: %s\n", dlerror());
-        return 2;
-    }
     typedef int cufftHandle;
     int (*cufftPlan3d)(cufftHandle *, int, int, int, int) = must_sym(cufft, "cufftPlan3d");
     int (*cufftExecC2C)(cufftHandle, void *, void *, int) = must_sym(cufft, "cufftExecC2C");
@@ -597,14 +607,15 @@ int main(int argc, char **argv) {
     CHECK_CU(cuModuleUnload(mod));
     CHECK_CU(cuCtxDestroy(ctx));
 
-    int passed = vram_4g_ok && gemm2048_ok && cufft3d_ok && graph512_ok;
+    int passed = (vram_4g_skipped || vram_4g_ok) && gemm2048_ok && cufft3d_ok && graph512_ok;
     printf("{\"passed\":%s,"
-           "\"vram_total_bytes\":%zu,\"vram_free_before\":%zu,\"vram_free_after\":%zu,"
+           "%s\"vram_total_bytes\":%zu,\"vram_free_before\":%zu,\"vram_free_after\":%zu,"
            "\"vram_4g_ok\":%s,\"vram_4g_digest\":\"0x%08x\","
            "\"gemm2048_ok\":%s,\"gemm2048_digest\":\"0x%08x\","
            "\"cufft3d_ok\":%s,\"cufft3d_digest\":\"0x%08x\","
            "\"graph512_ok\":%s,\"graph512_digest\":\"0x%08x\"}\n",
            passed ? "true" : "false",
+           vram_4g_skipped ? "\"vram_4g_skipped\":true," : "",
            total_vram, free_before, free_after,
            vram_4g_ok ? "true" : "false", vram_4g_digest,
            gemm2048_ok ? "true" : "false", gemm2048_digest,

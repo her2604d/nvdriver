@@ -1,13 +1,14 @@
 // LD_PRELOAD shim: records every ioctl a userspace process sends to /dev/nvidia* as JSON lines.
 // It only reads the caller's memory (before and after the real ioctl); it changes nothing.
 //
-//   gcc -shared -fPIC -O1 -o nv_ioctl_capture.so nv_ioctl_capture.c -ldl
+//   gcc -shared -fPIC -O1 -pthread -o nv_ioctl_capture.so nv_ioctl_capture.c -ldl
 //   NV_CAPTURE_OUT=/path/capture.jsonl LD_PRELOAD=./nv_ioctl_capture.so <workload>
 //
 // Per record: seq, tid, dev, request, nr, rc, errno, "in" (top-level struct before), "out" (after),
 // and for RM_CONTROL (0x2a) / RM_ALLOC (0x2b) the nested parameter buffer "pin"/"pout".
-// Nested pointers inside a parameter buffer are not followed. UVM requests carry no size in the
-// request number, so up to 512 readable bytes are dumped.
+// Nested pointers inside a parameter buffer are not followed. Set NV_CAPTURE_UVM_ABI
+// to 580 or 620 to capture known UVM blocks and rm_status. Otherwise keep the
+// original 512-byte fallback for unencoded requests.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -19,6 +20,7 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 static FILE *out;
@@ -28,12 +30,50 @@ static pthread_once_t out_once = PTHREAD_ONCE_INIT;
 static unsigned long seq;
 static int (*real_ioctl)(int, unsigned long, ...);
 
+static int uvm_abi;
+
+enum { RM_TOP_MAX = 1024, UVM_TOP_MAX = 512 };
+
+enum { RM_ALLOC_EVENT_PARAMS = 24 }; /* NV0005_ALLOC_PARAMETERS */
+
+struct uvm_layout { size_t size, status; };
+
+/* CUDA replay subset of uvm_ioctl.h and uvm_linux_ioctl.h. */
+static struct uvm_layout uvm_layout_for(unsigned long request) {
+    switch (request) {
+    case 0x30000001: return (struct uvm_layout){16, 8}; /* INITIALIZE */
+    case 0x17: /* CREATE_RANGE_GROUP */
+    case 0x18: /* DESTROY_RANGE_GROUP */
+        if (uvm_abi == 580) return (struct uvm_layout){16, 8};
+        break;
+    case 0x19: return (struct uvm_layout){32, 28}; /* REGISTER_GPU_VASPACE */
+    case 0x1a: return (struct uvm_layout){20, 16}; /* UNREGISTER_GPU_VASPACE */
+    case 0x1b: return (struct uvm_layout){56, 48}; /* REGISTER_CHANNEL */
+    /* FREE and UNREGISTER_CHANNEL can switch layout per open file.
+     * A process-wide ABI setting cannot identify their status offsets. */
+    case 0x21: return (struct uvm_layout){9264, 9260}; /* MAP_EXTERNAL_ALLOCATION */
+    case 0x25: return (struct uvm_layout){40, 36}; /* REGISTER_GPU */
+    case 0x26: return (struct uvm_layout){20, 16}; /* UNREGISTER_GPU */
+    case 0x27: /* PAGEABLE_MEM_ACCESS */
+    case 0x4b: return (struct uvm_layout){8, 4}; /* MM_INITIALIZE */
+    case 0x41: return (struct uvm_layout){40, 32}; /* MAP_DYNAMIC_PARALLELISM_REGION */
+    case 0x44: return (struct uvm_layout){9248, 9240}; /* ALLOC_SEMAPHORE_POOL */
+    case 0x46: return (struct uvm_layout){24, 20}; /* PAGEABLE_MEM_ACCESS_ON_GPU */
+    case 0x48: /* VALIDATE_VA_RANGE */
+    case 0x49: return (struct uvm_layout){24, 16}; /* CREATE_EXTERNAL_RANGE */
+    }
+    return (struct uvm_layout){0};
+}
+
 static void resolve_real_ioctl(void) {
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
 }
 
 static void open_capture_out(void) {
     const char *path = getenv("NV_CAPTURE_OUT");
+    const char *abi = getenv("NV_CAPTURE_UVM_ABI");
+    if (abi && strcmp(abi, "580") == 0) uvm_abi = 580;
+    if (abi && strcmp(abi, "620") == 0) uvm_abi = 620;
     out = fopen(path ? path : "/dev/stderr", "a");
     if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
 }
@@ -104,10 +144,14 @@ int ioctl(int fd, unsigned long req, ...) {
     int is_rm = type == 'F';
     int is_drm = type == 'd';
     int is_nvkms = type == 'm';
-    size_t cap = (is_rm || is_drm || is_nvkms) ? size : 512;
-    if (cap > 1024) cap = 1024;
+    int is_uvm = uvm_abi && (strcmp(dev, "/dev/nvidia-uvm") == 0 ||
+                             strcmp(dev, "/dev/nvidia-rs-uvm") == 0);
+    struct uvm_layout uvm = is_uvm ? uvm_layout_for(req) : (struct uvm_layout){0};
+    size_t cap = uvm.size ? uvm.size : (is_rm || is_drm || is_nvkms ? size : 512);
+    size_t limit = uvm.size ? UVM_TOP_MAX : RM_TOP_MAX;
+    if (cap > limit) cap = limit;
 
-    static __thread unsigned char top_in[1024], top_out[1024], pin[1 << 16], pout[1 << 16];
+    static __thread unsigned char top_in[RM_TOP_MAX], top_out[RM_TOP_MAX], pin[1 << 16], pout[1 << 16];
     size_t top_in_n = 0, plen = 0;
     uint64_t pptr = 0;
     if (out) {
@@ -123,6 +167,13 @@ int ioctl(int fd, unsigned long req, ...) {
             } else if (nr == 0x2b && size < 48 && top_in_n >= 28) {
                 memcpy(&pptr, top_in + 16, 8);
                 memcpy(&l, top_in + 24, 4);
+            }
+            if (nr == 0x2b && !l && pptr && top_in_n >= 16) {
+                uint32_t class;
+                memcpy(&class, top_in + 12, sizeof class);
+                /* A zero paramsSize lets RM choose the class's fixed layout. */
+                if (class == 0x05 || class == 0x79)
+                    l = RM_ALLOC_EVENT_PARAMS;
             }
             if (pptr != 0) {
                 plen = l > sizeof pin ? sizeof pin : l;
@@ -144,15 +195,20 @@ int ioctl(int fd, unsigned long req, ...) {
     size_t pin_n = plen ? safe_read((void *)(uintptr_t)pptr, pin, plen) : 0;
 
     errno = saved_errno;
+    struct timespec ts0 = {0, 0}, ts1 = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
     int rc = real_ioctl(fd, req, arg);
     int err = errno;
+    clock_gettime(CLOCK_MONOTONIC, &ts1);
+    long long dur_ns = (long long)(ts1.tv_sec - ts0.tv_sec) * 1000000000LL + (long long)(ts1.tv_nsec - ts0.tv_nsec);
+    if (dur_ns < 0) dur_ns = 0;
 
     if (out) {
         size_t top_out_n = safe_read(arg, top_out, cap);
         size_t pout_n = plen ? safe_read((void *)(uintptr_t)pptr, pout, plen) : 0;
         pthread_mutex_lock(&lock);
-        fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dev\":\"",
-                seq++, (long)syscall(SYS_gettid));
+        fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dur_ns\":%lld,\"dev\":\"",
+                seq++, (long)syscall(SYS_gettid), dur_ns);
         json_str(dev);
         fprintf(out, "\",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
                 req, nr, rc, rc < 0 ? err : 0);
@@ -160,6 +216,19 @@ int ioctl(int fd, unsigned long req, ...) {
         fprintf(out, "\",\"out\":\"");
         hex(top_out, top_out_n);
         fprintf(out, "\"");
+        if (uvm.size && rc == 0 && top_out_n == cap) {
+            uint32_t status;
+            /* Keep the 512-byte capture limit. For large blocks only read the
+             * trailing status word after a successful call. */
+            int have = uvm.status + sizeof status <= top_out_n;
+            if (have)
+                memcpy(&status, top_out + uvm.status, sizeof status);
+            else
+                have = safe_read((const void *)((uintptr_t)arg + uvm.status),
+                                 &status, sizeof status) == sizeof status;
+            if (have)
+                fprintf(out, ",\"rm_status\":%u", status);
+        }
         if (plen) {
             fprintf(out, ",\"pin\":\"");
             hex(pin, pin_n);

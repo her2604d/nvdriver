@@ -12,6 +12,30 @@ LEAVE = {"kind": "cuda_leave", "tid": 1, "name": "cuInit", "result": 0}
 
 
 class InitApiOutcomeTests(unittest.TestCase):
+    def test_select_a_specific_status_snapshot_in_a_shared_bundle(self):
+        def snapshot(evidence_id, events):
+            return {"operation": "frida_session_status", "evidence_id": evidence_id,
+                    "normalized_result": {"messages_truncated": False,
+                                          "messages": [{"payload": event} for event in events]}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "overflow-aware-init-calls.txt").touch()
+            bundle = {"records": [snapshot("early", [ENTER]), snapshot("final", [ENTER, LEAVE])]}
+            (root / "rea-evidence-bundle.json").write_text(json.dumps(bundle))
+            command = [sys.executable, str(SCRIPT), str(root)]
+            ambiguous = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(ambiguous.returncode, 0)
+            self.assertIn("--frida-evidence-id", ambiguous.stderr)
+            self.assertFalse((root / "live-initialization-timeline.json").exists())
+            wrong = subprocess.run([*command, "--frida-evidence-id", "missing"], capture_output=True, text=True)
+            self.assertNotEqual(wrong.returncode, 0)
+            self.assertIn("missing", wrong.stderr)
+            subprocess.run([*command, "--frida-evidence-id", "final"], capture_output=True, check=True)
+            timeline = json.loads((root / "live-initialization-timeline.json").read_text())
+            self.assertIs(timeline["api_success"], True)
+            self.assertEqual(timeline["rea_evidence"][0], "final")
+
     def outcome(self, events, *, truncated=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

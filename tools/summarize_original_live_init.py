@@ -28,6 +28,7 @@ def api_outcome(events, truncated):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Summarize REA Frida phases and bounded original-driver PT observations")
     parser.add_argument("report_directory", type=pathlib.Path)
+    parser.add_argument("--frida-evidence-id", help="select one frida_session_status record in a multi-record bundle")
     args = parser.parse_args(argv)
     p = args.report_directory
     bundle_path = p / 'rea-evidence-bundle.json'
@@ -42,9 +43,17 @@ def main(argv=None):
     records = b.get('records') if isinstance(b, dict) else None
     if not isinstance(records, list):
         raise SystemExit(f"evidence bundle missing records list: {bundle_path}")
-    r = next((rec for rec in records if isinstance(rec, dict) and rec.get('operation') == 'frida_session_status'), None)
-    if r is None:
+    statuses = [rec for rec in records if isinstance(rec, dict) and rec.get('operation') == 'frida_session_status']
+    if not statuses:
         raise SystemExit(f"evidence bundle has no frida_session_status record: {bundle_path}")
+    if args.frida_evidence_id is not None:
+        statuses = [rec for rec in statuses if rec.get('evidence_id') == args.frida_evidence_id]
+        if not statuses:
+            raise SystemExit(f"no frida_session_status record with evidence ID {args.frida_evidence_id!r}")
+    if len(statuses) != 1:
+        ids = ', '.join(str(rec.get('evidence_id')) for rec in statuses)
+        raise SystemExit(f"ambiguous frida_session_status records ({ids}); select one with --frida-evidence-id")
+    r = statuses[0]
     norm = r.get('normalized_result', {})
     payloads = [x.get('payload', {}) for x in norm.get('messages', []) if isinstance(x, dict)]
     api = [x for x in payloads if isinstance(x, dict) and x.get('kind') in ('cuda_enter', 'cuda_leave', 'stdout')]
@@ -79,11 +88,11 @@ def main(argv=None):
                 k = re.search(r'code (\d+): (.*)', line)
                 errors[k.group(0) if k else 'unknown'] += 1
                 continue
-            m = re.search(r'(\d+\.\d+):.*? ([0-9a-f]+) (_nv\d+rm)\+[^ ]+ .*?=> ([0-9a-f]+) ([^ +]+)\+([^ ]+)', line)
+            m = re.search(r'(\d+)\.(\d{1,9}):.*? ([0-9a-f]+) (_nv\d+rm)\+[^ ]+ .*?=> ([0-9a-f]+) ([^ +]+)\+([^ ]+)', line)
             if not m:
                 continue
-            t, ip, sym, addr, dest, off = m.groups()
-            ns = int(t.replace('.', ''))
+            seconds, fraction, ip, sym, addr, dest, off = m.groups()
+            ns = int(seconds + fraction.ljust(9, '0'))
             phase = None  # Recorder did not request CLOCK_MONOTONIC; do not join clock domains.
             e = {
                 'time_perf_ns': ns,

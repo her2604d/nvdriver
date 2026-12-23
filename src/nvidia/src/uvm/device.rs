@@ -18,8 +18,8 @@
 //!   allocated (they go with the subdevice);
 //! * the NVLink recovery flag is never set, so the NVLink tear-down never runs.
 //!
-//! Not reproduced (refused): architectures other than Volta, and SMC partitions on a GPU
-//! with MIG in use.
+//! Not reproduced (refused): architectures other than Volta (`0x140` GV100 and `0x150`
+//! GV11B, both of which take `VOLTA_USERMODE_A`), and SMC partitions on a GPU with MIG in use.
 use super::gpu_ops::{
     find_device_classes, AllocParams, CpuMapping, DeviceClasses, GpuInfo, RmApi, Session,
     Unavailable, MAX_CLASSES,
@@ -30,6 +30,17 @@ use nv_rs_abi::NvStatus;
 
 /// GPU_ARCHITECTURE_VOLTA.
 pub const ARCH_VOLTA: u32 = 0x140;
+/// GPU_ARCHITECTURE_VOLTA2 (`NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GV11B`, Tegra194 iGPU).
+/// Volta but not Turing, so gpuDeviceMapUsermodeRegion still allocates `VOLTA_USERMODE_A`
+/// (the T194 profile's `usermode_class` in `gpu::chip_arch`), and queryFbInfo takes its
+/// zero-FB early return because the integrated GPU has no vidmem.
+pub const ARCH_VOLTA2: u32 = 0x150;
+/// Whether nvGpuOpsDeviceCreate is reproduced for this `NV2080_CTRL_MC_ARCH_INFO`
+/// architecture: GV100 and GV11B, the two that map the `VOLTA_USERMODE_A` region.
+pub const fn reproduced_arch(arch: u32) -> bool {
+    matches!(arch, ARCH_VOLTA | ARCH_VOLTA2)
+}
+
 /// NV_MAX_DEVICES and NV_MAX_SUBDEVICES.
 pub const MAX_DEVICES: usize = 32;
 pub const MAX_SUBDEVICES: usize = 8;
@@ -763,10 +774,10 @@ pub fn device_create(
         return Ok(Err(result));
     }
     let arch = work.devices.device(device.at.0)?.arch;
-    if arch != ARCH_VOLTA {
+    if !reproduced_arch(arch) {
         work.rm_device_destroy(&device)?;
         return Err(Unavailable(
-            "nvGpuOpsDeviceCreate is reproduced for Volta (architecture 0x140) only",
+            "nvGpuOpsDeviceCreate is reproduced for Volta (architecture 0x140/0x150) only",
         ));
     }
     let result = work.rm_subdevice_create(&mut device)?;
@@ -884,4 +895,19 @@ pub fn device_destroy(
     };
     work.destroy(&device)?;
     Ok(status::OK)
+}
+
+#[cfg(test)]
+mod arch_tests {
+    use super::*;
+
+    #[test]
+    fn device_create_reproduces_gv100_and_gv11b_only() {
+        assert!(reproduced_arch(0x140));
+        // Tegra194 GV11B: `(PMC_BOOT_0 0x15b0_00a2 >> 20) & 0x1f0`.
+        assert!(reproduced_arch((0x15b0_00a2u32 >> 20) & 0x1f0));
+        for arch in [0x110, 0x120, 0x130, 0x160, 0x170, 0x190, 0x1b0] {
+            assert!(!reproduced_arch(arch), "arch {arch:#x}");
+        }
+    }
 }

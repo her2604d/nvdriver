@@ -1,0 +1,104 @@
+# Open PR Triage Against the 580.178.04 Operation Inventory (#381 Phase 3)
+
+This report maps every open pull request in `nvdriver/nvdriver` against the closed-world
+operation inventory in [`reports/parity_ledger_580.json`](../reports/parity_ledger_580.json)
+and [`docs/PARITY_LEDGER.md`](PARITY_LEDGER.md).
+
+## Summary
+
+- **Total open PRs triaged:** 87
+- **Missing / Partial Operation:** 0
+- **Correction to Ported Operation:** 69
+- **Out of Scope (tooling, VM harness, docs, packaging, post-580 vGPU/SR-IOV):** 18
+
+## Open PR Mapping Table
+
+| PR | Author | Title | Triage Category | Inventory Domain / Row(s) | Notes |
+|---:|---|---|---|---|---|
+| #682 | `@MadeITG` | rmapi/mmu: add opt-in GTT system-memory spillover and LRU VRAM eviction (#618) | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #679 | `@MadeITG` | rmapi: validate capDescriptor for SMC config and monitor sessions | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #677 | `@14NGiestas` | rmapi: ACPI _ROM VBIOS fallback & Maxwell channel USERD / CE2 GRCE runlist | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #674 | `@Selten23` | Pascal P100/P104 pre-GSP follow-up: GP100 core clock plan, geometry/RAM-type correctness, modpost pin gate | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #673 | `@Lolzen` | vm: initramfs mirrors host library-directory links, prefers busybox.static, powers off through sysrq | Out of Scope | tooling / docs / tests / vm | Non-driver tooling, VM harness, tests, or documentation |
+| #672 | `@phamid` | feat(tools): reference-text gate mode in hbm_gate (fixed-seed whole-text compare, #1) | Out of Scope | tooling / docs / tests / vm | Non-driver tooling, VM harness, tests, or documentation |
+| #671 | `@brauliobo` | tools/vm: add disposable QEMU/KVM SR-IOV/vGPU Vulkan/OpenGL test harness | Out of Scope | tooling / docs / tests / vm | Non-driver tooling, VM harness, tests, or documentation |
+| #670 | `@brauliobo` | sriov: add GA10x PCIe SR-IOV ftrace reveal, VF-safe BAR1 ReBAR handling, and hypervisor helpers | Out of Scope | vgpu / sriov (post-580 extension) | SR-IOV / vGPU mediator extension beyond base 580.178.04 inventory |
+| #669 | `@brauliobo` | vgpu: add pure-Rust VgpuMediator core and unit tests | Out of Scope | vgpu / sriov (post-580 extension) | SR-IOV / vGPU mediator extension beyond base 580.178.04 inventory |
+| #668 | `@brauliobo` | rmapi/memory: add Turing+ compression/ZBC PTE attrs, noncontig fast-path, and registry helpers | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #667 | `@brauliobo` | kernel: add GSP Radix3/queue DMA adapter, fast BAR0/BAR1 MMIO helpers, and KernelVec helpers | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #666 | `@brauliobo` | gpu: extend CE scrubber with Ampere 16B-remap patterns and add R620 firmware releases | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #665 | `@brauliobo` | mmu/v2_map: add Turing+ 5-level MMU v2 page-table mapper with rollback journal | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #664 | `@brauliobo` | gpu/gsp_hs_falcon: add GA102/GA106 HS-Falcon loader, FWSEC parser, and bootloader runner | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #663 | `@brauliobo` | gpu/nvkv: add R620 GMCAPI header and NVKV wire codec | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #662 | `@brauliobo` | tools: add offline MIT GSP boot-firmware extractor and unit tests | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #661 | `@brauliobo` | build/tools: forward LLVM to kbuild, preserve major-195 nodes, and trim GV100 WPR stack | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #659 | `@s-b-repo` | feat: full open DRM/NVKMS stack, 620.85.02 support, and an O(1) RM resource index (audit round) | Correction to Ported Operation | nvkms_ioctls / drm_ioctls / subsystem_operations | Display / modeset / DRM path refinement |
+| #658 | `@packysauce` | feat(display): emulated NVC67D engine model (display series 1/3) | Correction to Ported Operation | nvkms_ioctls / drm_ioctls / subsystem_operations | Display / modeset / DRM path refinement |
+| #656 | `@GrowDev1` | rmapi: print paramsSize in the rt RM_CONTROL dmesg line | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #654 | `@GrowDev1` | ga100: boot the A100 PCIe 40 GB on master | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #652 | `@phamid` | diagnostics: debugfs runtime-park injection and state nodes | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #651 | `@phamid` | v100: default the P0 GPC NDIV to the boot floor (0 = 555 MHz) | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #648 | `@gdevenyi` | fermi: add opt-in GF106 (0x0dc4) bring-up, per-FBPA VRAM sizing, and thermal telemetry | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #645 | `@gdevenyi` | gm107: extract netlist 0x1147e08, boot non-secure FECS/GPCCS, and save golden GR context | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #644 | `@GrowDev1` | perf(uvm/rmapi): batch host DMA lookups and index the allocation and DMA-map registries | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #643 | `@gdevenyi` | maxwell: MMU v1 page tables, BAR1 USERD, RAMFC, and 8-byte FIFO runlists | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #642 | `@Lolzen` | kernel: remove dead code; the PMU readiness wrappers build only for the codegen audit | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #641 | `@almharba` | bringup: add opt-in first-open/remove path tracing | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #640 | `@almharba` | docs: clarify per-arch bring-up stages and Stage 3b handover | Out of Scope | tooling / docs / tests / vm | Non-driver tooling, VM harness, tests, or documentation |
+| #635 | `@Scottcjn` | gv100: two-phase CE auto-config with stock's full 20-record table (#500 Option 1) | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #632 | `@LIghtJUNction` | fix(gsp): constrain automatic R580 firmware fallback to missing files | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #626 | `@morebrackets` | ga10x: roll back DMA VA record when post_map_memory_dma fails | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #625 | `@GrowDev1` | rmapi: allow admin callers to allocate SMC config and monitor sessions | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #617 | `@Scottcjn` | mmu/vram: size Maxwell framebuffer as the sum of per-FBPA CSTATUS (#615, #245) | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #612 | `@randomchaos7800-hub` | fix(gpu-nice): stop the 250 ms worker spinning on nv_rs_rmapi_lock | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #611 | `@randomchaos7800-hub` | fix(mmu): wait for PRI_FIFO_EMPTY to be set after Maxwell/Pascal TLB invalidate | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #600 | `@PiercingXX` | uvm_bridge: apply the RM dup share policy to user handles | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #599 | `@jlodew0` | fix(rmapi): admit physical GP100 capacity before limits; never publish the synthetic fallback to a cold GP100 | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #594 | `@BlivionIaG` | gpu(gv11b): add pure no_std runtime PM resume ordering and fault-recovery state machine | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #593 | `@BlivionIaG` | uvm(gv11b): accept arch 0x150 (GV11B) in Volta UVM device, class map, zero-FB info, and 4-LCE caps | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #568 | `@randomchaos7800-hub` | uvm: honor GPU_CACHEABLE system memory and evict L2 on unmap/free (pre-GSP launch stall) | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #566 | `@teskalabs-bot` | rmapi: charge a shared file host pin once, not once per process (fixes vLLM Host KV, fixes #523) | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #556 | `@Lightningbulb2` | GSP-RM: map all video memory through a short BAR1 (desktop without Resizable BAR) | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #554 | `@alistairskirk` | GP104 (GTX 1070 Ti): GR bring-up fix, Boost 3.0, GDDR5 MCLK P0 incl. cold boot (stacked on gp102-1080ti / #545) | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #549 | `@forkymcforkface` | pascal: normalize disabled WPR bounds during teardown (stacked on #545) | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #545 | `@randomchaos7800-hub` | GP102 (GTX 1080 Ti): CUDA runtime on #332 (replaces #411's #358 stack) | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #540 | `@LIghtJUNction` | R580 milestone: AUR install and verified CUDA on RTX 4060 Laptop | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #534 | `@Xeon-V` | GV100: five-command VOLT sequence with the captured payload (Voyager, draft) | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #530 | `@randomchaos7800-hub` | GP102 (GTX 1080 Ti): GPU Boost 3.0 core clocks to stock's 1961 MHz (stacked on #483) | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #529 | `@jimdawdy-hub` | rmapi/uvm: honor PCIe peer disable and DMA-map BAR1 for the requesting GPU | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #525 | `@bromt9` | pwr: validate InfoROM PWR bounds and locate the VBIOS power table | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #524 | `@randomchaos7800-hub` | pcie: retrain pre-GSP links through the XP block so Pascal leaves Gen1 (refs #168) | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #502 | `@CasinoRankr` | Install missing R580 Ada boot firmware before driver unload | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #497 | `@woodsonl` | uninstall.sh: unbind the GPU before rmmod nvidia_rs | Out of Scope | tooling / docs / misc | Repository infrastructure / packaging / docs |
+| #496 | `@LIghtJUNction` | R580: validation reports and evidence | Out of Scope | tooling / docs / misc | Repository infrastructure / packaging / docs |
+| #495 | `@LIghtJUNction` | R580: Arch CUDA milestone and driver documentation | Out of Scope | tooling / docs / tests / vm | Non-driver tooling, VM harness, tests, or documentation |
+| #494 | `@LIghtJUNction` | R580: CUDA replay and development validation tools | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #493 | `@woodsonl` | ga10x: log LibOS log rings and boot-time print events on a boot timeout | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #483 | `@randomchaos7800-hub` | GP102: PMU fan curve and memory-clock thermal safety net (stacked on #476) | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #482 | `@ThingsCouldGetDicey` | fix(bench): reject silent CUDA copy corruption before reporting bandwidth | Out of Scope | tooling / docs / tests / vm | Non-driver tooling, VM harness, tests, or documentation |
+| #476 | `@randomchaos7800-hub` | GP102 (GTX 1080 Ti): CUDA boost and GDDR5X memory clock at 5505 MHz (stacked on #411) | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #465 | `@s-b-repo` | Harden kernel slab growth and run the production audit gate | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #463 | `@s-b-repo` | Add GGUF model and CUDA training diagnostics | Out of Scope | tooling / docs / misc | Repository infrastructure / packaging / docs |
+| #461 | `@s-b-repo` | Harden ioctl capture, replay, and VFIO guest results | Out of Scope | vgpu / sriov (post-580 extension) | SR-IOV / vGPU mediator extension beyond base 580.178.04 inventory |
+| #459 | `@s-b-repo` | Add standalone production bad-pattern and reachability audits | Out of Scope | tooling / docs / tests / vm | Non-driver tooling, VM harness, tests, or documentation |
+| #445 | `@ThingsCouldGetDicey` | RFC: cross-distribution rebootless graphics upgrade transaction and recovery gates | Out of Scope | tooling / docs / tests / vm | Non-driver tooling, VM harness, tests, or documentation |
+| #442 | `@Fardid021` | GSP-RM: many CUDA processes at once (short BAR1, object tables) | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #441 | `@BlivionIaG` | drm(gv11b): add opt-in tegra_gv11b=1 render-only platform DRM node | Correction to Ported Operation | nvkms_ioctls / drm_ioctls / subsystem_operations | Display / modeset / DRM path refinement |
+| #435 | `@BlivionIaG` | kernel-open(gv11b): add opt-in firmware bundle loader, sysmem BAR2 bind, and platform IRQ handlers | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #433 | `@randomchaos7800-hub` | gp10x: run the NVDEC VPR scrubber when the VBIOS leaves VPR locked | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #418 | `@ThingsCouldGetDicey` | perf(rmapi): avoid redundant allocation token scans before wraparound | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #417 | `@Fardid021` | GB20x: Vulkan on a GB205 (display common, inline-to-memory, attribute CB) | Correction to Ported Operation | nvkms_ioctls / drm_ioctls / subsystem_operations | Display / modeset / DRM path refinement |
+| #411 | `@randomchaos7800-hub` | Pascal CUDA runtime on GP102 / GTX 1080 Ti (stacked on #358) | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #408 | `@ThingsCouldGetDicey` | feat(tools): read-only installation preflight for build and GPU ownership diagnostics | Out of Scope | tooling / docs / tests / vm | Non-driver tooling, VM harness, tests, or documentation |
+| #407 | `@ThingsCouldGetDicey` | fix(install): preserve stock NVIDIA services and device aliases during coexistence | Out of Scope | tooling / docs / misc | Repository infrastructure / packaging / docs |
+| #403 | `@ThingsCouldGetDicey` | perf(rmapi): compile-time index for global fallback control lookup | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #400 | `@ThingsCouldGetDicey` | perf(rmapi): eliminate redundant control-cache lookup with reproducible paired benchmark | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #394 | `@ChrisMythos` | rmapi_node: pin OS descriptors in one pin_user_pages call and walk the fd table only for device allocations | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #391 | `@ChrisMythos` | uvm: route the 620.73.04 parameter blocks when the RM node reports 620 | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #390 | `@ChrisMythos` | uvm: split a valid 2 MiB PTE before a 4 KiB write inside its window | Correction to Ported Operation | uvm_ioctls / uvm_ioctls_620 / subsystem_operations | UVM / MMU / page-table behavior refinement |
+| #378 | `@darkmaniac7` | feat(ga100): Ampere GA100 / CMP 170HX GSP-RM 580/615 bring-up, 8-lane CE scrubber, 80 GiB BAR1, AMD EPYC static BAR1 P2P, VMM IPC, and HBM2e DDLL | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #358 | `@festeraeb` | Extend the Pascal CUDA runtime to GP104 and GP106 (stacked on #332) | Correction to Ported Operation | rm_control_table_580 / rmapi_escapes / rm_classes / subsystem_operations | RM control / chip-arch / kernel lifecycle refinement |
+| #338 | `@Christiannilo` | pre-gsp/gm206: serve the recorded silicon class list, CE caps, GR controls, and FIFO topology (106-class translation diverges from stock) | Correction to Ported Operation | gsp_rm_rpcs / firmware_commands | Firmware / GSP-RM / pre-GSP bring-up & RPC refinement |
+| #332 | `@mstsirkin` | Enable GP107 CUDA runtime and automatic boost | Correction to Ported Operation | rm_control_table_580 / subsystem_operations | Driver core / kernel adapter refinement |
+| #143 | `@s-b-repo` | audit: add production gate and harden capture, VFIO, and AI diagnostics | Out of Scope | vgpu / sriov (post-580 extension) | SR-IOV / vGPU mediator extension beyond base 580.178.04 inventory |
+| #113 | `@nouritsu` | nix: flake that swaps nvdriver in under NixOS's hardware.nvidia | Out of Scope | tooling / docs / misc | Repository infrastructure / packaging / docs |

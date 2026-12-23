@@ -4,6 +4,7 @@
 //! Every handler here was decompiled from `nv-kernel.o_binary` via Ghidra REA and
 //! cross-checked against Unicorn x86_64 execution on GV100 `OBJGPU`. All handlers and
 //! [`dispatch`] are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes.
+use crate::le;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -275,6 +276,14 @@ pub const CMD_CLS_A083_0105: u32 = 0xa083_0105;
 pub const CMD_CLS_A083_0106: u32 = 0xa083_0106;
 /// `_nv047022rm` (32 B): GV100 REA-verified [T5_GV100_REA].
 pub const CMD_CLS_A0BC_0101: u32 = 0xa0bc_0101;
+
+/// NVENC UPDATE_INFO's timestampBuffer (+24) of 16 B entries: its entry count (+16) when the pointer is
+/// null exactly when the count is 0 and the entries fit 580's 1 MiB embedded-copy cap.
+pub fn nvenc_update_info_entries(params: &[u8]) -> Option<u32> {
+    let count = le::u32(params, 16);
+    ((count == 0) == (le::u64(params, 24) == 0) && count <= 0x1_0000).then_some(count)
+}
+
 /// `_nv047021rm` (984 B): GV100 REA-verified [T5_GV100_REA].
 pub const CMD_CLS_A0BC_0102: u32 = 0xa0bc_0102;
 /// `_nv047027rm` (992 B): GV100 REA-verified [T5_GV100_REA].
@@ -478,46 +487,13 @@ pub const CMD_CLS_CBCB_0101: u32 = 0xcbcb_0101;
 /// `_nv042181rm` (676 B): GV100 REA-verified [T5_GV100_REA].
 pub const CMD_CLS_CBCB_0102: u32 = 0xcbcb_0102;
 
-#[inline(never)]
-fn get_u32(params: &[u8], off: usize) -> u32 {
-    if off + 4 > params.len() {
-        return 0;
-    }
-    u32::from_le_bytes([
-        params[off],
-        params[off + 1],
-        params[off + 2],
-        params[off + 3],
-    ])
-}
-
-#[inline(never)]
-fn put_u16(params: &mut [u8], off: usize, v: u16) {
-    if off + 2 <= params.len() {
-        let b = v.to_le_bytes();
-        params[off] = b[0];
-        params[off + 1] = b[1];
-    }
-}
-
-#[inline(never)]
-fn put_u32(params: &mut [u8], off: usize, v: u32) {
-    if off + 4 <= params.len() {
-        let b = v.to_le_bytes();
-        params[off] = b[0];
-        params[off + 1] = b[1];
-        params[off + 2] = b[2];
-        params[off + 3] = b[3];
-    }
-}
-
 /// `0x00f80103` (`_nv044155rm`): clears `u16@0x808`, returns `INVALID_ARGUMENT`.
 #[inline(never)]
 fn cls_00f8_0103(params: &mut [u8]) -> NvStatus {
     if params.len() < 0x80a {
         return status::INVALID_PARAM_STRUCT;
     }
-    put_u16(params, 0x808, 0);
+    le::set::u16(params, 0x808, 0);
     status::INVALID_ARGUMENT
 }
 
@@ -527,7 +503,7 @@ fn cls_00f8_0104(params: &mut [u8]) -> NvStatus {
     if params.len() < 0x20a {
         return status::INVALID_PARAM_STRUCT;
     }
-    put_u16(params, 0x208, 0);
+    le::set::u16(params, 0x208, 0);
     status::INVALID_ARGUMENT
 }
 
@@ -547,8 +523,8 @@ fn cls_2082_0101(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if get_u32(params, 0) == 0xdead_beef {
-        put_u32(params, 0, 0xf0f0_f0f0);
+    if le::get::u32(params, 0).unwrap_or(0) == 0xdead_beef {
+        le::set::u32(params, 0, 0xf0f0_f0f0);
         status::OK
     } else {
         NvStatus(0xffff)
@@ -561,7 +537,7 @@ fn cls_c365_0105(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put_u32(params, 0, 0);
+    le::set::u32(params, 0, 0);
     status::OK
 }
 

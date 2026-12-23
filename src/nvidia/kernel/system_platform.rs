@@ -16,7 +16,6 @@ use nv_rs_core::mmu::{
 unsafe extern "C" {
     fn nv_rs_clock_store_process_context() -> bool;
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
-    fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
 }
 struct Stored {
     references: AtomicU32,
@@ -91,21 +90,7 @@ impl SystemPlatform {
         Ok(())
     }
     pub fn close(&mut self) -> Result<(), i32> {
-        let Some(pointer) = self.pointer else {
-            return Ok(());
-        };
-        if !unsafe { nv_rs_clock_store_process_context() } {
-            return Err(-11);
-        }
-        if unsafe { pointer.as_ref().references.load(Ordering::Acquire) } != 1 {
-            return Err(-16);
-        }
-        let status = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
-        if status != 0 {
-            return Err(status);
-        }
-        self.pointer = None;
-        Ok(())
+        crate::system_os::release(&mut self.pointer, |stored| &stored.references)
     }
 }
 impl PlatformReference {

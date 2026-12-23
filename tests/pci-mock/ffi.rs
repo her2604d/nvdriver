@@ -65,6 +65,11 @@ mod clock {
 
 unsafe extern "C" {
     fn nv_rs_fixture_owner() -> *mut c_void;
+    fn nv_rs_fixture_command_read_error(error: i32);
+    fn nv_rs_fixture_bus_master_enabled() -> bool;
+    fn nv_rs_fixture_bus_master_clears() -> u32;
+    fn nv_rs_pci_revoke_bus_master_for_suspend(pci: *mut c_void);
+    fn nv_rs_pci_clear_suspend_dma_revoked(pci: *mut c_void) -> bool;
     fn nv_rs_fixture_queries() -> u32;
     fn nv_rs_fixture_balanced() -> bool;
     fn nv_rs_fixture_clean() -> bool;
@@ -94,6 +99,30 @@ unsafe extern "C" {
 #[test]
 fn actual_pci_and_fifo_owners_preserve_reference_and_irq_boundaries() {
     let mut owner = unsafe { pci::LinuxPci::from_probe(nv_rs_fixture_owner()).unwrap() };
+    let mut boot_bus_master = pci::BootBusMaster::default();
+    unsafe {
+        let generation = pci::nv_rs_pci_suspend_dma_gen(owner.token());
+        nv_rs_fixture_command_read_error(-5);
+        assert_eq!(boot_bus_master.enable(owner.token()), Err(-5));
+        assert!(nv_rs_fixture_bus_master_enabled());
+        assert_eq!(boot_bus_master.confirm_disabled_for_gen(owner.token(), generation), Err(-5));
+        assert!(!nv_rs_fixture_bus_master_enabled());
+        assert!(boot_bus_master.may_be_enabled());
+        nv_rs_fixture_command_read_error(0);
+        assert_eq!(boot_bus_master.confirm_disabled_for_gen(owner.token(), generation), Ok(()));
+        assert!(!boot_bus_master.may_be_enabled());
+
+        boot_bus_master.enable(owner.token()).unwrap();
+        nv_rs_pci_revoke_bus_master_for_suspend(owner.token());
+        assert!(nv_rs_pci_clear_suspend_dma_revoked(owner.token()));
+        owner.bus_master(true).unwrap();
+        let clears = nv_rs_fixture_bus_master_clears();
+        assert_eq!(boot_bus_master.confirm_disabled_for_gen(owner.token(), generation), Err(pci::ESTALE));
+        assert_eq!(nv_rs_fixture_bus_master_clears(), clears);
+        assert!(nv_rs_fixture_bus_master_enabled());
+        owner.bus_master(false).unwrap();
+    }
+
     let address = PciAddress {
         domain: i32::MAX as u32,
         bus: 255,

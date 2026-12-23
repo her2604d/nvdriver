@@ -6,6 +6,8 @@
 //! cross-checked bit-for-bit against the original GV100 `OBJGPU` in Unicorn. All handlers
 //! and [`dispatch`] are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and
 //! buffer clears use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
+use crate::le::idx::{put_u32, u32 as get_u32};
+use crate::rmapi::ctrl_common::{zero_and_return, zero_slice};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -306,37 +308,6 @@ pub const CMD_VOLT_F2_F214: u32 = 0x2080_f214;
 /// `_nv058702rm` (9220 B): GV100 REA-verified (`st0=0x40`, `stA=0x40`).
 pub const CMD_VOLT_F2_F219: u32 = 0x2080_f219;
 
-#[inline(always)]
-fn get_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline(always)]
-fn put_u32(buf: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    let mut i = 0;
-    while i < 4 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-#[inline(never)]
-fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
-    if params.len() < len {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(&mut params[..len]);
-    ret
-}
-
 /// `0x20804003` (`_nv058675rm`): `u32@4 > 0x80` -> `INVALID_ARGUMENT`, `0` -> `OK`.
 #[inline(never)]
 fn vgpu_4003(params: &mut [u8]) -> NvStatus {
@@ -365,17 +336,10 @@ fn clk_9063(params: &mut [u8]) -> NvStatus {
 }
 
 /// `0x2080a027` (`_nv058535rm`): `u32@8 > 0x20 || u32@0x20c > 0x20` -> `INVALID_ARGUMENT`,
-/// else `NOT_SUPPORTED`.
+/// else `NOT_SUPPORTED`; the same checks as `0x2080a09f` (`_nv058418rm`).
 #[inline(never)]
 fn perf_check_counts_a027(params: &mut [u8]) -> NvStatus {
-    if params.len() < 0x210 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 8) > 0x20 || get_u32(params, 0x20c) > 0x20 {
-        status::INVALID_ARGUMENT
-    } else {
-        status::NOT_SUPPORTED
-    }
+    super::ctrl_ext2::perf_check_counts_a09f(params)
 }
 
 /// `0x2080a06b` (`_nv058419rm`): validates counts `u32@4 <= 16`, `u32@8 <= 32`, `u32@12 <= 32`

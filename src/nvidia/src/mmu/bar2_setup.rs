@@ -22,6 +22,8 @@
 //! produced. The caller must hold the GPU attached and out of reset, own the
 //! framebuffer ranges named by the plan, and serialize every PRAMIN user.
 use super::{bar2, pramin, ramin, Aperture, Architecture, Protection, Pte, K4};
+use crate::gpu::gr_golden::is_pri_error;
+use crate::rmapi::status::INVALID_STATE;
 use nv_rs_abi::NvStatus;
 
 /// Status of an expired original timeout check.
@@ -29,6 +31,7 @@ pub const TIMEOUT: NvStatus = NvStatus(0x65);
 /// Value of NV_PBUS_BAR2_BLOCK the bind writes is `bar2::encode_bind`.
 const BAR2_BLOCK: u32 = 0x1714;
 const BIND_STATUS: u32 = 0x1710;
+const BAR2_BIND_BUSY: u32 = 0xc;
 const WINDOW: u32 = 0x1700;
 const PRAMIN: u32 = 0x70_0000;
 const PRAMIN_BYTES: u64 = 0x10_0000;
@@ -128,6 +131,30 @@ pub enum Error {
     /// The level-2 cache service failed; the test mapping was removed again.
     Cache(NvStatus),
 }
+/// The status the BAR1/BAR2 users of this module return for `error`: the
+/// status a register, wait or cache step carried, [`TIMEOUT`] for an expired
+/// loop, and an invalid argument for everything else.
+pub fn status(error: Error) -> NvStatus {
+    match error {
+        Error::Register(status) | Error::Wait(_, status) | Error::Cache(status) => status,
+        Error::Timeout(_) => TIMEOUT,
+        _ => NvStatus::INVALID_ARGUMENT,
+    }
+}
+
+/// Byte offset of the entry of `va` in page level `level`: 0 the root with
+/// four entries, 1 and 2 the directories of 8-byte entries, 3 the dual
+/// directory of 16-byte entries, 4 a page table.
+pub fn entry_offset(level: usize, va: u64) -> u32 {
+    (match level {
+        0 => (va >> 47 & 3) * 8,
+        1 => (va >> 38 & 0x1ff) * 8,
+        2 => (va >> 29 & 0x1ff) * 8,
+        3 => (va >> 21 & 0xff) * 16,
+        _ => (va >> 12 & 0x1ff) * 8,
+    }) as u32
+}
+
 impl From<pramin::Error> for Error {
     fn from(error: pramin::Error) -> Self {
         Self::Window(error)
@@ -463,7 +490,7 @@ impl Plan {
         Some(self.page_tables() + self.table_index(slot)? * self.table_bytes)
     }
     fn entry(&self, va: u64) -> Result<u64, Error> {
-        Ok(self.table(va >> 21).ok_or(Error::Layout)? + ((va >> 12) & 0x1ff) * 8)
+        Ok(self.table(va >> 21).ok_or(Error::Layout)? + super::leaf_entry_offset(va))
     }
     /// BAR2 offset of a page-level word once the levels are mapped.
     fn level_offset(&self, address: u64) -> u32 {
@@ -628,16 +655,23 @@ fn bind<I: Io>(io: &mut I, plan: &Plan) -> Result<(), Error> {
     )
     .map_err(|_| Error::Address)?;
     io.write32(BAR2_BLOCK, value).map_err(Error::Register)?;
+    wait_for_bind(io, false)
+}
+
+fn wait_for_bind<I: Io>(io: &mut I, checked: bool) -> Result<(), Error> {
     io.write_combine_flush();
     io.timeout_start(Wait::Bind);
     let mut last = NvStatus::OK;
-    while io.read32(BIND_STATUS).map_err(Error::Register)? & 0xc != 0 {
+    loop {
+        let word = read_bind_register(io, BIND_STATUS, checked)?;
+        if word & BAR2_BIND_BUSY == 0 {
+            return Ok(());
+        }
         if last == TIMEOUT {
             return Err(Error::Timeout(Wait::Bind));
         }
         last = io.timeout_check(Wait::Bind);
     }
-    Ok(())
 }
 
 /// 018613 through 039553: flush register write and poll.
@@ -864,6 +898,10 @@ impl Plan {
     pub fn entry_offset(&self, va: u64) -> Result<u32, Error> {
         Ok(self.level_offset(self.entry(va)?))
     }
+    /// VRAM physical address of the leaf PTE for `va`, usable via PRAMIN even after BAR2 CPU unmap.
+    pub fn entry_vram_phys(&self, va: u64) -> Result<u64, Error> {
+        self.entry(va)
+    }
 }
 pub fn page_entry(page: u64) -> Result<u64, Error> {
     mapped_entry(page)
@@ -907,10 +945,29 @@ pub fn teardown<I: Io>(io: &mut I, window: &mut pramin::Window, plan: &Plan) -> 
 
 /// The register tail of 039604 alone.
 pub fn unbind<I: Io>(io: &mut I) -> Result<(), Error> {
-    let value = io.read32(BAR2_BLOCK).map_err(Error::Register)?;
+    unbind_readback(io, false).map(|_| ())
+}
+
+pub fn unbind_checked<I: Io>(io: &mut I) -> Result<(), Error> {
+    if unbind_readback(io, true)? & 0x8000_0000 != 0 {
+        return Err(Error::Register(NvStatus::STATE_IN_USE));
+    }
+    wait_for_bind(io, true)
+}
+
+fn unbind_readback<I: Io>(io: &mut I, checked: bool) -> Result<u32, Error> {
+    let value = read_bind_register(io, BAR2_BLOCK, checked)?;
     io.write32(BAR2_BLOCK, value & 0x7fff_ffff)
         .map_err(Error::Register)?;
-    io.read32(BAR2_BLOCK).map(|_| ()).map_err(Error::Register)
+    read_bind_register(io, BAR2_BLOCK, checked)
+}
+
+fn read_bind_register<I: Io>(io: &mut I, register: u32, checked: bool) -> Result<u32, Error> {
+    let word = io.read32(register).map_err(Error::Register)?;
+    if checked && is_pri_error(word) {
+        return Err(Error::Register(INVALID_STATE));
+    }
+    Ok(word)
 }
 
 #[cfg(test)]

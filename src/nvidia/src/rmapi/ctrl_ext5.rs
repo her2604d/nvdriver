@@ -6,6 +6,8 @@
 //! cross-checked against the GV100 `OBJGPU` in Unicorn. All handlers and [`dispatch`]
 //! are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and buffer clears
 //! use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
+use crate::le::idx::{put_u32, u32 as get_u32};
+use crate::rmapi::ctrl_common::{zero_and_return, zero_slice};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -20,14 +22,14 @@ pub const CMD_DEV_FIFO_1107: u32 = 0x0080_1107;
 /// `_nv022242rm` -> fwd `0x00802003` (32 B): GV100 REA-verified [T3_FORWARDER] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_FIFO_1108: u32 = 0x0080_1108;
 /// `_nv022236rm` (48 B): GV100 REA-verified [T1_UNICORN] (`st0=0x40`, `stA=0x40`).
-pub const CMD_DEV_FIFO_1109: u32 = 0x0080_1109;
+pub const CMD_DEV_GR_CAPS_V2: u32 = 0x0080_1109;
 /// `_nv022173rm` (304 B): GV100 REA-verified [T5_GV100_UNSUP] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_FB_1303: u32 = 0x0080_1303;
 /// `_nv022185rm` -> `_nv022186rm` (12 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_FIFO17_1707: u32 = 0x0080_1707;
 /// `_nv022189rm` -> `_nv022190rm` (12 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_FIFO17_170E: u32 = 0x0080_170e;
-/// `_nv022181rm` (2 B): GV100 REA-verified [T1_UNICORN] (`st0=0x1f`, `stA=0x1f`).
+/// `_nv022181rm`: device FIFO capabilities returned inline.
 pub const CMD_DEV_FIFO17_1713: u32 = 0x0080_1713;
 /// `_nv022193rm` -> `_nv022194rm` (16396 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_FIFO17_1714: u32 = 0x0080_1714;
@@ -478,37 +480,6 @@ pub const CMD_INTERNAL_0B_0B04: u32 = 0x2080_0b04;
 /// `_nv058202rm` (16352 B): GV100 REA-verified [T2_INTERNAL_0x80] (`st0=0x56`, `stA=0x56`).
 pub const CMD_INTERNAL_0B_0B05: u32 = 0x2080_0b05;
 
-#[inline(always)]
-fn get_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline(always)]
-fn put_u32(buf: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    let mut i = 0;
-    while i < 4 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-#[inline(never)]
-fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
-    if params.len() < len {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(&mut params[..len]);
-    ret
-}
-
 /// `0x00802007` (`_nv022235rm`): `params[0] == 0` -> `INVALID_REQUEST` (`0x3f`),
 /// else `INVALID_STATE` (`0x40`) on GV100.
 #[inline(never)]
@@ -593,14 +564,35 @@ fn internal_0abf(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x00801713` (`_nv022181rm`): writes GV100 FIFO engine caps `[6, 32]`, returns `OK`.
+/// `0x00801713` (`_nv022181rm` -> `_nv013941rm` -> `_nv040294rm`): FIFO caps, returns `OK`.
+///
+/// Byte 0 is `0x06` (PCI_PB | VID_PB) on bare metal. Byte 1 comes from KernelFifo flags
+/// that the property initializer `_nv005792rm` sets per chip:
+/// - `kfifo+0x44c` (`0x10`, HAS_HOST_LB_OVERFLOW_BUG_1667921): GM10x/GM20x (`0x6d417a6`);
+/// - `kfifo+0x44d` (`0x20`, MULTI_VAS_PER_CHANGRP): GV100 only, from mask `0xf9f8ffe8`
+///   (`0x6d41915`); both are 0 on GP100..GP108 (`0x6d418a8`, `0x6d418af`, `0x6d419a9`).
+///
+/// The attach-only Unicorn worlds answer `[0x06, 0x10]` (GM107) and `[0x06, 0x20]` (GV100).
+/// The mask evidence covers ChipHal 0x18..0x23 (GM107..GV100); any other architecture
+/// keeps the previous GV100 answer, which is not verified for it (e.g. GV11B, Kepler).
+///
+/// Not modelled (bare-metal values assumed): byte 0 is `0x02` instead of `0x06` when
+/// `gpu+0x52f7` is set, and gains `0x80` on a virtual function (`gpu+0xe00`) unless
+/// `gpu+0x53f8` is set; `kfifo+0x453` adds byte 0 `0x40`; `kfifo+0x454` and `kfifo+0x452` add
+/// byte 1 `0x01` and `0x40` (`_nv005792rm` writes neither). Only the device method
+/// (`gpu.rs`) answers this control, with the chip's architecture; the batch dispatch has no
+/// arm for it, so no caller can get a chip-blind answer.
 #[inline(never)]
-fn dev_fifo_1713(params: &mut [u8]) -> NvStatus {
+pub(super) fn fifo_caps_v2(architecture: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 2 {
         return status::INVALID_PARAM_STRUCT;
     }
-    params[0] = 6;
-    params[1] = 32;
+    params[0] = 0x06;
+    params[1] = match architecture {
+        0x110 | 0x120 => 0x10,
+        0x130 => 0x00,
+        _ => 0x20,
+    };
     status::OK
 }
 
@@ -775,7 +767,6 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     let st = match cmd {
         CMD_DEV_GPU_0294 | CMD_GPU_0140 => zero_and_return(params, 4, status::OK),
         CMD_DEV_FIFO17_1707 => dev_fifo_1707(params),
-        CMD_DEV_FIFO17_1713 => dev_fifo_1713(params),
         CMD_DEV_FIFO17_1714 => dev_fifo_1714(params),
         CMD_DEV_INTERNAL_2007 => {
             if params.is_empty() {
@@ -798,7 +789,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_GPU_015F => gpu_015f(params),
         CMD_GPU_016B => gpu_016b(params),
         CMD_GPU_016C => gpu_016c(params),
-        CMD_GPU_0188 | CMD_MC_0809 => zero_and_return(params, 8, status::OK),
+        CMD_MC_0809 => zero_and_return(params, 8, status::OK),
         CMD_GPU_018B => gpu_018b(params),
         CMD_I2C_0601 | CMD_I2C_0602 | CMD_I2C_0603 | CMD_I2C_0604 => i2c_0601_0604(params),
         CMD_MC_0808 => zero_and_return(params, 44, status::OK),
@@ -815,9 +806,9 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         | CMD_INTERNAL_0A58
         | CMD_INTERNAL_0A9B => status::INVALID_ARGUMENT,
         CMD_DEV_INTERNAL_2004 => status::INVALID_REQUEST,
-        CMD_DEV_FIFO_1109 | CMD_GPU_01A2 | CMD_GPU_01E5 | CMD_INTERNAL_0A06 | CMD_INTERNAL_0A0E
-        | CMD_INTERNAL_0A37 | CMD_INTERNAL_0A38 | CMD_INTERNAL_0A39 | CMD_INTERNAL_0A3A
-        | CMD_INTERNAL_0A3B | CMD_INTERNAL_0A6D => status::INVALID_STATE,
+        CMD_DEV_GR_CAPS_V2 | CMD_GPU_01A2 | CMD_GPU_01E5 | CMD_INTERNAL_0A06
+        | CMD_INTERNAL_0A0E | CMD_INTERNAL_0A37 | CMD_INTERNAL_0A38 | CMD_INTERNAL_0A39
+        | CMD_INTERNAL_0A3A | CMD_INTERNAL_0A3B | CMD_INTERNAL_0A6D => status::INVALID_STATE,
         CMD_DEV_GPU_028D
         | CMD_DEV_GPU_0297
         | CMD_DEV_FIFO_1107

@@ -60,12 +60,23 @@ def main(argv=None) -> None:
         'let cases: &[([u8;48],[u8;48],usize,usize)] = &[',
     ]
     aa = [x for x in rows if int(x['request'], 16) & 65535 == 0x462B]
+    if len(aa) != 221:
+        raise SystemExit(f'expected 221 allocation wrappers, found {len(aa)}')
+    nonnull = 0
     for x in aa:
+        before = bytes.fromhex(x['before'])
+        if len(before) != 48 or len(bytes.fromhex(x['after'])) != 48:
+            raise SystemExit('expected 48-byte allocation wrappers')
+        # RmAlloc.params is the little-endian pointer at bytes 16..24.
+        if any(before[16:24]):
+            nonnull += 1
         code.append(
             '(' + _arr(x['before']) + ',' + _arr(x['after'])
             + ',' + str(len(bytes.fromhex(x['params_before'])))
             + ',' + str(len(bytes.fromhex(x['params_after']))) + '),'
         )
+    if nonnull != 203:
+        raise SystemExit(f'expected 203 allocations with a parameter pointer, found {nonnull}')
     code += [
         '];let mut nonnull=0; for(before,after,nb,na) in cases { let b=RmAlloc::decode(before).unwrap();let a=RmAlloc::decode(after).unwrap(); assert_eq!(b.params_size,0);assert_eq!(a.status,0);let n=resources::parameter_size(b.class,b.params!=0).unwrap() as usize;assert_eq!(n,*nb);assert_eq!(n,*na); if b.params!=0 {nonnull+=1;} }assert_eq!(cases.len(),221);assert_eq!(nonnull,203);}',
         '#[test] fn recorded_policy_queries() {',
@@ -89,7 +100,11 @@ def main(argv=None) -> None:
 
     target = ROOT / 'src/nvidia/tests/recorded_trace.rs'
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text('\n'.join(code) + '\n', encoding='utf-8')
+    formatted = subprocess.check_output(
+        [find_rustfmt(), '--edition', '2024', '--emit', 'stdout', '--config-path', str(ROOT / 'rustfmt.toml')],
+        input='\n'.join(code) + '\n', text=True,
+    )
+    target.write_text(formatted, encoding='utf-8')
     report = ROOT / 'reports/trace-fixture-provenance.json'
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(
@@ -106,7 +121,6 @@ def main(argv=None) -> None:
         + '\n',
         encoding='utf-8',
     )
-    subprocess.run([find_rustfmt(), '--edition', '2024', str(target)], check=True)
 
 
 if __name__ == '__main__':

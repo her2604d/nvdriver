@@ -47,9 +47,53 @@ def fill_pattern(buf, seed, count_u32):
     return vals
 
 
+def run_scatter_sgemm(cuda, cublas, handle, base, chunk, b_scale, label):
+    n = 256
+    a_period, b_period = 17, 13
+    matrix = ctypes.c_float * (n * n)
+    mat_bytes = ctypes.sizeof(matrix)
+    # A straddles the nominal join, B lies below it, and C lies above it.
+    va_a = base + chunk - mat_bytes // 2
+    va_b = base + chunk - 2 * mat_bytes
+    va_c = base + chunk + mat_bytes
+    a_host = matrix(*[((i % a_period) - 8) * 0.125 for i in range(n * n)])
+    b_host = matrix(*[((i % b_period) - 6) * b_scale for i in range(n * n)])
+    c_host = matrix()
+    # A missing kernel store or download must leave a distinguishable value.
+    ctypes.memset(c_host, 0xFF, mat_bytes)  # FP32 NaNs
+    check_cu(cuda.cuMemcpyHtoD_v2(va_a, a_host, mat_bytes), f"H2D {label} A")
+    check_cu(cuda.cuMemcpyHtoD_v2(va_b, b_host, mat_bytes), f"H2D {label} B")
+    check_cu(cuda.cuMemcpyHtoD_v2(va_c, c_host, mat_bytes), f"H2D {label} C")
+    alpha, beta = ctypes.c_float(1.0), ctypes.c_float(0.0)
+    check_cublas(
+        cublas.cublasSgemm_v2(
+            handle, 0, 0, n, n, n, ctypes.byref(alpha), va_a, n, va_b, n,
+            ctypes.byref(beta), va_c, n,
+        ),
+        f"cublasSgemm_v2 {label}",
+    )
+    check_cu(cuda.cuCtxSynchronize(), f"cuCtxSynchronize {label}")
+    check_cu(cuda.cuMemcpyDtoH_v2(c_host, va_c, mat_bytes), f"D2H {label} C")
+    # A's rows and B's columns repeat. Compute each distinct dot product
+    # once, then check every word in the column-major result.
+    reference = [
+        [sum(a_host[row + k * n] * b_host[k + col * n] for k in range(n))
+         for row in range(a_period)] for col in range(b_period)
+    ]
+    max_err = 0.0
+    for i, got in enumerate(c_host):
+        col, row = divmod(i, n)
+        expected = reference[col % b_period][row % a_period]
+        err = abs(got - expected)
+        if not math.isfinite(got) or err > 1e-3:
+            raise RuntimeError(f"{label} mismatch at ({row},{col}): got={got} ref={expected}")
+        max_err = max(max_err, err)
+    return max_err
+
+
 def main():
     cuda = load_lib(["libcuda.so.1", "libcuda.so"])
-    cublas = load_lib(["libcublas.so.12", "libcublas.so.11", "libcublas.so"])
+    cublas = load_lib(["libcublas.so.12", "libcublas.so.11", "libcublas.so.13", "libcublas.so"])
 
     cuda.cuInit.argtypes = [ctypes.c_uint]
     cuda.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
@@ -196,43 +240,7 @@ def main():
         raise RuntimeError("scatter D2D mismatch")
     print("SCATTER_MEMCPY_OK")
 
-    # Run real cuBLAS SGEMM whose matrices straddle the physical segment boundary at `chunk`!
-    n = 256
-    mat_bytes = n * n * 4  # 256 KiB
-    # Place A straddling `chunk - 128 KiB .. chunk + 128 KiB`, B in segment 0, C in segment 1.
-    va_a = big.value + chunk - mat_bytes // 2
-    va_b = big.value + chunk - 2 * mat_bytes
-    va_c = big.value + chunk + mat_bytes
-    a_host = (ctypes.c_float * (n * n))(*[((i % 17) - 8) * 0.125 for i in range(n * n)])
-    b_host = (ctypes.c_float * (n * n))(*[((i % 13) - 6) * 0.25 for i in range(n * n)])
-    c_host = (ctypes.c_float * (n * n))()
-    check_cu(cuda.cuMemcpyHtoD_v2(va_a, a_host, mat_bytes), "H2D SGEMM A")
-    check_cu(cuda.cuMemcpyHtoD_v2(va_b, b_host, mat_bytes), "H2D SGEMM B")
-    alpha = ctypes.c_float(1.0)
-    beta = ctypes.c_float(0.0)
-    check_cublas(
-        cublas.cublasSgemm_v2(
-            handle, 0, 0, n, n, n,
-            ctypes.byref(alpha), va_a, n, va_b, n,
-            ctypes.byref(beta), va_c, n,
-        ),
-        "cublasSgemm_v2 cross-boundary",
-    )
-    check_cu(cuda.cuCtxSynchronize(), "cuCtxSynchronize")
-    check_cu(cuda.cuMemcpyDtoH_v2(c_host, va_c, mat_bytes), "D2H SGEMM C")
-    # Spot-check 16 elements against CPU column-major SGEMM reference.
-    max_err = 0.0
-    for row in (0, 17, 127, 255):
-        for col in (0, 31, 128, 255):
-            ref = 0.0
-            for k in range(n):
-                ref += a_host[row + k * n] * b_host[k + col * n]
-            got = c_host[row + col * n]
-            err = abs(got - ref)
-            if err > max_err:
-                max_err = err
-            if not math.isfinite(got) or err > 1e-3:
-                raise RuntimeError(f"SGEMM mismatch at ({row},{col}): got={got} ref={ref} err={err}")
+    max_err = run_scatter_sgemm(cuda, cublas, handle, big.value, chunk, 0.25, "SGEMM")
     print(f"SCATTER_CUBLAS_SGEMM_OK max_err={max_err:.2e}")
 
     # Confirm pinned blockers B and D were untouched!
@@ -266,6 +274,9 @@ def main():
     class CUmemAccessDesc(ctypes.Structure):
         _fields_ = [("location", CUmemLocation), ("flags", ctypes.c_int)]
 
+    cuda.cuMemGetAllocationGranularity.argtypes = [
+        ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(CUmemAllocationProp), ctypes.c_int,
+    ]
     cuda.cuMemCreate.argtypes = [
         ctypes.POINTER(ctypes.c_uint64),
         ctypes.c_size_t,
@@ -300,14 +311,26 @@ def main():
     prop.type = 1  # CU_MEM_ALLOCATION_TYPE_PINNED
     prop.requestedHandleTypes = 0
     prop.location = CUmemLocation(1, dev.value)  # CU_MEM_LOCATION_TYPE_DEVICE
+    gran = ctypes.c_size_t()
+    check_cu(cuda.cuMemGetAllocationGranularity(ctypes.byref(gran), ctypes.byref(prop), 0),
+             "cuMemGetAllocationGranularity")
+    if not gran.value:
+        raise RuntimeError("CUDA reported a zero VMM allocation granularity")
+    # Keep B and D pinned. The VMM request must fit the remaining free bytes,
+    # yet exceed both an individual hole and the space after the four blocks.
+    available = free_bytes - 2 * chunk
+    units = min((scatter_size + gran.value - 1) // gran.value, available // gran.value)
+    vmm_size = units * gran.value
+    if vmm_size <= max(chunk, free_bytes - 4 * chunk):
+        raise RuntimeError("VMM allocation granularity leaves no suitable scatter size")
     vmm_handle = ctypes.c_uint64(0)
-    check_cu(cuda.cuMemCreate(ctypes.byref(vmm_handle), scatter_size, ctypes.byref(prop), 0), "cuMemCreate scatter")
+    check_cu(cuda.cuMemCreate(ctypes.byref(vmm_handle), vmm_size, ctypes.byref(prop), 0), "cuMemCreate scatter")
     vmm_va = ctypes.c_uint64(0)
-    check_cu(cuda.cuMemAddressReserve(ctypes.byref(vmm_va), scatter_size, 2 * 1024 * 1024, 0, 0), "cuMemAddressReserve")
-    check_cu(cuda.cuMemMap(vmm_va.value, scatter_size, 0, vmm_handle.value, 0), "cuMemMap scatter")
+    check_cu(cuda.cuMemAddressReserve(ctypes.byref(vmm_va), vmm_size, gran.value, 0, 0), "cuMemAddressReserve")
+    check_cu(cuda.cuMemMap(vmm_va.value, vmm_size, 0, vmm_handle.value, 0), "cuMemMap scatter")
     access = CUmemAccessDesc(CUmemLocation(1, dev.value), 3)  # PROT_READWRITE
-    check_cu(cuda.cuMemSetAccess(vmm_va.value, scatter_size, ctypes.byref(access), 1), "cuMemSetAccess")
-    print(f"VMM_SCATTER_ALLOC_OK va=0x{vmm_va.value:x} size={scatter_size // (1024 * 1024)}MiB")
+    check_cu(cuda.cuMemSetAccess(vmm_va.value, vmm_size, ctypes.byref(access), 1), "cuMemSetAccess")
+    print(f"VMM_SCATTER_ALLOC_OK va=0x{vmm_va.value:x} size={vmm_size // (1024 * 1024)}MiB")
 
     # Verify H2D/D2H straddling segment boundary + cuBLAS SGEMM on single-handle VMM scatter!
     vmm_tx = ctypes.create_string_buffer(probe_bytes)
@@ -318,27 +341,8 @@ def main():
     if rx.raw != vmm_tx.raw:
         raise RuntimeError("VMM scatter straddle mismatch")
 
-    va_a = vmm_va.value + chunk - mat_bytes // 2
-    va_b = vmm_va.value + chunk - 2 * mat_bytes
-    va_c = vmm_va.value + chunk + mat_bytes
-    check_cu(cuda.cuMemcpyHtoD_v2(va_a, a_host, mat_bytes), "H2D VMM SGEMM A")
-    check_cu(cuda.cuMemcpyHtoD_v2(va_b, b_host, mat_bytes), "H2D VMM SGEMM B")
-    check_cublas(
-        cublas.cublasSgemm_v2(
-            handle, 0, 0, n, n, n,
-            ctypes.byref(alpha), va_a, n, va_b, n,
-            ctypes.byref(beta), va_c, n,
-        ),
-        "cublasSgemm_v2 VMM cross-boundary",
-    )
-    check_cu(cuda.cuCtxSynchronize(), "cuCtxSynchronize VMM")
-    check_cu(cuda.cuMemcpyDtoH_v2(c_host, va_c, mat_bytes), "D2H VMM SGEMM C")
-    for row in (0, 17, 127, 255):
-        for col in (0, 31, 128, 255):
-            ref = sum(a_host[row + k * n] * b_host[k + col * n] for k in range(n))
-            got = c_host[row + col * n]
-            if not math.isfinite(got) or abs(got - ref) > 1e-3:
-                raise RuntimeError(f"VMM SGEMM mismatch at ({row},{col}): got={got} ref={ref}")
+    # A readback of the earlier allocation also has to fail this pass.
+    run_scatter_sgemm(cuda, cublas, handle, vmm_va.value, chunk, -0.25, "VMM SGEMM")
     print("VMM_SCATTER_CUBLAS_SGEMM_OK")
 
     # Confirm pinned blockers B and D are STILL untouched after VMM scatter writes!
@@ -353,8 +357,8 @@ def main():
             raise RuntimeError(f"blocker {label} corrupted by VMM scatter allocation!")
     print("VMM_BLOCKERS_INTACT_OK")
 
-    check_cu(cuda.cuMemUnmap(vmm_va.value, scatter_size), "cuMemUnmap")
-    check_cu(cuda.cuMemAddressFree(vmm_va.value, scatter_size), "cuMemAddressFree")
+    check_cu(cuda.cuMemUnmap(vmm_va.value, vmm_size), "cuMemUnmap")
+    check_cu(cuda.cuMemAddressFree(vmm_va.value, vmm_size), "cuMemAddressFree")
     check_cu(cuda.cuMemRelease(vmm_handle.value), "cuMemRelease")
 
     # Free blockers, verify free VRAM stays within the 8 MiB post-warmup reclamation

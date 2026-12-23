@@ -285,6 +285,19 @@ fn set_4a0<B: RegisterIo>(
     let selected = enabled || predicate_424(p, s);
     rmw(io, 0x88150, 0x80, if selected { 0x80 } else { 0 })
 }
+/// Readers of the original-layout snapshots the decoders of the modules below
+/// take: a value that does not lie wholly inside its snapshot is an invalid
+/// argument.
+fn byte(b: &[u8], o: usize) -> Result<u8, NvStatus> {
+    b.get(o).copied().ok_or(NvStatus::INVALID_ARGUMENT)
+}
+fn bytes<const N: usize>(b: &[u8], o: usize) -> Result<[u8; N], NvStatus> {
+    crate::le::get::array(b, o).ok_or(NvStatus::INVALID_ARGUMENT)
+}
+fn word(b: &[u8], o: usize) -> Result<u32, NvStatus> {
+    bytes(b, o).map(u32::from_le_bytes)
+}
+
 #[path = "gv100_access.rs"]
 pub mod access;
 #[path = "gv100_aspm.rs"]

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 from pathlib import Path
 import argparse
+import fcntl
 import hashlib
 import json
 import os
-import pwd
 import re
 import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from emulated_qemu import qemu_command
 from guest_results import validate_guest_results
 
 
@@ -25,7 +26,7 @@ def _parse_ram_mb(raw):
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected")
+        raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected") from None
     if value <= 0:
         raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected")
     return str(value)
@@ -37,16 +38,31 @@ def main(argv=None):
     options = parser.parse_args(argv)
     R = Path(__file__).resolve().parents[2]
     O = R / "target/vm"
-    user = pwd.getpwuid(os.getuid()).pw_name
+    try:
+        lock = (O / ".build.lock").open("rb")
+    except FileNotFoundError:
+        return run_guest(R, O, options)  # Standalone or missing artifacts.
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return run_guest(R, O, options, build_busy=True)
+        return run_guest(R, O, options)
+
+
+def run_guest(R, O, options, build_busy=False):
+    initrd = O / "initramfs.cpio.gz"
+    kernel = O / "vmlinuz"
+    edu_kernel = O / "edu-vmlinuz"
+    try:
+        dedicated = initrd.samefile(O / "edu-initramfs.cpio.gz")
+    except FileNotFoundError:
+        # Older output directories could contain only the dedicated kernel or only the shared one.
+        dedicated = not os.path.lexists(kernel) and os.path.lexists(edu_kernel)
+    if dedicated:
+        kernel = edu_kernel
     ram_mb = _parse_ram_mb(os.environ.get("NV_RS_VM_RAM_MB", "1024"))
-    qemu = (
-        ["qemu-system-x86_64"]
-        if os.access("/dev/kvm", os.R_OK | os.W_OK)
-        else ["sudo", "-n", "-u", user, "-g", "kvm", "qemu-system-x86_64"]
-    )
-    args = qemu + [
-        "-machine", "q35,accel=kvm",
-        "-cpu", "host",
+    args = qemu_command() + [
         "-m", ram_mb,
         "-smp", "2",
         "-nodefaults",
@@ -56,27 +72,36 @@ def main(argv=None):
         "-no-reboot",
         "-nic", "none",
         "-device", "edu,addr=01.0,dma_mask=4294967295",
-        "-kernel", str(O / "vmlinuz"),
-        "-initrd", str(O / "initramfs.cpio.gz"),
-        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel",
+        "-kernel", str(kernel),
+        "-initrd", str(initrd),
+        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel printk.devkmsg=on",
     ]
     if options.iommu:
         args[args.index("-append") + 1] += " intel_iommu=on iommu.strict=1"
         args += ["-device", "intel-iommu,intremap=off,caching-mode=on"]
     suffix = "-iommu" if options.iommu else ""
     timeout = False
+    stderr = ""
     validation_errors = []
-    required_inputs = (O / "vmlinuz", O / "initramfs.cpio.gz", R / "target/vm-module/nv_rs_edu_test.ko")
+    required_inputs = (kernel, initrd, R / "target/vm-module/nv_rs_edu_test.ko")
+    publishing = O / ".edu-publishing"
+    if build_busy:
+        validation_errors.append("EDU guest artifacts are being built")
+    elif publishing.is_file() and initrd.is_file() and publishing.samefile(initrd):
+        validation_errors.append("EDU publication was interrupted. Rebuild with tools/vm/build_initramfs.sh")
+    if validation_errors:
+        required_inputs = ()
     missing = [str(p.relative_to(R)) for p in required_inputs if not p.is_file()]
-    if missing:
+    if missing or validation_errors:
         out = ""
         code = None
         for rel in missing:
             validation_errors.append(f"missing EDU guest artifact: {rel}")
     else:
         try:
-            p = subprocess.run(args, capture_output=True, text=True, timeout=90)
-            out = p.stdout + p.stderr
+            p = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+            stderr = p.stderr
+            out = p.stdout + stderr
             code = p.returncode
         except subprocess.TimeoutExpired as e:
             timeout = True
@@ -89,7 +114,7 @@ def main(argv=None):
 
     reports = R / "reports"
     reports.mkdir(exist_ok=True)
-    (reports / f"vm-adapter{suffix}-serial.log").write_text(out)
+    (reports / f"vm-adapter{suffix}-serial.log").write_text(out, encoding="utf-8")
     results = []
     for match in re.findall(r"NV_RS_VM_PASS ([^\r\n]*)", out):
         try:
@@ -101,6 +126,10 @@ def main(argv=None):
             validation_errors.append("EDU guest result is not a JSON object")
             continue
         results.append(result)
+    if code not in (None, 0) and not results:
+        detail = stderr.strip()[:1024]
+        message = f"EDU guest command exited with status {code} without a valid guest result"
+        validation_errors.append(f"{message}: {detail}" if detail else message)
     validation_errors.extend(validate_guest_results(results, out, options.iommu))
 
     input_hashes = {}

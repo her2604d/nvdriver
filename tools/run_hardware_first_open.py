@@ -39,6 +39,8 @@ parser.add_argument("--expect-arch", type=integer, metavar="N",
 parser.add_argument("--forbid-impl", type=integer, metavar="N",
                     help="fail the run if 000a00 decodes to this implementation "
                          "(0xb is the GB20y/Tegra variant)")
+parser.add_argument("--expect-impl", type=integer, metavar="N", choices=range(16),
+                    help="require this 4-bit implementation within the architecture")
 parser.add_argument("--bringup-bar1", action="store_true",
                     help="module parameter bringup_bar1=1: with --bringup 4 or more, the BAR1 "
                          "bring-up, a one-page mapping compared through BAR1, BAR2 and PRAMIN, "
@@ -273,7 +275,7 @@ report["inventory_after_bringup"] = passes[1] if len(passes) > 1 else None
 arch_failure = None
 if inventory:
     report["architecture"] = arch_gate.from_inventory(
-        inventory, arguments.expect_arch, arguments.forbid_impl)
+        inventory, arguments.expect_arch, arguments.forbid_impl, expect_impl=arguments.expect_impl)
     if not report["architecture"]["passed"]:
         arch_failure = "ARCHITECTURE GATE FAILED: " + report["architecture"].get(
             "reason", "unknown")

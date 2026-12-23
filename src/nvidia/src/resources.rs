@@ -3685,4 +3685,31 @@ mod tests {
             }
         }
     }
+    /// The generated table is the only class source: every descriptor must be found
+    /// by `lookup`, every non-null request must return its parameter size, and the
+    /// null policy must follow `required`.
+    #[test]
+    fn all_classes_lookup_and_parameter_policy() {
+        for desc in RESOURCES.iter() {
+            assert_eq!(lookup(desc.class), Some(desc), "class {:#x}", desc.class);
+            assert_eq!(
+                parameter_size(desc.class, true),
+                Ok(desc.parameter_size),
+                "class {:#x}",
+                desc.class
+            );
+            let null = parameter_size(desc.class, false);
+            if desc.required {
+                assert_eq!(
+                    null,
+                    Err(NvStatus::INVALID_ARGUMENT),
+                    "class {:#x}",
+                    desc.class
+                );
+            } else {
+                assert_eq!(null, Ok(0), "class {:#x}", desc.class);
+            }
+        }
+        assert!(lookup(0xffff_fffe).is_none());
+    }
 }

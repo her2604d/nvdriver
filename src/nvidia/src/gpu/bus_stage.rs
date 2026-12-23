@@ -269,6 +269,30 @@ fn enable_bus_interrupts<S: RegisterIo + Diagnostics>(
     services.write32(BUS_INTR_EN_0, *mask)
 }
 
+/// GM107 OBJBUS+220 (_nv018640rm), called before and after host VBIOS POST.
+///
+/// On error, the software interrupt mask and hardware state may differ and
+/// the window writes may be incomplete. The caller must recover a known bus
+/// state before continuing POST.
+pub fn gm107_reset_devinit_bus<S: RegisterIo + Diagnostics>(
+    services: &mut S,
+    bus_668: &mut u32,
+) -> Result<(), NvStatus> {
+    enable_bus_interrupts(services, bus_668)?;
+    // OBJBUS+230 (_nv018642rm) returns immediately. OBJBUS+228 is _nv018637rm.
+    for (register, window) in [
+        (0x12_2318, 0x1000),
+        (0x12_2310, 0x800),
+        (0x12_23b0, 0xfff),
+        (0x12_2348, 0x200),
+        (0x12_2358, 0x2880),
+    ] {
+        let value = services.read32(register)?;
+        services.write32(register, value & 0xfffc_0000 | window)?;
+    }
+    Ok(())
+}
+
 const GP104_BUS_WINDOWS: [u32; 2] = [0x12_2310, 0x12_232c];
 
 /// A fresh PCI owner cannot tell from POST whether the previous owner's
@@ -429,6 +453,21 @@ mod tests {
         }
     }
     impl Model {
+        fn from_register_trace(trace: &str) -> Self {
+            let reads: Vec<_> = trace
+                .split_whitespace()
+                .filter_map(|op| op.strip_prefix("r:"))
+                .map(|op| {
+                    let (reg, value) = op.split_once(':').unwrap();
+                    (
+                        u32::from_str_radix(reg, 16).unwrap(),
+                        u32::from_str_radix(value, 16).unwrap(),
+                    )
+                })
+                .collect();
+            Self::with_reads(&reads)
+        }
+
         fn with_reads(reads: &[(u32, u32)]) -> Self {
             let mut model = Self::default();
             for (offset, value) in reads {
@@ -456,6 +495,19 @@ mod tests {
             Ok(byte.wrapping_add(id as u8))
         }
     }
+
+    #[test]
+    fn gm107_devinit_bus_reset_matches_original() {
+        let mut bus_668 = INTERRUPT_MASK_AT_CONSTRUCT;
+        let trace = include_str!("../../../../tests/oracles/gm107-devinit-bus-reset.txt");
+        for registers in trace.lines() {
+            let mut io = Model::from_register_trace(registers);
+            gm107_reset_devinit_bus(&mut io, &mut bus_668).unwrap();
+            assert_eq!(bus_668, 0x8c00_01fe);
+            assert_eq!(io.trace.join(" "), registers);
+        }
+    }
+
     #[test]
     fn gp104_rebind_checks_each_finalization_write() {
         let complete = [
@@ -496,18 +548,7 @@ mod tests {
             let mask = u32::from_str_radix(fields.next().unwrap(), 16).unwrap();
             let diagnostics = fields.next().unwrap();
             let registers = fields.next().unwrap();
-            let reads: Vec<_> = registers
-                .split_whitespace()
-                .filter_map(|op| op.strip_prefix("r:"))
-                .map(|op| {
-                    let (reg, val) = op.split_once(':').unwrap();
-                    (
-                        u32::from_str_radix(reg, 16).unwrap(),
-                        u32::from_str_radix(val, 16).unwrap(),
-                    )
-                })
-                .collect();
-            let mut io = Model::with_reads(&reads);
+            let mut io = Model::from_register_trace(registers);
             let mut bus_668 = INTERRUPT_MASK_AT_CONSTRUCT;
             let mut fault = String::new();
             gp104_finish_devinit(&mut io, &mut bus_668, |location, address, detail| {

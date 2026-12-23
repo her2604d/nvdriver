@@ -5,8 +5,8 @@
  *
  * Uses unmodified NVIDIA CUDA libraries via dlopen:
  *   - libcuda.so.1      (CUDA Driver API + bidirectional ring BAR1 P2P)
- *   - libcublas.so.11   (cublasGemmEx with CUBLAS_COMPUTE_32F_FAST_16F Tensor Cores)
- *   - libnvrtc.so.11.2  (runtime CUDA C++ -> PTX compilation for compute_70)
+ *   - cuBLAS (cublasGemmEx with CUBLAS_COMPUTE_32F_FAST_16F Tensor Cores)
+ *   - NVRTC (runtime CUDA C++ -> PTX compilation)
  *   - libcurand.so.10   (CURAND_RNG_PSEUDO_PHILOX4_32_10 weight & micro-batch init)
  *
  * Build:
@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_parity_math_libs.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -387,7 +388,7 @@ typedef struct {
     CUfunction fn_inc_step;
 
     /* Data */
-    CUdeviceptr d_x, d_targets, d_step, d_sample_loss, d_loss;
+    CUdeviceptr d_x, d_targets, d_step, d_sample_loss, d_loss_history;
 
     /* Master FP32 parameters, local grads, ring accumulator, P2P-averaged grads, AdamW m/v */
     CUdeviceptr d_params[NUM_PARAMS];
@@ -478,7 +479,7 @@ static void gemm_da_f16_f32(GpuWorker *w, CUdeviceptr dC, CUdeviceptr B, CUdevic
         CUBLAS_COMPUTE_32F_FAST_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
 
-static void enqueue_fwd_bwd(GpuWorker *w) {
+static void enqueue_fwd_bwd(GpuWorker *w, unsigned int step) {
     int B = MICRO_BATCH, D = D_MODEL, F = D_FF, C = NUM_CLASSES;
     float ln_eps = 1e-5f;
 
@@ -533,7 +534,8 @@ static void enqueue_fwd_bwd(GpuWorker *w) {
         CHECK_CU(w->cuLaunchKernel(w->fn_softmax_ce, (unsigned int)B, 1, 1, (unsigned int)C, 1, 1, 0, w->stream, args, NULL));
     }
     {
-        void *args[] = {&w->d_sample_loss, &w->d_loss, &B};
+        CUdeviceptr loss_slot = w->d_loss_history + step * sizeof(float);
+        void *args[] = {&w->d_sample_loss, &loss_slot, &B};
         CHECK_CU(w->cuLaunchKernel(w->fn_mean_loss, 1, 1, 1, 1, 1, 1, 0, w->stream, args, NULL));
     }
 
@@ -714,14 +716,15 @@ int main(void) {
         fprintf(stderr, "dlopen libcuda.so.1 failed: %s\n", dlerror());
         return 2;
     }
-    void *cublas_lib = dlopen("libcublas.so.11", RTLD_NOW);
+    void *cublas_lib = open_parity_cublas();
     if (!cublas_lib) {
-        fprintf(stderr, "dlopen libcublas.so.11 failed: %s\n", dlerror());
+        fprintf(stderr, "dlopen cuBLAS failed: %s\n", dlerror());
         return 2;
     }
-    void *nvrtc_lib = dlopen("libnvrtc.so.11.2", RTLD_NOW);
+    int nvrtc_major = 0;
+    void *nvrtc_lib = open_parity_nvrtc(&nvrtc_major);
     if (!nvrtc_lib) {
-        fprintf(stderr, "dlopen libnvrtc.so.11.2 failed: %s\n", dlerror());
+        fprintf(stderr, "dlopen NVRTC failed: %s\n", dlerror());
         return 2;
     }
     void *curand_lib = dlopen("libcurand.so.10", RTLD_NOW);
@@ -737,6 +740,7 @@ int main(void) {
     CUresult (*cuCtxCreate)(CUcontext *, unsigned int, CUdevice) = must_sym(cuda_lib, "cuCtxCreate_v2");
     CUresult (*cuCtxDestroy)(CUcontext) = must_sym(cuda_lib, "cuCtxDestroy_v2");
     CUresult (*cuCtxSetCurrent)(CUcontext) = must_sym(cuda_lib, "cuCtxSetCurrent");
+    CUresult (*cuCtxSynchronize)(void) = must_sym(cuda_lib, "cuCtxSynchronize");
     CUresult (*cuDeviceCanAccessPeer)(int *, CUdevice, CUdevice) = must_sym(cuda_lib, "cuDeviceCanAccessPeer");
     CUresult (*cuCtxEnablePeerAccess)(CUcontext, unsigned int) = must_sym(cuda_lib, "cuCtxEnablePeerAccess");
     CUresult (*cuCtxDisablePeerAccess)(CUcontext) = must_sym(cuda_lib, "cuCtxDisablePeerAccess");
@@ -796,7 +800,8 @@ int main(void) {
 
     /* Compile DDP training + P2P Ring AllReduce kernels at runtime via NVRTC */
     nvrtcProgram prog = NULL;
-    const char *nvrtc_opts[] = {"--gpu-architecture=compute_70"};
+    /* CUDA 13 NVRTC dropped the Volta target. */
+    const char *nvrtc_opts[] = {nvrtc_major >= 13 ? "--gpu-architecture=compute_75" : "--gpu-architecture=compute_70"};
     CHECK_LIB(nvrtcCreateProgram(&prog, DDP_TRAINING_KERNELS_CU, "ddp_training_kernels.cu", 0, NULL, NULL));
     int compile_rc = nvrtcCompileProgram(prog, 1, nvrtc_opts);
     if (compile_rc != 0) {
@@ -887,7 +892,7 @@ int main(void) {
         CHECK_CU(cuMemAlloc(&w->d_targets, B * sizeof(int)));
         CHECK_CU(cuMemAlloc(&w->d_step, sizeof(int)));
         CHECK_CU(cuMemAlloc(&w->d_sample_loss, B * sizeof(float)));
-        CHECK_CU(cuMemAlloc(&w->d_loss, sizeof(float)));
+        CHECK_CU(cuMemAlloc(&w->d_loss_history, NUM_STEPS * sizeof(float)));
 
         for (int p = 0; p < NUM_PARAMS; p++) {
             size_t sz = PARAM_COUNTS[p] * sizeof(float);
@@ -963,6 +968,9 @@ int main(void) {
         CHECK_CU(cuMemcpyHtoD(w->d_targets, targets, sizeof(targets)));
         int init_step = 1;
         CHECK_CU(cuMemcpyHtoD(w->d_step, &init_step, sizeof(init_step)));
+        /* cuRAND and initialization copies use the default stream. Finish
+         * them before handing the buffers to the nonblocking worker stream. */
+        CHECK_CU(cuCtxSynchronize());
     }
     free(ptx);
 
@@ -976,16 +984,12 @@ int main(void) {
         /* Phase 1: Forward + Backward concurrently on all N GPUs */
         for (int g = 0; g < num_gpus; g++) {
             CHECK_CU(cuCtxSetCurrent(workers[g].ctx));
-            enqueue_fwd_bwd(&workers[g]);
+            enqueue_fwd_bwd(&workers[g], (unsigned int)step);
         }
-        float loss_sum = 0.0f;
         for (int g = 0; g < num_gpus; g++) {
             CHECK_CU(cuCtxSetCurrent(workers[g].ctx));
             CHECK_CU(cuStreamSynchronize(workers[g].stream));
-            CHECK_CU(cuMemcpyDtoH(&gpu_losses[g][step], workers[g].d_loss, sizeof(float)));
-            loss_sum += gpu_losses[g][step];
         }
-        losses[step] = loss_sum / (float)num_gpus;
 
         /* Phase 2: Direct PCIe BAR1 P2P Ring AllReduce across all 10 parameter tensors */
         run_p2p_ring_allreduce(workers, num_gpus, cuCtxSetCurrent, cuStreamSynchronize);
@@ -1000,6 +1004,17 @@ int main(void) {
             CHECK_CU(cuStreamSynchronize(workers[g].stream));
         }
     }
+
+    /* Read all loss samples once per GPU, after the final worker barrier.
+     * Keep the per-step summation order used in the parity report. */
+    for (int g = 0; g < num_gpus; g++) {
+        CHECK_CU(cuCtxSetCurrent(workers[g].ctx));
+        CHECK_CU(cuMemcpyDtoH(gpu_losses[g], workers[g].d_loss_history, sizeof(gpu_losses[g])));
+        for (int step = 0; step < NUM_STEPS; step++)
+            losses[step] += gpu_losses[g][step];
+    }
+    for (int step = 0; step < NUM_STEPS; step++)
+        losses[step] /= (float)num_gpus;
 
     /* Verify final FP32 master weights: finite and bit-for-bit identical across ALL N GPUs */
     uint32_t digests[MAX_GPUS];
@@ -1114,7 +1129,7 @@ int main(void) {
         }
 
         CUdeviceptr bufs[] = {
-            w->d_x, w->d_targets, w->d_step, w->d_sample_loss, w->d_loss,
+            w->d_x, w->d_targets, w->d_step, w->d_sample_loss, w->d_loss_history,
             w->d_w1_h, w->d_w2_h, w->d_w3_h,
             w->d_x_ln1, w->d_x_ln1_h, w->d_mean1, w->d_rstd1,
             w->d_h1_raw, w->d_h1_pre, w->d_h1, w->d_h1_h,

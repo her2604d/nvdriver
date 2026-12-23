@@ -172,8 +172,8 @@ enum {
     NV_ENC_CAPS_WIDTH_MAX             = 16,
     NV_ENC_CAPS_HEIGHT_MAX            = 17,
     NV_ENC_CAPS_MB_NUM_MAX            = 31,
-    NV_ENC_CAPS_WIDTH_MIN             = 36,
-    NV_ENC_CAPS_HEIGHT_MIN            = 37,
+    NV_ENC_CAPS_WIDTH_MIN             = 45,
+    NV_ENC_CAPS_HEIGHT_MIN            = 46,
     NV_ENC_CAPS_SUPPORT_10BIT_ENCODE  = 39,
 };
 

@@ -5,6 +5,7 @@
 //! x86_64 execution (`T1_UNICORN`: 175 controls) and Ghidra REA decompilation
 //! (`T5_GV100_REA`: 73 controls). All handlers and [`dispatch`] are `#[inline(never)]`
 //! so kernel stack usage stays <= 1,024 bytes, and buffer writes avoid `memset`/`memcpy`.
+use crate::le;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -505,56 +506,11 @@ pub const CMD_DISP73_170B: u32 = 0x0073_170b;
 /// `_nv025697rm` (16 B): GV100 REA-verified [T5_GV100_REA].
 pub const CMD_DISP73_170C: u32 = 0x0073_170c;
 
-#[inline(never)]
-fn get_u32(params: &[u8], off: usize) -> u32 {
-    if off + 4 > params.len() {
-        return 0;
-    }
-    u32::from_le_bytes([
-        params[off],
-        params[off + 1],
-        params[off + 2],
-        params[off + 3],
-    ])
-}
-
-#[inline(never)]
-fn put_u16(params: &mut [u8], off: usize, v: u16) {
-    if off + 2 <= params.len() {
-        let b = v.to_le_bytes();
-        params[off] = b[0];
-        params[off + 1] = b[1];
-    }
-}
-
-#[inline(never)]
-fn put_u32(params: &mut [u8], off: usize, v: u32) {
-    if off + 4 <= params.len() {
-        let b = v.to_le_bytes();
-        params[off] = b[0];
-        params[off + 1] = b[1];
-        params[off + 2] = b[2];
-        params[off + 3] = b[3];
-    }
-}
-
-#[inline(never)]
-fn put_u64(params: &mut [u8], off: usize, v: u64) {
-    if off + 8 <= params.len() {
-        let b = v.to_le_bytes();
-        let mut i = 0usize;
-        while i < 8 {
-            params[off + i] = core::hint::black_box(b[i]);
-            i += 1;
-        }
-    }
-}
-
 /// Helper for `DispCommon` controls that validate `subDeviceInstance` (`u32@0 == 0`)
 /// before returning the GV100 headless status.
 #[inline(never)]
 fn subdev_then(params: &[u8], ok_status: NvStatus) -> NvStatus {
-    if params.len() >= 4 && get_u32(params, 0) != 0 {
+    if params.len() >= 4 && le::get::u32(params, 0).unwrap_or(0) != 0 {
         status::INVALID_ARGUMENT
     } else {
         ok_status
@@ -567,11 +523,11 @@ fn disp_0103(params: &mut [u8]) -> NvStatus {
     if params.len() < 32 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put_u32(params, 8, 0xffff_ffff);
-    put_u16(params, 12, 0);
-    put_u64(params, 16, 0xffff_ffff_ffff_ffff);
+    le::set::u32(params, 8, 0xffff_ffff);
+    le::set::u16(params, 12, 0);
+    le::set::u64(params, 16, 0xffff_ffff_ffff_ffff);
     params[24] = 0;
-    put_u32(params, 28, 0xffff_ffff);
+    le::set::u32(params, 28, 0xffff_ffff);
     status::INVALID_ARGUMENT
 }
 
@@ -581,7 +537,7 @@ fn disp_0111(params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put_u32(params, 4, 2);
+    le::set::u32(params, 4, 2);
     status::OK
 }
 
@@ -601,7 +557,7 @@ fn disp_0281(params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put_u32(params, 8, 0);
+    le::set::u32(params, 8, 0);
     status::INVALID_ARGUMENT
 }
 
@@ -631,10 +587,10 @@ fn disp_1153(params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if get_u32(params, 0) != 0 {
+    if le::get::u32(params, 0).unwrap_or(0) != 0 {
         return status::INVALID_ARGUMENT;
     }
-    put_u32(params, 8, 0xffff_ffff);
+    le::set::u32(params, 8, 0xffff_ffff);
     status::NOT_SUPPORTED
 }
 
@@ -666,10 +622,10 @@ fn disp_0105(params: &mut [u8]) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if get_u32(params, 4) > 7 {
+    if le::get::u32(params, 4).unwrap_or(0) > 7 {
         return status::INVALID_ARGUMENT;
     }
-    put_u32(params, 12, 0);
+    le::set::u32(params, 12, 0);
     status::OK
 }
 
@@ -680,7 +636,7 @@ fn disp_0290(params: &mut [u8]) -> NvStatus {
     if params.len() < 1548 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let id = get_u32(params, 4);
+    let id = le::get::u32(params, 4).unwrap_or(0);
     if id == 0 || (id & (id - 1)) != 0 {
         return status::INVALID_ARGUMENT;
     }
@@ -703,27 +659,6 @@ fn disp_0290(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x007302a8` (`_nv025539rm`): `op = params[0]`: `1..=6` -> `OK` (`3` clears `params[0x74]`,
-/// `6` clears `params[0x80]`), else `INVALID_ARGUMENT`.
-#[inline(never)]
-fn disp_02a8(params: &mut [u8]) -> NvStatus {
-    if params.len() < 132 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    match params[0] {
-        1 | 2 | 4 | 5 => status::OK,
-        3 => {
-            params[0x74] = 0;
-            status::OK
-        }
-        6 => {
-            params[0x80] = 0;
-            status::OK
-        }
-        _ => status::INVALID_ARGUMENT,
-    }
-}
-
 /// `0x0073013c` / `0x00730285` (`_nv025447rm` / `_nv025475rm`): validates `u32@4` is a single
 /// power-of-2 bit (`INVALID_ARGUMENT`), then checks `subdev = u32@0 == 0` (`OBJECT_NOT_FOUND`).
 #[inline(never)]
@@ -731,11 +666,11 @@ fn disp_pow2_subdev(params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let id = get_u32(params, 4);
+    let id = le::get::u32(params, 4).unwrap_or(0);
     if id == 0 || (id & (id - 1)) != 0 {
         return status::INVALID_ARGUMENT;
     }
-    if get_u32(params, 0) != 0 {
+    if le::get::u32(params, 0).unwrap_or(0) != 0 {
         status::OBJECT_NOT_FOUND
     } else {
         status::NOT_SUPPORTED
@@ -749,10 +684,10 @@ fn disp_nonzero4_subdev(params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if get_u32(params, 4) == 0 {
+    if le::get::u32(params, 4).unwrap_or(0) == 0 {
         return status::INVALID_ARGUMENT;
     }
-    if get_u32(params, 0) != 0 {
+    if le::get::u32(params, 0).unwrap_or(0) != 0 {
         status::OBJECT_NOT_FOUND
     } else {
         status::INVALID_ARGUMENT
@@ -767,7 +702,7 @@ fn disp_ff_inv_else_notfound(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if get_u32(params, 0) == 0xffff_ffff {
+    if le::get::u32(params, 0).unwrap_or(0) == 0xffff_ffff {
         status::INVALID_ARGUMENT
     } else {
         status::OBJECT_NOT_FOUND
@@ -780,7 +715,7 @@ fn disp_0246_ms(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if get_u32(params, 0) == 0xffff_ffff {
+    if le::get::u32(params, 0).unwrap_or(0) == 0xffff_ffff {
         status::INVALID_PARAM_STRUCT
     } else {
         status::OBJECT_NOT_FOUND
@@ -793,7 +728,7 @@ fn disp_0130_ms(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if get_u32(params, 0) == 0 {
+    if le::get::u32(params, 0).unwrap_or(0) == 0 {
         status::OBJECT_NOT_FOUND
     } else {
         status::INVALID_ARGUMENT
@@ -820,7 +755,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_DISP73_0281 => disp_0281(params),
         CMD_DISP73_0290 => disp_0290(params),
         CMD_DISP73_02A7 | CMD_DISP73_02AE => disp_zero4_ok(params),
-        CMD_DISP73_02A8 => disp_02a8(params),
+        CMD_DISP73_02A8 => super::hdmi_frl::capacity(params),
         CMD_DISP73_114A => disp_114a(params),
         CMD_DISP73_1153 => disp_1153(params),
         CMD_DISP73_1367 | CMD_DISP73_136C | CMD_DISP73_137E | CMD_DISP73_137F => {
@@ -828,7 +763,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         }
         CMD_DISP73_1602 => disp_1602(params),
         CMD_DISP73_0502 | CMD_DISP73_137B => {
-            if params.len() >= 4 && get_u32(params, 0) != 0 {
+            if params.len() >= 4 && le::get::u32(params, 0).unwrap_or(0) != 0 {
                 status::INVALID_PARAMETER
             } else {
                 status::NOT_SUPPORTED

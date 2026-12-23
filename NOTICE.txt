@@ -6,10 +6,11 @@ NVIDIA class headers used by the external C oracle retain their original
 copyright notices in the evidence tree. They are not copied into this project.
 The kernel C shim declares GPL licensing. This repository does not contain
 NVIDIA's proprietary RM object, libcuda, or proprietary firmware binaries.
-The Turing GSP-RM boot ucode image in src/nvidia/src/gpu/ucode/ is derived from
-the MIT-licensed open-kernel source at tag 580.178.04 rather than from
-NVIDIA's firmware packages; its copyright and permission notice is in
-licenses/gsp-rm-boot-tu10x-mit.txt and is distributed with the image.
-The Turing SEC2 Booter images and the generic falcon bootloader in the same
-directory come from the same source tag; their notice is in
+The Turing and GA100 GSP-RM boot ucode images in src/nvidia/src/gpu/ucode/
+are derived from the MIT-licensed open-kernel source at tag 580.178.04
+rather than from NVIDIA's firmware packages; their copyright and permission
+notice is in licenses/gsp-rm-boot-tu10x-mit.txt and is distributed with the
+images.
+The Turing and GA100 SEC2 Booter images and the generic falcon bootloader
+in the same directory come from the same source tag; their notice is in
 licenses/gsp-booter-tu10x-mit.txt.

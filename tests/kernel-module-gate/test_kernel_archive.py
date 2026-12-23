@@ -2,6 +2,7 @@
 """Exercise the production archive preparer with real assembler/ar/linker inputs."""
 import importlib.util
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -80,6 +81,30 @@ class KernelArchiveTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must differ"):
             module.prepare(self.source, self.source)
         self.assertEqual(self.source.read_bytes(), original)
+
+    def test_failed_objcopy_retries_the_kernel_link_recipe(self):
+        for name in ("utils.mk", "src/nvidia/Makefile", "tools/timer-timeout-build-product.py"):
+            copy = self.root / name
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, copy)
+        build = self.root / "src/nvidia"
+        (build / "src").mkdir()
+        (build / "kernel").mkdir()
+        self.archive([("entry.o", ".text\n.globl nv_rs_protocol_version\nnv_rs_protocol_version: ret\n")])
+        archive = self.root / "libnv_rs_kernel.kernel.a"
+        self.source.rename(archive)
+        product = self.root / "nv-rust.o_binary"
+        rustc = self.root / "rustc-must-not-run"
+        rustc.write_text("#!/bin/sh\nexit 1\n")
+        rustc.chmod(0o755)
+        make = ["make", "-C", str(build), "-o", str(archive), f"OUT={self.root}", f"RUSTC={rustc}",
+                "LD=ld", str(product)]
+        failed = subprocess.run([*make, "OBJCOPY=false"], capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotIn("rustc not found", failed.stderr)
+        self.assertFalse(product.exists())
+        subprocess.run([*make, "OBJCOPY=objcopy"], capture_output=True, text=True, check=True)
+        self.assertIn("nv_rs_protocol_version", self.symbols(product))
 
 
 if __name__ == "__main__":

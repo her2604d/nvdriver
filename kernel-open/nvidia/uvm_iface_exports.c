@@ -6,6 +6,7 @@
  * standalone nvidia_rs_uvm_bridge.ko module to expose all 76 nvUvmInterface*
  * symbols with exact 580.178.04 C prototypes and modversions CRCs to stock
  * nvidia-uvm.ko. */
+#include <linux/gfp.h>
 #include <linux/module.h>
 #include <linux/types.h>
 
@@ -15,6 +16,7 @@ extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
 extern u32 nv_rs_uvm_iface_session_create(u64 *session_out, void *platform_out);
 extern u32 nv_rs_uvm_iface_session_destroy(u64 session);
+extern void nv_rs_uvm_iface_release_session_completions(void);
 extern u32 nv_rs_uvm_iface_device_create(u64 session, const u8 *uuid, u64 *device_out);
 extern void nv_rs_uvm_iface_device_destroy(u64 device);
 extern u32 nv_rs_uvm_iface_get_gpu_info(const u8 *uuid, const void *client_info, void *out_info);
@@ -24,7 +26,7 @@ extern u32 nv_rs_uvm_iface_get_nvlink_info(u64 device, void *out_info);
 extern u32 nv_rs_uvm_iface_query_caps(u64 device, void *out_caps);
 extern u32 nv_rs_uvm_iface_query_copy_engines_caps(u64 device, void *out_caps);
 extern u32 nv_rs_uvm_iface_memory_alloc_fb(u64 va_space, u64 length, u64 *gpu_va_out, void *alloc_info);
-extern u32 nv_rs_uvm_iface_memory_alloc_sys(u64 va_space, u64 length, const u64 *page_phys_list, u64 page_count, u64 *gpu_va_out, void *alloc_info);
+extern u32 nv_rs_uvm_iface_memory_alloc_sys(u64 va_space, u64 length, const u64 *page_phys_list, u64 page_count, u64 *gpu_va_out, void *alloc_info, size_t cpu_ptr);
 extern void nv_rs_uvm_iface_memory_free(u64 va_space, u64 gpu_va);
 extern u32 nv_rs_uvm_iface_service_device_interrupts_rm(u64 device);
 extern u32 nv_rs_uvm_iface_own_page_fault_intr(u64 device, bool own);
@@ -38,6 +40,9 @@ extern u32 nv_rs_uvm_iface_tsg_allocate(u64 va_space, const void *params, u64 *t
 extern u32 nv_rs_uvm_iface_tsg_destroy(u64 tsg);
 extern u32 nv_rs_uvm_iface_channel_allocate(u64 tsg, const void *params, u64 userd_phys, u64 gpfifo_phys, u64 gpfifo_bytes, u64 *channel_out, u32 *hw_runlist_out, u32 *hw_chid_out, u64 *bar0_vaddr_out);
 extern u32 nv_rs_uvm_iface_channel_destroy(u64 channel);
+extern u32 nv_rs_uvm_iface_filter_live_channels(const u64 *handles, size_t count, u8 *live_out);
+extern u32 nv_rs_uvm_iface_retain_channel_pages(u64 channel, size_t userd_cpu, size_t userd_size,
+                                               size_t gpfifo_cpu, size_t gpfifo_size);
 extern u32 nv_rs_uvm_iface_paging_channel_allocate(u64 device, const void *params, u64 *channel_out);
 extern u32 nv_rs_uvm_iface_paging_channel_destroy(u64 channel);
 extern u32 nv_rs_uvm_iface_toggle_prefetch_faults(u64 device, bool enable);
@@ -69,7 +74,7 @@ extern void nv_rs_uvm_iface_pma_unregister_eviction_callbacks(void);
 extern u32 nv_rs_uvm_iface_init_fault_info(u64 device, u32 *replayable_sz_out, u32 *non_replayable_sz_out, u64 *bar0_vaddr_out, u64 *ring_cpu_out, u32 *handle_out);
 extern u32 nv_rs_uvm_iface_destroy_fault_info(u64 device);
 extern u32 nv_rs_uvm_iface_get_external_alloc_ptes(u64 va_space, u32 duped_handle, u64 offset, u64 size, u32 caching_type, u32 mapping_type, u32 format_type, u64 mapping_page_size, u64 *pte_buf, u64 pte_buf_bytes, u64 *num_written_out, u64 *num_remaining_out);
-extern u32 nv_rs_uvm_iface_get_external_alloc_phys_addrs(u64 va_space, u32 duped_handle, u64 offset, u64 size, u64 mapping_page_size, u64 *phys_buf, u64 phys_buf_bytes, u64 *num_written_out, u64 *num_remaining_out);
+extern u32 nv_rs_uvm_iface_get_external_alloc_phys_addrs(u64 va_space, u32 duped_handle, u64 offset, u64 size, u32 mapping_type, u64 mapping_page_size, u64 *phys_buf, u64 phys_buf_bytes, u64 *num_written_out, u64 *num_remaining_out);
 extern u32 nv_rs_uvm_iface_get_channel_resource_ptes(u64 va_space, u64 resource_descriptor, u64 offset, u64 size, u64 mapping_page_size, u64 *pte_buf, u64 pte_buf_bytes, u64 *num_written_out, u64 *num_remaining_out);
 extern u32 nv_rs_uvm_iface_pma_alloc_pages(u64 pma, u64 page_size, u64 *out_pages, size_t page_count);
 extern u32 nv_rs_uvm_iface_pma_pin_pages(u64 pma, const u64 *pages_ptr, size_t page_count, u64 page_size);
@@ -85,11 +90,23 @@ extern u32 nv_rs_uvm_iface_csl_encrypt(u64 csl_ctx, const u8 *input, u8 *output,
 extern u32 nv_rs_uvm_iface_csl_decrypt(u64 csl_ctx, const u8 *input, u8 *output, size_t len);
 extern u32 nv_rs_uvm_iface_get_p2p_caps(u64 dev_a, u64 dev_b, void *out_caps);
 extern u32 nv_rs_uvm_iface_csl_sign(u64 csl_ctx, const u8 *input, size_t len, u8 *auth_tag_out);
-extern u32 nv_rs_uvm_iface_access_bits_buf_alloc(u64 device, u64 *handle_out);
+extern u32 nv_rs_uvm_iface_access_bits_buf_alloc(u64 device, u64 *handle_out,
+						 u8 *dirty_out, u32 *granularity_out,
+						 u64 *enabled_mask_out);
 extern u32 nv_rs_uvm_iface_access_bits_buf_free(u64 device, u64 handle);
-extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 *count_out);
+extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 mode,
+						u64 *current_bits_out, u32 *count_out);
+extern u32 nv_rs_uvm_iface_access_bits_buf_push_hw_word(u64 device, u64 handle,
+							u32 word_idx, u64 bits);
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
+
+void nv_rs_uvm_free_pages_exact(size_t ptr, size_t size);
+void nv_rs_uvm_free_pages_exact(size_t ptr, size_t size)
+{
+	if (ptr && size)
+		free_pages_exact((void *)ptr, size);
+}
 
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_callbacks);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_ops);
@@ -97,6 +114,7 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_register_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_iface_unregister_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_iface_session_create);
 EXPORT_SYMBOL(nv_rs_uvm_iface_session_destroy);
+EXPORT_SYMBOL(nv_rs_uvm_iface_release_session_completions);
 EXPORT_SYMBOL(nv_rs_uvm_iface_device_create);
 EXPORT_SYMBOL(nv_rs_uvm_iface_device_destroy);
 EXPORT_SYMBOL(nv_rs_uvm_iface_get_gpu_info);
@@ -120,6 +138,8 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_tsg_allocate);
 EXPORT_SYMBOL(nv_rs_uvm_iface_tsg_destroy);
 EXPORT_SYMBOL(nv_rs_uvm_iface_channel_allocate);
 EXPORT_SYMBOL(nv_rs_uvm_iface_channel_destroy);
+EXPORT_SYMBOL(nv_rs_uvm_iface_filter_live_channels);
+EXPORT_SYMBOL(nv_rs_uvm_iface_retain_channel_pages);
 EXPORT_SYMBOL(nv_rs_uvm_iface_paging_channel_allocate);
 EXPORT_SYMBOL(nv_rs_uvm_iface_paging_channel_destroy);
 EXPORT_SYMBOL(nv_rs_uvm_iface_toggle_prefetch_faults);
@@ -170,5 +190,6 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_csl_sign);
 EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_alloc);
 EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_free);
 EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_dump);
+EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_push_hw_word);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_events);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_events);

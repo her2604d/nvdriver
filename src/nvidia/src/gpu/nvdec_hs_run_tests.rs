@@ -826,3 +826,44 @@ fn physical_transcript_is_reproduced_from_the_container() {
     assert_eq!(polls, 1 + 22);
     assert!(state.byte_3a2 && state.byte_3a7 && !state.byte_3a5);
 }
+
+#[test]
+fn quadro_gv100_vpr_enabled_predicate_reads_fuse_2167c_and_runs_scrubber() {
+    // Hardware values observed on Quadro GV100 32GB (10de:1dba):
+    // VPR_INDEX (0x100cd0) returns 0x061bf000, 0x07eff001, 0x0000003a (bit 4 set -> VPR enabled),
+    // REG_1180FC = 0x2070_61bf (bits 24:20 = 7 > 6 -> BUNDLE_260).
+    let mut io = model(
+        &[("fu", "2167c"), ("g914", "0")],
+        &[
+            (REG_1180FC, &[0x2070_61bf, 0x2070_61bf]),
+            (REG_1180F4, &[0x0000_1e00]),
+            (VPR_INDEX, &[0x061b_f000, 0x07ef_f001, 0x0000_003a]),
+            (0x2_167c, &[0x0000_0001]),
+        ],
+    );
+    let predicate = scrub_predicate(
+        &mut io,
+        PredicateInputs {
+            nvdec: Some(Nvdec {
+                byte_50: false,
+                byte_423: false,
+            }),
+            sec2_byte_50: Some(false),
+            gpu: GpuFlags {
+                byte_915: true,
+                ..GpuFlags::default()
+            },
+            gpu_90e: false,
+            gpu_914: false,
+            gpu_91f: false,
+            gpu_4de4: 0,
+            max_vpr_index_writes: 16,
+        },
+    )
+    .unwrap();
+    assert!(predicate.run);
+    assert!(predicate.range.valid);
+    assert_eq!(predicate.range.start, 0x6_1bf0_0000);
+    assert!(io.trace.iter().any(|entry| entry == "fu:2167c"));
+    assert!(io.trace.iter().any(|entry| entry == "r:2167c:1"));
+}

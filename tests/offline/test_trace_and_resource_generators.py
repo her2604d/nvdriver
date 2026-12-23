@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -93,6 +94,43 @@ class TraceAndResourceGeneratorsTest(unittest.TestCase):
             bad.write_text(json.dumps({"input_sha256": "0" * 64, "scope": "test", "resources": []}), encoding="utf-8")
             with self.assertRaisesRegex(SystemExit, "expected 279"):
                 mod.main(["--input", str(bad)])
+
+    def test_trace_capture_counts_checked_before_replacing_fixtures(self):
+        mod = _load("generate_trace_fixtures", "tools/generate_trace_fixtures.py")
+        control = bytearray(32)
+        control[8:12] = (0x20808159).to_bytes(4, "little")
+        policy = {"request": "462a", "before": control.hex(), "after": control.hex(),
+                  "params_before": "00" * 332, "params_after": "00" * 332}
+        allocation = {"request": "462b", "before": "00" * 48, "after": "00" * 48,
+                      "params_before": "", "params_after": ""}
+        pointer = bytearray(48)
+        pointer[16] = 1
+        nonnull = dict(allocation, before=pointer.hex(), after=pointer.hex())
+
+        def format_ok(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, stdout=kwargs.get("input", ""))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(mod, "ROOT", Path(tmp)), \
+                mock.patch.object(mod.subprocess, "run", side_effect=format_ok) as format_source:
+            target = Path(tmp) / "src/nvidia/tests/recorded_trace.rs"
+            provenance = Path(tmp) / "reports/trace-fixture-provenance.json"
+            for dest in (target, provenance):
+                dest.parent.mkdir(parents=True)
+                dest.write_text("original")
+            capture = Path(tmp) / "capture.jsonl"
+            for total, nested in ((220, 203), (221, 202), (221, 203)):
+                with self.subTest(total=total, nested=nested):
+                    rows = [policy] * 8 + [nonnull] * nested + [allocation] * (total - nested)
+                    capture.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                    if (total, nested) == (221, 203):
+                        mod.main(["--input", str(capture)])
+                        self.assertEqual(json.loads(provenance.read_text())["allocation_cases"], total)
+                        format_source.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "allocation"):
+                            mod.main(["--input", str(capture)])
+                        self.assertEqual((target.read_text(), provenance.read_text()), ("original", "original"))
+                        format_source.assert_not_called()
 
     def test_portable_rustfmt_resolution(self):
         for rel in (

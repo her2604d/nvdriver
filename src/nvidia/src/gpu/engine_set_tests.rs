@@ -1224,3 +1224,179 @@ fn the_lists_follow_the_order_table() {
         Err(BuildError::UnequalLists)
     );
 }
+
+#[test]
+fn explicit_class_table_preserves_all_baseline_bindings() {
+    let mut original = EngineSet::gv100(|_| Construction::Constructed).unwrap();
+    let mut explicit = original.clone();
+    let mut a = Nothing;
+    let mut b = Nothing;
+    let old = Dispatcher::new(&mut original, &mut a);
+    let new = Dispatcher::with_classes(&mut explicit, &mut b, &CLASSES).unwrap();
+    for list in List::ALL {
+        assert_eq!(old.set.list(list), new.set.list(list));
+        for &descriptor in old.set.list(list) {
+            for slot in Slot::ALL {
+                assert_eq!(old.binding(descriptor, slot), new.binding(descriptor, slot));
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_class_table_dispatches_synthetic_extension_and_refuses_missing_body() {
+    // Deliberately synthetic class and symbol IDs: never installed on a GPU.
+    let class_id = 0x00ff_ffff;
+    assert!(class_of(class_id << 8).is_none());
+    let binding = Binding {
+        wrapper: 0xff00_0001,
+        body: 0xff00_0002,
+        hal_slot: 0,
+    };
+    let mut stage = [None; 14];
+    for slot in [
+        Slot::PreInitLocked,
+        Slot::Load,
+        Slot::Unload,
+        Slot::StateDestroy,
+    ] {
+        stage[slot.index()] = Some(binding);
+    }
+    let class = Class {
+        class_id,
+        name: "synthetic",
+        gpu_offset: 0,
+        fields: 1,
+        early: false,
+        gv100_instances: 0,
+        stage,
+    };
+    let order = [Order {
+        class_id,
+        flags: 15,
+    }];
+    let mut set = EngineSet::build(&order, |_| 1, |_| Construction::Constructed).unwrap();
+    let mut bodies = Nothing;
+    assert_eq!(
+        Dispatcher::new(&mut set, &mut bodies).binding(class_id << 8, Slot::Load),
+        Err(NvStatus::INVALID_CLASS)
+    );
+    struct SyntheticBody {
+        calls: Vec<Callback>,
+        fail: bool,
+    }
+    impl Bodies for SyntheticBody {
+        fn call(&mut self, callback: &Callback, _: u32) -> Result<ExecutedStatus, NvStatus> {
+            self.calls.push(*callback);
+            if self.fail {
+                Err(NvStatus::NOT_SUPPORTED)
+            } else {
+                Ok(ExecutedStatus::completed(NvStatus::OK))
+            }
+        }
+        fn is_present(&mut self, _: &Callback) -> Result<bool, NvStatus> {
+            Err(NvStatus::NOT_SUPPORTED)
+        }
+        fn gpu_slot_128(&mut self, _: u32) -> Result<bool, NvStatus> {
+            Ok(true)
+        }
+    }
+    let mut provider = SyntheticBody {
+        calls: Vec::new(),
+        fail: false,
+    };
+    let classes = [class];
+    let mut d = Dispatcher::with_classes(&mut set, &mut provider, &classes).unwrap();
+    assert_eq!(d.is_present(class_id << 8), Ok(true));
+    for slot in [
+        Slot::PreInitLocked,
+        Slot::Load,
+        Slot::Unload,
+        Slot::StateDestroy,
+    ] {
+        assert_eq!(
+            d.stage(class_id << 8, slot, 0),
+            Ok(ExecutedStatus::completed(NvStatus::OK))
+        );
+        assert_eq!(d.bodies.calls.last().unwrap().binding, binding);
+        assert_eq!(d.bodies.calls.last().unwrap().slot, slot);
+    }
+    d.bodies.fail = true;
+    assert_eq!(
+        d.stage(class_id << 8, Slot::Load, 0),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    assert_eq!(d.unavailable.unwrap().descriptor, class_id << 8);
+    let mut absent = EngineSet::build(&order, |_| 1, |_| Construction::Omitted).unwrap();
+    let d = Dispatcher::with_classes(&mut absent, &mut provider, &classes).unwrap();
+    assert_eq!(
+        d.binding(class_id << 8, Slot::Load),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+}
+
+#[test]
+fn explicit_class_table_rejects_invalid_or_ambiguous_plans_before_callbacks() {
+    let class = Class {
+        class_id: 1,
+        name: "synthetic",
+        gpu_offset: 0,
+        fields: 1,
+        early: false,
+        gv100_instances: 0,
+        stage: [None; 14],
+    };
+    let order = [Order {
+        class_id: 1,
+        flags: 15,
+    }];
+    let mut set = EngineSet::build(&order, |_| 1, |_| Construction::Constructed).unwrap();
+    let mut bodies = Nothing;
+    assert!(matches!(
+        Dispatcher::with_classes(&mut set, &mut bodies, &[]),
+        Err(ClassTableError::UnknownDescriptor(256))
+    ));
+    assert!(matches!(
+        Dispatcher::with_classes(&mut set, &mut bodies, &[class, class]),
+        Err(ClassTableError::DuplicateClass(1))
+    ));
+    let invalid = Class {
+        class_id: 0x1000000,
+        ..class
+    };
+    assert!(matches!(
+        Dispatcher::with_classes(&mut set, &mut bodies, &[invalid]),
+        Err(ClassTableError::InvalidClass(0x1000000))
+    ));
+    let duplicate_order = [order[0], order[0]];
+    let mut set = EngineSet::build(&duplicate_order, |_| 1, |_| Construction::Constructed).unwrap();
+    assert!(matches!(
+        Dispatcher::with_classes(&mut set, &mut bodies, &[class]),
+        Err(ClassTableError::DuplicateDescriptor(List::Init, 256))
+    ));
+    let different = [
+        Order {
+            class_id: 1,
+            flags: 1,
+        },
+        Order {
+            class_id: 2,
+            flags: 14,
+        },
+    ];
+    let mut set = EngineSet::build(&different, |_| 1, |_| Construction::Constructed).unwrap();
+    assert!(matches!(
+        Dispatcher::with_classes(
+            &mut set,
+            &mut bodies,
+            &[
+                class,
+                Class {
+                    class_id: 2,
+                    ..class
+                }
+            ]
+        ),
+        Err(ClassTableError::DifferentMembership(List::Load))
+    ));
+}

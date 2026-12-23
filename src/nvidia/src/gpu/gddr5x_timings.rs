@@ -316,24 +316,6 @@ pub const fn validate_refresh_and_trfc(config0: u32, timing1_refresh: u32) -> bo
     trc != 0 && trfc != 0 && timing1_refresh != 0
 }
 
-fn trim_ascii(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.first() {
-        if b.is_ascii_whitespace() {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&b) = s.last() {
-        if b.is_ascii_whitespace() {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
-}
-
 fn parse_hex_u32(s: &[u8], max_digits: usize) -> Option<u32> {
     if s.is_empty() || s.len() > max_digits {
         return None;
@@ -370,8 +352,8 @@ fn entry_is_well_formed(entry: &[u8]) -> bool {
         Some(pos) => pos,
         None => return false,
     };
-    let lhs = trim_ascii(&entry[..eq]);
-    let rhs = trim_ascii(&entry[eq + 1..]);
+    let lhs = entry[..eq].trim_ascii();
+    let rhs = entry[eq + 1..].trim_ascii();
     let Some(raw) = parse_dec_u32(rhs) else {
         return false;
     };
@@ -407,12 +389,12 @@ fn entry_is_well_formed(entry: &[u8]) -> bool {
 }
 
 fn map_is_well_formed(map_spec: &[u8]) -> bool {
-    let trimmed = trim_ascii(map_spec);
+    let trimmed = map_spec.trim_ascii();
     if trimmed.is_empty() {
         return true;
     }
     for part in trimmed.split(|&b| b == b',') {
-        let entry = trim_ascii(part);
+        let entry = part.trim_ascii();
         if entry.is_empty() || !entry_is_well_formed(entry) {
             return false;
         }

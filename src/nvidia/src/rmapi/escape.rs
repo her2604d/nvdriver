@@ -106,6 +106,86 @@ pub const ALLOC_THUNK_NVOS21: u32 = 647;
 pub const ALLOC_THUNK_NVOS64: u32 = 646;
 pub const ROOT_CLIENT_CLASS: u32 = 0x41;
 
+/// One `rm_kernel_rmapi_op` command of `nvidia-modeset.ko`: the user-facing escape whose
+/// parameter block it carries, the block length, and the node kind the user dispatcher
+/// would require for it.
+///
+/// `rm_kernel_rmapi_op` (`nv-kernel.o_binary` 0x6ed9510) dispatches on the `u32` at
+/// `ops_cmd+0`; the block starts at `ops_cmd+8`. Its thunks are the kernel siblings of the
+/// `NV_ESC_RM_*` ioctl thunks and take the same `NVOSxx_PARAMETERS` structs, except that
+/// the node-kind check of `_nv000800rm` does not run:
+///
+/// | op   | thunk        | escape | block | status |
+/// |------|--------------|--------|-------|--------|
+/// | 0x00 | `_nv000640rm`| 0x29   | 0x10  | +0x0c  |
+/// | 0x02 | `_nv000635rm`| 0x27   | 0x38  | +0x28  |
+/// | 0x15 | `_nv000645rm`| 0x2b   | 0x30  | +0x28  |
+/// | 0x20 | `_nv000668rm`| 0x4a   | 0xb8  | +0x14 (pointer at `ops_cmd+8`) |
+/// | 0x21 | `_nv000660rm`| 0x4e   | 0x38  | +0x28  |
+/// | 0x22 | `_nv000666rm`| 0x4f   | 0x20  | +0x18  |
+/// | 0x27 | `_nv000643rm`| 0x54   | 0x38  | +0x30  |
+/// | 0x2e | `_nv000658rm`| 0x57   | 0x40  | +0x38  |
+/// | 0x2f | `_nv000664rm`| 0x58   | 0x30  | +0x28  |
+/// | 0x31 | `_nv000648rm`| 0x59   | 0x10  | +0x0c  |
+/// | 0x36 | `_nv000652rm`| 0x2a   | 0x20  | +0x1c  |
+/// | 0x37 | `_nv000654rm`| 0x34   | 0x1c  | +0x18  |
+///
+/// The lengths were confirmed against the kernel thunks: `_nv014199rm` (op 0x15) writes
+/// its status at `+0x28` of the 0x30-byte `NVOS64` block, and `_nv014202rm` (op 0x21)
+/// at `+0x28` of the 0x38-byte `NVOS33` block. `rm_kernel_rmapi_op` never dispatches
+/// 0x3d/0x3e (`NVOS61`/`NVOS62`, `_nv000642rm`/`_nv000662rm`), and `nvidia-modeset`
+/// has no wrapper for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelOp {
+    pub escape: u32,
+    pub size: usize,
+    /// The user dispatcher accepts `NV_ESC_RM_ALLOC_MEMORY` on a device node only; the
+    /// kernel client has no node kind, so the node path is driven as a device would be.
+    pub device_node: bool,
+    /// `ops_cmd+8` holds a pointer to the `size`-byte block rather than the block itself
+    /// (`NV_ESC_RM_VID_HEAP_CONTROL` passes `NVOS32_PARAMETERS *`).
+    pub indirect: bool,
+}
+
+const fn kernel_rule(escape: u32, size: usize, device_node: bool, indirect: bool) -> KernelOp {
+    KernelOp {
+        escape,
+        size,
+        device_node,
+        indirect,
+    }
+}
+
+/// The escape of kernel op `op`, or `None` for the ops `rm_kernel_rmapi_op` does not
+/// dispatch (`0x3d`, `0x3e`) and every unknown number.
+pub const fn kernel_op(op: u32) -> Option<KernelOp> {
+    match op {
+        0x00 => Some(kernel_rule(RM_FREE, 0x10, false, false)),
+        0x02 => Some(kernel_rule(RM_ALLOC_MEMORY, 0x38, true, false)),
+        0x15 => Some(kernel_rule(RM_ALLOC, 0x30, false, false)),
+        0x20 => Some(kernel_rule(RM_VID_HEAP_CONTROL, 0xb8, false, true)),
+        0x21 => Some(kernel_rule(RM_MAP_MEMORY, 0x38, false, false)),
+        0x22 => Some(kernel_rule(RM_UNMAP_MEMORY, 0x20, false, false)),
+        0x27 => Some(kernel_rule(RM_ALLOC_CONTEXT_DMA2, 0x38, false, false)),
+        0x2e => Some(kernel_rule(0x57, 0x40, false, false)),
+        0x2f => Some(kernel_rule(0x58, 0x30, false, false)),
+        0x31 => Some(kernel_rule(RM_BIND_CONTEXT_DMA, 0x10, false, false)),
+        0x36 => Some(kernel_rule(RM_CONTROL, 0x20, false, false)),
+        0x37 => Some(kernel_rule(RM_DUP_OBJECT, 0x1c, false, false)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn rule_of(escape: u32, size: usize, device_node: bool) -> KernelOp {
+    KernelOp {
+        escape,
+        size,
+        device_node,
+        indirect: false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     /// The dispatcher's own return value; the escape block is not touched.
@@ -172,6 +252,7 @@ pub fn route(escape: u32, size: usize, control_node: bool, class: u32) -> Route 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rmapi::node::status_offset;
     #[test]
     fn workload_escapes() {
         assert_eq!(
@@ -222,5 +303,79 @@ mod tests {
             assert!(pair[0].escape < pair[1].escape);
         }
         assert!(RULES.iter().all(|rule| rule.escape != RM_ALLOC));
+    }
+
+    #[test]
+    fn legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm() {
+        // Stock 580.178.04 Linux `_nv000800rm` rejects 0x56 (ADD_VBLANK_CALLBACK),
+        // 0x5c (EXPORT_OBJECT_TO_FD, superseded by 0x00003d05), 0x5d (IMPORT_OBJECT_FROM_FD,
+        // superseded by 0x00003d06), and 0xdb (VMware-only INIT_GPUS) with UNKNOWN_ESCAPE.
+        for esc in [0x56u32, 0x5c, 0x5d, 0xdb] {
+            for control in [false, true] {
+                assert_eq!(
+                    route(esc, 0x20, control, 0),
+                    Route::Fail(status::UNKNOWN_ESCAPE),
+                    "escape {esc:#x} (control={control}) must match stock _nv000800rm"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kernel_ops_are_the_rm_kernel_rmapi_op_table() {
+        // Every op `rm_kernel_rmapi_op` dispatches, with the block it hands its thunk.
+        assert_eq!(kernel_op(0x00), Some(rule_of(RM_FREE, 0x10, false)));
+        assert_eq!(kernel_op(0x02), Some(rule_of(RM_ALLOC_MEMORY, 0x38, true)));
+        assert_eq!(kernel_op(0x15), Some(rule_of(RM_ALLOC, 0x30, false)));
+        assert_eq!(
+            kernel_op(0x20),
+            Some(KernelOp {
+                escape: RM_VID_HEAP_CONTROL,
+                size: 0xb8,
+                device_node: false,
+                indirect: true,
+            })
+        );
+        assert_eq!(kernel_op(0x21), Some(rule_of(RM_MAP_MEMORY, 0x38, false)));
+        assert_eq!(kernel_op(0x22), Some(rule_of(RM_UNMAP_MEMORY, 0x20, false)));
+        assert_eq!(
+            kernel_op(0x27),
+            Some(rule_of(RM_ALLOC_CONTEXT_DMA2, 0x38, false))
+        );
+        assert_eq!(kernel_op(0x2e), Some(rule_of(0x57, 0x40, false)));
+        assert_eq!(kernel_op(0x2f), Some(rule_of(0x58, 0x30, false)));
+        assert_eq!(
+            kernel_op(0x31),
+            Some(rule_of(RM_BIND_CONTEXT_DMA, 0x10, false))
+        );
+        assert_eq!(kernel_op(0x36), Some(rule_of(RM_CONTROL, 0x20, false)));
+        assert_eq!(kernel_op(0x37), Some(rule_of(RM_DUP_OBJECT, 0x1c, false)));
+        // NVOS61/NVOS62 are kernel-only and are not dispatched to a user escape.
+        assert_eq!(kernel_op(0x3d), None);
+        assert_eq!(kernel_op(0x3e), None);
+        assert_eq!(kernel_op(0x01), None);
+        assert_eq!(kernel_op(0xffff_ffff), None);
+    }
+
+    #[test]
+    fn kernel_op_blocks_are_ones_the_dispatcher_accepts() {
+        // The block length must be a length `escape::route` accepts, and the status field
+        // must be known (the kernel block has no separate params copy; it is the escape).
+        for op in 0u32..=0x40 {
+            let Some(k) = kernel_op(op) else { continue };
+            assert!(
+                matches!(
+                    route(k.escape, k.size, !k.device_node, 0),
+                    Route::Accept { .. }
+                ),
+                "op {op:#x} escape {:#x} len {:#x}",
+                k.escape,
+                k.size
+            );
+            assert!(
+                status_offset(k.escape, k.size).is_some(),
+                "op {op:#x} has no status field"
+            );
+        }
     }
 }

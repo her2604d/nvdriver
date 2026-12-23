@@ -19,10 +19,12 @@ pub const MAX_TRACKED_PIDS: usize = 64;
 pub const MAX_OVERRIDE_ONLY_PIDS: usize = 16;
 /// Maximum simultaneously tracked active TSGs (`0xa06c`).
 pub const MAX_TRACKED_TSGS: usize = 256;
-/// Maximum simultaneously tracked channel handles across active TSGs.
-pub const MAX_TRACKED_CHANNELS: usize = 512;
+/// Maximum simultaneously tracked channel handles across active TSGs: one per channel ID of a GPU.
+pub const MAX_TRACKED_CHANNELS: usize = 2048;
 /// Maximum runtime-configurable extra desktop/compositor comm names.
 pub const MAX_CUSTOM_DESKTOP_COMMS: usize = 16;
+/// Maximum simultaneously tracked GPUs for kernel-verified DRM Master tracking.
+pub const MAX_DRM_MASTERS: usize = 32;
 /// Number of periodic poller ticks (~250ms each) to back off after an ambiguous/timed-out
 /// `CMD_TSG_PREEMPT` before issuing a bounded-wait completion preempt.
 pub const PREEMPT_AMBIGUOUS_BACKOFF: u8 = 4;
@@ -126,6 +128,81 @@ impl InterleaveLevel {
             Self::Medium => "MED",
             Self::High => "HIGH",
         }
+    }
+}
+
+/// Returns `true` when the active RM control table still gates `cmd` behind `RS_ACCESS_NICE`
+/// or `RMCTRL_FLAGS_PRIVILEGED_IF_RS_ACCESS_DISABLED` (`0x20`).
+///
+/// In 580.178.04 and 615.71.09, `0xa06c_0107` and `0xa06f_0109` carry `(flags=0x10028, acc=2)`;
+/// in 620.85.02+, both flags were dropped (`flags=0x10008, acc=0`) and access control moved into
+/// kfifoValidateInterleaveLevelAccess_IMPL (kernel_fifo.c:4408-4449).
+pub fn interleave_table_requires_nice(cmd: u32) -> bool {
+    crate::rmapi::server::control_info(cmd)
+        .is_none_or(|m| m.access_right != 0 || (m.flags & 0x20) != 0)
+}
+
+/// Returns `true` when a `SET_INTERLEAVE_LEVEL` (`0xa06c_0107` / `0xa06f_0109`) request is
+/// permitted for the calling task.
+///
+/// - When `table_requires_nice` is `true` (580.178.04, 615.71.09), unprivileged callers are
+///   denied unless `gpu_desktop_boost` permits `HIGH` (`eff_level == 2 && can_unpriv_high`).
+/// - When `table_requires_nice` is `false` (620.85.02+), matching stock
+///   kfifoValidateInterleaveLevelAccess_IMPL, unprivileged callers may set `LOW` (`0`) or
+///   `MEDIUM` (`1`), while requesting or applying `HIGH` (`2`) still requires `CAP_SYS_NICE`
+///   or `can_unpriv_high`.
+pub const fn interleave_level_permitted(
+    table_requires_nice: bool,
+    req_level: u32,
+    eff_level: u32,
+    has_nice_cap: bool,
+    can_unpriv_high: bool,
+) -> bool {
+    if req_level > 2 || eff_level > 2 {
+        return false;
+    }
+    if has_nice_cap {
+        return true;
+    }
+    if table_requires_nice {
+        eff_level == 2 && can_unpriv_high
+    } else {
+        (req_level != 2 && eff_level != 2) || can_unpriv_high
+    }
+}
+
+/// Returns the status for `SET_INTERLEAVE_LEVEL` (`0xa06c_0107` / `0xa06f_0109`) when `level > 2`.
+///
+/// - When `table_requires_nice` is `true` (580.178.04, 615.71.09): CPU-RM sends the RPC to GSP-RM
+///   first and converts any non-OK RPC status (`INVALID_ARGUMENT` from `kchangrpSetInterleaveLevel`)
+///   to `NOT_SUPPORTED` via `NV_CHECK_OR_RETURN(LEVEL_INFO, status == NV_OK, NV_ERR_NOT_SUPPORTED)`.
+/// - When `table_requires_nice` is `false` (620.73.04+): `kchangrpapiCtrlCmdSetInterleaveLevel_IMPL`
+///   (`kernel_channel_group_api.c:1408-1413`) and `kchannelCtrlCmdSetInterleaveLevel_IMPL`
+///   (`kernel_channel.c:3264-3269`) call `kfifoValidateInterleaveLevelAccess_IMPL`
+///   (`kernel_fifo.c:4408-4419`) before `NV_RM_RPC_CONTROL`, returning `INVALID_ARGUMENT`.
+pub const fn interleave_invalid_level_status(table_requires_nice: bool) -> nv_rs_abi::NvStatus {
+    if table_requires_nice {
+        crate::rmapi::status::NOT_SUPPORTED
+    } else {
+        crate::rmapi::status::INVALID_ARGUMENT
+    }
+}
+
+/// Maps a non-OK `SET_INTERLEAVE_LEVEL` GSP-RM RPC status to the CPU-RM return status.
+///
+/// - When `table_requires_nice` is `true` (580.178.04, 615.71.09):
+///   `NV_CHECK_OR_RETURN(LEVEL_INFO, status == NV_OK, NV_ERR_NOT_SUPPORTED)` collapses RPC errors
+///   to `NOT_SUPPORTED`.
+/// - When `table_requires_nice` is `false` (620.73.04+): `NV_CHECK_OK_OR_RETURN(LEVEL_INFO, status)`
+///   propagates `rpc_status` directly.
+pub const fn interleave_rpc_error_status(
+    table_requires_nice: bool,
+    rpc_status: nv_rs_abi::NvStatus,
+) -> nv_rs_abi::NvStatus {
+    if table_requires_nice {
+        crate::rmapi::status::NOT_SUPPORTED
+    } else {
+        rpc_status
     }
 }
 
@@ -342,6 +419,76 @@ impl TsgSchedulePolicy {
             compute: self.compute_preempt_mode,
         }
     }
+
+    /// GSP-RM fresh-TSG (`0xa06c`) hardware default interleave level across all supported
+    /// discrete GSP-RM branches (`580.178.04`, `615.71.09`, `620.73.04`, `620.85.02`, `621.73.07`):
+    ///
+    /// - **No allocation-parameter override exists in the `0xa06c` ABI**:
+    ///   `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` (`src/common/sdk/nvidia/inc/nvos.h:2913-2923`,
+    ///   32 bytes) carries only `{hObjectError, hObjectEccError, hVASpace, engineType,
+    ///   bIsCallingContextVgpuPlugin, reserved, reserved2, internalFlags}` (where `internalFlags`
+    ///   carries only `TSG_ID_VALID`, `TSG_ID`, `GSP_OWNED` and is cleared before forwarding to
+    ///   GSP-RM per `kernel_channel_group_api.c:124-125,275-280`) — zero interleave fields.
+    /// - **Shared CPU-RM and GSP-RM (`RMCFG_FEATURE_PLATFORM_GSP`) constructor**:
+    ///   `kernel_channel_group_api.c` and `kernel_channel_group.c` compile into BOTH CPU-RM and
+    ///   GSP-RM firmware (`kernel_channel_group_api.c:246` `if (!RMCFG_FEATURE_PLATFORM_GSP)`,
+    ///   `:272` `// On GSP: decode tsgID and flags`). On every `0xa06c` construction,
+    ///   `kchangrpapiConstruct_IMPL` (`kernel_channel_group_api.c:293-298` in `580.178.04`,
+    ///   `:305-310` in `615.71.09`, `:304-309` in `620.73.04/620.85.02/621.73.07`) unconditionally
+    ///   programs `NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM` via `kchangrpSetInterleaveLevel` /
+    ///   `kchangrpSetInterleaveLevelInternal` -> `kchangrpSetInterleaveLevelSched`
+    ///   (`kernel_channel_group.c:667-694` in `580.178.04`, `:696-729` in `620+`), with zero
+    ///   registry overrides or per-allocation branches. CPU-RM therefore never sends
+    ///   `SET_INTERLEAVE_LEVEL` on alloc and serves `GET_INTERLEAVE_LEVEL` directly from its
+    ///   local mirror (`kernel_channel_group_api.c:1424` / `:1452`).
+    pub const HW_DEFAULT_INTERLEAVE: InterleaveLevel = InterleaveLevel::Medium;
+
+    /// GSP-RM fresh-TSG (`0xa06c`) hardware default timeslice (`1024 us`) across all discrete
+    /// non-Tegra-display GPUs (Turing/Ampere/Ada/Hopper/Blackwell) in `580.178.04`, `615.71.09`,
+    /// `620.73.04`, `620.85.02`, and `621.73.07`:
+    ///
+    /// - **No allocation-parameter override exists in the `0xa06c` ABI** (`nvos.h:2913-2923`).
+    /// - **Shared CPU-RM and GSP-RM (`RMCFG_FEATURE_PLATFORM_GSP`) constructor**:
+    ///   `kchangrpInit_IMPL` (`kernel_channel_group.c:176-181` in `580.178.04`, `:190` in `620+`)
+    ///   unconditionally sets `pKernelChannelGroup->timesliceUs =
+    ///   kfifoChannelGroupGetDefaultTimeslice_HAL(pKernelFifo)` (and in `580.178.04` commits it
+    ///   immediately via `kfifoChannelGroupSetTimeslice(..., timesliceUs, NV_TRUE)` ->
+    ///   `kfifoChannelGroupSetTimesliceSched` at `kernel_fifo.c:1674-1705`). In every branch,
+    ///   `g_kernel_fifo_nvoc.c` has only two HALs for `kfifoChannelGroupGetDefaultTimeslice`: a
+    ///   zero stub for Tegra display-only SoCs (`T234D | T238D/T239D | T264D`) and the universal
+    ///   discrete `else` branch `kfifoChannelGroupGetDefaultTimeslice_GV100`
+    ///   (`kernel_fifo_gv100.c:46-52`), returning
+    ///   `NV_RAMRL_ENTRY_TSG_TIMESLICE_TIMEOUT_128 (0x80) << NV_RAMRL_ENTRY_TSG_TIMESLICE_SCALE_3 (3)`
+    ///   (`1024 us`), with zero registry overrides. Stock CPU-RM sends no `SET_TIMESLICE` RPC on
+    ///   alloc and serves `GET_TIMESLICE` from `pKernelChannelGroup->timesliceUs`
+    ///   (`kernel_channel_group_api.c:1290` / `:1308`).
+    ///
+    /// Scope: applies exclusively to discrete GSP-RM TSG allocations (`gsp_route` / `gsp_bringup`),
+    /// never Tegra display-only SoCs or native GV100 runlists.
+    pub const HW_DEFAULT_TIMESLICE_US: u64 = 1024;
+
+    /// Returns `true` when `self`'s hardware scheduling (`interleave` and `timeslice_us`)
+    /// matches GSP-RM's pinned fresh-TSG hardware defaults (`Medium`, `1024 us`),
+    /// independently of `default_normal()`'s software policy defaults.
+    pub const fn is_hw_default_scheduling(self) -> bool {
+        (self.interleave as u32) == (Self::HW_DEFAULT_INTERLEAVE as u32)
+            && self.timeslice_us == Self::HW_DEFAULT_TIMESLICE_US
+    }
+
+    /// Applies initial hardware scheduling for a newly allocated `0xa06c` GSP-RM TSG:
+    /// short-circuits directly to [`SchedSyncOutcome::Applied`] with zero RPCs when `self`
+    /// already matches GSP-RM's fresh-TSG hardware defaults, otherwise runs `apply_non_default`.
+    #[inline]
+    pub fn apply_initial_hw_scheduling(
+        self,
+        apply_non_default: impl FnOnce() -> SchedSyncOutcome,
+    ) -> SchedSyncOutcome {
+        if self.is_hw_default_scheduling() {
+            SchedSyncOutcome::Applied
+        } else {
+            apply_non_default()
+        }
+    }
 }
 
 /// Global runtime-tunable policy knobs.
@@ -396,19 +543,7 @@ pub fn trim_comm(raw: &[u8]) -> &[u8] {
     &raw[..end]
 }
 
-fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+use crate::le::idx::eq as eq_bytes;
 
 /// Returns `true` if `comm` matches a known interactive compositor / display server.
 pub fn is_builtin_desktop_comm(comm: &[u8]) -> bool {
@@ -563,6 +698,8 @@ struct PidEntry {
     has_desktop_cap: bool,
     /// Explicit administrator desktop-eligibility grant via `/proc/driver/nvidia/gpu-prio`.
     admin_desktop: bool,
+    /// Kernel-verified active DRM Master on at least one GPU (`nvidia_rs_drm`).
+    drm_master: bool,
     requested_high: bool,
     active_tsgs: u16,
     /// Monotonic touch sequence used for deterministic eviction of excess inactive overrides.
@@ -582,6 +719,7 @@ impl PidEntry {
             is_desktop_comm: false,
             has_desktop_cap: false,
             admin_desktop: false,
+            drm_master: false,
             requested_high: false,
             active_tsgs: 0,
             seq: 0,
@@ -599,6 +737,7 @@ impl PidEntry {
     const fn is_desktop(&self) -> bool {
         (self.requested_high && self.has_desktop_cap)
             || self.admin_desktop
+            || self.drm_master
             || (self.has_desktop_cap && self.is_desktop_comm)
     }
 
@@ -655,6 +794,9 @@ impl ChannelPreemptState {
 #[derive(Clone, Copy)]
 struct ChannelEntry {
     active: bool,
+    /// GPU the parent TSG was created on.  A channel handle is meaningless without it: the numeric
+    /// client can belong to another session on another GPU.
+    gpu: u32,
     client: u32,
     tsg_handle: u32,
     channel_handle: u32,
@@ -670,6 +812,7 @@ impl ChannelEntry {
     const fn empty() -> Self {
         Self {
             active: false,
+            gpu: 0,
             client: 0,
             tsg_handle: 0,
             channel_handle: 0,
@@ -821,11 +964,31 @@ pub struct PidSummary {
     pub other_tsgs: u16,
 }
 
+#[derive(Clone, Copy)]
+struct DrmMasterSlot {
+    active: bool,
+    gpu_id: u32,
+    pid: u32,
+    start_time: u64,
+}
+
+impl DrmMasterSlot {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            gpu_id: 0,
+            pid: 0,
+            start_time: 0,
+        }
+    }
+}
+
 /// Bounded `#![no_std]` tracking table for active GPU processes and their `0xa06c` TSGs.
 pub struct GpuNiceTable {
     pids: [PidEntry; MAX_TRACKED_PIDS],
     tsgs: [TsgEntry; MAX_TRACKED_TSGS],
     channels: [ChannelEntry; MAX_TRACKED_CHANNELS],
+    drm_masters: [DrmMasterSlot; MAX_DRM_MASTERS],
     custom_desktop_comms: [[u8; 16]; MAX_CUSTOM_DESKTOP_COMMS],
     config: GlobalPolicyConfig,
     next_pid_seq: u64,
@@ -867,6 +1030,7 @@ impl GpuNiceTable {
             pids: [const { PidEntry::empty() }; MAX_TRACKED_PIDS],
             tsgs: [const { TsgEntry::empty() }; MAX_TRACKED_TSGS],
             channels: [const { ChannelEntry::empty() }; MAX_TRACKED_CHANNELS],
+            drm_masters: [const { DrmMasterSlot::empty() }; MAX_DRM_MASTERS],
             custom_desktop_comms: [[0u8; 16]; MAX_CUSTOM_DESKTOP_COMMS],
             config: GlobalPolicyConfig::default_enabled(),
             next_pid_seq: 1,
@@ -1065,6 +1229,7 @@ impl GpuNiceTable {
         self.pids[idx].is_desktop_comm = false;
         self.pids[idx].has_desktop_cap = false;
         self.pids[idx].admin_desktop = false;
+        self.pids[idx].drm_master = false;
         self.pids[idx].requested_high = false;
         self.pids[idx].active_tsgs = 0;
         self.pids[idx].seq = 0;
@@ -1099,6 +1264,7 @@ impl GpuNiceTable {
         let clamped_nice = GpuNice::clamp(linux_nice).as_i8();
         let trimmed = trim_comm(comm);
         let is_desktop = self.is_desktop_comm_name(trimmed);
+        let is_drm_master = self.is_active_drm_master(pid, start_time);
         let slot = &mut self.pids[idx];
         slot.pid = pid;
         slot.start_time = start_time;
@@ -1108,10 +1274,102 @@ impl GpuNiceTable {
         slot.override_nice = 0;
         slot.has_desktop_cap = has_desktop_cap;
         slot.admin_desktop = false;
+        slot.drm_master = is_drm_master;
         slot.requested_high = false;
         slot.seq = seq;
         copy_comm_buf(&mut slot.comm, trimmed);
         slot.is_desktop_comm = is_desktop;
+    }
+
+    fn is_active_drm_master(&self, pid: u32, start_time: u64) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < MAX_DRM_MASTERS {
+            let s = &self.drm_masters[i];
+            if s.active
+                && s.pid == pid
+                && (s.start_time == 0 || start_time == 0 || s.start_time == start_time)
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn sync_pid_drm_master_flags(&mut self, pid: u32) -> usize {
+        if pid == 0 {
+            return 0;
+        }
+        let mut dirty = 0usize;
+        let mut i = 0usize;
+        while i < MAX_TRACKED_PIDS {
+            if self.pids[i].pid == pid {
+                let want = self.is_active_drm_master(pid, self.pids[i].start_time);
+                if self.pids[i].drm_master != want {
+                    let old_desktop = self.pids[i].is_desktop();
+                    self.pids[i].drm_master = want;
+                    if self.pids[i].is_desktop() != old_desktop {
+                        dirty += self.mark_pid_dirty(i);
+                    }
+                }
+            }
+            i += 1;
+        }
+        dirty
+    }
+
+    /// Sets (or clears when `pid == 0`) the active kernel-verified DRM Master for `gpu_id`,
+    /// reconciling `drm_master` across affected PIDs (keeping a process boosted if it remains
+    /// DRM Master on another GPU) and marking affected TSGs dirty for immediate sync.
+    /// Returns the number of TSGs marked dirty.
+    pub fn set_drm_master(&mut self, gpu_id: u32, pid: u32, start_time: u64) -> usize {
+        let mut existing_idx = None;
+        let mut free_idx = None;
+        let mut i = 0usize;
+        while i < MAX_DRM_MASTERS {
+            if self.drm_masters[i].active && self.drm_masters[i].gpu_id == gpu_id {
+                existing_idx = Some(i);
+                break;
+            }
+            if !self.drm_masters[i].active && free_idx.is_none() {
+                free_idx = Some(i);
+            }
+            i += 1;
+        }
+        let prev =
+            existing_idx.map(|idx| (self.drm_masters[idx].pid, self.drm_masters[idx].start_time));
+        if pid == 0 {
+            if let Some(idx) = existing_idx {
+                self.drm_masters[idx] = DrmMasterSlot::empty();
+            }
+        } else {
+            self.retire_if_stale_pid(pid, start_time);
+            let target = existing_idx.or(free_idx);
+            if let Some(idx) = target {
+                self.drm_masters[idx] = DrmMasterSlot {
+                    active: true,
+                    gpu_id,
+                    pid,
+                    start_time,
+                };
+            }
+        }
+        let mut dirty = 0usize;
+        if let Some((prev_pid, _)) = prev {
+            if prev_pid != 0 {
+                dirty += self.sync_pid_drm_master_flags(prev_pid);
+            }
+        }
+        if pid != 0 && prev.is_none_or(|(prev_pid, _)| prev_pid != pid) {
+            dirty += self.sync_pid_drm_master_flags(pid);
+        } else if pid != 0 {
+            // Same PID with possibly updated `start_time` (or backfilled `start_time == 0`).
+            dirty += self.sync_pid_drm_master_flags(pid);
+        }
+        dirty
     }
 
     fn override_only_pid_count(&self) -> usize {
@@ -1150,6 +1408,7 @@ impl GpuNiceTable {
             if self.pids[idx].start_time == 0 && start_time != 0 {
                 self.pids[idx].start_time = start_time;
                 self.backfill_tsg_start_time(pid, start_time);
+                self.pids[idx].drm_master = self.is_active_drm_master(pid, start_time);
             }
             let old_nice = self.pids[idx].linux_nice;
             self.pids[idx].uid = uid;
@@ -1398,6 +1657,7 @@ impl GpuNiceTable {
     fn record_channel_membership(
         &mut self,
         client: u32,
+        gpu: u32,
         tsg_handle: u32,
         channel_handle: u32,
         has_gr_object: bool,
@@ -1409,6 +1669,7 @@ impl GpuNiceTable {
                 && self.channels[i].client == client
                 && self.channels[i].channel_handle == channel_handle
             {
+                self.channels[i].gpu = gpu;
                 self.channels[i].tsg_handle = tsg_handle;
                 if has_gr_object {
                     self.channels[i].has_gr_object = true;
@@ -1423,6 +1684,7 @@ impl GpuNiceTable {
         if let Some(slot) = free_slot {
             self.channels[slot] = ChannelEntry {
                 active: true,
+                gpu,
                 client,
                 tsg_handle,
                 channel_handle,
@@ -1504,6 +1766,7 @@ impl GpuNiceTable {
             {
                 if !self.record_channel_membership(
                     client,
+                    self.tsgs[i].gpu_id,
                     tsg_handle,
                     channel_handle,
                     has_gr_object,
@@ -1774,7 +2037,7 @@ impl GpuNiceTable {
         let Some(pidx) = self.find_pid_instance_idx(pid, start_time) else {
             return false;
         };
-        if !self.pids[pidx].admin_desktop {
+        if !(self.pids[pidx].admin_desktop || self.pids[pidx].drm_master) {
             return false;
         }
         let eff = policy_for(
@@ -1843,7 +2106,9 @@ impl GpuNiceTable {
 
         if requested_level == InterleaveLevel::High
             && cur_eff <= 4
-            && (privileged || (self.config.desktop_boost && self.pids[pidx].admin_desktop))
+            && (privileged
+                || (self.config.desktop_boost
+                    && (self.pids[pidx].admin_desktop || self.pids[pidx].drm_master)))
         {
             if privileged
                 && caller_matches_instance
@@ -1889,29 +2154,13 @@ impl GpuNiceTable {
         tsg_or_chan_handle: u32,
         attempted_level: Option<InterleaveLevel>,
     ) {
-        let resolved_tsg = self.find_channel_tsg(client, tsg_or_chan_handle);
-        let mut t = 0usize;
-        while t < MAX_TRACKED_TSGS {
-            if self.tsgs[t].active
-                && self.tsgs[t].client == client
-                && (self.tsgs[t].handle == tsg_or_chan_handle
-                    || resolved_tsg == Some(self.tsgs[t].handle))
-            {
-                let base = self.tsgs[t]
-                    .baseline_policy
-                    .or(self.tsgs[t].applied_policy)
-                    .unwrap_or_else(TsgSchedulePolicy::default_normal);
-                if let Some(lvl) = attempted_level {
-                    let mut cand = base;
-                    cand.interleave = lvl;
-                    self.tsgs[t].baseline_policy = Some(max_hw_scheduling(base, cand));
-                }
-                self.tsgs[t].applied_policy = None;
-                self.tsgs[t].needs_sync = true;
-                return;
+        self.invalidate_tsg_attempt(client, tsg_or_chan_handle, |cand| match attempted_level {
+            Some(lvl) => {
+                cand.interleave = lvl;
+                true
             }
-            t += 1;
-        }
+            None => false,
+        });
     }
 
     /// Invalidates `applied_policy` (`None`) and queues sync for the TSG matching `(client, handle)`
@@ -1922,6 +2171,29 @@ impl GpuNiceTable {
         client: u32,
         tsg_or_chan_handle: u32,
         attempted_timeslice_us: Option<u64>,
+    ) {
+        self.invalidate_tsg_attempt(
+            client,
+            tsg_or_chan_handle,
+            |cand| match attempted_timeslice_us {
+                Some(us) => {
+                    cand.timeslice_us = us;
+                    true
+                }
+                None => false,
+            },
+        );
+    }
+
+    /// The shared body of [`Self::invalidate_tsg_by_obj`] and [`Self::invalidate_tsg_timeslice_by_obj`]: on the
+    /// first active TSG of `client` named by `tsg_or_chan_handle` (or owning that channel), `attempt` applies the
+    /// attempted setting to a copy of the baseline (false: nothing was attempted); a candidate is kept as baseline
+    /// through `max_hw_scheduling`, then the applied policy is dropped and a sync queued.
+    fn invalidate_tsg_attempt(
+        &mut self,
+        client: u32,
+        tsg_or_chan_handle: u32,
+        attempt: impl FnOnce(&mut TsgSchedulePolicy) -> bool,
     ) {
         let resolved_tsg = self.find_channel_tsg(client, tsg_or_chan_handle);
         let mut t = 0usize;
@@ -1935,9 +2207,8 @@ impl GpuNiceTable {
                     .baseline_policy
                     .or(self.tsgs[t].applied_policy)
                     .unwrap_or_else(TsgSchedulePolicy::default_normal);
-                if let Some(us) = attempted_timeslice_us {
-                    let mut cand = base;
-                    cand.timeslice_us = us;
+                let mut cand = base;
+                if attempt(&mut cand) {
                     self.tsgs[t].baseline_policy = Some(max_hw_scheduling(base, cand));
                 }
                 self.tsgs[t].applied_policy = None;
@@ -2135,14 +2406,29 @@ impl GpuNiceTable {
     }
 
     /// Removes all TSGs and channels belonging to `client`.
+    ///
+    /// Kept for the callers that have no GPU authorization to narrow by; the free path uses
+    /// [`Self::remove_client_scoped`] instead.
     pub fn remove_client(&mut self, client: u32) {
+        self.remove_client_scoped(client, None);
+    }
+
+    /// Removes the TSGs and channels of `client` that belong to one of `authorized`.
+    ///
+    /// A client handle is a per-file name, not an identity: after a refused firmware free the same
+    /// number can already belong to another session on another GPU, whose records must survive the
+    /// retry.  `None` keeps the historical behaviour and matches every GPU that tracks the number.
+    pub fn remove_client_scoped(&mut self, client: u32, authorized: Option<&[u32]>) {
         if client == 0 {
             return;
         }
         let mut changed = false;
         let mut i = 0usize;
         while i < MAX_TRACKED_TSGS {
-            if self.tsgs[i].active && self.tsgs[i].client == client {
+            if self.tsgs[i].active
+                && self.tsgs[i].client == client
+                && Self::gpu_is_authorized(authorized, self.tsgs[i].gpu_id)
+            {
                 self.tsgs[i] = TsgEntry::empty();
                 changed = true;
             }
@@ -2150,13 +2436,23 @@ impl GpuNiceTable {
         }
         let mut c = 0usize;
         while c < MAX_TRACKED_CHANNELS {
-            if self.channels[c].active && self.channels[c].client == client {
+            if self.channels[c].active
+                && self.channels[c].client == client
+                && Self::gpu_is_authorized(authorized, self.channels[c].gpu)
+            {
                 self.channels[c] = ChannelEntry::empty();
             }
             c += 1;
         }
         if changed {
             self.recompute_pid_tsg_counts();
+        }
+    }
+
+    fn gpu_is_authorized(authorized: Option<&[u32]>, gpu: u32) -> bool {
+        match authorized {
+            None => true,
+            Some(list) => list.contains(&gpu),
         }
     }
 
@@ -2201,8 +2497,9 @@ impl GpuNiceTable {
         }
     }
 
-    /// Removes all TSGs belonging to `gpu_id`.
-    pub fn remove_gpu(&mut self, gpu_id: u32) {
+    /// Removes all TSGs and channels belonging to `gpu_id` while preserving DRM master
+    /// ownership (used across temporary GSP teardown such as suspend/resume).
+    pub fn clear_gpu_scheduling(&mut self, gpu_id: u32) {
         let mut changed = false;
         let mut i = 0usize;
         while i < MAX_TRACKED_TSGS {
@@ -2229,10 +2526,18 @@ impl GpuNiceTable {
         }
     }
 
+    /// Removes all TSGs belonging to `gpu_id` and clears its DRM master ownership record
+    /// (used for physical GPU removal / full detach).
+    pub fn remove_gpu(&mut self, gpu_id: u32) {
+        self.clear_gpu_scheduling(gpu_id);
+        let _ = self.set_drm_master(gpu_id, 0, 0);
+    }
+
     fn revoke_dead_instance_cap(&mut self, idx: usize) {
-        if self.pids[idx].has_desktop_cap {
+        if self.pids[idx].has_desktop_cap || self.pids[idx].drm_master {
             let old_desktop = self.pids[idx].is_desktop();
             self.pids[idx].has_desktop_cap = false;
+            self.pids[idx].drm_master = false;
             if self.pids[idx].is_desktop() != old_desktop {
                 let _ = self.mark_pid_dirty(idx);
             }
@@ -2245,6 +2550,13 @@ impl GpuNiceTable {
     pub fn retire_dead_pid(&mut self, pid: u32) {
         if pid == 0 {
             return;
+        }
+        let mut m = 0usize;
+        while m < MAX_DRM_MASTERS {
+            if self.drm_masters[m].active && self.drm_masters[m].pid == pid {
+                self.drm_masters[m] = DrmMasterSlot::empty();
+            }
+            m += 1;
         }
         let mut i = 0usize;
         while i < MAX_TRACKED_PIDS {
@@ -2266,6 +2578,19 @@ impl GpuNiceTable {
     pub fn retire_if_stale_pid(&mut self, pid: u32, live_start_time: u64) {
         if pid == 0 {
             return;
+        }
+        if live_start_time != 0 {
+            let mut m = 0usize;
+            while m < MAX_DRM_MASTERS {
+                if self.drm_masters[m].active
+                    && self.drm_masters[m].pid == pid
+                    && self.drm_masters[m].start_time != 0
+                    && self.drm_masters[m].start_time != live_start_time
+                {
+                    self.drm_masters[m] = DrmMasterSlot::empty();
+                }
+                m += 1;
+            }
         }
         let mut i = 0usize;
         while i < MAX_TRACKED_PIDS {
@@ -2300,6 +2625,7 @@ impl GpuNiceTable {
         if self.pids[pidx].start_time == 0 && start_time != 0 {
             self.pids[pidx].start_time = start_time;
             self.backfill_tsg_start_time(pid, start_time);
+            self.pids[pidx].drm_master = self.is_active_drm_master(pid, start_time);
         }
         if let Some(u) = uid {
             self.pids[pidx].uid = u;
@@ -2749,6 +3075,29 @@ impl GpuNiceTable {
         self.confirm_tsg_applied_with_fallback(client, handle, policy, false);
     }
 
+    /// Records the scheduling sync outcome of an initial `0xa06c` GSP-RM TSG allocation,
+    /// preserving the exact pre-existing caller contract (`Applied` confirms, `PartialUnknown`
+    /// marks partial unknown with conservative baseline, and any other outcome — including
+    /// `AppliedUnweightedFallback` and `UnchangedFailed` — schedules a retry via
+    /// `mark_tsg_needs_sync`).
+    pub fn record_initial_tsg_sync(
+        &mut self,
+        client: u32,
+        handle: u32,
+        policy: TsgSchedulePolicy,
+        outcome: SchedSyncOutcome,
+    ) {
+        match outcome {
+            SchedSyncOutcome::Applied => self.confirm_tsg_applied(client, handle, policy),
+            SchedSyncOutcome::PartialUnknown => {
+                self.mark_tsg_partial_unknown(client, handle, policy);
+            }
+            SchedSyncOutcome::AppliedUnweightedFallback | SchedSyncOutcome::UnchangedFailed => {
+                self.mark_tsg_needs_sync(client, handle);
+            }
+        }
+    }
+
     /// Refreshes the `interleave_fallback` flag on active TSGs from live runlist state so a later
     /// rebuild that fits weighted interleave clears stale fallback reporting.
     pub fn sync_interleave_fallbacks(
@@ -3066,10 +3415,12 @@ impl GpuNiceTable {
             let is_desktop = if let Some(c) = live_comm {
                 (p.requested_high && live_has_desktop_cap)
                     || (p.admin_desktop && !ignore_override)
+                    || p.drm_master
                     || (live_has_desktop_cap && self.is_desktop_comm_name(c))
             } else {
                 (p.requested_high && p.has_desktop_cap)
                     || (p.admin_desktop && !ignore_override)
+                    || p.drm_master
                     || (p.has_desktop_cap && p.is_desktop_comm)
             };
             let ov = if ignore_override {
@@ -3088,8 +3439,8 @@ impl GpuNiceTable {
             .effective_nice
             .as_i8();
         }
-        let is_desktop =
-            live_has_desktop_cap && live_comm.is_some_and(|c| self.is_desktop_comm_name(c));
+        let is_desktop = self.is_active_drm_master(pid, live_start_time)
+            || (live_has_desktop_cap && live_comm.is_some_and(|c| self.is_desktop_comm_name(c)));
         policy_for(
             live_nice,
             is_desktop,
@@ -3285,6 +3636,35 @@ impl GpuNiceTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Source guard (kernel-open has no host test runner): the `/proc/driver/nvidia/gpu-prio`
+    /// write handler (mode 0666) must decide privilege from the opener's credentials
+    /// (`file->f_cred`, `file_ns_capable`), not from the writing task. With `current`'s
+    /// credentials, a user's fd inherited by a setuid-root writer passed the admin checks.
+    #[test]
+    fn gpu_prio_write_checks_the_opener_credentials() {
+        let src = include_str!("../../../kernel-open/nvidia/rmapi_node.c");
+        let start = src
+            .find("static ssize_t nv_rs_proc_gpu_prio_write(")
+            .expect("write handler");
+        let len = src[start..]
+            .find("static const struct proc_ops nv_rs_proc_gpu_prio_ops")
+            .expect("end of write handler");
+        let body = &src[start..start + len];
+        for bad in [
+            "capable(CAP_",
+            "current_euid()",
+            "current_uid()",
+            "current_cred()",
+        ] {
+            assert!(
+                !body.replace("file_ns_capable(", "").contains(bad),
+                "gpu-prio write uses the writer's credentials: {bad}"
+            );
+        }
+        assert!(body.contains("file->f_cred->euid"));
+        assert!(body.contains("file_ns_capable(file, &init_user_ns, CAP_SYS_NICE)"));
+    }
 
     #[test]
     fn nice_validation_and_clamping() {
@@ -3508,6 +3888,34 @@ mod tests {
         tbl.remove_gpu(1);
         assert_eq!(tbl.active_tsg_count(), 0);
         assert_eq!(tbl.active_pid_count(), 0);
+    }
+
+    #[test]
+    fn scoped_client_cleanup_leaves_the_other_gpu_alone() {
+        // A's firmware free on GPU0 was refused and is retried later.  B has meanwhile reused the
+        // same numeric client handle on GPU1 and registered a TSG there, so the retry may only
+        // clear the records of the GPUs it was authorized for.
+        const CLIENT: u32 = 0xc1d0_0001;
+        let mut tbl = GpuNiceTable::new();
+        assert!(tbl
+            .register_tsg(4242, 1000, 1000, b"blender", false, 0, 1, CLIENT, 0x100, 7, 0)
+            .is_some());
+        assert!(tbl.attach_channel(CLIENT, 0x100, 0x200, false).is_some());
+        assert_eq!(tbl.active_tsg_count(), 1);
+
+        // A's retry was authorized on GPU0 only: B's TSG and channel must stay.
+        tbl.remove_client_scoped(CLIENT, Some(&[0]));
+        assert_eq!(tbl.active_tsg_count(), 1);
+        assert_eq!(tbl.tsg_for_channel(CLIENT, 0x200), Some((1, 0x100)));
+
+        // B keeps taking part in the policy sync the host asked for.
+        tbl.mark_tsg_needs_sync(CLIENT, 0x100);
+        assert!(tbl.pop_next_sync().is_some());
+
+        // The authorization is what narrowed the cleanup: the same call on GPU1 clears them.
+        tbl.remove_client_scoped(CLIENT, Some(&[1]));
+        assert_eq!(tbl.active_tsg_count(), 0);
+        assert_eq!(tbl.tsg_for_channel(CLIENT, 0x200), None);
     }
 
     #[test]
@@ -6350,5 +6758,378 @@ mod tests {
         // A wrapped window starting at MAX_TRACKED_TSGS - 2 with length 4 DOES reach slot 0.
         assert!(tbl.has_pending_sync_in_window(MAX_TRACKED_TSGS - 2, 4, |_| true));
         assert!(!tbl.has_pending_sync_in_window(MAX_TRACKED_TSGS - 2, 4, |gid| gid != 1));
+    }
+
+    #[test]
+    fn interleave_level_access_matches_580_615_vs_620_tables() {
+        // Out-of-range levels are always rejected.
+        assert!(!interleave_level_permitted(false, 3, 1, true, true));
+        assert!(!interleave_level_permitted(false, 1, 3, true, true));
+
+        // Privileged callers (CAP_SYS_NICE / CAP_SYS_ADMIN) are always permitted for 0..=2.
+        for req in 0..=2 {
+            for table_nice in [true, false] {
+                assert!(interleave_level_permitted(
+                    table_nice, req, req, true, false
+                ));
+            }
+        }
+
+        // 580 / 615 (table_requires_nice = true): unprivileged LOW/MEDIUM denied, HIGH needs boost.
+        assert!(!interleave_level_permitted(true, 0, 0, false, false));
+        assert!(!interleave_level_permitted(true, 1, 1, false, false));
+        assert!(!interleave_level_permitted(true, 2, 1, false, false));
+        assert!(!interleave_level_permitted(true, 2, 2, false, false));
+        assert!(interleave_level_permitted(true, 2, 2, false, true));
+
+        // 620 / 621 (table_requires_nice = false): unprivileged LOW/MEDIUM permitted; HIGH still
+        // denied unless CAP_SYS_NICE or can_unpriv_high (even if policy clamped eff_level to 1).
+        assert!(interleave_level_permitted(false, 0, 0, false, false));
+        assert!(interleave_level_permitted(false, 0, 1, false, false));
+        assert!(interleave_level_permitted(false, 1, 1, false, false));
+        assert!(!interleave_level_permitted(false, 2, 1, false, false));
+        assert!(!interleave_level_permitted(false, 2, 2, false, false));
+        assert!(!interleave_level_permitted(false, 1, 2, false, false));
+        assert!(interleave_level_permitted(false, 2, 2, false, true));
+        assert!(interleave_level_permitted(false, 1, 2, false, true));
+
+        // Verify live control table flags and level>2 / RPC error statuses across 580, 615, 620, 621.
+        assert_eq!(
+            interleave_invalid_level_status(true),
+            crate::rmapi::status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            interleave_invalid_level_status(false),
+            crate::rmapi::status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            interleave_rpc_error_status(true, crate::rmapi::status::INVALID_ARGUMENT),
+            crate::rmapi::status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            interleave_rpc_error_status(false, crate::rmapi::status::INVALID_ARGUMENT),
+            crate::rmapi::status::INVALID_ARGUMENT
+        );
+        for cmd in [
+            CMD_TSG_SET_INTERLEAVE_LEVEL,
+            CMD_CHANNEL_SET_INTERLEAVE_LEVEL,
+        ] {
+            crate::profile::set_thread_override(Some(None));
+            assert!(interleave_table_requires_nice(cmd), "580 {cmd:#x}");
+
+            crate::profile::set_thread_override(Some(Some(&crate::profile::v615_71_09::PROFILE)));
+            assert!(interleave_table_requires_nice(cmd), "615 {cmd:#x}");
+
+            crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+            assert!(!interleave_table_requires_nice(cmd), "620 {cmd:#x}");
+
+            crate::profile::set_thread_override(Some(Some(&crate::profile::v621_73_03::PROFILE)));
+            assert!(!interleave_table_requires_nice(cmd), "621 {cmd:#x}");
+        }
+        crate::profile::set_thread_override(None);
+    }
+
+    #[test]
+    fn drm_master_boosts_unprivileged_compositor_handles_multigpu_pid_reuse_and_clear() {
+        let mut tbl = GpuNiceTable::new();
+
+        // 1. Unprivileged Hyprland (has_desktop_cap = false) starts as NORMAL/MED/1024us.
+        let init_pol = tbl
+            .register_tsg(
+                199_440,
+                100_000,
+                1000,
+                b"Hyprland",
+                false,
+                0,
+                1,
+                0xc1d0_1001,
+                0x10,
+                0x20,
+                1, // GR0
+            )
+            .unwrap();
+        assert_eq!(init_pol.class, GpuPrioClass::Normal);
+        assert_eq!(init_pol.interleave, InterleaveLevel::Medium);
+        assert_eq!(init_pol.timeslice_us, 1024);
+        assert!(!tbl.pid_summary(0).unwrap().is_desktop);
+        tbl.confirm_tsg_applied(0xc1d0_1001, 0x10, init_pol);
+
+        // 2. Kernel DRM Master notification on GPU 1 immediately boosts Hyprland to DESKTOP/HIGH/4000us.
+        assert_eq!(tbl.set_drm_master(1, 199_440, 100_000), 1);
+        let row = tbl.pid_summary(0).unwrap();
+        assert!(row.is_desktop);
+        assert_eq!(row.policy.class, GpuPrioClass::Desktop);
+        assert_eq!(row.policy.interleave, InterleaveLevel::High);
+        assert_eq!(row.policy.timeslice_us, 4000);
+        let act = tbl.pop_next_sync().expect("promotion sync queued");
+        assert_eq!(act.policy.interleave, InterleaveLevel::High);
+        assert_eq!(act.policy.timeslice_us, 4000);
+        assert!(!act.preempt_now);
+        tbl.finish_tsg_sync(&act, true, true, true);
+
+        // 3. Multi-GPU: Hyprland also holds DRM Master on GPU 2. Dropping GPU 1 MUST keep boost!
+        assert_eq!(tbl.set_drm_master(2, 199_440, 100_000), 0);
+        assert_eq!(tbl.set_drm_master(1, 0, 0), 0);
+        assert!(tbl.pid_summary(0).unwrap().is_desktop);
+        assert!(tbl.pop_next_sync().is_none());
+
+        // 4. Switching GPU 2 to another compositor (PID 200_000, registered BEFORE its TSG)
+        //    clears Hyprland's boost + queues demotion/preempt, and boosts the new compositor immediately on TSG creation.
+        assert_eq!(tbl.set_drm_master(2, 200_000, 200_000), 1);
+        assert!(!tbl.pid_summary(0).unwrap().is_desktop);
+        let demote = tbl.pop_next_sync().expect("demotion sync queued");
+        assert_eq!(demote.policy.interleave, InterleaveLevel::Medium);
+        assert_eq!(demote.policy.timeslice_us, 1024);
+        assert!(demote.preempt_now);
+        tbl.finish_tsg_sync(&demote, true, true, true);
+
+        let comp2_pol = tbl
+            .register_tsg(
+                200_000,
+                200_000,
+                1000,
+                b"sway",
+                false,
+                0,
+                2,
+                0xc1d0_2001,
+                0x11,
+                0x21,
+                1,
+            )
+            .unwrap();
+        assert_eq!(comp2_pol.class, GpuPrioClass::Desktop);
+        assert_eq!(comp2_pol.interleave, InterleaveLevel::High);
+        assert_eq!(comp2_pol.timeslice_us, 4000);
+        tbl.confirm_tsg_applied(0xc1d0_2001, 0x11, comp2_pol);
+
+        // 5. PID reuse safety: new process reusing PID 200_000 with a DIFFERENT start_time (300_000)
+        //    must NEVER inherit the stale DRM Master boost!
+        let reused_pol = tbl
+            .register_tsg(
+                200_000,
+                300_000,
+                1000,
+                b"attacker",
+                false,
+                0,
+                2,
+                0xc1d0_3001,
+                0x12,
+                0x22,
+                1,
+            )
+            .unwrap();
+        assert_eq!(reused_pol.class, GpuPrioClass::Normal);
+        assert_eq!(reused_pol.interleave, InterleaveLevel::Medium);
+
+        // 6. pid=0 clear on GPU 2 cleanly drops any remaining master without error.
+        assert_eq!(tbl.set_drm_master(2, 0, 0), 0);
+        assert!(!tbl.can_unpriv_high_interleave(200_000, 300_000));
+    }
+
+    #[test]
+    fn drm_master_survives_clear_gpu_scheduling_and_clears_on_remove_gpu() {
+        let mut tbl = GpuNiceTable::new();
+        assert_eq!(tbl.set_drm_master(2, 200_000, 200_000), 0);
+        let initial_pol = tbl
+            .register_tsg(
+                200_000,
+                200_000,
+                1000,
+                b"Hyprland",
+                false,
+                0,
+                2,
+                0xc1d0_2001,
+                0x11,
+                0x21,
+                1,
+            )
+            .unwrap();
+        assert_eq!(initial_pol.class, GpuPrioClass::Desktop);
+        assert_eq!(initial_pol.interleave, InterleaveLevel::High);
+        assert_eq!(initial_pol.timeslice_us, 4000);
+
+        // Temporary scheduling teardown (suspend/resume) removes TSGs while preserving DRM
+        // master ownership so recreated TSGs after resume keep DESKTOP priority.
+        tbl.clear_gpu_scheduling(2);
+        let resumed_pol = tbl
+            .register_tsg(
+                200_000,
+                200_000,
+                1000,
+                b"Hyprland",
+                false,
+                0,
+                2,
+                0xc1d0_2002,
+                0x13,
+                0x23,
+                1,
+            )
+            .unwrap();
+        assert_eq!(resumed_pol.class, GpuPrioClass::Desktop);
+        assert_eq!(resumed_pol.interleave, InterleaveLevel::High);
+        assert_eq!(resumed_pol.timeslice_us, 4000);
+
+        // Physical GPU removal clears both TSGs and the DRM master ownership record.
+        tbl.remove_gpu(2);
+        let after_remove_pol = tbl
+            .register_tsg(
+                200_000,
+                200_000,
+                1000,
+                b"Hyprland",
+                false,
+                0,
+                2,
+                0xc1d0_2003,
+                0x14,
+                0x24,
+                1,
+            )
+            .unwrap();
+        assert_eq!(after_remove_pol.class, GpuPrioClass::Normal);
+        assert_eq!(after_remove_pol.interleave, InterleaveLevel::Medium);
+    }
+
+    #[test]
+    fn tsg_hw_default_scheduling_matches_normal_nice_zero_only() {
+        // Pin the hardware default contract independently of `default_normal()`.
+        assert_eq!(
+            TsgSchedulePolicy::HW_DEFAULT_INTERLEAVE,
+            InterleaveLevel::Medium
+        );
+        assert_eq!(TsgSchedulePolicy::HW_DEFAULT_TIMESLICE_US, 1024);
+        assert!(TsgSchedulePolicy::default_normal().is_hw_default_scheduling());
+
+        // Exact boundary checks: only (Medium, 1024 us) matches GSP-RM fresh-TSG defaults.
+        let mut probe = TsgSchedulePolicy::default_normal();
+        probe.interleave = InterleaveLevel::Low;
+        assert!(!probe.is_hw_default_scheduling());
+        probe.interleave = InterleaveLevel::High;
+        assert!(!probe.is_hw_default_scheduling());
+        probe.interleave = InterleaveLevel::Medium;
+        probe.timeslice_us = 1023;
+        assert!(!probe.is_hw_default_scheduling());
+        probe.timeslice_us = 1025;
+        assert!(!probe.is_hw_default_scheduling());
+        probe.timeslice_us = 1024;
+        assert!(probe.is_hw_default_scheduling());
+
+        let cfg = GlobalPolicyConfig::default_enabled();
+        let nice0_gr = policy_for(0, false, false, None, EngineKind::Graphics, cfg);
+        assert!(nice0_gr.is_hw_default_scheduling());
+
+        let nice0_ce = policy_for(0, false, false, None, EngineKind::Copy, cfg);
+        assert!(nice0_ce.is_hw_default_scheduling());
+
+        // Non-zero nice or desktop-boosted workloads diverge from Medium/1024 us defaults.
+        assert!(
+            !policy_for(1, false, false, None, EngineKind::Graphics, cfg)
+                .is_hw_default_scheduling()
+        );
+        assert!(
+            !policy_for(0, true, false, None, EngineKind::Graphics, cfg).is_hw_default_scheduling()
+        );
+        assert!(
+            !policy_for(-5, false, false, None, EngineKind::Graphics, cfg)
+                .is_hw_default_scheduling()
+        );
+        assert!(
+            !policy_for(19, false, false, None, EngineKind::Graphics, cfg)
+                .is_hw_default_scheduling()
+        );
+
+        // Confirming default_normal without initial RPCs leaves TSG clean, while later renice
+        // still pops a transition from Medium/1024 us to the demoted policy.
+        let mut tbl = GpuNiceTable::new();
+        let pol = tbl
+            .register_tsg(
+                300_000,
+                300_000,
+                1000,
+                b"deqp-vk",
+                false,
+                0,
+                0,
+                0xc1d0_3001,
+                0x10,
+                0x20,
+                1,
+            )
+            .unwrap();
+        assert!(pol.is_hw_default_scheduling());
+        tbl.set_tsg_channel_preempt_supported(0xc1d0_3001, 0x10, false);
+        tbl.confirm_tsg_applied(0xc1d0_3001, 0x10, pol);
+        assert!(tbl.pop_next_sync().is_none());
+
+        assert_eq!(
+            tbl.update_linux_nice(300_000, 300_000, 19, Some(b"deqp-vk")),
+            1
+        );
+        let demote = tbl.pop_next_sync().expect("later renice still syncs");
+        assert!(demote.sched_now);
+        assert_eq!(demote.policy.interleave, InterleaveLevel::Low);
+
+        // Shared `apply_initial_hw_scheduling` helper short-circuits default policy without
+        // invoking the closure and forwards non-default policy outcomes verbatim.
+        let mut called = false;
+        assert_eq!(
+            pol.apply_initial_hw_scheduling(|| {
+                called = true;
+                SchedSyncOutcome::UnchangedFailed
+            }),
+            SchedSyncOutcome::Applied
+        );
+        assert!(!called);
+        let mut non_default_pol = TsgSchedulePolicy::default_normal();
+        non_default_pol.interleave = InterleaveLevel::High;
+        assert_eq!(
+            non_default_pol.apply_initial_hw_scheduling(|| {
+                called = true;
+                SchedSyncOutcome::AppliedUnweightedFallback
+            }),
+            SchedSyncOutcome::AppliedUnweightedFallback
+        );
+        assert!(called);
+
+        // `record_initial_tsg_sync` preserves the original initial-allocation contract:
+        // `AppliedUnweightedFallback` is treated like an unconfirmed sync and marked for retry.
+        let fb_pol = tbl
+            .register_tsg(
+                300_001,
+                300_001,
+                1000,
+                b"fb-worker",
+                false,
+                -5,
+                0,
+                0xc1d0_3002,
+                0x11,
+                0x21,
+                1,
+            )
+            .unwrap();
+        tbl.set_tsg_channel_preempt_supported(0xc1d0_3002, 0x11, false);
+        tbl.record_initial_tsg_sync(
+            0xc1d0_3002,
+            0x11,
+            fb_pol,
+            SchedSyncOutcome::AppliedUnweightedFallback,
+        );
+        let retry_fb = tbl
+            .pop_next_sync()
+            .expect("AppliedUnweightedFallback on initial alloc must remain pending for retry");
+        assert!(retry_fb.sched_now);
+        assert_eq!(retry_fb.policy, fb_pol);
+        assert!(
+            tbl.tsgs
+                .iter()
+                .any(|t| t.active && t.handle == 0x11 && !t.interleave_fallback),
+            "AppliedUnweightedFallback on initial alloc must not confirm interleave_fallback"
+        );
     }
 }

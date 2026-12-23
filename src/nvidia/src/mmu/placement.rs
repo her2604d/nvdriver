@@ -44,6 +44,10 @@ pub const LTC_GEOMETRY: u32 = 0x17_e3f4;
 pub const LTC_COUNT: u32 = 0x12_006c;
 /// Framebuffer range, read by KernelMemorySystem+108 `_nv041679rm`.
 pub const FRAMEBUFFER_RANGE: u32 = 0x10_0ce0;
+/// `NV_FUSE_STATUS_OPT_DISPLAY` on GV100 (`_nv030374rm`): bit 0 set means display is fused off.
+pub const DISPLAY_FUSE: u32 = 0x2_1c04;
+/// `NV_PDISP_VGA_WORKSPACE_BASE` on NvDisplay (`_nv060397rm` / `_nv060370rm`).
+pub const VGA_WORKSPACE_BASE: u32 = 0x62_5f04;
 /// Run queues: KernelFifo+190 `_nv040337rm`.
 pub const RUN_QUEUES: u32 = 2;
 /// Aperture limits `_nv039557rm` sets without a registry override when
@@ -940,6 +944,11 @@ pub struct Placement {
     /// released its page. The WPR image has this size and alignment; that
     /// no other request precedes it is not established here.
     pub later_wpr_sized_request: Result<u64, Error>,
+    /// Offset of `DisplayInstanceMemory` from `reserved_base` (`0` or `BIG_PAGE`) when
+    /// `first_open_with_display` reserved it, or `u32::MAX` on headless SKUs.
+    /// Stored as `u32` (packing into `Placement`'s alignment padding) to keep `bar2_bringup`
+    /// within the 1,024 B kernel-module stack frame limit.
+    display_instance_offset: u32,
 }
 impl Placement {
     /// The heap once the test released its page: the state the requests of
@@ -959,6 +968,54 @@ impl Placement {
     pub const fn bar2_instance_block(&self) -> u64 {
         self.reserved_base + self.layout.bar2_instance
     }
+    /// 64 KiB-aligned VRAM physical address of `DisplayInstanceMemory` when
+    /// `first_open_with_display` reserved it (including when `Inputs::workaround`
+    /// precedes the display reservation), or `None` on headless SKUs.
+    pub const fn display_instance_memory(&self) -> Option<u64> {
+        if self.display_instance_offset == u32::MAX {
+            None
+        } else {
+            Some(self.reserved_base + self.display_instance_offset as u64)
+        }
+    }
+}
+
+/// Display-engine reservations of `_nv044065rm` and `_nv043815rm` when
+/// `OBJDISP` is present and not fused off (`*(OBJDISP+0x190a) == 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayReservation {
+    /// `DisplayInstanceMemory+0x48` (`_nv037477rm` = `0x1_0000` on NvDisplay v03_00 / GV100).
+    pub instance_bytes: u32,
+    /// `OBJDISP+0x438` head count (`4` on GV100); `_nv043815rm` adds
+    /// `((heads << 19) + 0x4_0000)` rounded up to 64 KiB to the ISO heap reservation.
+    pub heads: u32,
+}
+impl DisplayReservation {
+    /// GV100 NvDisplay v03_00 (`_nv037477rm` = 64 KiB instance memory, 4 display heads).
+    pub const GV100: Self = Self {
+        instance_bytes: 0x1_0000,
+        heads: 4,
+    };
+}
+
+/// `MemorySystem+0x1388` (`extra_bytes` of `_nv043997rm`) as computed by
+/// `_nv044084rm` from `OBJVGA+0xc0` (`_nv060370rm` over [`VGA_WORKSPACE_BASE`]).
+///
+/// When bit 3 (`VALID`) is set and the register is not a PRI error word,
+/// `_nv060370rm` forms `base = ((reg >> 8) as u64) << 16`, and `_nv044084rm`
+/// takes `(megabytes << 20) - base`, clamping values above `0xf_ffff` to
+/// `0x1_0000`.
+pub const fn vga_workspace_extra_bytes(megabytes: u64, vga_base_reg: u32) -> u64 {
+    if vga_base_reg >> 20 == 0xbad || vga_base_reg & 8 == 0 {
+        return 0;
+    }
+    let vga_base = ((vga_base_reg >> 8) as u64) << 16;
+    let diff = (megabytes << 20).wrapping_sub(vga_base);
+    if diff > 0xf_ffff {
+        BIG_PAGE
+    } else {
+        diff
+    }
 }
 
 /// The first-open chain for a GV100 PF without a display engine, a console
@@ -967,6 +1024,25 @@ impl Placement {
 /// bound, and a request that does not fit it fails with [`Error::NoSpace`]
 /// instead of being placed.
 pub fn first_open(inputs: Inputs) -> Result<Placement, Error> {
+    first_open_with_display(inputs, None, None)
+}
+
+/// First-open placement for a GV100 PF with optional active display engine
+/// (`display`, e.g. Quadro GV100 / TITAN V) and optional `VGA_WORKSPACE_BASE`
+/// (`0x625f04`) register word.
+///
+/// With `display == None` and `vga_workspace == None`, this produces the exact
+/// headless Tesla V100 placement of [`first_open`]. When `display` is `Some`:
+/// - `_nv044065rm` reserves `display.instance_bytes` (64 KiB aligned) before
+///   the BAR1/BAR2 instance blocks and BAR2 page levels;
+/// - `_nv044084rm` adds [`vga_workspace_extra_bytes`] to `init_reserved`;
+/// - `_nv043815rm` adds `up((heads << 19) + 0x4_0000, 0x1_0000)` to the
+///   internal heap reservation (`iso`).
+pub fn first_open_with_display(
+    inputs: Inputs,
+    display: Option<DisplayReservation>,
+    vga_workspace: Option<u32>,
+) -> Result<Placement, Error> {
     // MemoryManager+340 _nv043988rm.
     let ltc_count = inputs.ltc_count & 0x1f;
     if ltc_count == 0 {
@@ -1004,7 +1080,20 @@ pub fn first_open(inputs: Inputs) -> Result<Placement, Error> {
         ranges.hidden_limit,
     )
     .map_err(Error::Levels)?;
-    let layout = pre_init_reserved(inputs.workaround, &levels);
+    let mut prefix = if inputs.workaround { BIG_PAGE } else { 0 };
+    let display_instance_offset = match display {
+        Some(disp) if disp.instance_bytes != 0 => {
+            let disp_off = up(prefix, BIG_PAGE);
+            prefix = disp_off + u64::from(disp.instance_bytes);
+            disp_off as u32
+        }
+        _ => u32::MAX,
+    };
+    let layout = pre_init_reserved_from_offset(prefix, &levels);
+    let extra_bytes = match (display, vga_workspace) {
+        (Some(_), Some(reg)) => vga_workspace_extra_bytes(megabytes, reg),
+        _ => 0,
+    };
     // MemorySystem Init sizes the store on the usable size before the
     // reserved region is taken from it.
     let comptag = comptag_store(geometry, ltc_count, usable)?;
@@ -1016,7 +1105,7 @@ pub fn first_open(inputs: Inputs) -> Result<Placement, Error> {
         BaseInputs {
             megabytes,
             reserved_bytes: layout.size,
-            extra_bytes: 0,
+            extra_bytes,
             at_bottom: false,
             confidential: false,
         },
@@ -1027,7 +1116,15 @@ pub fn first_open(inputs: Inputs) -> Result<Placement, Error> {
         inputs.attribute_bytes,
         inputs.other_heap_bytes,
     );
-    let (internal_base, internal_end) = carve_internal_region(&mut table, heap_bytes, false)?;
+    let iso_bytes = match display {
+        Some(disp) => {
+            let iso = disp.heads.wrapping_mul(0x8_0000).wrapping_add(0x4_0000);
+            up(u64::from(iso), BIG_PAGE)
+        }
+        None => 0,
+    };
+    let (internal_base, internal_end) =
+        carve_internal_region(&mut table, heap_bytes.wrapping_add(iso_bytes), false)?;
     // At most the range below, the gap above the store and one more.
     let mut heap = InternalHeap::<4>::new(internal_base, internal_end)?;
     let comptag_store = match comptag {
@@ -1078,6 +1175,7 @@ pub fn first_open(inputs: Inputs) -> Result<Placement, Error> {
         flush_page,
         test_page: test.address,
         later_wpr_sized_request,
+        display_instance_offset,
     })
 }
 
@@ -1111,6 +1209,11 @@ pub const WPR_REQUEST_GV100: Request = Request {
     size: 0xe_0000,
     alignment: 0x2_0000,
     small_pages: false,
+};
+/// The same pinned GV100 firmware with no NVDEC Falcon registered.
+pub const WPR_REQUEST_GV100_WITHOUT_NVDEC: Request = Request {
+    size: 0xa_0000,
+    ..WPR_REQUEST_GV100
 };
 /// Buffers of one runlist owner (KernelFifo _nv040400rm).
 pub const RUNLIST_BUFFERS: usize = 2;
@@ -1404,6 +1507,100 @@ pub fn bar1_levels<const N: usize>(
         }
     }
     Ok(levels)
+}
+
+/// `NV_XVE_REV_ID` (`0x88008`): PCI revision and class code word.
+pub const PCI_CLASS_REGISTER: u32 = 0x8_8008;
+
+/// Failure returned by [`verify_vga_display_class`], identifying whether the
+/// MMIO read itself failed (`Io`) or returned a PRI/bus error signature
+/// (`BadRegisterWord`) along with the offending register offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayVerifyError {
+    Io { errno: i32, register: u32 },
+    BadRegisterWord(u32),
+}
+
+impl DisplayVerifyError {
+    #[inline]
+    pub const fn errno(self) -> i32 {
+        match self {
+            Self::Io { errno, .. } => errno,
+            Self::BadRegisterWord(_) => -95,
+        }
+    }
+}
+
+/// Verified PCI class and (for VGA-class `0x030000` boards) NvDisplay fuse
+/// classification captured once during `stage::pre_init` before `mc_reset` /
+/// `mc_load` mutate engine state, and reused verbatim by `compute_placement`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedDisplayClass {
+    /// Raw `NV_XVE_REV_ID` / `PCI_CLASS_REGISTER` (`0x88008`) word.
+    pub pci_class: u32,
+    /// `Some(true)` on a `0x030000` VGA board with `NV_FUSE_STATUS_OPT_DISPLAY`
+    /// bit 0 == 0 (display unfused); `Some(false)` on a `0x030000` board with
+    /// bit 0 == 1 (fused off); `None` on non-VGA boards (e.g. headless 3D
+    /// controllers `0x030200`) where the display fuse is not queried.
+    pub vga_display_present: Option<bool>,
+}
+
+impl VerifiedDisplayClass {
+    /// Returns `true` when this board is a display-equipped VGA SKU whose
+    /// `NV_FUSE_STATUS_OPT_DISPLAY` fuse is unfused (`vga_display_present == Some(true)`).
+    #[inline]
+    pub const fn display_present(self) -> bool {
+        matches!(self.vga_display_present, Some(true))
+    }
+
+    /// Value for `mc_reset` / `mc_load`'s `gpu_1f70_190a` input: `Some(false)`
+    /// keeps `PMC_ENABLE` bit 30 (`PDISP`) enabled when VGA display is unfused;
+    /// `None` otherwise.
+    #[inline]
+    pub const fn mc_gpu_1f70_190a(self) -> Option<bool> {
+        match self.vga_display_present {
+            Some(true) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// Verifies `PCI_CLASS_REGISTER` (`0x88008`) and, for VGA-class (`0x030000`)
+/// boards, `NV_FUSE_STATUS_OPT_DISPLAY` (`0x21c04`) before engine reset/load
+/// mutates hardware state.
+///
+/// Fails closed (`Err`) on unreadable registers or PRI/bus error signatures
+/// (`0xbadXXXXX` or `u32::MAX`) so an unreadable display fuse is never
+/// silently treated as display-absent before `mc_reset` / `mc_load` could
+/// clear `PDISP`.
+pub fn verify_vga_display_class<F: FnOnce() -> Result<u32, i32>>(
+    pci_class: Result<u32, i32>,
+    read_display_fuse: F,
+) -> Result<VerifiedDisplayClass, DisplayVerifyError> {
+    let class = pci_class.map_err(|errno| DisplayVerifyError::Io {
+        errno,
+        register: PCI_CLASS_REGISTER,
+    })?;
+    if class == u32::MAX || (class >> 20) == 0xbad {
+        return Err(DisplayVerifyError::BadRegisterWord(PCI_CLASS_REGISTER));
+    }
+    if class >> 8 != 0x03_0000 {
+        return Ok(VerifiedDisplayClass {
+            pci_class: class,
+            vga_display_present: None,
+        });
+    }
+    let opt_disp = read_display_fuse().map_err(|errno| DisplayVerifyError::Io {
+        errno,
+        register: DISPLAY_FUSE,
+    })?;
+    if opt_disp == u32::MAX || (opt_disp >> 20) == 0xbad {
+        return Err(DisplayVerifyError::BadRegisterWord(DISPLAY_FUSE));
+    }
+    Ok(VerifiedDisplayClass {
+        pci_class: class,
+        vga_display_present: Some((opt_disp & 1) == 0),
+    })
 }
 
 #[cfg(test)]

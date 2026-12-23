@@ -5,6 +5,9 @@ This notice covers src/nvidia/src/gpu/ucode/gsp_rm_boot_tu10x.bin: the 4096-byte
 Turing GSP-RM boot ucode image taken from the MIT-licensed open-kernel source at
 tag 580.178.04, where src/nvidia/generated/g_bindata_kgspGetBinArchiveGspRmBoot_TU102.c
 stores kernel/inc/gsprm/bin/g_gsprm_tu10x_riscv_image.bin deflate-compressed.
+It also covers gsp_rm_boot_ga100.bin, the 4096-byte GA100 image from
+g_bindata_kgspGetBinArchiveGspRmBoot_GA100.c at the same tag
+(tools/extract_gsp_bindata.py writes it).
 It is not NVIDIA proprietary firmware and is not taken from gsp_tu10x.bin.
 
 Permission is hereby granted, free of charge, to any person obtaining a

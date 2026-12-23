@@ -83,10 +83,55 @@ fn original_full_wrapper_and_programming_instructions_match_status_fields_and_or
         };
         assert_eq!(status.map(|s| s.status()), Ok(NvStatus(c.status)));
         assert_eq!(state.busy(), c.busy);
+        assert!(!state.started_251c());
         assert_eq!(state.unavailable(), None);
         assert_eq!(backend.events, c.events);
     }
 }
+
+#[test]
+#[ignore = "requires tools/check_gpu_timer_init_binary.py --gm107"]
+fn gm107_wrapper_matches_original_hal_programming() {
+    let path = std::env::var_os("NV_RS_GM107_TIMER_INIT_ORACLE")
+        .expect("generate the GM107 timer init oracle first");
+    let fixture = std::fs::read_to_string(path).unwrap();
+    let mut count = 0;
+    for line in fixture.lines() {
+        let (fields, events) = line.split_once(';').unwrap();
+        let fields: Vec<u32> = fields
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        let [bits, mode, busy, started, seconds, microseconds, status, final_busy, final_started] =
+            <[u32; 9]>::try_from(fields).unwrap();
+        let mut backend = Backend {
+            time: SystemTime {
+                seconds,
+                microseconds,
+            },
+            control: 0,
+            events: Vec::new(),
+            fail: None,
+        };
+        let mut state = InitState::from_owner(busy);
+        state.started_251c = started != 0;
+        let actual =
+            gm107_initialize_locked(&mut backend, &mut state, &selection(bits as u8, mode));
+        assert_eq!(actual.map(|s| s.status()), Ok(NvStatus(status)), "{line}");
+        assert_eq!(state.busy(), final_busy, "{line}");
+        assert_eq!(state.started_251c(), final_started != 0, "{line}");
+        assert_eq!(state.unavailable(), None, "{line}");
+        let actual_events: Vec<_> = backend
+            .events
+            .iter()
+            .map(|(op, first, second)| std::format!("{op}:{first}:{second}"))
+            .collect();
+        assert_eq!(actual_events.join(" "), events, "{line}");
+        count += 1;
+    }
+    assert_eq!(count, 1440);
+}
+
 #[test]
 fn unavailable_services_keep_partial_busy_state_and_quarantine_all_retries() {
     for (control, count) in [(16, 4), (0, 4)] {
@@ -117,6 +162,47 @@ fn unavailable_services_keep_partial_busy_state_and_quarantine_all_retries() {
                 Err(NvStatus::NOT_SUPPORTED)
             );
             assert!(backend.events.is_empty());
+        }
+    }
+}
+
+#[test]
+fn gm107_sets_started_only_after_both_writes_and_quarantines_failures() {
+    for failure in [None, Some(0), Some(1), Some(2)] {
+        let mut backend = Backend {
+            time: SystemTime {
+                seconds: 5,
+                microseconds: 2,
+            },
+            control: 0,
+            events: Vec::new(),
+            fail: failure,
+        };
+        let mut state = InitState::from_owner(7);
+        let result = gm107_initialize_locked(&mut backend, &mut state, &selection(1, 0));
+        let expected = [
+            (1, 5, 2),
+            (2, super::super::TIME_HI, 1),
+            (2, super::super::TIME_LO, 705_034_704),
+        ];
+        if let Some(index) = failure {
+            assert_eq!(result.map(|s| s.status()), Err(NvStatus::NOT_SUPPORTED));
+            assert_eq!(backend.events, expected[..=index]);
+            assert!(!state.started_251c());
+            assert_eq!(state.busy(), 1);
+            backend.events.clear();
+            backend.fail = None;
+            assert_eq!(
+                gm107_initialize_locked(&mut backend, &mut state, &selection(2, 0))
+                    .map(|s| s.status()),
+                Err(NvStatus::NOT_SUPPORTED)
+            );
+            assert!(backend.events.is_empty());
+        } else {
+            assert_eq!(result.map(|s| s.status()), Ok(NvStatus::OK));
+            assert_eq!(backend.events, expected);
+            assert!(state.started_251c());
+            assert_eq!(state.busy(), 0);
         }
     }
 }

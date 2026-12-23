@@ -23,6 +23,38 @@ def _load(name: str, rel: str):
 
 
 class BinaryExtractorsTest(unittest.TestCase):
+    def test_memory_workload_uses_handles_in_the_selected_client(self):
+        mod = _load("extract_rmapi_memory_workload", "tools/extract_rmapi_memory_workload.py")
+        first, selected = 0x1111, 0x2222
+        device, other_sub, selected_sub, memory = 0x3000, 0x4000, 0x5000, 0x6000
+
+        def row(escape, *values):
+            payload = struct.pack(f"<{len(values)}I", *values).hex()
+            return dict(device="/dev/nvidiactl", request=hex(escape), before=payload,
+                        after=payload, params_before="", params_after="")
+
+        rows = [
+            row(0x2b, first, first, device, 0x80),
+            row(0x2b, first, device, other_sub, 0x2080),
+            row(0x2b, selected, selected, device, 0x80),
+            row(0x2b, selected, device, selected_sub, 0x2080),
+            row(0x2b, first, device, memory, 0x40),
+            row(0x2b, selected, selected_sub, memory, 0x40),
+            row(0x29, first, device, memory, 0),
+            row(0x4e, selected, device, memory, 0),
+            row(0x29, selected, device, memory, 0),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            cap, target = Path(tmp) / "capture.jsonl", Path(tmp) / "workload.json"
+            cap.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            with mock.patch.object(mod, "TARGET", target), contextlib.redirect_stdout(io.StringIO()):
+                mod.main(["--input", str(cap)])
+            ops = json.loads(target.read_text(encoding="utf-8"))["operations"]
+        self.assertEqual([(op["index"], op["kind"]) for op in ops],
+                         [(5, "alloc"), (7, "map"), (8, "free")])
+        self.assertEqual(struct.unpack("<4I", bytes.fromhex(ops[0]["reply"])),
+                         (0xc1d00001, 0xcaf00001, memory, 0x40))
+
     def test_elf64_reader_discovery_and_sha256_check_under_O(self):
         reader = _load("_elf64_reader", "tools/_elf64_reader.py")
         with tempfile.TemporaryDirectory() as tmp:

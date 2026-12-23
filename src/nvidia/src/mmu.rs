@@ -100,6 +100,28 @@ pub enum Error {
 fn mask(bits: u8) -> u64 {
     (1u64 << bits) - 1
 }
+/// Shifts of the four interior levels of a 49-bit Volta tree, root first.
+///
+/// The leaf level is selected separately: shift 12 with a 9-bit index for
+/// 4 KiB pages, or shift 16 with a 5-bit index for 64 KiB pages.
+pub const LEVEL_SHIFTS: [u8; 4] = [47, 38, 29, 21];
+/// Index widths, in bits, of the four interior levels, root first.
+pub const LEVEL_WIDTHS: [u8; 4] = [2, 9, 9, 8];
+/// Index selected by `va` at interior `level` (0 = root).
+pub const fn level_index(va: u64, level: usize) -> u64 {
+    (va >> LEVEL_SHIFTS[level]) & ((1u64 << LEVEL_WIDTHS[level]) - 1)
+}
+/// Byte offset of the PDE that selects the next level down.
+///
+/// Level 3 stores dual 8-byte entries: the even half continues to a 64 KiB or
+/// 2 MiB mapping, and the odd half selects the 4 KiB leaf table.
+pub const fn level_entry_offset(va: u64, level: usize) -> u64 {
+    level_index(va, level) * if level == 3 { 16 } else { 8 } + if level == 3 { 8 } else { 0 }
+}
+/// Byte offset of the 4 KiB PTE inside the leaf table.
+pub const fn leaf_entry_offset(va: u64) -> u64 {
+    ((va >> 12) & 0x1ff) * 8
+}
 fn address_bits(arch: Architecture, ap: Aperture) -> u8 {
     match (arch, ap) {
         (Architecture::Maxwell, Aperture::SystemCoherent) => 40,
@@ -346,10 +368,13 @@ pub fn walk_volta<R: PageTableReader>(
     }
     let va = va & mask(49);
     let mut table = root;
-    let shifts = [47, 38, 29, 21, if page == K64 { 16 } else { 12 }];
-    let widths = [2, 9, 9, 8, if page == K64 { 5 } else { 9 }];
     for depth in 0..5 {
-        let index = ((va >> shifts[depth]) & mask(widths[depth])) as usize;
+        let index = if depth == 4 {
+            ((va >> if page == K64 { 16 } else { 12 }) & mask(if page == K64 { 5 } else { 9 }))
+                as usize
+        } else {
+            level_index(va, depth) as usize
+        };
         let mut raw = reader.read_entry(table, if depth == 3 { index * 2 } else { index })?;
         if depth == 4 || (depth == 3 && raw & 1 != 0) {
             let actual = if depth == 3 { M2 } else { page };
@@ -545,6 +570,8 @@ mod tests;
 
 #[path = "mmu/gv100.rs"]
 pub mod gv100;
+#[path = "mmu/page_table.rs"]
+pub mod page_table;
 #[path = "mmu/table_store.rs"]
 pub mod table_store;
 #[path = "mmu/transaction.rs"]
@@ -564,6 +591,7 @@ pub mod gv100_channel;
 
 #[path = "mmu/engine_discovery.rs"]
 pub mod engine_discovery;
+pub mod kepler_engine_table;
 
 #[path = "mmu/engine_cache.rs"]
 pub mod engine_cache;
@@ -590,6 +618,7 @@ pub mod fault_setup;
 
 pub mod bar2;
 
+pub mod bar1_dynamic;
 pub mod bar1_setup;
 pub mod bar2_setup;
 pub mod gp106;
@@ -610,4 +639,5 @@ pub mod nbsi_prefix;
 pub mod arena_tables;
 pub mod l2_flush;
 pub mod pramin;
+pub mod v2_map;
 pub mod vram;

@@ -33,6 +33,8 @@ pub const LOG_MODULE: u32 = 0x0e35_98f4;
 pub const LOG_LOCATION: u32 = 0x0036_1000;
 pub const LOG_LINE: u32 = 0x36;
 const SETTLE_US: u32 = 2;
+const ENGINE_1_ENABLE: u32 = 0x0001_0000;
+const ALTERNATE_ENABLE: u32 = 0x0010_0000;
 
 /// Engine bit vector of `ENGINE_BITS` bits, in the original word layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,6 +265,90 @@ pub fn reset_engines<S: Services>(
     Ok(NvStatus::OK)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gm107Inputs {
+    /// The GPU+1f70 object is present and its byte 190a is clear.
+    pub keep_engine_2: bool,
+    /// Byte 15ab of the selected graphics object.
+    pub skip_gr_reset: bool,
+    /// Both GPU+52fc and GPU+6d29 are set.
+    pub alternate: bool,
+    /// GPU+69e4 is 3, so the interrupt snapshot takes no register read.
+    pub skip_interrupt_snapshot: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gm107State {
+    /// GPU+de8: PMC enable read back after the final write.
+    pub gpu_de8: u32,
+    /// OBJMC+1c0: PMC enable retained after toggling the reset bits.
+    pub mc_1c0: u32,
+    /// Intr+16d0: raw interrupt-enable word.
+    pub intr_16d0: u32,
+}
+
+pub trait Gm107Services: RegisterIo {
+    fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus>;
+}
+
+/// GM107 OBJMC+130 (_nv043608rm), all engines, for first-owner VBIOS POST.
+/// The caller runs OBJBUS+220 after this returns successfully. If a provider
+/// fails during reset or the interrupt snapshot needs error recovery, return
+/// before restoring bus mastering. Recover the device to a known state before
+/// retrying, since the next attempt samples the current PCI command word.
+pub fn gm107_reset_all_engines(
+    services: &mut impl Gm107Services,
+    inputs: Gm107Inputs,
+) -> Result<Gm107State, NvStatus> {
+    // _nv017686rm and _nv017682rm use the BAR0 PCI command mirror.
+    let command = services.read32(PCI_COMMAND)?;
+    services.write32(PCI_COMMAND, command & !PCI_COMMAND_BUS_MASTER)?;
+
+    let mut enable = (services.read32(PMC_ENABLE)? & !ENGINE_4_ENABLE) | ENGINE_1_ENABLE;
+    if !inputs.skip_gr_reset {
+        enable &= !ENGINE_54_ENABLE;
+    }
+    services.write32(PMC_ENABLE, enable)?;
+    services.delay_us(SETTLE_US)?;
+    if inputs.alternate {
+        enable &= !ALTERNATE_ENABLE;
+    }
+    enable |= ENGINE_54_ENABLE | ENGINE_4_ENABLE;
+    services.write32(PMC_ENABLE, enable)?;
+    services.delay_us(SETTLE_US)?;
+
+    let mut mc_1c0 = services.read32(PMC_ENABLE)? | 0x2000_000c;
+    if !inputs.alternate {
+        mc_1c0 |= ALTERNATE_ENABLE;
+    }
+    // The GM107 Intr+3a0 (_nv037573rm) saves the raw word. Higher bits
+    // enter the stock GPU error path, outside the first-owner reset.
+    let intr_16d0 = if inputs.skip_interrupt_snapshot {
+        0
+    } else {
+        services.read32(PMC_INTR_EN_0)?
+    };
+    if intr_16d0 & !3 != 0 {
+        return Err(super::stage::INVALID_STATE);
+    }
+
+    let mut enable = u32::MAX;
+    if !inputs.keep_engine_2 {
+        enable &= !ENGINE_2_ENABLE;
+    }
+    if inputs.alternate {
+        enable &= !ALTERNATE_ENABLE;
+    }
+    services.write32(PMC_ENABLE, enable)?;
+    let gpu_de8 = services.read32(PMC_ENABLE)?;
+    services.write32(PCI_COMMAND, command)?;
+    Ok(Gm107State {
+        gpu_de8,
+        mc_1c0,
+        intr_16d0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -354,6 +440,12 @@ mod tests {
         }
     }
 
+    impl Gm107Services for Model {
+        fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+            Services::delay_us(self, microseconds)
+        }
+    }
+
     const PLAIN: Inputs = Inputs {
         gpu_1f70_190a: None,
         gpu_52fc: false,
@@ -369,6 +461,110 @@ mod tests {
         kernel_bif_2358: FILL,
         intr_16d0: FILL,
     };
+    const GM107_FIRST_OWNER: Gm107Inputs = Gm107Inputs {
+        keep_engine_2: true,
+        skip_gr_reset: false,
+        alternate: false,
+        skip_interrupt_snapshot: false,
+    };
+
+    #[test]
+    fn gm107_first_owner_reset_matches_stock_capture() {
+        let mut model = Model::new(&[0x10_0507, 0xd001_2020, 0xd001_3120, 0, 0xfc35_f16d]);
+        assert_eq!(
+            gm107_reset_all_engines(&mut model, GM107_FIRST_OWNER),
+            Ok(Gm107State {
+                gpu_de8: 0xfc35_f16d,
+                mc_1c0: 0xf011_312c,
+                intr_16d0: 0,
+            })
+        );
+        assert_eq!(
+            model.trace,
+            [
+                "r:88004:100507",
+                "w:88004:100503",
+                "r:200:d0012020",
+                "w:200:d0012020",
+                "t:2",
+                "w:200:d0013120",
+                "t:2",
+                "r:200:d0013120",
+                "r:140:0",
+                "w:200:ffffffff",
+                "r:200:fc35f16d",
+                "w:88004:100507",
+            ]
+        );
+    }
+
+    #[test]
+    fn gm107_first_owner_reset_stops_for_unexpected_interrupt_enable() {
+        let mut model = Model::new(&[0x10_0507, 0xd001_2020, 0xd001_3120, u32::MAX]);
+        assert_eq!(
+            gm107_reset_all_engines(&mut model, GM107_FIRST_OWNER),
+            Err(crate::gpu::stage::INVALID_STATE)
+        );
+        assert_eq!(
+            model.trace.last().map(String::as_str),
+            Some("r:140:ffffffff")
+        );
+        assert_eq!(
+            model
+                .trace
+                .iter()
+                .filter(|entry| entry.starts_with("w:88004:"))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["w:88004:100503"]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires tools/check_gpu_mc_reset_binary.py --gm107"]
+    fn compare_original_gm107_mc_reset() {
+        let path = std::env::var_os("NV_RS_GM107_MC_RESET_ORACLE")
+            .expect("generate the GM107 oracle first");
+        let fixture = std::fs::read_to_string(path).unwrap();
+        let mut count = 0;
+        for line in fixture.lines() {
+            let fields: Vec<_> = line.split(';').collect();
+            let [flags, state, trace] = fields.as_slice() else {
+                panic!("malformed GM107 MC reset oracle");
+            };
+            let flags: Vec<_> = flags.split_whitespace().map(|word| word == "1").collect();
+            let [keep_engine_2, skip_gr_reset, alternate, skip_interrupt_snapshot] =
+                flags.as_slice()
+            else {
+                panic!("malformed GM107 MC reset inputs");
+            };
+            let reads: Vec<_> = trace
+                .split_whitespace()
+                .filter(|entry| entry.starts_with("r:"))
+                .map(|entry| u32::from_str_radix(entry.rsplit_once(':').unwrap().1, 16).unwrap())
+                .collect();
+            let mut model = Model::new(&reads);
+            let got = gm107_reset_all_engines(
+                &mut model,
+                Gm107Inputs {
+                    keep_engine_2: *keep_engine_2,
+                    skip_gr_reset: *skip_gr_reset,
+                    alternate: *alternate,
+                    skip_interrupt_snapshot: *skip_interrupt_snapshot,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                format!("{:x} {:x} {:x}", got.gpu_de8, got.mc_1c0, got.intr_16d0),
+                *state,
+                "{line}"
+            );
+            assert_eq!(model.trace.join(" "), *trace, "{line}");
+            assert!(model.reads.is_empty(), "{line}");
+            count += 1;
+        }
+        assert_eq!(count, 129);
+    }
 
     #[test]
     fn first_open_reset_reproduces_the_physical_register_sequence() {

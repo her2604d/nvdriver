@@ -31,7 +31,7 @@ def decode(boot42):
             "minor_ext_rev": (boot42 >> 8) & 0xf}
 
 
-def from_inventory(inventory, expect_arch=None, forbid_impl=None):
+def from_inventory(inventory, expect_arch=None, forbid_impl=None, expect_impl=None):
     """Decode the inventory's `000a00` and apply the caller's expectations."""
     if not isinstance(inventory, dict):
         return {"passed": False, "reason": "the inventory is not a mapping"}
@@ -56,6 +56,8 @@ def from_inventory(inventory, expect_arch=None, forbid_impl=None):
     reasons = []
     if expect_arch is not None and result["arch"] != expect_arch:
         reasons.append(f"arch {result['arch_hex']} is not the expected {expect_arch:02x}")
+    if expect_impl is not None and result["implementation"] != expect_impl:
+        reasons.append(f"implementation {result['implementation']:x} is not the expected {expect_impl:x}")
     if forbid_impl is not None and result["implementation"] == forbid_impl:
         reasons.append(f"implementation {result['implementation']:x} is the forbidden "
                        f"{forbid_impl:x}")
@@ -72,6 +74,8 @@ def main():
                         help="require this 6-bit PMC_BOOT_42 architecture (0x1b = Blackwell2)")
     parser.add_argument("--forbid-impl", type=lambda text: int(text, 0), metavar="N",
                         help="fail if the implementation is N (0xb = GB20y/Tegra)")
+    parser.add_argument("--expect-impl", type=lambda text: int(text, 0), metavar="N", choices=range(16),
+                        help="require this 4-bit implementation within the architecture")
     arguments = parser.parse_args()
     try:
         report = json.loads(arguments.report.read_text(encoding="utf-8"))
@@ -82,7 +86,7 @@ def main():
         print(json.dumps({"passed": False, "reason": "report root is not a JSON object"}, indent=2))
         raise SystemExit(1)
     result = from_inventory(report.get("inventory") or {},
-                            arguments.expect_arch, arguments.forbid_impl)
+                            arguments.expect_arch, arguments.forbid_impl, expect_impl=arguments.expect_impl)
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result["passed"] else 1)
 

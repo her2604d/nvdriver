@@ -18,6 +18,28 @@ struct Stored {
     logical: NonZeroU64,
     state: State,
 }
+/// Frees the storage of a system owner once only the owner's own reference
+/// is left; the OBJOS and OBJPFM owners close the same way.
+pub(crate) fn release<T>(
+    slot: &mut Option<NonNull<T>>,
+    references: fn(&T) -> &AtomicU32,
+) -> Result<(), i32> {
+    let Some(pointer) = *slot else {
+        return Ok(());
+    };
+    if !unsafe { nv_rs_clock_store_process_context() } {
+        return Err(-11);
+    }
+    if references(unsafe { pointer.as_ref() }).load(Ordering::Acquire) != 1 {
+        return Err(-16);
+    }
+    let status = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
+    if status != 0 {
+        return Err(status);
+    }
+    *slot = None;
+    Ok(())
+}
 pub struct SystemOs {
     pointer: Option<NonNull<Stored>>,
 }
@@ -69,21 +91,7 @@ impl SystemOs {
         Ok(OsReference { pointer })
     }
     pub fn close(&mut self) -> Result<(), i32> {
-        let Some(pointer) = self.pointer else {
-            return Ok(());
-        };
-        if !unsafe { nv_rs_clock_store_process_context() } {
-            return Err(-11);
-        }
-        if unsafe { pointer.as_ref().references.load(Ordering::Acquire) } != 1 {
-            return Err(-16);
-        }
-        let status = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
-        if status != 0 {
-            return Err(status);
-        }
-        self.pointer = None;
-        Ok(())
+        release(&mut self.pointer, |stored| &stored.references)
     }
 }
 impl OsReference {

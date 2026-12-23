@@ -1,7 +1,7 @@
 //! Original _nv017073, _nv012119/120/121 and selected +450=_nv017749.
 //! Own-device control is concrete. Upstream writes require an ownership-backed
 //! provider; deferred callbacks require an owned scheduler. Neither has a stub.
-use super::{LoadInputs, LoadIo, LoadState};
+use super::{word, LoadInputs, LoadIo, LoadState};
 use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Port {
@@ -32,10 +32,6 @@ pub struct PolicyState {
 }
 impl PolicyState {
     pub fn decode_original_layout(bif: &[u8]) -> Result<Self, NvStatus> {
-        fn word(b: &[u8], o: usize) -> Result<u32, NvStatus> {
-            let v = b.get(o..o + 4).ok_or(NvStatus::INVALID_ARGUMENT)?;
-            Ok(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-        }
         Ok(Self {
             control_a24: word(bif, 0xa24)?,
             phase_a28: word(bif, 0xa28)?,

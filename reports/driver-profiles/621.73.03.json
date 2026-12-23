@@ -1,0 +1,46 @@
+{
+ "release": "621.73.03",
+ "base": "620.85.02",
+ "items": [
+  {
+   "section": "data",
+   "id": "identity:build_version",
+   "text": "identity `build_version`: 'rel/gpu_drv/r620/r621_44-217' -> 'rel/gpu_drv/r620/VK621_20-3'",
+   "blocking": false,
+   "detail": "",
+   "evidence": "68c36b1bea3bf8cf"
+  },
+  {
+   "section": "data",
+   "id": "identity:branch",
+   "text": "identity `branch`: 'r621_44' -> 'VK621_20'",
+   "blocking": false,
+   "detail": "",
+   "evidence": "5b5d6b176afa6634"
+  },
+  {
+   "section": "data",
+   "id": "identity:title",
+   "text": "identity `title`: 'Private r621_44 rel/gpu_drv/r620/r621_44-217 unknown' -> 'Private VK621_20 rel/gpu_drv/r620/VK621_20-3 unknown'",
+   "blocking": false,
+   "detail": "",
+   "evidence": "c567a8e14c0d3da0"
+  },
+  {
+   "section": "data",
+   "id": "identity:official_changelist",
+   "text": "identity `official_changelist`: 39540525 -> 39582508",
+   "blocking": false,
+   "detail": "",
+   "evidence": "3914dcc47d126799"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:class-db-coverage",
+   "text": "Class database coverage: 620.85.02: AD102, AD103, AD104, AD106, AD107; 621.73.03: AD102, AD103, AD104, AD106, AD107. Only extracted chip definitions are compared; unlisted chips are unknown.",
+   "blocking": false,
+   "detail": "",
+   "evidence": "47da20704fd82597"
+  }
+ ]
+}

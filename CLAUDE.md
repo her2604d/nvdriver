@@ -15,6 +15,7 @@ The points most likely to be violated by accident:
 - `tools/validate_all.sh` is not purely offline: its last step (`live`) runs `sudo -n python3 tools/run_live_control.py`, which `insmod`s `nvidia_rs.ko` with an empty `pci_target` (no GPU binding) and exercises `/dev/nvidia-rsctl`. With `kernel.panic_on_oops=1` on geodd03, a bug there restarts the machine.
 - `make modules_install` refuses to run without `INSTALL_MOD_PATH` pointing at a staging directory. Replacing the working driver is done only through `./install.sh`, and only when the user asks.
 - Never merge a PR containing code changes without CodeRabbit review and approval (AGENTS.md §3). Do not merge while CodeRabbit is rate-limited, unreviewed, or has unresolved findings.
+- No duplicate code (AGENTS.md §4): search before writing, write a rule once, declare each C function once, use `le::idx::{copy, zero, eq}` instead of `copy_from_slice`/`fill`/string `==` or `match` in kernel-object code, and run the §4 diff scan before every commit.
 
 ## Commands
 

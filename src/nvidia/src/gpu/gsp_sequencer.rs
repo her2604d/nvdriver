@@ -145,15 +145,27 @@ fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), Nv
             timeout_us,
             error: _,
         } => {
-            // Exact `_nv041260rm` semantics: `(mask & cur) == val`; timeout always returns 0x65.
-            let max_iters = timeout_us.clamp(1, 1_000_000);
+            // Exact `kgspExecuteSequencerBuffer_IMPL` + `timeoutSet`:
+            // `(mask & cur) == val`; `timeout_us == 0` uses default GPU timeout (4s).
+            let budget_us = if timeout_us == 0 {
+                4_000_000u32
+            } else {
+                timeout_us.min(10_000_000)
+            };
+            let mut elapsed_us = 0u32;
             let mut matched = false;
-            for _ in 0..max_iters {
+            loop {
                 if (host.read32(addr)? & mask) == val {
                     matched = true;
                     break;
                 }
-                host.delay_us(1);
+                if elapsed_us >= budget_us {
+                    break;
+                }
+                let step = if elapsed_us < 1_000 { 1 } else { 10 };
+                let wait = step.min(budget_us - elapsed_us);
+                host.delay_us(wait);
+                elapsed_us = elapsed_us.saturating_add(wait);
             }
             if !matched {
                 return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT

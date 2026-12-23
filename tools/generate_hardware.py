@@ -19,10 +19,22 @@ for r in rows:
  sub=lambda k:'Some('+r[k].lower()+')' if k in r else 'None'
  lines.append(f'Product {{ device: {r["devid"].lower()}, subvendor: {sub("subvendorid")}, subdevice: {sub("subdevid")}, name: {q(r["name"])}, route: Route::{route} }},')
 lines+= ['];','pub static LEGACY: [Legacy; 1388] = [']
-for r in json.loads((D/'pci-blacklist.json').read_text()):lines.append(f'Legacy {{ device: {r["device"]}, subvendor: {r["subvendor"]}, subdevice: {r["subdevice"]}, branch: {r["branch"]} }},')
+legacy=json.loads((D/'pci-blacklist.json').read_text())
+for r in legacy:lines.append(f'Legacy {{ device: {r["device"]}, subvendor: {r["subvendor"]}, subdevice: {r["subdevice"]}, branch: {r["branch"]} }},')
 lines+= ['];','pub static CHIPS: [ChipTuple; 113] = [']
 for r in json.loads((D/'chip-tuples.json').read_text())['tuples']:lines.append(f'ChipTuple {{ architecture: {r["architecture"]}, implementation: {r["implementation"]}, soc: {r["soc_combined"]} }},')
-lines+= ['];'];out='\n'.join(lines)+'\n';dest=R/'src/nvidia/src/hardware/generated.rs'
+lines+= ['];']
+# Stable index only: preserve the original source-table order for equal IDs.
+# Neither the recovered rows nor their precedence is modified.
+for name, data, key in [('PRODUCT_INDEX', rows, 'devid'), ('LEGACY_INDEX', legacy, 'device')]:
+    if len(data) > 65536:
+        sys.exit(f'{name} does not fit u16')
+    ordered=sorted(range(len(data)), key=lambda i: int(str(data[i][key]), 0))
+    lines.append(f'pub static {name}: [u16; {len(data)}] = [')
+    for i in range(0,len(ordered),24):
+        lines.append(','.join(map(str,ordered[i:i+24]))+',')
+    lines.append('];')
+out='\n'.join(lines)+'\n';dest=R/'src/nvidia/src/hardware/generated.rs'
 if '--check' in sys.argv:
     if dest.read_text() != out:
         sys.exit(f"generated hardware tables stale: {dest.name}")

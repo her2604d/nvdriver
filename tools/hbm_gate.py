@@ -29,6 +29,14 @@ CMP 100-100), GV100 (Tesla V100 / CMP 100-210), and GA100 (A100 / CMP 170HX):
    a previously reporting HBM sensor that stops reporting mid-soak, which fails
    closed with `FAIL_TELEMETRY_UNAVAILABLE`).
 
+7. Optional `--reference-text <file>` mode repeats the `--workload` command
+   `--reference-runs` times (default 30) at each qualified rung and requires every run's
+   captured stdout to be byte-identical to a reference recorded from stock clocks via
+   `--record-reference`, because a 1-in-N silent output corruption passes every pattern,
+   digest, and ECC gate (see #1 and #141: 3 wrong texts in 21 fixed-seed llama.cpp runs at
+   864 MHz HBM with every other check clean). Any differing run fails the rung
+   (`FAIL_REFERENCE_TEXT`); the run count is always printed with the result.
+
 Run `--self-check` for the offline unit test suite (touches no GPU or sysfs).
 """
 
@@ -38,6 +46,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -81,6 +90,10 @@ DEFAULT_LOCK_DIR = Path("/tmp")
 DEFAULT_WORKLOAD_TIMEOUT_S = 600.0
 DEFAULT_SWEEP_TIMEOUT_S = 300.0
 DEFAULT_TELEMETRY_POLL_INTERVAL_S = 1.0
+# A single fixed-seed run passes about 6 times in 7 at the observed 1-in-7 silent-corruption
+# rate (#1 stepped table: 3 wrong texts in 21 runs at 864 MHz); 30 runs miss such a step
+# about 1 time in 100, so reference-text gating defaults to 30 repeat runs per rung.
+DEFAULT_REFERENCE_RUNS = 30
 
 
 def clock_tolerance_mhz(arch: str) -> float:
@@ -117,7 +130,7 @@ class EccSample:
 class SweepOutcome:
     ndiv: Optional[int]
     mhz: Optional[float]
-    verdict: str  # PASS | FAIL_NEGATIVE_CONTROL | FAIL_TELEMETRY_UNAVAILABLE | FAIL_CLOCK_UNAPPLIED | FAIL_BYTE_COMPARE | FAIL_ECC_DELTA | FAIL_DIGEST | FAIL_THERMAL | FAIL_WORKLOAD
+    verdict: str  # PASS | FAIL_NEGATIVE_CONTROL | FAIL_TELEMETRY_UNAVAILABLE | FAIL_CLOCK_UNAPPLIED | FAIL_BYTE_COMPARE | FAIL_ECC_DELTA | FAIL_DIGEST | FAIL_THERMAL | FAIL_WORKLOAD | FAIL_REFERENCE_TEXT
     sweeps_completed: int
     mismatched_bytes: int = 0
     sec_delta: int = 0
@@ -130,11 +143,18 @@ class SweepOutcome:
     fp32_digest: str = ""
     thermal_exceeded: bool = False
     workload_gpu_verified: Optional[bool] = None
+    ref_runs: int = 0
+    ref_matches: int = 0
     checks_run: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
 
 
+CHECKS_EXECUTED = 0
+
+
 def _check(cond: bool, msg: str) -> None:
+    global CHECKS_EXECUTED
+    CHECKS_EXECUTED += 1
     if not cond:
         raise AssertionError(msg)
 
@@ -242,6 +262,11 @@ def verify_full_buffer_chunks(
         if mismatches > 0:
             return mismatches
     return mismatches
+
+
+def has_required_telemetry(sample: EccSample) -> bool:
+    return (sample.available and sample.sec_total is not None
+            and sample.ded_total is not None and sample.gpu_temp_c is not None)
 
 
 def exceeds_thermal_ceiling(sample: EccSample, max_temp_c: int) -> bool:
@@ -418,6 +443,8 @@ def evaluate_gate(
     reference_fp16_digest: Optional[str] = None,
     reference_fp32_digest: Optional[str] = None,
     workload_rc: int = 0,
+    ref_runs: int = 0,
+    ref_matches: int = 0,
     negative_control_ok: bool = True,
     clock_verified: Optional[bool] = None,
     clock_note: str = "",
@@ -444,10 +471,7 @@ def evaluate_gate(
     peak_gpu: Optional[int] = max(gpu_temps) if gpu_temps else None
     peak_mem: Optional[int] = max(mem_temps) if mem_temps else None
 
-    telemetry_ok = all(
-        s.available and s.sec_total is not None and s.ded_total is not None and s.gpu_temp_c is not None
-        for s in all_samples
-    )
+    telemetry_ok = all(has_required_telemetry(s) for s in all_samples)
 
     # Track whether an initially working HBM temperature sensor stopped reporting mid-soak.
     mem_temp_lost = False
@@ -538,6 +562,13 @@ def evaluate_gate(
     elif workload_rc != 0:
         notes.append(f"workload exited non-zero ({workload_rc})")
         verdict = "FAIL_WORKLOAD"
+    elif ref_runs > 0 and ref_matches != ref_runs:
+        notes.append(
+            f"reference-text gate: only {ref_matches}/{ref_runs} workload runs were byte-identical "
+            "to the reference recorded at stock clocks; one differing token is silent corruption "
+            "that pattern, digest, and ECC gates do not see (see #1)"
+        )
+        verdict = "FAIL_REFERENCE_TEXT"
     elif fp16_unverifiable or fp32_unverifiable or legacy_unverifiable:
         notes.append(
             "single GEMM sweep without a pre-tuning baseline reference digest cannot detect drift "
@@ -575,6 +606,8 @@ def evaluate_gate(
         fp32_digest=fp32_first,
         thermal_exceeded=thermal_exceeded,
         workload_gpu_verified=workload_gpu_verified,
+        ref_runs=ref_runs,
+        ref_matches=ref_matches,
         checks_run=list(checks_run),
         notes=notes,
     )
@@ -590,8 +623,8 @@ def select_highest_clean_rung(
 
     When `history` is provided by the caller, each completed outcome is appended before
     probing the next rung so partial progress is preserved if a subsequent probe raises.
-    Aborts immediately if `FAIL_THERMAL` or any recorded over-temperature (`thermal_exceeded`)
-    occurs so an overheated card is not stressed further.
+    Aborts immediately on missing telemetry or an over-temperature so the
+    caller can restore the baseline instead of leaving a trial clock active.
     """
     out_history: List[SweepOutcome] = history if history is not None else []
     for ndiv in sorted(set(ladder), reverse=True):
@@ -599,7 +632,7 @@ def select_highest_clean_rung(
         out_history.append(outcome)
         if outcome.verdict == "PASS":
             return ndiv, out_history
-        if outcome.verdict == "FAIL_THERMAL" or outcome.thermal_exceeded:
+        if outcome.verdict in ("FAIL_THERMAL", "FAIL_TELEMETRY_UNAVAILABLE") or outcome.thermal_exceeded:
             return None, out_history
     return None, out_history
 
@@ -1051,7 +1084,13 @@ def validate_cli_args(args: argparse.Namespace) -> Optional[str]:
     st = getattr(args, "sweep_timeout_s", DEFAULT_SWEEP_TIMEOUT_S)
     if not isinstance(st, (int, float)) or not math.isfinite(st) or st <= 0:
         return f"--sweep-timeout-s must be a finite positive number (got {st})"
-    return None
+    if getattr(args, "reference_text", None) is not None and not getattr(args, "workload", "").strip():
+        return "--reference-text requires a non-empty --workload command (the reference is workload stdout)"
+    if getattr(args, "record_reference", None) is not None and not getattr(args, "workload", "").strip():
+        return "--record-reference requires a non-empty --workload command"
+    rr = getattr(args, "reference_runs", DEFAULT_REFERENCE_RUNS)
+    if rr < 2:
+        return f"--reference-runs must be >= 2 (got {rr}); a single run is not a gate (#1: 1-in-7 corruption passes 6 of 7 times)"
 
 
 def default_lock_path(param_path: Path, *, lock_dir: Optional[Path] = None) -> Path:
@@ -1195,10 +1234,31 @@ def run_workload_command(
         env["CUDA_VISIBLE_DEVICES"] = smi_id
         env["NV_HBM_GATE_GPU_ID"] = smi_id
     out_target = sys.stderr if stdout_stream is None else stdout_stream
+    # Streams without a file descriptor (io.StringIO used for --reference-text capture)
+    # cannot be handed to Popen directly: spool the child's stdout to a temp file and
+    # drain it into the caller's stream at every completion point.
+    tmp_out = None
+    if not isinstance(out_target, int):
+        try:
+            out_target.fileno()
+        except Exception:
+            # newline="" keeps CR/LF bytes exactly as the child wrote them: the
+            # reference-text gate compares whole bytes, and a normalization here
+            # would let CRLF output match an LF reference.
+            tmp_out = tempfile.TemporaryFile(
+                mode="w+", encoding="utf-8", errors="surrogateescape", newline=""
+            )
+
+    def _drain_tmp() -> None:
+        if tmp_out is not None:
+            tmp_out.seek(0)
+            out_target.write(tmp_out.read())
+            tmp_out.close()
+
     proc = subprocess.Popen(
         cmd,
         shell=True,
-        stdout=out_target,
+        stdout=tmp_out if tmp_out is not None else out_target,
         start_new_session=True,
         env=env,
     )
@@ -1231,6 +1291,7 @@ def run_workload_command(
             remaining = deadline - now
             if remaining <= 0:
                 _reap_process_group(proc, pgid)
+                _drain_tmp()
                 return 124, gpu_verified
             if live_telemetry_check_fn is not None and now >= next_telemetry_poll:
                 sample, should_abort = live_telemetry_check_fn()
@@ -1239,8 +1300,10 @@ def run_workload_command(
                 next_telemetry_poll = time.monotonic() + poll_step
                 if should_abort:
                     _reap_process_group(proc, pgid)
+                    _drain_tmp()
                     return 125, gpu_verified
             if leader_rc is not None and not _process_group_alive(pgid):
+                _drain_tmp()
                 return leader_rc, gpu_verified
             sleep_for = min(0.1, remaining)
             if live_telemetry_check_fn is not None:
@@ -1283,6 +1346,39 @@ def _invoke_workload(
     return _normalize_workload_result(res)
 
 
+def _invoke_workload_capture(
+    run_workload_fn: Callable[..., Union[int, Tuple[int, bool]]],
+    cmd: str,
+    live_check: Callable[[], Tuple[EccSample, bool]],
+    samples_out: List[EccSample],
+) -> Tuple[int, bool, Optional[str]]:
+    """Like `_invoke_workload` but also captures the workload's stdout text.
+
+    Returns `(returncode, gpu_exercised, captured_text)`; `captured_text` is None when the
+    callable does not support stdout capture, so callers can fail closed instead of silently
+    skipping the reference-text comparison.
+    """
+    buf = io.StringIO()
+    captured: Optional[str]
+    try:
+        res = run_workload_fn(
+            cmd,
+            live_telemetry_check_fn=live_check,
+            telemetry_samples_out=samples_out,
+            stdout_stream=buf,
+        )
+        captured = buf.getvalue()
+    except TypeError:
+        try:
+            res = run_workload_fn(cmd, stdout_stream=buf)
+            captured = buf.getvalue()
+        except TypeError:
+            res = run_workload_fn(cmd)
+            captured = None
+    rc, gpu = _normalize_workload_result(res)
+    return rc, gpu, captured
+
+
 def run_rung_probe(
     *,
     arch: str,
@@ -1294,6 +1390,8 @@ def run_rung_probe(
     no_sysfs: bool,
     workload: str = "",
     workload_only: bool = False,
+    reference_text: str = "",
+    reference_runs: int = DEFAULT_REFERENCE_RUNS,
     reference_fp16_digest: Optional[str] = None,
     reference_fp32_digest: Optional[str] = None,
     write_ndiv_fn: Callable[[int], None],
@@ -1311,14 +1409,21 @@ def run_rung_probe(
     extra_notes: List[str] = []
     checks_run: List[str] = []
 
+    ecc_before = query_telemetry_fn()
     if not no_sysfs and ndiv is not None:
+        if not has_required_telemetry(ecc_before) or exceeds_thermal_ceiling(ecc_before, max_temp_c):
+            return evaluate_gate(
+                arch=arch, ndiv=ndiv, sweeps=0, max_temp_c=max_temp_c,
+                ecc_before=ecc_before, ecc_after=ecc_before, byte_mismatches=0,
+                extra_notes=["NDIV unchanged: pre-write telemetry or thermal check failed"],
+            )
         write_ndiv_fn(ndiv)
         sleep_fn(0.25)
+        ecc_before = query_telemetry_fn()
     else:
         extra_notes.append("--no-sysfs mode qualified current live clock; NDIV recommendation omitted")
 
-    ecc_before = query_telemetry_fn()
-    if not ecc_before.available:
+    if not has_required_telemetry(ecc_before):
         return evaluate_gate(
             arch=arch,
             ndiv=None if no_sysfs else ndiv,
@@ -1427,10 +1532,60 @@ def run_rung_probe(
     def _live_workload_check() -> Tuple[EccSample, bool]:
         return _mid_sweep_check(len(mid_samples))
 
+    ref_runs = 0
+    ref_matches = 0
+
+    def _run_reference_set() -> None:
+        """Repeat the workload `reference_runs` times; every stdout must equal `reference_text`.
+
+        Stops at the first non-identical run (which already fails the rung) and always records
+        the run count in the notes, per #1: a step is only qualified when ALL runs match.
+        """
+        nonlocal ref_runs, ref_matches, workload_rc, workload_gpu_verified
+        if not (reference_text and workload) or workload_rc != 0:
+            return
+        checks_run.append("reference_text")
+        ref_sha = hashlib.sha256(reference_text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+        for ref_idx in range(reference_runs):
+            rc_i, gpu_i, text_i = _invoke_workload_capture(
+                run_workload_fn, workload, _live_workload_check, mid_samples
+            )
+            ref_runs += 1
+            if not gpu_i:
+                workload_gpu_verified = False
+            workload_rc = rc_i
+            if text_i is None:
+                extra_notes.append(
+                    "reference-text gate: workload runner does not expose stdout capture; "
+                    "failing closed (the gate must compare real model output, not exit codes)"
+                )
+                return
+            if rc_i != 0:
+                return  # FAIL_WORKLOAD takes over with the recorded rc
+            sample_r, abort_r = _mid_sweep_check(ref_runs)
+            mid_samples.append(sample_r)
+            if abort_r:
+                extra_notes.append(
+                    f"reference-text gate: live telemetry aborted after run {ref_runs}; "
+                    "remaining repeats skipped"
+                )
+                return
+            if text_i == reference_text:
+                ref_matches += 1
+                continue
+            extra_notes.append(
+                f"reference-text gate: run {ref_runs}/{reference_runs} differs from the recorded "
+                f"reference (sha256 "
+                f"{hashlib.sha256(text_i.encode('utf-8', 'surrogateescape')).hexdigest()[:16]} vs {ref_sha})"
+            )
+            return
+        extra_notes.append(f"reference-text gate: {ref_matches}/{ref_runs} runs identical at this rung")
+
     if workload_only:
         checks_run.append("workload_only")
         extra_notes.append("--workload-only mode ran external workload with telemetry/clock/ECC checks (PyTorch sweeps skipped)")
         workload_gpu_verified = True
+        wo_telemetry_abort = False
         for sweep_idx in range(sweeps):
             workload_rc, gpu_used = _invoke_workload(
                 run_workload_fn, workload, _live_workload_check, mid_samples
@@ -1441,7 +1596,11 @@ def run_rung_probe(
             sample, should_abort = _mid_sweep_check(sweep_idx)
             mid_samples.append(sample)
             if workload_rc != 0 or should_abort:
+                if should_abort:
+                    wo_telemetry_abort = True
                 break
+        if not wo_telemetry_abort:
+            _run_reference_set()
         if not workload_gpu_verified:
             extra_notes.append(
                 "workload-only command did not produce verified compute activity on target GPU; "
@@ -1467,6 +1626,10 @@ def run_rung_probe(
             workload_rc, workload_gpu_verified = _invoke_workload(
                 run_workload_fn, workload, _live_workload_check, mid_samples
             )
+            sample_w, abort_w = _mid_sweep_check(sweeps_done)
+            mid_samples.append(sample_w)
+            if workload_rc == 0 and not abort_w:
+                _run_reference_set()
 
     ecc_after = query_telemetry_fn()
     all_samples = [ecc_before, *mid_samples, ecc_after]
@@ -1489,6 +1652,8 @@ def run_rung_probe(
         reference_fp16_digest=reference_fp16_digest,
         reference_fp32_digest=reference_fp32_digest,
         workload_rc=workload_rc,
+        ref_runs=ref_runs,
+        ref_matches=ref_matches,
         negative_control_ok=True,
         clock_verified=clock_verified,
         clock_note=clock_note,
@@ -1891,7 +2056,7 @@ def run_self_check() -> int:
     # 15. Mid-soak clock drop (1890 -> 1836 -> 1890) fails GA100 NDIV 70; steady (1890 -> 1890 -> 1890) passes.
     def _run_clock_seq_test(clocks: Sequence[float]) -> Optional[int]:
         samples = iter(
-            [EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=65, mem_clock_mhz=c) for c in clocks]
+            [EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=65, mem_clock_mhz=c) for c in (1890.0, *clocks)]
         )
 
         def _fake_sweep(
@@ -1937,6 +2102,7 @@ def run_self_check() -> int:
     ecc_seq = iter(
         [
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=65, mem_clock_mhz=1890.0),
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=65, mem_clock_mhz=1890.0),
             EccSample(sec_total=1, ded_total=0, gpu_temp_c=60, mem_temp_c=70, mem_clock_mhz=1890.0),
             EccSample(sec_total=1, ded_total=0, gpu_temp_c=60, mem_temp_c=70, mem_clock_mhz=1890.0),
         ]
@@ -1972,6 +2138,7 @@ def run_self_check() -> int:
     # 17. --workload-only executes external workload without invoking PyTorch sweep and records checks_run.
     wo_samples = iter(
         [
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=60, mem_clock_mhz=1890.0),
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=60, mem_clock_mhz=1890.0),
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=65, mem_clock_mhz=1890.0),
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=56, mem_temp_c=66, mem_clock_mhz=1890.0),
@@ -2261,10 +2428,13 @@ def run_self_check() -> int:
     supp_samples = iter(
         [
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=55, mem_clock_mhz=1890.0),
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=55, mem_clock_mhz=1890.0),
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=55, mem_temp_c=60, mem_clock_mhz=1890.0),
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=56, mem_temp_c=61, mem_clock_mhz=1890.0),
             # Mid-workload transient thermal spike (caught live during supplemental workload)
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=93, mem_temp_c=94, mem_clock_mhz=1890.0),
+            # Completion-check sample taken immediately after the workload returns
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=70, mem_temp_c=75, mem_clock_mhz=1890.0),
             # Cooled down by final post-workload sample
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=60, mem_temp_c=65, mem_clock_mhz=1890.0),
         ]
@@ -2345,11 +2515,162 @@ def run_self_check() -> int:
     )
     _check(single_ref_bad.verdict == "FAIL_DIGEST", f"mismatched baseline reference digest must FAIL_DIGEST, got {single_ref_bad}")
 
+    # 24. reference-text gate: run-count default, CLI validation, all-identical PASS,
+    #     first-mismatch FAIL_REFERENCE_TEXT, and fail-closed on capture-unsupported runners.
+    _check(DEFAULT_REFERENCE_RUNS == 30, "reference gate must default to 30 runs per rung")
+    _check(
+        validate_cli_args(parse_args(["--reference-text", "/tmp/ref.txt"])) is not None,
+        "--reference-text without --workload must be rejected",
+    )
+    _check(
+        validate_cli_args(parse_args(["--reference-text", "/tmp/ref.txt", "--workload", "true"])) is None,
+        "--reference-text with --workload must pass validation",
+    )
+    _check(
+        validate_cli_args(parse_args(["--workload", "true", "--reference-runs", "1"])) is not None,
+        "--reference-runs 1 must be rejected (one run is not a gate)",
+    )
+    ref_fixed = EccSample(sec_total=0, ded_total=0, gpu_temp_c=50, mem_temp_c=60, mem_clock_mhz=1890.0)
+    ref_stream_runs: List[int] = []
+
+    def _wf_same(
+        _cmd: str,
+        live_telemetry_check_fn: object = None,
+        telemetry_samples_out: object = None,
+        stdout_stream: object = None,
+    ) -> Tuple[int, bool]:
+        ref_stream_runs.append(1)
+        if stdout_stream is not None:
+            stdout_stream.write("RESULT-42\n")
+        return 0, True
+
+    ref_pass = run_rung_probe(
+        arch="ga100",
+        gpu=0,
+        ndiv=70,
+        sweeps=1,
+        chunk_mb=64,
+        max_temp_c=85,
+        no_sysfs=False,
+        workload="bench --fixed-seed",
+        workload_only=True,
+        reference_text="RESULT-42\n",
+        reference_runs=4,
+        write_ndiv_fn=lambda _n: None,
+        sleep_fn=lambda _s: None,
+        query_telemetry_fn=lambda: ref_fixed,
+        run_sweep_fn=_forbid_pytorch,
+        run_workload_fn=_wf_same,
+    )
+    _check(
+        ref_pass.verdict == "PASS"
+        and ref_pass.ref_runs == 4
+        and ref_pass.ref_matches == 4
+        and "reference_text" in ref_pass.checks_run,
+        f"all-identical reference runs must PASS with counts, got {ref_pass.verdict} "
+        f"{ref_pass.ref_matches}/{ref_pass.ref_runs}",
+    )
+
+    ref_diff_state = {"i": 0}
+
+    def _wf_flip(
+        _cmd: str,
+        live_telemetry_check_fn: object = None,
+        telemetry_samples_out: object = None,
+        stdout_stream: object = None,
+    ) -> Tuple[int, bool]:
+        ref_diff_state["i"] += 1
+        text = "RESULT-43\n" if ref_diff_state["i"] == 3 else "RESULT-42\n"
+        if stdout_stream is not None:
+            stdout_stream.write(text)
+        return 0, True
+
+    ref_fail = run_rung_probe(
+        arch="ga100",
+        gpu=0,
+        ndiv=70,
+        sweeps=1,
+        chunk_mb=64,
+        max_temp_c=85,
+        no_sysfs=False,
+        workload="bench --fixed-seed",
+        workload_only=True,
+        reference_text="RESULT-42\n",
+        reference_runs=6,
+        write_ndiv_fn=lambda _n: None,
+        sleep_fn=lambda _s: None,
+        query_telemetry_fn=lambda: ref_fixed,
+        run_sweep_fn=_forbid_pytorch,
+        run_workload_fn=_wf_flip,
+    )
+    _check(
+        ref_fail.verdict == "FAIL_REFERENCE_TEXT"
+        and ref_fail.ref_runs == 2
+        and ref_fail.ref_matches == 1,
+        f"first differing run must FAIL_REFERENCE_TEXT and stop the set, got "
+        f"{ref_fail.verdict} {ref_fail.ref_matches}/{ref_fail.ref_runs}",
+    )
+    _check(
+        any("differs from the recorded reference" in n for n in ref_fail.notes),
+        f"mismatch note with hashes must be recorded, got {ref_fail.notes}",
+    )
+
+    ref_fail_closed = run_rung_probe(
+        arch="ga100",
+        gpu=0,
+        ndiv=70,
+        sweeps=1,
+        chunk_mb=64,
+        max_temp_c=85,
+        no_sysfs=False,
+        workload="bench --fixed-seed",
+        workload_only=True,
+        reference_text="RESULT-42\n",
+        reference_runs=4,
+        write_ndiv_fn=lambda _n: None,
+        sleep_fn=lambda _s: None,
+        query_telemetry_fn=lambda: ref_fixed,
+        run_sweep_fn=_forbid_pytorch,
+        run_workload_fn=lambda _cmd: (0, True),
+    )
+    _check(
+        ref_fail_closed.verdict == "FAIL_REFERENCE_TEXT"
+        and ref_fail_closed.ref_matches == 0,
+        "capture-unsupported runner must fail the reference-text gate closed, got "
+        f"{ref_fail_closed.verdict}",
+    )
+    e2e_buf = io.StringIO()
+    e2e_rc, _e2e_gpu = run_workload_command(
+        "printf 'E2E-CAPTURE\n'", timeout_s=15.0, stdout_stream=e2e_buf
+    )
+    _check(
+        e2e_rc == 0 and e2e_buf.getvalue() == "E2E-CAPTURE\n",
+        f"real subprocess stdout must be captured into a descriptor-less stream, got rc={e2e_rc} "
+        f"text={e2e_buf.getvalue()!r}",
+    )
+    crlf_buf = io.StringIO()
+    rc_crlf, _crlf_gpu = run_workload_command(
+        "printf 'A\\r\\nB\\n'", timeout_s=15.0, stdout_stream=crlf_buf
+    )
+    _check(
+        rc_crlf == 0 and crlf_buf.getvalue() == "A\r\nB\n",
+        f"spool must preserve CRLF bytes for the whole-byte reference compare, got {crlf_buf.getvalue()!r}",
+    )
+    bin_buf = io.StringIO()
+    rc_bin, _bin_gpu = run_workload_command(
+        "printf 'A\\377\\000B'", timeout_s=15.0, stdout_stream=bin_buf
+    )
+    _check(
+        rc_bin == 0 and bin_buf.getvalue() == "A\udcff\x00B",
+        f"spool must round-trip non-UTF-8 bytes through surrogateescape for the "
+        f"whole-byte gate, got {bin_buf.getvalue()!r}",
+    )
+
     print(
         json.dumps(
             {
                 "self_check": "PASS",
-                "checks": 43,
+                "checks": CHECKS_EXECUTED,
                 "highest_clean_gv100_mock": best,
                 "sample_outcome": asdict(ok),
             },
@@ -2371,6 +2692,28 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--chunk-mb", type=int, default=256, help="VRAM sweep allocation size in MiB")
     p.add_argument("--max-temp-c", type=int, default=85, help="GPU/HBM thermal ceiling in Celsius")
     p.add_argument("--workload", type=str, default="", help="Optional shell command to run during soak")
+    p.add_argument(
+        "--reference-text",
+        type=Path,
+        default=None,
+        help="Gate mode: file with the reference workload stdout recorded from stock clocks via "
+        "--record-reference; every --reference-runs repeat of --workload at each rung must be "
+        "byte-identical (whole-text compare; any differing token fails the rung)",
+    )
+    p.add_argument(
+        "--reference-runs",
+        type=int,
+        default=DEFAULT_REFERENCE_RUNS,
+        help=f"Repeat runs per rung for --reference-text (default {DEFAULT_REFERENCE_RUNS}); a "
+        "single run passes about 6 times in 7 at the observed 1-in-7 corruption rate",
+    )
+    p.add_argument(
+        "--record-reference",
+        type=Path,
+        default=None,
+        help="Record mode: run --workload once at the current (stock) clocks, write the captured "
+        "stdout to this file, and exit 0; use the same binary, model, seed, and prompt as the gate runs",
+    )
     p.add_argument(
         "--workload-only",
         action="store_true",
@@ -2526,6 +2869,50 @@ def main(argv: Sequence[str]) -> int:
         print(f"ERROR: {arg_err}", file=sys.stderr)
         return 2
 
+    # Install the cancellation handler before any workload (including record
+    # mode) starts: workloads run in their own session, so a parent that dies
+    # by default SIGTERM action leaves the child running past its timeout.
+    def _on_signal(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    if getattr(args, "record_reference", None) is not None:
+        buf = io.StringIO()
+        rc_rec, _gpu_rec = _normalize_workload_result(
+            run_workload_command(
+                args.workload,
+                timeout_s=args.workload_timeout_s,
+                smi_id=resolve_live_nvidia_smi_id(args.gpu),
+                stdout_stream=buf,
+            )
+        )
+        if rc_rec != 0:
+            print(f"ERROR: reference workload exited {rc_rec}", file=sys.stderr)
+            return 2
+        args.record_reference.parent.mkdir(parents=True, exist_ok=True)
+        with open(
+            args.record_reference,
+            "w",
+            encoding="utf-8",
+            errors="surrogateescape",
+            newline="",
+        ) as _rf:
+            _rf.write(buf.getvalue())
+        print(
+            json.dumps(
+                {
+                    "recorded": str(args.record_reference),
+                    "sha256": hashlib.sha256(
+                        buf.getvalue().encode("utf-8", "surrogateescape")
+                    ).hexdigest(),
+                    "chars": len(buf.getvalue()),
+                }
+            )
+        )
+        return 0
+
     if not run_negative_control():
         print("ERROR: negative-control 1-bit flip canary failed!", file=sys.stderr)
         return 2
@@ -2568,13 +2955,28 @@ def main(argv: Sequence[str]) -> int:
     best: Optional[int] = None
     history: List[SweepOutcome] = []
 
-    def _on_signal(signum: int, _frame: object) -> None:
-        raise SystemExit(128 + signum)
+    reference_text_value = ""
+    if getattr(args, "reference_text", None) is not None:
+        try:
+            with open(
+                args.reference_text,
+                encoding="utf-8",
+                errors="surrogateescape",
+                newline="",
+            ) as _rf:
+                reference_text_value = _rf.read()
+        except OSError as exc:
+            print(f"ERROR: cannot read --reference-text file: {exc}", file=sys.stderr)
+            return 2
+        if not reference_text_value:
+            print("ERROR: --reference-text file is empty; record a reference first", file=sys.stderr)
+            return 2
 
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
+    clock_write_attempted = False
 
     def _write_target_ndiv(n: int) -> None:
+        nonlocal clock_write_attempted
+        clock_write_attempted = True
         if use_per_gpu_map and map_path is not None and target_bdf is not None:
             current_map = baseline_map if baseline_map is not None else ""
             write_sysfs_ndiv_map(map_path, update_ndiv_map_entry(current_map, target_bdf, n))
@@ -2592,6 +2994,8 @@ def main(argv: Sequence[str]) -> int:
             no_sysfs=args.no_sysfs,
             workload=args.workload,
             workload_only=args.workload_only,
+            reference_text=reference_text_value,
+            reference_runs=args.reference_runs,
             write_ndiv_fn=_write_target_ndiv,
             sleep_fn=time.sleep,
             query_telemetry_fn=lambda: query_ecc_and_temp_nvidia_smi(smi_id),
@@ -2614,7 +3018,11 @@ def main(argv: Sequence[str]) -> int:
         if not args.no_sysfs:
             baseline_sample = query_ecc_and_temp_nvidia_smi(smi_id)
             baseline_mhz = baseline_sample.mem_clock_mhz if baseline_sample.available else None
-            if use_per_gpu_map and map_path is not None:
+            if baseline_mhz is None or not math.isfinite(baseline_mhz):
+                baseline_mhz = None
+                probe_error = "initial memory clock unavailable; cannot verify NDIV restoration"
+                print(f"ERROR: {probe_error}", file=sys.stderr)
+            elif use_per_gpu_map and map_path is not None:
                 baseline_map = read_sysfs_ndiv_map(map_path)
                 if baseline_map is None:
                     print(
@@ -2638,13 +3046,13 @@ def main(argv: Sequence[str]) -> int:
                 live_outcome = _probe(None)
                 best = None
                 history = [live_outcome]
-            else:
+            elif probe_error is None:
                 best, _ = select_highest_clean_rung(rungs, _probe, history=history)
         except Exception as exc:
             probe_error = f"{type(exc).__name__}: {exc}"
             print(f"ERROR: probe failed: {probe_error}", file=sys.stderr)
         finally:
-            if use_per_gpu_map and map_path is not None:
+            if clock_write_attempted and use_per_gpu_map and map_path is not None:
                 restore_error = restore_sysfs_ndiv_map(
                     map_path,
                     baseline_map,
@@ -2653,7 +3061,7 @@ def main(argv: Sequence[str]) -> int:
                     expected_baseline_mhz=baseline_mhz,
                     query_telemetry_fn=lambda: query_ecc_and_temp_nvidia_smi(smi_id),
                 )
-            else:
+            elif clock_write_attempted:
                 restore_error = restore_sysfs_ndiv(
                     param_path,
                     baseline_ndiv,
@@ -2692,7 +3100,8 @@ def main(argv: Sequence[str]) -> int:
         "workload_only": args.workload_only,
         "workload_gpu_verified": passing_outcome.workload_gpu_verified if (args.workload_only and passing_outcome is not None) else None,
         "probe_error": probe_error,
-        "restore_ok": restore_error is None,
+        # Null means no restore was needed or verified.
+        "restore_ok": (restore_error is None) if clock_write_attempted else None,
         "restore_error": restore_error,
         "history": [asdict(h) for h in history],
     }
@@ -2700,6 +3109,8 @@ def main(argv: Sequence[str]) -> int:
     if args.json_out:
         args.json_out.write_text(text + "\n")
     print(text)
+    if not args.no_sysfs and baseline_mhz is None:
+        return 2
     if probe_error is not None or restore_error is not None:
         return 1
     if args.no_sysfs:

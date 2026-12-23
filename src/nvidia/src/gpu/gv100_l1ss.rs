@@ -1,6 +1,6 @@
 //! Original GV100 BIF+0x690=_nv017626 L1SS setup, including selected no-op
 //! +0x808=_nv017107. Upstream access is read-only and uses a typed snapshot.
-use super::{access::PciAddress, LoadInputs, LoadIo, LoadState};
+use super::{access::PciAddress, byte, word, LoadInputs, LoadIo, LoadState};
 use nv_rs_abi::NvStatus;
 pub struct Upstream {
     pub address: PciAddress,
@@ -11,13 +11,6 @@ pub struct Upstream {
 }
 impl Upstream {
     pub fn decode_original_layout(gpu: &[u8], platform: &[u8]) -> Result<Self, NvStatus> {
-        fn byte(b: &[u8], o: usize) -> Result<u8, NvStatus> {
-            b.get(o).copied().ok_or(NvStatus::INVALID_ARGUMENT)
-        }
-        fn word(b: &[u8], o: usize) -> Result<u32, NvStatus> {
-            let v = b.get(o..o + 4).ok_or(NvStatus::INVALID_ARGUMENT)?;
-            Ok(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-        }
         Ok(Self {
             address: PciAddress {
                 domain: word(gpu, 0x2480)?,
@@ -47,13 +40,6 @@ pub struct L1ssState {
 }
 impl L1ssState {
     pub fn decode_original_layout(bif: &[u8]) -> Result<Self, NvStatus> {
-        fn byte(b: &[u8], o: usize) -> Result<u8, NvStatus> {
-            b.get(o).copied().ok_or(NvStatus::INVALID_ARGUMENT)
-        }
-        fn word(b: &[u8], o: usize) -> Result<u32, NvStatus> {
-            let v = b.get(o..o + 4).ok_or(NvStatus::INVALID_ARGUMENT)?;
-            Ok(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-        }
         Ok(Self {
             bif_95f: byte(bif, 0x95f)? != 0,
             bif_966: byte(bif, 0x966)? != 0,

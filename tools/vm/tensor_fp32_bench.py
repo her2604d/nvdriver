@@ -37,23 +37,10 @@ def ck(rc: int, what: str) -> None:
         raise RuntimeError(f"{what} failed with CUDA error {rc}")
 
 
-def ptx_version_for_sm(sm: int) -> str:
-    if sm >= 120:
-        return "8.7"
-    if sm >= 100:
-        return "8.6"
-    if sm >= 90:
-        return "8.0"
-    if sm >= 89:
-        return "7.8"
-    if sm >= 80:
-        return "7.5"
-    raise RuntimeError(f"mma.sync.aligned.m16n8k16 requires sm_80+ (got sm_{sm})")
-
-
 def build_mma_ptx(sm: int, fp32_acc: bool, inner_unroll: int = 16) -> bytes:
-    ptx_ver = ptx_version_for_sm(sm)
-    target = f"sm_{sm}"
+    if sm < 80:
+        raise RuntimeError(f"mma.sync.aligned.m16n8k16 requires sm_80+ (got sm_{sm})")
+    # Both kernels use Ampere instructions. The driver JIT targets the actual GPU.
     if fp32_acc:
         # 4 independent accumulators per warp to hide MMA pipeline latency.
         mma_lines = []
@@ -76,8 +63,8 @@ def build_mma_ptx(sm: int, fp32_acc: bool, inner_unroll: int = 16) -> bytes:
             )
         body = "\n".join(mma_lines)
         ptx = f"""\
-.version {ptx_ver}
-.target {target}
+.version 7.5
+.target sm_80
 .address_size 64
 
 .visible .entry mma_bench(
@@ -149,8 +136,8 @@ DONE:
             )
         body = "\n".join(mma_lines)
         ptx = f"""\
-.version {ptx_ver}
-.target {target}
+.version 7.5
+.target sm_80
 .address_size 64
 
 .visible .entry mma_bench(

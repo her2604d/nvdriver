@@ -3,6 +3,9 @@ use nv_rs_abi::NvStatus;
 
 pub const OK: NvStatus = NvStatus(0);
 pub const GPU_IS_LOST: NvStatus = NvStatus(0x0f);
+pub const GENERIC: NvStatus = NvStatus(0xffff);
+pub const BUFFER_TOO_SMALL: NvStatus = NvStatus(0x02);
+pub const BUSY_RETRY: NvStatus = NvStatus(0x03);
 pub const INSERT_DUPLICATE_NAME: NvStatus = NvStatus(0x19);
 pub const INSUFFICIENT_RESOURCES: NvStatus = NvStatus(0x1a);
 pub const INSUFFICIENT_PERMISSIONS: NvStatus = NvStatus(0x1b);
@@ -28,8 +31,10 @@ pub const NOT_READY: NvStatus = NvStatus(0x55);
 pub const NOT_SUPPORTED: NvStatus = NvStatus(0x56);
 pub const OBJECT_NOT_FOUND: NvStatus = NvStatus(0x57);
 pub const OUT_OF_RANGE: NvStatus = NvStatus(0x5b);
+pub const PROTECTION_FAULT: NvStatus = NvStatus(0x5f);
 pub const STATE_IN_USE: NvStatus = NvStatus(0x63);
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
+pub const TIMEOUT_RETRY: NvStatus = NvStatus(0x66);
 /// A control on a resource that was invalidated because a resource it depends on went away.
 pub const RESOURCE_LOST: NvStatus = NvStatus(0x6e);
 /// What the FINN deserializer returns for a serialized request on these interfaces.

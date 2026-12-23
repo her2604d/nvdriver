@@ -170,6 +170,36 @@ pub mod chip {
             }
         }
 
+        /// NUL-terminated `dev_err` text when this chip's pre-GSP pack is not loaded.
+        /// Names the `request_firmware` path and `tools/extract_gv100_firmware.py`.
+        pub const fn missing_firmware_log(self) -> &'static [u8] {
+            match self {
+                Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => {
+                    b"pre-gsp firmware: nvidia-rs/580.178.04/gm20x.fw failed; extract with tools/extract_gv100_firmware.py --family gm20x, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
+                }
+                Self::Gp100 => {
+                    b"pre-gsp firmware: nvidia-rs/580.178.04/gp100.fw failed; extract with tools/extract_gv100_firmware.py --family gp100, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
+                }
+                Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => {
+                    b"pre-gsp firmware: nvidia-rs/580.178.04/gp10x.fw failed; extract with tools/extract_gv100_firmware.py --family gp10x, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
+                }
+            }
+        }
+
+        /// NUL-terminated `dev_err` text when this chip's runtime comes up without compute.
+        ///
+        /// The GP100 path starts neither FECS nor GPCCS, so nothing on the graphics runlist
+        /// ever runs: `nvidia-smi` works, but a CUDA program waits forever in
+        /// `cuDevicePrimaryCtxRetain` with no other sign of the reason (#1649).
+        pub const fn no_compute_log(self) -> Option<&'static [u8]> {
+            match self {
+                Self::Gp100 => Some(
+                    b"CUDA does not run on GP100 yet: nvidia-smi works, but creating a CUDA context hangs or fails because FECS and GPCCS are not started\0",
+                ),
+                _ => None,
+            }
+        }
+
         /// REA-verified 580.178.04 `(acr_hs_bundle, acr_sig_bundle)` pair for Maxwell/Pascal
         /// (`_nv016827rm`/`_nv016823rm` GM20x, `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
@@ -306,16 +336,28 @@ pub enum MmioOp {
 /// - `_nv040836rm`: `gmmuInstBlkInitPdb_GM20X` (adds per-VAS big page size bit 11)
 /// - `_nv040839rm`: `gmmuInstBlkInitVaLimit_GM10X`
 /// - `_nv040940rm`: `gmmuInvalidateTlbPdb_GM10X` (`0x100cb8` only)
-/// - `_nv040663rm`: `gmmuInvalidateTlbTrigger_GM10X` (`0x100cbc`, then wait for `0x100c80` bit 15 `PRI_FIFO_EMPTY`)
+/// - `_nv040639rm`: wait for `0x100c80` bits 23:16 (`PRI_FIFO_SPACE`) nonzero, before the trigger
+/// - `_nv040663rm`: `gmmuInvalidateTlbTrigger_GM10X` (`0x100cbc`, then `0x100c80` bit 15 set)
 pub mod mmu_v1 {
     use super::chip::ChipId;
     use super::MmioOp;
     use nv_rs_abi::NvStatus;
 
+    /// The two `NV_PFB_PRI_MMU_CTRL` waits are the same on Maxwell and Pascal: stock installs
+    /// `_nv040639rm` (HAL slot `0x160`, wait for `PRI_FIFO_SPACE` nonzero) and `_nv040663rm`
+    /// (slot `0x168`, trigger then wait for `PRI_FIFO_EMPTY` set) for both families.
+    pub use super::mmu_v2_pascal::{invalidate_space, MMU_CTRL_PRI_FIFO_EMPTY};
+
     pub const NV_PFB_PRI_MMU_CTRL: u32 = 0x0010_0c80;
-    /// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY` (bit 15, `_TRUE` = 1) in NVIDIA's published
-    /// `dev_fb.h`. Set while the MMU PRI FIFO is empty, i.e. when an invalidate has drained.
-    pub const NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY: u32 = 1 << 15;
+    /// `NV_PFB_PRI_MMU_CTRL_VM_PG_SIZE` (bit 0): `0` = 128 KiB big pages, `1` = 64 KiB.
+    /// GM10x lacks GM20x's per-VAS bit 11 (`0x800`), so bit 0 selects big-page size
+    /// globally across the MMU (`_nv045759rm`, MIT nouveau `fb/gf100.c`).
+    pub const MMU_CTRL_VM_PG_SIZE_64K: u32 = 1 << 0;
+    /// GM10x broadcast LTC big-page control (`LTC_BROADCAST` `0x17e000` + `0x264`,
+    /// reached via `_nv045002rm(..., 0xffffffff)` in `_nv045759rm`, MIT nouveau `ltc/gm107.c`).
+    pub const NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL: u32 = 0x0017_e264;
+    /// Bit 1 of [`NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL`]: `1` = 128 KiB big pages, `0` = 64 KiB.
+    pub const LTC_BIG_PAGE_128K: u32 = 1 << 1;
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
     /// `_nv041678rm`: `NV_PFB_CSTATUS` / `NV_USABLE_FB_SIZE_IN_MB` (`reg << 20`).
@@ -361,6 +403,87 @@ pub mod mmu_v1 {
     /// Exact `_nv040750rm` (GM107/GM108 -> false) vs `_nv040752rm` (GM20X -> true).
     pub const fn supports_sparse(chip: ChipId) -> bool {
         matches!(chip, ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206)
+    }
+
+    /// Observed before/after BAR0 values from [`init_gm10x_big_page_128k`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Gm10xBigPageInit {
+        pub mmu_ctrl_before: u32,
+        pub mmu_ctrl_after: u32,
+        pub ltc_ctrl_before: u32,
+        pub ltc_ctrl_after: u32,
+    }
+
+    const BAR0_ACCESS_FAILED: NvStatus = NvStatus(0xffff);
+
+    const fn valid_bar0(value: u32) -> bool {
+        value != u32::MAX && (value >> 20) != 0xbad
+    }
+
+    /// Programs GM10x (GM107/GM108) into 128 KiB big-page mode, matching stock 580.178.04
+    /// `_nv045759rm` (`defaultBigPageSize = 0x20000`) and MIT nouveau `gf100_fb_init_page` /
+    /// `gm107_ltc_init`:
+    /// - clears bit 0 (`MMU_CTRL_VM_PG_SIZE_64K`) of `NV_PFB_PRI_MMU_CTRL` (`0x100c80`);
+    /// - sets bit 1 (`LTC_BIG_PAGE_128K`) of broadcast LTC `+0x264` (`0x17e264`).
+    ///
+    /// Non-GM10x chips (including GM20x, which uses per-PDB bit 11 via `_nv045760rm`, and
+    /// Pascal+) return `Ok(None)` without touching BAR0. Already-configured cards skip writes
+    /// idempotently. Both initial registers are read and validated before either write so an
+    /// unreadable BAR0 value (`0xffff_ffff` or `0xbad*`) fails without mutating hardware; if
+    /// `MMU_CTRL` is updated and a valid LTC readback confirms the LTC write did not latch,
+    /// `MMU_CTRL` is best-effort restored to its prior value before returning the error
+    /// (unreadable / bus-fault readbacks fail immediately without speculative rollback).
+    pub fn init_gm10x_big_page_128k(
+        chip: ChipId,
+        io: &mut impl crate::gpu::registers::RegisterIo,
+    ) -> Result<Option<Gm10xBigPageInit>, NvStatus> {
+        if !chip.is_maxwell_gen1() {
+            return Ok(None);
+        }
+        let mmu_before = io.read32(NV_PFB_PRI_MMU_CTRL)?;
+        let ltc_before = io.read32(NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL)?;
+        if !valid_bar0(mmu_before) || !valid_bar0(ltc_before) {
+            return Err(BAR0_ACCESS_FAILED);
+        }
+
+        let mmu_changed = mmu_before & MMU_CTRL_VM_PG_SIZE_64K != 0;
+        let mmu_after = if mmu_changed {
+            io.write32(NV_PFB_PRI_MMU_CTRL, mmu_before & !MMU_CTRL_VM_PG_SIZE_64K)?;
+            let back = io.read32(NV_PFB_PRI_MMU_CTRL)?;
+            if !valid_bar0(back) || back & MMU_CTRL_VM_PG_SIZE_64K != 0 {
+                return Err(BAR0_ACCESS_FAILED);
+            }
+            back
+        } else {
+            mmu_before
+        };
+
+        let ltc_after = if ltc_before & LTC_BIG_PAGE_128K == 0 {
+            io.write32(
+                NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL,
+                ltc_before | LTC_BIG_PAGE_128K,
+            )?;
+            let back = io.read32(NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL)?;
+            if !valid_bar0(back) {
+                return Err(BAR0_ACCESS_FAILED);
+            }
+            if back & LTC_BIG_PAGE_128K == 0 {
+                if mmu_changed {
+                    let _ = io.write32(NV_PFB_PRI_MMU_CTRL, mmu_before);
+                }
+                return Err(BAR0_ACCESS_FAILED);
+            }
+            back
+        } else {
+            ltc_before
+        };
+
+        Ok(Some(Gm10xBigPageInit {
+            mmu_ctrl_before: mmu_before,
+            mmu_ctrl_after: mmu_after,
+            ltc_ctrl_before: ltc_before,
+            ltc_ctrl_after: ltc_after,
+        }))
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -698,7 +821,9 @@ pub mod mmu_v1 {
         pub ack_type: u8,
     }
 
-    /// Exact `_nv040940rm` + `_nv040663rm` Maxwell TLB invalidation MMIO trace.
+    /// Exact `_nv040940rm` + `_nv040663rm` Maxwell TLB invalidation MMIO trace. The final poll
+    /// waits for `PRI_FIFO_EMPTY` (bit 15) to be set, which is also what an idle MMU reads.
+    /// The caller waits for [`invalidate_space`] first (`_nv040639rm`).
     /// Note: Maxwell writes ONLY `0x100cb8` (`NV_PFB_PRI_MMU_INVALIDATE_PDB`),
     /// never `0x100cec` (which was introduced on Pascal).
     pub fn encode_tlb_invalidate_mmio(p: TlbInvalidateParams) -> [MmioOp; 3] {
@@ -728,8 +853,8 @@ pub mod mmu_v1 {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY,
-                expect: NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY,
+                mask: MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
     }
@@ -758,8 +883,23 @@ pub mod mmu_v2_pascal {
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
     pub const NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB: u32 = 0x0010_0cec;
-    /// See `mmu_v1::NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY`.
-    pub const NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY: u32 = 1 << 15;
+    /// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_SPACE` (23:16): room for a new invalidate.
+    pub const MMU_CTRL_PRI_FIFO_SPACE: u32 = 0x00ff_0000;
+    /// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY` (15): 1 once the invalidates sent are done. An
+    /// idle P100 reads `0x0020_8001` (space 0x20, empty set).
+    pub const MMU_CTRL_PRI_FIFO_EMPTY: u32 = 1 << 15;
+
+    /// A TLB invalidate may be sent: the PRI FIFO has space (as nouveau's
+    /// `gf100_vmm_invalidate` and NVIDIA's open RM wait before the writes).
+    pub const fn invalidate_space(ctrl: u32) -> bool {
+        ctrl != u32::MAX && ctrl & MMU_CTRL_PRI_FIFO_SPACE != 0
+    }
+
+    /// The invalidates sent are done: the PRI FIFO is empty again (`PRI_FIFO_EMPTY` set, as
+    /// nouveau waits for after the trigger).
+    pub const fn invalidate_done(ctrl: u32) -> bool {
+        ctrl != u32::MAX && ctrl & MMU_CTRL_PRI_FIFO_EMPTY != 0
+    }
 
     /// Pascal fault interrupt control via `NV_PMC_INTR_EN_SET(0)` / `NV_PMC_INTR_EN_CLEAR(0)`
     /// (`_nv040696rm` / `_nv040684rm`), vs Volta `NV_PFB_PRI_MMU_FAULT_BUFFER_*` (`0x100a2c`/`0x100a34`).
@@ -1227,8 +1367,8 @@ pub mod mmu_v2_pascal {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY,
-                expect: NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY,
+                mask: MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
     }
@@ -1358,11 +1498,11 @@ pub mod pre_gsp_boot {
     pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_1: u32 = 0x0040_9044;
     pub const NV_PGRAPH_PRI_FECS_METHOD_DATA: u32 = 0x0040_9500;
     pub const NV_PGRAPH_PRI_FECS_METHOD_PUSH: u32 = 0x0040_9504;
+    pub const FECS_METHOD_HALT_PIPELINE: u32 = 0x0000_0004;
     pub const FECS_METHOD_WFI_GOLDEN_SAVE: u32 = 0x0000_0009;
     pub const FECS_METHOD_DISCOVER_IMAGE_SIZE: u32 = 0x0000_0010;
     pub const FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE: u32 = 0x0000_0016;
     pub const FECS_METHOD_DISCOVER_PM_IMAGE_SIZE: u32 = 0x0000_0025;
-    pub const FECS_METHOD_GOLDEN_IMAGE_SAVE: u32 = 0x0000_0004;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct AcrBootstrapPlan {
@@ -1718,6 +1858,35 @@ pub mod fifo {
         profile_for_chip(chip).runlist_entry_bytes
     }
 
+    /// Chips whose copy-engine runlists are read from the PTOP device-info table.
+    pub const fn copy_runlists_from_ptop(chip: ChipId) -> bool {
+        matches!(
+            chip,
+            ChipId::Gm107 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104
+        )
+    }
+
+    /// Build a bitmask of runlists confirmed to host copy engines by the PTOP table.
+    pub fn copy_runlist_mask(copy: [Option<u8>; 9]) -> u32 {
+        copy.into_iter().flatten().fold(0, |mask, runlist| {
+            mask | (1u32 << (u32::from(runlist) & 31))
+        })
+    }
+
+    /// Runlists 1..=5 are video runlists. 16-byte runlist chips always skip the hardware TSG
+    /// preempt there. Maxwell keeps that guard unless PTOP confirms a copy engine on the runlist.
+    /// Pascal puts copy engines there, so it preempts in hardware.
+    pub const fn skips_tsg_preempt(
+        legacy_8b_runlist: bool,
+        is_maxwell: bool,
+        runlist: u8,
+        copy_runlist_mask: u32,
+    ) -> bool {
+        matches!(runlist, 1..=5)
+            && (!legacy_8b_runlist
+                || (is_maxwell && (copy_runlist_mask & (1u32 << (runlist as u32))) == 0))
+    }
+
     /// Decode the copy-engine records in the Pascal PTOP device-info table.
     pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
         let mut copy = [None; 9];
@@ -1985,6 +2154,52 @@ mod tests {
                 None
             ])
         );
+    }
+
+    #[test]
+    fn gtx_850m_copy_runlists_come_from_ptop_and_preempt_in_hardware() {
+        // Nonzero words of BAR0 0x22700, read on a GTX 850M (10de:1391) under the stock 580.178.04.
+        let gm107 = [
+            0x8006183e, 0x80000003, 0x400005, 0x90828c3e, 0x80000007, 0x1040ad, 0x9403aa3e,
+            0x8000000f, 0x1060dd, 0x84289e3e, 0x80000043, 0x84085, 0x8c679c3e, 0x80000037, 0x87095,
+            0x8848243e, 0x8000003b, 0x1c80cd,
+        ];
+        let copy = fifo::pascal_copy_runlists(gm107).unwrap();
+        assert_eq!(copy[..3], [Some(4), None, Some(0)]);
+        assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gm107));
+        let mask = fifo::copy_runlist_mask(copy);
+        assert_ne!(mask & (1 << 4), 0);
+        assert_ne!(mask & (1 << 0), 0);
+        for video_runlist in [1, 2, 3, 5] {
+            assert_eq!(mask & (1 << video_runlist), 0);
+            assert!(fifo::skips_tsg_preempt(true, true, video_runlist, mask));
+            assert!(fifo::skips_tsg_preempt(true, true, video_runlist, 0));
+            // 16-byte runlist chips keep the video guard whatever PTOP says.
+            assert!(fifo::skips_tsg_preempt(false, false, video_runlist, mask));
+            assert!(fifo::skips_tsg_preempt(
+                false,
+                false,
+                video_runlist,
+                u32::MAX
+            ));
+            // Pascal puts copy engines on these runlists and preempts in hardware.
+            assert!(!fifo::skips_tsg_preempt(true, false, video_runlist, 0));
+        }
+        assert!(!fifo::skips_tsg_preempt(true, true, 4, mask));
+        assert!(!fifo::skips_tsg_preempt(true, true, 0, mask));
+        assert!(!fifo::skips_tsg_preempt(true, true, 6, mask));
+        assert!(!fifo::skips_tsg_preempt(false, false, 0, 0));
+        assert!(!fifo::skips_tsg_preempt(false, false, 6, 0));
+        let malformed_mask = fifo::pascal_copy_runlists([u32::MAX])
+            .map(fifo::copy_runlist_mask)
+            .unwrap_or(0);
+        assert_eq!(malformed_mask, 0);
+        assert!(fifo::skips_tsg_preempt(true, true, 4, malformed_mask));
+        assert!(!fifo::copy_runlists_from_ptop(chip::ChipId::Gm204));
+        assert!(!fifo::skips_tsg_preempt(true, true, 0, 0));
+        assert!(!fifo::skips_tsg_preempt(true, true, 6, 0));
+        assert!(!fifo::skips_tsg_preempt(true, false, 4, mask));
+        assert!(fifo::skips_tsg_preempt(false, false, 4, 1 << 4));
     }
 
     #[test]
@@ -2373,7 +2588,7 @@ mod tests {
         assert_eq!(mmu_v2_pascal::decode_pte(raw_pte), pte);
 
         // Pascal TLB invalidate writes BOTH 0x100cb8 and 0x100cec
-        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+        let params = mmu_v2_pascal::TlbInvalidateParams {
             pdb_phys: 0x0000_0501_2345_6000,
             pdb_is_sysmem: true,
             all_va: true,
@@ -2382,7 +2597,8 @@ mod tests {
             sys_membar: true,
             ack_type: 1,
             cache_level: 0,
-        });
+        };
+        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(params);
         assert_eq!(
             ops[0],
             MmioOp::Write32 {
@@ -2402,7 +2618,7 @@ mod tests {
             MmioOp::Poll32 {
                 reg: 0x100c80,
                 mask: 1 << 15,
-                expect: 1 << 15
+                expect: 1 << 15,
             }
         );
 
@@ -2711,5 +2927,391 @@ mod tests {
         assert!(pre_gsp_boot::is_pascal_devinit_completed(0x0000_0003));
         assert!(!pre_gsp_boot::is_pascal_devinit_completed(u32::MAX));
         assert!(!pre_gsp_boot::is_pascal_devinit_completed(0xbadf_5602));
+    }
+
+    /// Stock `_nv040663rm` writes `0x100cbc` and then reads `0x100c80` until bit 15
+    /// (`PRI_FIFO_EMPTY`) is set. An idle MMU already shows it set, so the wait must match
+    /// an idle readback and must not match a busy one.
+    #[test]
+    fn maxwell_tlb_invalidate_waits_for_pri_fifo_empty_set() {
+        let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+            pdb_phys: 0x0000_0001_2345_6000,
+            pdb_is_sysmem: true,
+            all_va: true,
+            all_pdb: true,
+            hubtlb_only: false,
+            sys_membar: true,
+            ack_type: 1,
+        });
+        let MmioOp::Poll32 { reg, mask, expect } = ops[2] else {
+            panic!("the Maxwell invalidate must end in a poll");
+        };
+        assert_eq!(reg, 0x0010_0c80);
+        let done = |ctrl: u32| ctrl & mask == expect;
+        // Idle: FIFO space nonzero, PRI_FIFO_EMPTY set.
+        assert!(done(0x0010_8000));
+        // Busy: the invalidate is still in the FIFO.
+        assert!(!done(0x0010_0000));
+        assert_eq!((mask, expect), (1 << 15, 1 << 15));
+    }
+
+    /// Stock `_nv040639rm` (HAL slot `0x160`, called ahead of the trigger) reads `0x100c80`
+    /// until bits 23:16 (`PRI_FIFO_SPACE`) are nonzero.
+    #[test]
+    fn maxwell_tlb_invalidate_space_is_pri_fifo_space_nonzero() {
+        use mmu_v1::invalidate_space;
+        assert!(invalidate_space(0x0010_8000));
+        assert!(invalidate_space(0x0001_0000) && invalidate_space(0x0080_0000));
+        // No space: every other bit set does not count.
+        assert!(!invalidate_space(0xff00_ffff));
+        assert!(!invalidate_space(0x0000_8000));
+        // A lost bus reads all ones.
+        assert!(!invalidate_space(u32::MAX));
+    }
+
+    /// The Maxwell arm of `LiveEngine::flush_tlb_checked` waits for PRI FIFO space before it
+    /// runs the invalidate ops, in the order stock calls slots `0x160` and `0x168`.
+    #[test]
+    fn maxwell_flush_tlb_waits_for_space_before_the_invalidate() {
+        let engine = include_str!("../../kernel/rmapi_engine.rs");
+        let arm = engine
+            .split_once("EngineArchMode::Maxwell(_) => {\n                let ops = mmu_v1::encode_tlb_invalidate_mmio")
+            .and_then(|(_, rest)| rest.split_once("EngineArchMode::Pascal(_) => {"))
+            .map(|(arm, _)| arm)
+            .expect("Maxwell arm of flush_tlb_checked");
+        let space = arm
+            .find("self.poll_mmu_ctrl_checked(mmu_v1::invalidate_space)?;")
+            .expect("PRI FIFO space wait");
+        let run = arm
+            .find("self.exec_legacy_mmio_checked(op)?;")
+            .expect("invalidate ops");
+        assert!(space < run);
+    }
+
+    #[test]
+    fn pascal_invalidate_requires_fifo_empty() {
+        use mmu_v2_pascal::{encode_tlb_invalidate_mmio, invalidate_done, invalidate_space};
+        let idle = 0x0020_8001;
+        assert!(invalidate_space(idle));
+        assert!(!invalidate_space(0x0000_8001));
+        assert!(!invalidate_space(u32::MAX));
+        let params = mmu_v2_pascal::TlbInvalidateParams {
+            pdb_phys: 0x1000,
+            pdb_is_sysmem: false,
+            all_va: true,
+            all_pdb: true,
+            replay_mode: 0,
+            sys_membar: true,
+            ack_type: 1,
+            cache_level: 0,
+        };
+        let ops = encode_tlb_invalidate_mmio(params);
+        let MmioOp::Poll32 { mask, expect, .. } = ops[3] else {
+            panic!("the fourth op is the poll");
+        };
+        assert!(invalidate_done(idle));
+        assert!(!invalidate_done(0x0001_0000));
+        assert!(!invalidate_done(u32::MAX));
+        assert_eq!(idle & mask, expect);
+        assert_ne!(0x0001_0000 & mask, expect);
+    }
+
+    #[test]
+    fn missing_pre_gsp_firmware_log_names_file_and_extractor() {
+        fn has(hay: &[u8], needle: &[u8]) -> bool {
+            hay.windows(needle.len()).any(|window| window == needle)
+        }
+        let cases: [(chip::ChipId, &[u8], &[u8]); 3] = [
+            (
+                chip::ChipId::Gp107,
+                b"nvidia-rs/580.178.04/gp10x.fw",
+                b"tools/extract_gv100_firmware.py --family gp10x",
+            ),
+            (
+                chip::ChipId::Gp100,
+                b"nvidia-rs/580.178.04/gp100.fw",
+                b"tools/extract_gv100_firmware.py --family gp100",
+            ),
+            (
+                chip::ChipId::Gm204,
+                b"nvidia-rs/580.178.04/gm20x.fw",
+                b"tools/extract_gv100_firmware.py --family gm20x",
+            ),
+        ];
+        for (id, path, hint) in cases {
+            let msg = id.missing_firmware_log();
+            assert_eq!(
+                msg.last().copied(),
+                Some(0),
+                "{id:?} log is not NUL-terminated"
+            );
+            assert!(has(msg, path), "{id:?} log does not name {path:?}: {msg:?}");
+            assert!(
+                has(msg, hint),
+                "{id:?} log does not name the extractor: {msg:?}"
+            );
+        }
+        assert_eq!(
+            chip::ChipId::Gp102.missing_firmware_log(),
+            chip::ChipId::Gp107.missing_firmware_log()
+        );
+        assert_eq!(
+            chip::ChipId::Gm107.missing_firmware_log(),
+            chip::ChipId::Gm204.missing_firmware_log()
+        );
+    }
+
+    #[test]
+    fn only_gp100_logs_that_cuda_does_not_run() {
+        fn has(hay: &[u8], needle: &[u8]) -> bool {
+            hay.windows(needle.len()).any(|window| window == needle)
+        }
+        let msg = chip::ChipId::Gp100
+            .no_compute_log()
+            .expect("GP100 has no compute runtime");
+        assert_eq!(msg.last().copied(), Some(0));
+        assert_eq!(msg.iter().filter(|&&byte| byte == 0).count(), 1);
+        for needle in [&b"CUDA"[..], b"GP100", b"nvidia-smi works", b"hangs"] {
+            assert!(has(msg, needle), "log does not say {needle:?}");
+        }
+        for id in [
+            chip::ChipId::Gm107,
+            chip::ChipId::Gm200,
+            chip::ChipId::Gp102,
+            chip::ChipId::Gp104,
+            chip::ChipId::Gp107,
+        ] {
+            assert_eq!(id.no_compute_log(), None, "{id:?}");
+        }
+    }
+
+    struct MockBar0 {
+        mmu: u32,
+        ltc: u32,
+        writes: std::vec::Vec<(u32, u32)>,
+        reads: usize,
+        ignore_mmu_writes: bool,
+        ignore_ltc_writes: bool,
+        ltc_post_write_readback: Option<u32>,
+        ltc_written: bool,
+    }
+
+    impl MockBar0 {
+        fn new(mmu: u32, ltc: u32) -> Self {
+            Self {
+                mmu,
+                ltc,
+                writes: std::vec::Vec::new(),
+                reads: 0,
+                ignore_mmu_writes: false,
+                ignore_ltc_writes: false,
+                ltc_post_write_readback: None,
+                ltc_written: false,
+            }
+        }
+    }
+
+    impl crate::gpu::registers::RegisterIo for MockBar0 {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.reads += 1;
+            match offset {
+                mmu_v1::NV_PFB_PRI_MMU_CTRL => Ok(self.mmu),
+                mmu_v1::NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL => {
+                    if self.ltc_written
+                        && let Some(override_val) = self.ltc_post_write_readback
+                    {
+                        return Ok(override_val);
+                    }
+                    Ok(self.ltc)
+                }
+                _ => Err(NvStatus(0x1f)),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.writes.push((offset, value));
+            match offset {
+                mmu_v1::NV_PFB_PRI_MMU_CTRL => {
+                    if !self.ignore_mmu_writes {
+                        self.mmu = value;
+                    }
+                }
+                mmu_v1::NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL => {
+                    self.ltc_written = true;
+                    if !self.ignore_ltc_writes {
+                        self.ltc = value;
+                    }
+                }
+                _ => return Err(NvStatus(0x1f)),
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gm10x_big_page_init_clears_mmu_bit0_and_sets_ltc_bit1() {
+        for chip in [chip::ChipId::Gm107, chip::ChipId::Gm108] {
+            let mut io = MockBar0::new(0x0020_8001, 0x3f80_0ff1);
+            let res = mmu_v1::init_gm10x_big_page_128k(chip, &mut io)
+                .unwrap()
+                .expect("GM10x must return Some");
+            assert_eq!(res.mmu_ctrl_before, 0x0020_8001);
+            assert_eq!(res.mmu_ctrl_after, 0x0020_8000);
+            assert_eq!(res.ltc_ctrl_before, 0x3f80_0ff1);
+            assert_eq!(res.ltc_ctrl_after, 0x3f80_0ff3);
+            assert_eq!(
+                io.writes,
+                std::vec![
+                    (mmu_v1::NV_PFB_PRI_MMU_CTRL, 0x0020_8000),
+                    (mmu_v1::NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL, 0x3f80_0ff3),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn gm10x_big_page_init_is_idempotent_when_already_128k() {
+        let mut io = MockBar0::new(0x0020_8000, 0x3f80_0ff3);
+        let res = mmu_v1::init_gm10x_big_page_128k(chip::ChipId::Gm107, &mut io)
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.mmu_ctrl_after, 0x0020_8000);
+        assert_eq!(res.ltc_ctrl_after, 0x3f80_0ff3);
+        assert!(io.writes.is_empty(), "stock-prepared card needs no writes");
+        assert_eq!(io.reads, 2);
+    }
+
+    #[test]
+    fn gm10x_big_page_init_skips_non_gm10x_chips() {
+        for chip in [
+            chip::ChipId::Gm200,
+            chip::ChipId::Gm204,
+            chip::ChipId::Gm206,
+            chip::ChipId::Gp100,
+            chip::ChipId::Gp104,
+            chip::ChipId::Gp107,
+        ] {
+            let mut io = MockBar0::new(0x0020_8001, 0x3f80_0ff1);
+            assert_eq!(mmu_v1::init_gm10x_big_page_128k(chip, &mut io), Ok(None));
+            assert_eq!(io.reads, 0, "{chip:?} must not read BAR0");
+            assert!(io.writes.is_empty(), "{chip:?} must not write BAR0");
+        }
+    }
+
+    #[test]
+    fn gm10x_big_page_init_rejects_unreadable_bar0_and_unlatched_writes() {
+        for bad in [u32::MAX, 0xbadf_1201] {
+            let mut io = MockBar0::new(bad, 0x3f80_0ff3);
+            assert_eq!(
+                mmu_v1::init_gm10x_big_page_128k(chip::ChipId::Gm107, &mut io),
+                Err(NvStatus(0xffff))
+            );
+            assert!(io.writes.is_empty());
+
+            // Both already-configured and 64 KiB initial MMU values must fail
+            // before writing when LTC is unreadable.
+            for mmu in [0x0020_8000, 0x0020_8001] {
+                let mut io2 = MockBar0::new(mmu, bad);
+                assert_eq!(
+                    mmu_v1::init_gm10x_big_page_128k(chip::ChipId::Gm107, &mut io2),
+                    Err(NvStatus(0xffff))
+                );
+                assert!(io2.writes.is_empty(), "must not write MMU when LTC is bad");
+                assert_eq!(io2.mmu, mmu);
+            }
+        }
+
+        // Write does not latch in MMU_CTRL -> error.
+        let mut stuck_mmu = MockBar0::new(0x0020_8001, 0x3f80_0ff3);
+        stuck_mmu.ignore_mmu_writes = true;
+        assert_eq!(
+            mmu_v1::init_gm10x_big_page_128k(chip::ChipId::Gm107, &mut stuck_mmu),
+            Err(NvStatus(0xffff))
+        );
+
+        // Write does not latch in LTC_BIG_PAGE_CTRL when MMU was already 128 KiB -> error,
+        // no spurious MMU write.
+        let mut stuck_ltc = MockBar0::new(0x0020_8000, 0x3f80_0ff1);
+        stuck_ltc.ignore_ltc_writes = true;
+        assert_eq!(
+            mmu_v1::init_gm10x_big_page_128k(chip::ChipId::Gm107, &mut stuck_ltc),
+            Err(NvStatus(0xffff))
+        );
+        assert_eq!(
+            stuck_ltc.writes,
+            std::vec![(mmu_v1::NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL, 0x3f80_0ff3)]
+        );
+    }
+
+    #[test]
+    fn gm10x_big_page_init_restores_mmu_when_ltc_write_fails_to_latch() {
+        let mut io = MockBar0::new(0x0020_8001, 0x3f80_0ff1);
+        io.ignore_ltc_writes = true;
+        assert_eq!(
+            mmu_v1::init_gm10x_big_page_128k(chip::ChipId::Gm107, &mut io),
+            Err(NvStatus(0xffff))
+        );
+        assert_eq!(
+            io.mmu, 0x0020_8001,
+            "MMU_CTRL must be restored to prior value if LTC fails to latch"
+        );
+        assert_eq!(
+            io.writes,
+            std::vec![
+                (mmu_v1::NV_PFB_PRI_MMU_CTRL, 0x0020_8000),
+                (mmu_v1::NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL, 0x3f80_0ff3),
+                (mmu_v1::NV_PFB_PRI_MMU_CTRL, 0x0020_8001),
+            ]
+        );
+    }
+
+    #[test]
+    fn gm10x_big_page_init_does_not_restore_mmu_when_ltc_readback_is_unreadable() {
+        for bad in [u32::MAX, 0xbadf_1201] {
+            let mut io = MockBar0::new(0x0020_8001, 0x3f80_0ff1);
+            io.ltc_post_write_readback = Some(bad);
+            assert_eq!(
+                mmu_v1::init_gm10x_big_page_128k(chip::ChipId::Gm107, &mut io),
+                Err(NvStatus(0xffff))
+            );
+            assert_eq!(
+                io.writes,
+                std::vec![
+                    (mmu_v1::NV_PFB_PRI_MMU_CTRL, 0x0020_8000),
+                    (mmu_v1::NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL, 0x3f80_0ff3),
+                ],
+                "unreadable LTC readback must abort without speculative MMU restore"
+            );
+            assert_eq!(io.mmu, 0x0020_8000);
+        }
+    }
+
+    #[test]
+    fn legacy_start_wires_gm10x_big_page_128k_init_before_acr() {
+        let src = include_str!("../../kernel/adapter_start.rs");
+        let start = src
+            .find("fn boot_maxwell_pascal_pre_gsp_inner(")
+            .expect("boot_maxwell_pascal_pre_gsp_inner present in adapter_start.rs");
+        let body = &src[start..];
+        let bp_pos = body
+            .find("init_gm10x_big_page_128k")
+            .expect("boot_maxwell_pascal_pre_gsp_inner must call init_gm10x_big_page_128k");
+        let acr_pos = body
+            .find("pre_gsp_boot::acr_bootstrap_plan")
+            .expect("acr_bootstrap_plan present");
+        assert!(
+            bp_pos < acr_pos,
+            "GM10x big-page mode init must run before ACR / engine bring-up"
+        );
+    }
+
+    #[test]
+    fn fecs_method_constants_match_nvgpu_hardware_ids() {
+        // nvgpu hw_gr_*.h: halt_pipeline = 0x04, wfi_golden_save = 0x09,
+        // discover_image_size = 0x10.
+        assert_eq!(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0x04);
+        assert_eq!(pre_gsp_boot::FECS_METHOD_WFI_GOLDEN_SAVE, 0x09);
+        assert_eq!(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0x10);
+        let ops = pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0);
+        assert_eq!(ops.len(), 4);
     }
 }

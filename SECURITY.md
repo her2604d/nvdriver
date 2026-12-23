@@ -9,6 +9,8 @@ go to the **Security** tab of this repository and click **Report a vulnerability
 (or open https://github.com/nvdriver/nvdriver/security/advisories/new directly).
 Your report stays private between you and the maintainers until a fix is ready.
 
+Maintainers: see the [private security response runbook](docs/security-process.md).
+
 If private vulnerability reporting is unavailable for any reason, reach out to a
 maintainer privately instead of posting details in a public issue or PR.
 
@@ -22,8 +24,8 @@ maintainer privately instead of posting details in a public issue or PR.
 
 ## Scope
 
-nvdriver is under active development on the `master` branch. Reports against
-the current `master` are what we can act on; older snapshots may already be
-fixed. Forks and downstream packages (for example the AUR package) are
-maintained separately, so please report issues affecting them to their own
-maintainers as well.
+`nvdriver` is a fast-moving, pre-1.0 project under active development on `master` with tagged preview releases.
+
+- **Critical / exploitable vulnerabilities:** Report via GitHub Private Vulnerability Reporting above so fixes can be prepared in private advisory forks and coordinated with the next tagged release before publication.
+- **Routine bugs & hardening:** Ordinary bug fixes, bounds checks, and code hardening can be submitted as normal issues or pull requests against `master`.
+- Reports against current `master` and the latest tagged release are what we can act on; older snapshots may already be fixed. Forks and downstream packages (for example the AUR package) are maintained separately, so please report issues affecting them to their own maintainers as well.

@@ -1,0 +1,4 @@
+# Stock 580.178.04 RM_CONTROL after emulated P4 attach, before the engine sweep.
+# command followed by reply words up to the count; remaining bytes kept input 0xa5.
+800292 6b f 906f 90cc 93 83de 90 100 101 b1cc b2cc 900e 20 92 2 80 5 78 7e 79 90ce 76 b1 82 83 81 c2 3f 3e 71 0 41 1 4 2081 2082 2080 208f 30f1 db 402c 9010 a0bc a0bd 50 90cd c1 e0 fe 90e8 da b297 91 83df c574 90e0 9067 902d 90f1 844c 9072 90ec 907f 90e1 90e7 90e6 9074 9096 a0e1 a0e0 c0e1 c076 85b6 a06c a080 a140 b069 b6b9 60 40 70 73 7d 5080 50a0 503b 503c 917a 917b 917e 927c 9571 95a1 9870 987d a081 a082 a083 a084 c2b0 c2b7 c197 c06f c1c0 c0b5 c1b5 c572 de
+20800170 c 1 9 a b c d e 13 1b 1c 22 26

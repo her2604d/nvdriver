@@ -46,10 +46,18 @@ restore_sysrq() {
     SYSRQ_MODIFIED=0
   fi
 }
-trap restore_sysrq EXIT
-trap 'restore_sysrq; exit 129' HUP
-trap 'restore_sysrq; exit 130' INT
-trap 'restore_sysrq; exit 143' TERM
+countdown_pid=
+cleanup() {
+  if [ -n "$countdown_pid" ]; then
+    kill "$countdown_pid" 2>/dev/null || true
+    wait "$countdown_pid" 2>/dev/null || true
+  fi
+  restore_sysrq
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ -n "$ORIG_SYSRQ" ]; then
   SYSRQ_MODIFIED=1
@@ -65,8 +73,12 @@ if [ "$MODE" = "--capture" ]; then
   exit 0
 fi
 
+# wait is interruptible even if the terminal signal misses the sleep process.
+sleep 5 &
+countdown_pid=$!
 echo "restarting through sysrq in 5 seconds (Ctrl-C to abort)"
-sleep 5
+wait "$countdown_pid" || exit 1
+countdown_pid=
 if [ -n "$ORIG_SYSRQ" ]; then
   SYSRQ_MODIFIED=1
   echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true

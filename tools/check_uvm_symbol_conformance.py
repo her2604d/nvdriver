@@ -8,7 +8,7 @@ Checks:
    Module.symvers 76/76 (so stock nvidia-uvm.ko loads cleanly without --force).
 3. Every nv_rs_uvm_iface_* symbol imported by nvidia_rs_uvm_bridge.ko is defined in
    kernel-open/nvidia/nv-rust.o_binary and exported by kernel-open/nvidia_rs.ko with
-   matching CRC (76/76).
+   matching CRC, including the bridge-only channel liveness query.
 4. nvidia_rs.ko itself does NOT export nvUvmInterface* directly (preserving side-by-side
    Dual-GPU Parity compatibility with stock nvidia.ko on the host).
 
@@ -33,6 +33,10 @@ import tempfile
 from pathlib import Path
 from typing import Iterator
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bridge_modversions import read_extended_modversions, read_section_bytes  # noqa: E402
+import stock_abi  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 VERSION_MK = ROOT / "version.mk"
 RUST_OBJ = ROOT / "kernel-open/nvidia/nv-rust.o_binary"
@@ -41,6 +45,11 @@ NVIDIA_RS_SYMVERS = ROOT / "kernel-open/Module.symvers"
 BRIDGE_KO = ROOT / "kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
 BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/uvm-symbol-conformance.json"
+REQUIRED_BRIDGE_HELPERS = frozenset({
+    "nv_rs_uvm_iface_filter_live_channels",
+    "nv_rs_uvm_iface_release_session_completions",
+    "nv_rs_uvm_iface_retain_channel_pages",
+})
 
 
 # Rust handlers behind the 620.73.04 access-bits entry points. They are not
@@ -130,18 +139,6 @@ _SYMBOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 # struct modversion_info { unsigned long crc; char name[MODULE_NAME_LEN - sizeof(unsigned long)]; }
 _MODULE_NAME_LEN = 64
 _ULONG_SIZE = struct.calcsize("N")
-# GNU readelf pads the bracketed index ("[ 5]"), so match the row instead of splitting it.
-_SECTION_ROW_RE = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+\S+\s+(\S+)\s+(\S+)")
-
-
-def read_section_bytes(ko: Path, section: str) -> bytes | None:
-    """Raw bytes of an ELF section, or None when the section is absent."""
-    for line in run("readelf", "-SW", str(ko)).splitlines():
-        match = _SECTION_ROW_RE.match(line)
-        if match and match.group(1) == section:
-            offset, size = int(match.group(2), 16), int(match.group(3), 16)
-            return ko.read_bytes()[offset : offset + size]
-    return None
 
 
 def _parse_compact_versions(data: bytes) -> dict[str, str] | None:
@@ -187,10 +184,14 @@ def parse_versions_section(data: bytes) -> dict[str, str]:
 
 
 def parse_modversions(path: Path) -> dict[str, str] | None:
-    """Return symbol -> CRC mapping from __versions, or None if CONFIG_MODVERSIONS is off."""
+    """Return imported symbol CRCs, or None if CONFIG_MODVERSIONS is off."""
     out: dict[str, str] = {}
     modprobe_bin = find_tool("modprobe")
     with uncompressed_ko(path) as ko:
+        # Basic records omit long names even when kmod reports a successful dump.
+        extended = read_extended_modversions(ko)
+        if extended is not None:
+            return extended
         proc = subprocess.run(
             [modprobe_bin, "--dump-modversions", str(ko)],
             capture_output=True,
@@ -269,6 +270,7 @@ def evaluate_conformance(
         crc_mismatches = []
 
     bridge_nv_rs_imports = sorted(s for s in bridge_und if s.startswith("nv_rs_uvm_iface_"))
+    missing_bridge_helpers = sorted(REQUIRED_BRIDGE_HELPERS.difference(bridge_nv_rs_imports))
     missing_rust_defs = [s for s in bridge_nv_rs_imports if s not in rust_def]
     missing_nv_rs_exports = [s for s in bridge_nv_rs_imports if s not in nv_rs_symvers]
     if bridge_modvers is not None:
@@ -297,7 +299,9 @@ def evaluate_conformance(
         or expected_symbol_count >= 79
         or len(missing_access_bits_handlers) < len(R620_ACCESS_BITS_HANDLERS)
     )
-    expected_backing_count = 76 + (len(R620_ACCESS_BITS_HANDLERS) if check_access_bits else 0)
+    expected_backing_count = 76 + len(REQUIRED_BRIDGE_HELPERS)
+    if check_access_bits:
+        expected_backing_count += len(R620_ACCESS_BITS_HANDLERS)
     allowed_crc_mismatches = []
     unexpected_crc_mismatches = []
     for mismatch in crc_mismatches:
@@ -314,6 +318,7 @@ def evaluate_conformance(
     internal_checks = {
         "all_expected_rust_ffi_handlers_linked_and_exported": (
             len(bridge_nv_rs_imports) == expected_backing_count
+            and not missing_bridge_helpers
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),
@@ -345,6 +350,7 @@ def evaluate_conformance(
         "checks": checks,
         "missing_bridge_exports": missing_bridge_exports,
         "crc_mismatches": crc_mismatches,
+        "missing_bridge_helpers": missing_bridge_helpers,
         "missing_rust_defs": missing_rust_defs,
         "missing_nv_rs_exports": missing_nv_rs_exports,
         "bridge_to_nv_rs_crc_mismatches": bridge_to_nv_rs_crc_mismatches,
@@ -353,13 +359,7 @@ def evaluate_conformance(
 
 
 def stock_module(explicit: str | None, env: str, module: str) -> Path:
-    """Locate a stock module: explicit path, environment override, or modinfo."""
-    if explicit:
-        return Path(explicit)
-    from_env = os.environ.get(env)
-    if from_env:
-        return Path(from_env)
-    return Path(run(find_tool("modinfo"), "-n", module).strip())
+    return stock_abi.stock_module(explicit, env, module, run=run, find_tool=find_tool)
 
 
 def main() -> int:
@@ -377,10 +377,19 @@ def main() -> int:
         help="report path (default: reports/uvm-symbol-conformance.json)",
     )
     parser.add_argument(
+        "--target-stock-abi",
+        help=(
+            "stock release to conform to: 580, 620 or a full release such as 620.73.04 "
+            f"(default: ${stock_abi.ENV}); makes the exact gate mandatory"
+        ),
+    )
+    parser.add_argument(
         "--expected-symbol-count",
         type=int,
-        default=76,
-        help="number of required nvUvmInterface* symbols the stock tree must import",
+        help=(
+            "number of required nvUvmInterface* symbols the stock tree must import "
+            "(default: 76 for 580, 79 for 620)"
+        ),
     )
     parser.add_argument(
         "--allow-crc-difference",
@@ -395,6 +404,12 @@ def main() -> int:
     args = parser.parse_args()
 
     report_out = Path(args.report) if args.report else REPORT_OUT
+    target = stock_abi.target_abi(args.target_stock_abi)
+    expected_symbol_count = (
+        args.expected_symbol_count
+        if args.expected_symbol_count is not None
+        else stock_abi.uvm_symbol_count(target)
+    )
 
     for p in (RUST_OBJ, NVIDIA_RS_KO, NVIDIA_RS_SYMVERS, BRIDGE_KO, BRIDGE_SYMVERS):
         if not p.exists():
@@ -412,12 +427,14 @@ def main() -> int:
             return 2
     reference_version = read_reference_driver_version()
     stock_nvidia_version = run(modinfo_bin, "-F", "version", str(stock_nv_ko)).strip()
+    stock_abi.require_stock_release(target, stock_nvidia_version)
     strict_conformance = (
-        os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"
+        target is not None
+        or os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"
         or bool(args.stock_uvm_ko or args.stock_nvidia_ko)
         or bool(os.environ.get("NV_RS_STOCK_UVM_KO") or os.environ.get("NV_RS_STOCK_NVIDIA_KO"))
         or bool(args.allow_crc_difference)
-        or args.expected_symbol_count != 76
+        or expected_symbol_count != 76
     )
     skipped_exact_gate = bool(
         not strict_conformance
@@ -452,7 +469,7 @@ def main() -> int:
         reference_driver_version=reference_version,
         stock_nvidia_version=stock_nvidia_version,
         skipped_exact_gate=skipped_exact_gate,
-        expected_symbol_count=args.expected_symbol_count,
+        expected_symbol_count=expected_symbol_count,
         allowed_crc_differences=frozenset(args.allow_crc_difference),
     )
     passed = report["passed"]

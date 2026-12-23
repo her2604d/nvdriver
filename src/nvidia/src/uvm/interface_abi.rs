@@ -155,6 +155,16 @@ pub struct UvmGpuChannelAllocParams {
     pub gp_put_loc: u32,
 }
 
+impl UvmGpuChannelAllocParams {
+    pub fn validate_gpfifo_entries(&self) -> Result<(), nv_rs_abi::NvStatus> {
+        if self.num_gp_fifo_entries.is_power_of_two() {
+            Ok(())
+        } else {
+            Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT)
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvmGpuPagingChannelAllocParams {
@@ -327,54 +337,110 @@ const _: () = {
 /// - GB20x (`Blackwell2`) reports `BLACKWELL_CHANNEL_GPFIFO_B` (`0xca6f`), `BLACKWELL_DMA_COPY_B` (`0xcab5`),
 ///   and `BLACKWELL_COMPUTE_B` (`0xcec0`).
 pub const fn arch_uvm_classes(family: ArchFamily) -> (u32, u32, u32, u32) {
-    match family {
-        ArchFamily::Maxwell1 => (0xa16f, 0xb0b5, 0xb0c0, 0),
-        ArchFamily::Maxwell2 => (0xb06f, 0xb0b5, 0xb1c0, 0),
-        ArchFamily::Pascal => (0xc06f, 0xc0b5, 0xc0c0, 0),
-        ArchFamily::Volta => (0xc36f, 0xc3b5, 0xc3c0, 1),
-        ArchFamily::Turing => (0xc46f, 0xc5b5, 0xc5c0, 1),
-        ArchFamily::Ampere => (0xc56f, 0xc6b5, 0xc6c0, 1),
-        ArchFamily::Ada => (0xc56f, 0xc7b5, 0xc9c0, 1),
-        ArchFamily::Hopper => (0xc86f, 0xc8b5, 0xcbc0, 1),
-        ArchFamily::Blackwell1 | ArchFamily::Rubin => (0xc96f, 0xc9b5, 0xcdc0, 2),
-        ArchFamily::Blackwell2 => (0xca6f, 0xcab5, 0xcec0, 2),
+    // Kepler's family-only baseline is the A class set (the GTX 770/GK104
+    // target). Per-chip callers select GK110/GK208 through
+    // `arch_uvm_classes_for_chip`.
+    uvm_class_profile(family, 0).as_tuple()
+}
+
+/// UVM-specific class selection composed from primary classes and an
+/// explicit UVM override. Never assume a graphics class is a UVM class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UvmClassProfile {
+    pub host: u32,
+    pub copy: u32,
+    pub compute: u32,
+    pub access_counter_buffers: u32,
+}
+
+impl UvmClassProfile {
+    pub const fn from_primary(
+        classes: crate::gpu::chip_arch::PrimaryClasses,
+        host_override: Option<u32>,
+        access_counter_buffers: u32,
+    ) -> Self {
+        Self {
+            host: match host_override {
+                Some(host) => host,
+                None => classes.channel as u32,
+            },
+            copy: classes.copy as u32,
+            compute: classes.compute as u32,
+            access_counter_buffers,
+        }
+    }
+    pub const fn as_tuple(self) -> (u32, u32, u32, u32) {
+        (
+            self.host,
+            self.copy,
+            self.compute,
+            self.access_counter_buffers,
+        )
     }
 }
 
-/// Exact per-chip UVM class lookup using `ArchFamily` plus RM `gpu_arch`/`gpu_implementation`
-/// (`NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` and `IMPLEMENTATION_*`), splitting:
-/// - Pascal `GP100` (`0x130` -> `0xc0b5`/`0xc0c0`) from `GP102..GP108` (`0x131..=0x13f` -> `0xc1b5`/`0xc1c0`)
-/// - Ampere `GA100` (`0x170` -> `0xc6b5`/`0xc6c0`) from `GA102..GA107` (`0x171..=0x17f` -> `0xc7b5`/`0xc7c0`)
+pub const fn uvm_class_profile(family: ArchFamily, implementation: u32) -> UvmClassProfile {
+    uvm_class_profile_for_chip(family, 0, implementation)
+}
+
+/// Exact per-chip UVM class profile. Kepler needs the unscaled architecture
+/// as well as the implementation because implementation 6 occurs in two
+/// Kepler architectures with different class sets.
+pub const fn uvm_class_profile_for_chip(
+    family: ArchFamily,
+    boot42_arch: u32,
+    implementation: u32,
+) -> UvmClassProfile {
+    use crate::gpu::chip_arch::primary_classes_for_chip;
+    // Retain the existing Rubin UVM ABI, distinct from Rubin primary classes.
+    let classes = primary_classes_for_chip(
+        match family {
+            ArchFamily::Rubin => ArchFamily::Blackwell1,
+            _ => family,
+        },
+        boot42_arch,
+        implementation,
+    );
+    let access = match family {
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => 0,
+        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => 2,
+        _ => 1,
+    };
+    let host = match family {
+        ArchFamily::Maxwell1 => Some(0xa16f),
+        _ => None,
+    };
+    UvmClassProfile::from_primary(classes, host, access)
+}
+
+/// Exact per-chip UVM class lookup; preserve legacy masked identity and
+/// family-mismatch fallback behavior for the existing callers.
 pub const fn arch_uvm_classes_for_chip(
     family: ArchFamily,
     gpu_arch: u32,
     gpu_implementation: u32,
 ) -> (u32, u32, u32, u32) {
     let chip = (gpu_arch & 0x1f0) | (gpu_implementation & 0x0f);
-    match (family, chip) {
-        (ArchFamily::Pascal, 0x130) => (0xc06f, 0xc0b5, 0xc0c0, 0),
-        (ArchFamily::Pascal, 0x131..=0x13f) => (0xc06f, 0xc1b5, 0xc1c0, 0),
-        (ArchFamily::Ampere, 0x170) => (0xc56f, 0xc6b5, 0xc6c0, 1),
-        (ArchFamily::Ampere, 0x171..=0x17f) => (0xc56f, 0xc7b5, 0xc7c0, 1),
-        _ => arch_uvm_classes(family),
-    }
+    let implementation = match (family, chip) {
+        (ArchFamily::Kepler, 0x0e0..=0x10f)
+        | (ArchFamily::Pascal, 0x130..=0x13f)
+        | (ArchFamily::Ampere, 0x170..=0x17f) => chip & 0xf,
+        _ => 0,
+    };
+    let boot42_arch = match family {
+        ArchFamily::Kepler => chip >> 4,
+        _ => 0,
+    };
+    uvm_class_profile_for_chip(family, boot42_arch, implementation).as_tuple()
 }
 
 /// Exact per-chip UVM class lookup from raw `NV_PMC_BOOT_0` (`boot0`).
 pub const fn arch_uvm_classes_for_boot0(boot0: u32) -> (u32, u32, u32, u32) {
     let arch = (boot0 >> 20) & 0x1ff;
-    let family = match arch {
-        0x110..=0x11f => ArchFamily::Maxwell1,
-        0x120..=0x12f => ArchFamily::Maxwell2,
-        0x130..=0x13f => ArchFamily::Pascal,
-        0x140..=0x14f => ArchFamily::Volta,
-        0x160..=0x16f => ArchFamily::Turing,
-        0x170..=0x17f => ArchFamily::Ampere,
-        0x180..=0x18f => ArchFamily::Hopper,
-        0x190..=0x19f => ArchFamily::Ada,
-        0x1a0..=0x1af => ArchFamily::Blackwell1,
-        0x1b0..=0x1bf => ArchFamily::Blackwell2,
-        _ => ArchFamily::Volta,
+    // The arch ladder lives in one place: `ArchFamily::from_boot0_arch`.
+    let family = match ArchFamily::from_boot0_arch(arch) {
+        Some(family) => family,
+        None => ArchFamily::Volta,
     };
     arch_uvm_classes_for_chip(family, arch & 0x1f0, arch & 0x0f)
 }
@@ -430,6 +496,39 @@ mod tests {
         assert_eq!(
             arch_uvm_classes_for_boot0(0x1b20_00a1),
             (0xca6f, 0xcab5, 0xcec0, 2)
+        );
+        // Tegra194 GV11B (arch 0x150, impl 0xb) is a Volta chip: the T194 profile in
+        // `gpu::chip_arch` lists the same channel, copy and compute classes as GV100.
+        assert_eq!(
+            arch_uvm_classes_for_boot0(0x15b0_00a2),
+            arch_uvm_classes(ArchFamily::Volta)
+        );
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Volta, 0x150, 0xb),
+            (0xc36f, 0xc3b5, 0xc3c0, 1)
+        );
+    }
+
+    #[test]
+    fn kepler_uvm_classes_follow_the_470_per_chip_class_sets() {
+        // GK104/GK106/GK107 use the A classes.
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Kepler, 0x0e0, 6),
+            (0xa06f, 0xa0b5, 0xa0c0, 0)
+        );
+        // GK110 uses the B compute, graphics, and channel classes.
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Kepler, 0x0f0, 0),
+            (0xa16f, 0xa0b5, 0xa1c0, 0)
+        );
+        // GK208B and GK208 use B compute/graphics but retain the A channel.
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Kepler, 0x100, 6),
+            (0xa06f, 0xa0b5, 0xa1c0, 0)
+        );
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Kepler, 0x100, 8),
+            (0xa06f, 0xa0b5, 0xa1c0, 0)
         );
     }
 

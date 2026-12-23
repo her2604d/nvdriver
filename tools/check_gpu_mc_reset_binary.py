@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run the original GV100 OBJMC engine reset (HAL slot 0x130) and write an oracle.
 
+Pass --gm107 to exercise the GM107 all-engine reset before the bus reset,
+using the GM107 MC, BIF, Intr and GPU binders and first-owner inputs.
+
 Executed original code: the reset body _nv043609rm, the GV100 HAL binder
 _nv006001rm that populates the OBJMC function table, the OBJMC functions the
 reset reaches through that table (_nv043605rm at +138, _nv043583rm at +140,
@@ -22,6 +25,7 @@ timer function at +180 of the GPU+1f60 object (GV100 _nv059553rm) and the bus
 function at +220 of the GPU+1f78 object (GV100 _nv018640rm, which has its own
 oracle in check_gpu_bus_stage_binary.py). No hardware is involved.
 """
+import argparse
 import bisect
 from _binary_path import resolve_580_binary
 import hashlib
@@ -37,6 +41,9 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX, UC_
                                UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+parser.add_argument("--gm107", action="store_true", help="generate the GM107 first-owner oracle")
+gm107 = parser.parse_args().gm107
 ORIGINAL = resolve_580_binary()
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TEXT, DATA, STACK, STOP = 0x10000000, 0x30000000, 0x40000000, 0x50000000
@@ -53,6 +60,13 @@ ROOTS = ("_nv043609rm", "_nv006001rm", "_nv043605rm", "_nv043583rm", "_nv043623r
          "_nv031092rm", "_nv037574rm", "_nv037527rm")
 HOOKED = ("_nv053907rm", "_nv053912rm", "_nv049598rm", "_nv047869rm", "_nv046747rm",
           "_nv046745rm", "_nv030608rm", "_nv052705rm")
+if gm107:
+    ROOTS = ("_nv043608rm", "_nv006001rm", "_nv005949rm", "_nv005896rm", "_nv005978rm",
+             "_nv017895rm", "_nv017686rm", "_nv017682rm", "_nv031264rm", "_nv031094rm",
+             "_nv031092rm", "_nv037573rm")
+    # Unexpected interrupt state, a display owner, and partial reset are
+    # outside the fixture. The leaf hook raises if any is reached.
+    HOOKED += ("_nv053900rm", "_nv034037rm", "_nv059509rm", "_nv059505rm", "_nv049819rm")
 # Object, slot, function: stored by the harness, taken from the bindings report.
 FOREIGN = (("gpu_object", GPU, 0x208, "_nv031264rm"), ("gpu_object", GPU, 0x210, "_nv031094rm"),
            ("gpu_object", GPU, 0x218, "_nv031092rm"), ("OBJBIF", BIF, 0x608, "_nv017686rm"),
@@ -60,7 +74,8 @@ FOREIGN = (("gpu_object", GPU, 0x208, "_nv031264rm"), ("gpu_object", GPU, 0x210,
            ("Intr", INTR, 0x150, "_nv037527rm"))
 SERVICES = {"OBJTMR": ("0x180", "_nv059553rm"), "OBJBUS": ("0x220", "_nv018640rm")}
 
-assert hashlib.sha256(ORIGINAL.read_bytes()).hexdigest() == DIGEST
+if hashlib.sha256(ORIGINAL.read_bytes()).hexdigest() != DIGEST:
+    raise ValueError(f"unexpected reference binary digest: {ORIGINAL}")
 bindings = json.loads((ROOT / "reports/gv100-engine-hal-bindings.json").read_text())
 assert bindings["original_sha256"] == DIGEST
 tables = {entry["class_label"]: entry["hal_slots"] for entry in bindings["classes"]}
@@ -97,7 +112,8 @@ while pending:
         if target.name == "__x86_indirect_thunk_rax":
             address = INDIRECT
         else:
-            assert target["st_shndx"] == text_section, (name, target.name)
+            if target["st_shndx"] != text_section:
+                raise ValueError(f"unexpected relocation target in {name}: {target.name}")
             address = TEXT + target["st_value"]
             # Follow direct calls and tail calls only, not stored pointers.
             if kind in (2, 4) and text[offset - 1] in (0xe8, 0xe9):
@@ -107,8 +123,8 @@ while pending:
         value = address + addend
         if kind in (2, 4):
             value -= TEXT + offset
-        else:
-            assert kind == 11, kind
+        elif kind != 11:
+            raise ValueError(f"unexpected relocation type in {name}: {kind}")
         struct.pack_into("<i", text, offset, value)
 
 cpu = Uc(UC_ARCH_X86, UC_MODE_64)
@@ -135,11 +151,13 @@ def leaf(name):
         low = [value & 0xffffffff for value in full]
         value = 0
         if name == "_nv053907rm":
-            assert (a, low[1], low[2]) == (GPU + 0x4120, 0, 0)
+            if (a, low[1], low[2]) != (GPU + 0x4120, 0, 0):
+                raise ValueError(f"unexpected MMIO read arguments: {full}")
             value = case["reads"].pop(0)
             trace.append(f"r:{low[3]:x}:{value:x}")
         elif name == "_nv053912rm":
-            assert (a, low[1], low[2]) == (GPU + 0x4120, 0, 0)
+            if (a, low[1], low[2]) != (GPU + 0x4120, 0, 0):
+                raise ValueError(f"unexpected MMIO write arguments: {full}")
             trace.append(f"w:{low[3]:x}:{low[4]:x}")
         elif name == "_nv049598rm":
             trace.append(f"t:{low[0]:x}")
@@ -171,7 +189,8 @@ def leaf(name):
             value = case["service_status"]
             trace.append(f"d:{low[1]:x}")
         elif name == "BUS_220":
-            assert (a, b) == (GPU, BUS)
+            if (a, b) != (GPU, BUS):
+                raise ValueError(f"unexpected bus reset arguments: {full}")
             value = case["service_status"]
             trace.append("b220")
         else:
@@ -198,7 +217,8 @@ def call(name, *arguments):
     cpu.reg_write(UC_X86_REG_RBP, STACK + 0x8000)
     cpu.mem_write(rsp, struct.pack("<Q", STOP))
     cpu.emu_start(TEXT + by_name[name]["st_value"], STOP, count=400000)
-    assert cpu.reg_read(UC_X86_REG_RIP) == STOP, name
+    if cpu.reg_read(UC_X86_REG_RIP) != STOP:
+        raise RuntimeError(f"{name} did not return")
     return cpu.reg_read(UC_X86_REG_RAX) & 0xffffffff
 
 
@@ -212,6 +232,76 @@ def d(address, value):
 
 def word(address):
     return struct.unpack("<I", cpu.mem_read(address, 4))[0]
+
+
+def gm107_oracle():
+    cpu.mem_write(CHIP + 0x10, struct.pack("<H", 0x18))
+    cpu.mem_write(RM + 0x10, struct.pack("<H", 2))
+    q(GPU + 0x80, CHIP)
+    q(GPU + 0x88, RM)
+    for binder, obj, slots in (
+            ("_nv006001rm", MC, {0x130: "_nv043608rm"}),
+            ("_nv005949rm", BIF, {0x608: "_nv017686rm", 0x610: "_nv017682rm"}),
+            ("_nv005896rm", INTR, {0x3a0: "_nv037573rm"}),
+            ("_nv005978rm", GPU, {0x208: "_nv031264rm", 0x210: "_nv031094rm",
+                                 0x218: "_nv031092rm"})):
+        call(binder, obj, CHIP, RM)
+        for slot, name in slots.items():
+            address = struct.unpack("<Q", cpu.mem_read(obj + slot, 8))[0]
+            if entries.get(address - TEXT) != name:
+                raise ValueError(f"{binder} slot {slot:#x} did not bind {name}")
+    gr = DATA + 0x3d000
+    for offset, obj in ((0x1e88, BIF), (0x1e90, KERNEL_BIF), (0x1f78, BUS), (0x1fd8, gr),
+                        (0x2110, INTR)):
+        q(GPU + offset, obj)
+    q(BUS + 0x220, BUS_220)
+    call("_nv017895rm", LIST, BITS)
+    rows = []
+
+    def run(keep, skip_gr, alt, skip_intr, command, first, second, intr, last):
+        q(GPU + 0x1f70, CHILD if keep else 0)
+        cpu.mem_write(gr + 0x15ab, bytes([skip_gr]))
+        cpu.mem_write(GPU + 0x52fc, bytes([alt]))
+        cpu.mem_write(GPU + 0x6d29, bytes([alt]))
+        d(GPU + 0x69e4, 3 if skip_intr else 0)
+        case.update(service_status=0, reads=[command, first, second]
+                    + ([] if skip_intr else [intr]) + [last])
+        trace.clear()
+        status = call("_nv043608rm", GPU, MC, LIST, 0)
+        if status != 0:
+            raise RuntimeError(f"GM107 reset returned {status:#x}: {trace}")
+        if case["reads"]:
+            raise ValueError(f"GM107 reset left unread inputs: {case['reads']}")
+        if word(KERNEL_BIF + 0x2358) != command:
+            raise ValueError(f"GM107 reset did not save PCI command {command:#x}: {trace}")
+        if trace[-1:] != ["b220"]:
+            raise ValueError(f"GM107 reset did not end with the bus reset: {trace}")
+        inputs = [keep, skip_gr, alt, skip_intr]
+        state = [word(GPU + 0xde8), word(MC + 0x1c0), word(INTR + 0x16d0)]
+        rows.append(";".join((" ".join(f"{n:x}" for n in inputs),
+                              " ".join(f"{n:x}" for n in state), " ".join(trace[:-1]))))
+
+    # Physical capture of the GTX 750 Ti. QEMU redirects BAR0+0x88004 to
+    # PCI config space and logs these accesses at config offset 4.
+    run(1, 0, 0, 0, 0x100507, 0xd0012020, 0xd0013120, 0, 0xfc35f16d)
+    expected = [
+        "r:88004:100507", "w:88004:100503", "r:200:d0012020", "w:200:d0012020",
+        "w:200:d0013120", "r:200:d0013120", "r:140:0", "w:200:ffffffff", "r:200:fc35f16d",
+        "w:88004:100507"]
+    if [entry for entry in trace if entry[0] in "rw"] != expected:
+        raise ValueError(f"GM107 reset MMIO differs from the physical capture: {trace}")
+    for flags in itertools.product((0, 1), repeat=4):
+        for command, intr in itertools.product((0x100503, 0x100507), range(4)):
+            run(*flags, command, 0x1121101, 0x11100, intr, 0xfc35f16d)
+    out = ROOT / "target/gpu-stage/original-gm107-mc-reset.txt"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(rows) + "\n")
+    print(f"{len(rows)} original GM107 all-engine reset cases written to {out}")
+
+
+if gm107:
+    gm107_oracle()
+    raise SystemExit
 
 
 cpu.mem_write(CHIP + 0x10, struct.pack("<H", 0x23))

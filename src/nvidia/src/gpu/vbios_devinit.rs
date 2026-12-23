@@ -8,8 +8,69 @@
 //! `target_id = 1`, PMU), packs the signed Devinit HS IMEM + DMEM/tables/scripts
 //! into two <64 KiB DMA buffers, and runs them on the PMU Falcon via
 //! `_nv052043rm` (`acr_unload::launch_hs`, `image_type = 0xb`).
+pub mod gm107_gpio;
+
 use super::{acr_load::PMU_BASE, bus_stage, nvdec_hs_run as flcn, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
+
+/// Pascal architecture selected from `PMC_BOOT_0` for cold VBIOS Devinit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PascalDevinitChip {
+    Gp102,
+    Gp104,
+    Gp106,
+    Gp107,
+    Gp108,
+}
+
+impl PascalDevinitChip {
+    /// Map the supported Pascal PMC_BOOT_0 architecture field, refusing bus faults.
+    pub const fn from_boot0(boot0: Option<u32>) -> Option<Self> {
+        let value = match boot0 {
+            Some(value) if value != u32::MAX && value >> 20 != 0xbad => value,
+            _ => return None,
+        };
+        match (value >> 20) & 0x1ff {
+            0x132 => Some(Self::Gp102),
+            0x134 => Some(Self::Gp104),
+            0x136 => Some(Self::Gp106),
+            0x137 => Some(Self::Gp107),
+            0x138 => Some(Self::Gp108),
+            _ => None,
+        }
+    }
+
+    pub const fn uses_gp107_sequence(self) -> bool {
+        matches!(self, Self::Gp107 | Self::Gp108)
+    }
+
+    pub const fn matches_verified_device(self, device: u16) -> bool {
+        matches!(
+            (device, self),
+            (0x1b81 | 0x1bb3, Self::Gp104) | (0x1cb3, Self::Gp107)
+        )
+    }
+}
+
+/// GeForce GTX 1080 device IDs (desktop `0x1b80`, mobile `0x1ba0`, Max-Q `0x1be0`; one name
+/// index in stock's device-name table). #545 reports a cold GTX 1080 failing on the legacy path.
+pub const GTX_1080_DEVICES: [u16; 3] = [0x1b80, 0x1ba0, 0x1be0];
+
+/// Whether the selected unverified Pascal cold-POST path admits this device and identity.
+pub const fn cold_post_admitted(
+    device: u16,
+    chip: PascalDevinitChip,
+    allow_unverified: bool,
+) -> bool {
+    if is_gtx_1080(device) || matches!(chip, PascalDevinitChip::Gp102) {
+        return false;
+    }
+    chip.matches_verified_device(device) || allow_unverified
+}
+
+pub const fn is_gtx_1080(device: u16) -> bool {
+    device == GTX_1080_DEVICES[0] || device == GTX_1080_DEVICES[1] || device == GTX_1080_DEVICES[2]
+}
 
 /// Register polled by GP104 `_nv031120rm(gpu, 2)` and GV100 `_nv031121rm(gpu, 2)`.
 pub const REG_DEVINIT_COMPLETED: u32 = 0x2_240c;
@@ -71,15 +132,24 @@ pub struct PackedDevinit {
     pub sec_code_size: u32,
 }
 
+/// Decodes `REG_DEVINIT_COMPLETED` (`0x2240c`), rejecting PRI/bus-error words
+/// (`0xffff_ffff` or `0xbadxxxxx`) that would otherwise look like a completed POST.
+pub const fn decode_devinit_posted_word(word: u32) -> Option<bool> {
+    if word == u32::MAX || word >> 20 == 0xbad {
+        None
+    } else {
+        Some(word & DEVINIT_COMPLETED_BIT != 0)
+    }
+}
+
 /// `_nv031121rm(gpu, 2)`: returns `true` if Devinit POST has already completed.
 pub fn is_gpu_posted<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
-    Ok(io.read32(REG_DEVINIT_COMPLETED)? & DEVINIT_COMPLETED_BIT != 0)
+    Ok(decode_devinit_posted_word(io.read32(REG_DEVINIT_COMPLETED)?).unwrap_or(false))
 }
 
 /// A failed BAR0 read can look like a completed POST if only bit 1 is checked.
 pub fn gp104_posted<I: RegisterIo>(io: &mut I) -> Option<bool> {
-    let word = io.read32(REG_DEVINIT_COMPLETED).ok()?;
-    (word != u32::MAX && word >> 20 != 0xbad).then_some(word & DEVINIT_COMPLETED_BIT != 0)
+    decode_devinit_posted_word(io.read32(REG_DEVINIT_COMPLETED).ok()?)
 }
 
 /// GP104 first-open admission. Read the framebuffer geometry only after Devinit
@@ -96,6 +166,32 @@ pub fn gp104_posted_vram_bytes<I: RegisterIo>(io: &mut I) -> Option<u64> {
 /// Single-GPU cold path in _nv000283rm before _nv000286rm. The clock
 /// constructor has run, and ClockManager+8a0 is still null at this stage.
 pub fn gp104_prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool) -> Result<(), NvStatus> {
+    prepare_devinit(io, gpu_4de4, false)
+}
+
+/// GP107 (`PMC_BOOT_42` arch 0x137) cold path before `_nv000286rm`.
+///
+/// A GP107 that is not the boot display is never POSTed by the system BIOS and
+/// comes up with `NV_PMC_ENABLE` = `0x40002020`. The stock driver enables every
+/// unit (`0xffffffff`) before Devinit `[T]` (580 BAR0 trace of a cold Quadro P400,
+/// VFIO guest); without it the Devinit HS image runs to completion but cannot
+/// program the memory controller and the board stays un-POSTed `[O]`.
+///
+/// The ClockManager+378 hook differs from GP104 `[A]`: `_nv005865rm` installs
+/// `_nv020722rm` for HAL index group 1 bits 0..2 (GP107/GP108) instead of
+/// `_nv020721rm` (GP102/GP104/GP106) [D: stock HAL binders]. It reads `0x205e4`
+/// first, runs ClockManager+380 (`_nv020717rm`, the same `0x1373xx` writes) only
+/// when bit 0 is clear, and never writes `0xe9f8` [D: stock decompilation].
+pub fn gp107_prepare_devinit<I: RegisterIo>(io: &mut I) -> Result<(), NvStatus> {
+    io.read32(NV_PMC_ENABLE)?;
+    io.write32(NV_PMC_ENABLE, 0xffff_ffff)?;
+    io.read32(NV_PMC_ENABLE)?;
+    prepare_devinit(io, false, true)
+}
+
+const NV_PMC_ENABLE: u32 = 0x200;
+
+fn prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool, gp107: bool) -> Result<(), NvStatus> {
     // GPU+780 (_nv031068rm), then GPU+610 (_nv031273rm) for selector 2.
     io.write32(bus_stage::BUS_INTR_0, 0xe)?;
     io.write32(bus_stage::TIMEOUT_ADDRESS, 0)?;
@@ -104,6 +200,9 @@ pub fn gp104_prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool) -> Resul
 
     // _nv031059rm selects the empty GP104 MC+1b0 and ClockManager+378
     // (_nv020721rm), which invokes ClockManager+380 (_nv020717rm).
+    if gp107 && io.read32(0x2_05e4)? & 1 != 0 {
+        return Ok(());
+    }
     io.write32(0x13_73f0, 1)?;
     io.write32(0x13_7380, 0)?;
     io.write32(0x13_7360, 3)?;
@@ -112,6 +211,9 @@ pub fn gp104_prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool) -> Resul
     io.write32(0x13_7310, value)?;
     if divider & (1 << 27) != 0 {
         io.write32(0x13_7310, value & !(1 << 27))?;
+    }
+    if gp107 {
+        return Ok(());
     }
     if io.read32(0x2_05e4)? & 1 == 0 || gpu_4de4 {
         io.write32(0xe9f8, 3)?;
@@ -148,15 +250,11 @@ pub fn gp104_preos<I: flcn::Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
 }
 
 fn rd16(b: &[u8], off: usize) -> Result<u16, Error> {
-    let end = off.checked_add(2).ok_or(Error::Truncated)?;
-    let s = b.get(off..end).ok_or(Error::Truncated)?;
-    Ok(u16::from_le_bytes([s[0], s[1]]))
+    crate::le::get::u16(b, off).ok_or(Error::Truncated)
 }
 
 fn rd32(b: &[u8], off: usize) -> Result<u32, Error> {
-    let end = off.checked_add(4).ok_or(Error::Truncated)?;
-    let s = b.get(off..end).ok_or(Error::Truncated)?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    crate::le::get::u32(b, off).ok_or(Error::Truncated)
 }
 
 /// Computes `(image0_len, uefi_skip)` from PCI expansion ROM headers (`_nv059989rm`).
@@ -859,16 +957,22 @@ pub fn inforom_first_nonzero_parity(words: &[u32]) -> bool {
     false
 }
 
-/// Parses and checksum-validates an 8-byte InfoROM object header.
-pub fn parse_inforom_header(raw: &[u8]) -> Result<InfoRomObjectHeader, NvStatus> {
+/// Parses an 8-byte InfoROM object header, optionally verifying the inner object
+/// checksum byte. Flat-ROM callers must pass `verify_checksum = true`; GP100
+/// block-FS callers already verify per-block checksums and pass `false` because
+/// the block-FS format does not maintain the inner object checksum byte.
+fn parse_inforom_header_with_checksum(
+    raw: &[u8],
+    verify_checksum: bool,
+) -> Result<InfoRomObjectHeader, NvStatus> {
     if raw.len() < 8 {
         return Err(NvStatus(0x25));
     }
-    let size = u16::from_le_bytes([raw[5], raw[6]]);
+    let size = crate::le::idx::u16(raw, 5);
     if (size as usize) < 8 || (size as usize) > raw.len() {
         return Err(NvStatus(0x25));
     }
-    if !inforom_verify_checksum(&raw[..size as usize]) {
+    if verify_checksum && !inforom_verify_checksum(&raw[..size as usize]) {
         return Err(NvStatus(0x25));
     }
     Ok(InfoRomObjectHeader {
@@ -878,6 +982,11 @@ pub fn parse_inforom_header(raw: &[u8]) -> Result<InfoRomObjectHeader, NvStatus>
         size,
         checksum: raw[7],
     })
+}
+
+/// Parses and checksum-validates an 8-byte InfoROM object header.
+pub fn parse_inforom_header(raw: &[u8]) -> Result<InfoRomObjectHeader, NvStatus> {
+    parse_inforom_header_with_checksum(raw, true)
 }
 
 /// Parses an InfoROM `ROM` / `RFR` / `ROX` root directory object (`_nv013760rm`).
@@ -1029,6 +1138,79 @@ pub fn parse_inforom_rrl(raw: &[u8]) -> Result<InfoRomRrl, NvStatus> {
         max_entry_count,
         valid_entries,
     })
+}
+
+/// Maximum number of retired pages in an InfoROM `PBL` v2.00 / v3.00 object (`_nv037253rm`).
+pub const INFOROM_PBL_MAX_ENTRIES: usize = 64;
+
+/// Decodes all retired-page entries from a raw InfoROM `PBL` object using the exact
+/// stock 580.178.04 `_nv037253rm` / `_nv057676rm` packed layout:
+/// - v2.00 (`"3s2bwb3b128q5b"`, 1040 B): 64 × `u64` ECC-on at `+11`, 64 × `u64` ECC-off at `+523`
+/// - v2.01 (`"3s2bwb3b40q5b"`, 336 B): 20 × `u64` ECC-on at `+11`, 20 × `u64` ECC-off at `+171`
+/// - v3.00 (`"3s2bwb3b128q64d1b"`, 1292 B): 64 × `u64` ECC-on at `+11`, 64 × `u64` ECC-off at `+523`
+///
+/// Each output entry in `out_ecc_on` / `out_ecc_off` is the 28-bit 4 KiB page frame number
+/// (`low32 & 0x0fff_ffff`; physical VRAM byte address = `pfn << 12`), and `out_sources[i]`
+/// holds bits `[31:29]` of the ECC-off low word (retirement cause: SBE/DBE).
+pub fn parse_inforom_pbl_entries(
+    raw: &[u8],
+    out_ecc_on: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
+    out_ecc_off: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
+    out_sources: &mut [u8; INFOROM_PBL_MAX_ENTRIES],
+) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
+    parse_inforom_pbl_entries_with_checksum(raw, true, out_ecc_on, out_ecc_off, out_sources)
+}
+
+/// Like [`parse_inforom_pbl_entries`], but allows callers that already validated
+/// per-block checksums (GP100/GV100 block-FS InfoROM) to skip the inner object
+/// checksum byte, which the block-FS format does not maintain.
+pub fn parse_inforom_pbl_entries_with_checksum(
+    raw: &[u8],
+    verify_checksum: bool,
+    out_ecc_on: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
+    out_ecc_off: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
+    out_sources: &mut [u8; INFOROM_PBL_MAX_ENTRIES],
+) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
+    let header = parse_inforom_header_with_checksum(raw, verify_checksum)?;
+    if !crate::le::idx::eq(&header.object_type, b"PBL") || header.size < 16 {
+        return Err(NvStatus(0x25));
+    }
+    let (array_slots, max_valid) = match (header.version, header.subversion) {
+        (2, 0) => (64usize, 64usize),
+        (2, 1) => (20usize, 20usize),
+        (3, 0) => {
+            let v3_cap = usize::from(raw[10]);
+            let eff_cap = if v3_cap == 0 || v3_cap > 64 {
+                64
+            } else {
+                v3_cap
+            };
+            (64usize, eff_cap)
+        }
+        _ => return Err(NvStatus(0x56)),
+    };
+    let ecc_on_base = 11usize;
+    let ecc_off_base = ecc_on_base + array_slots * 8;
+    let count = usize::from(raw[9])
+        .min(max_valid)
+        .min(INFOROM_PBL_MAX_ENTRIES);
+    let mut valid = 0usize;
+    let mut i = 0usize;
+    while i < count {
+        let on_off = ecc_on_base + i * 8;
+        let off_off = ecc_off_base + i * 8;
+        if off_off + 8 > raw.len() {
+            break;
+        }
+        let on_lo = crate::le::idx::u32(raw, on_off);
+        let off_lo = crate::le::idx::u32(raw, off_off);
+        out_ecc_on[valid] = on_lo & 0x0fff_ffff;
+        out_ecc_off[valid] = off_lo & 0x0fff_ffff;
+        out_sources[valid] = (off_lo >> 29) as u8;
+        valid += 1;
+        i += 1;
+    }
+    Ok((header, valid))
 }
 
 /// Parses an InfoROM `PBL` page-blacklist object (v2.00 `"3s2bwb3b128q5b"`,
@@ -1194,6 +1376,51 @@ mod tests {
     use std::vec;
 
     #[test]
+    fn pascal_chip_comes_from_boot0_and_selects_stock_clock_group() {
+        for (boot0, chip, gp107_sequence) in [
+            (0x1320_00a1, PascalDevinitChip::Gp102, false),
+            (0x1340_00a1, PascalDevinitChip::Gp104, false),
+            (0x1360_00a1, PascalDevinitChip::Gp106, false),
+            (0x1370_00a1, PascalDevinitChip::Gp107, true),
+            (0x1380_00a1, PascalDevinitChip::Gp108, true),
+        ] {
+            let decoded = PascalDevinitChip::from_boot0(Some(boot0)).unwrap();
+            assert_eq!(decoded, chip);
+            assert_eq!(decoded.uses_gp107_sequence(), gp107_sequence);
+        }
+    }
+
+    #[test]
+    fn pascal_chip_mapping_rejects_unreadable_faulting_and_unknown_boot0() {
+        assert_eq!(PascalDevinitChip::from_boot0(None), None);
+        assert_eq!(PascalDevinitChip::from_boot0(Some(u32::MAX)), None);
+        assert_eq!(PascalDevinitChip::from_boot0(Some(0xbadf_1002)), None);
+        assert_eq!(PascalDevinitChip::from_boot0(Some(0x1390_00a1)), None);
+    }
+
+    #[test]
+    fn verified_pascal_devices_keep_their_architecture_cross_checks() {
+        assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1b81));
+        assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1bb3));
+        assert!(PascalDevinitChip::Gp107.matches_verified_device(0x1cb3));
+        assert!(!PascalDevinitChip::Gp102.matches_verified_device(0x1b81));
+        assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1cb3));
+    }
+
+    #[test]
+    fn unverified_cold_post_excludes_gp102_and_gtx_1080() {
+        for device in [0x1b06, 0x1b38, 0x1b07] {
+            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp102, true));
+        }
+        for device in GTX_1080_DEVICES {
+            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp104, true));
+        }
+        assert!(cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, true));
+        assert!(!cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, false));
+        assert!(cold_post_admitted(0x1b81, PascalDevinitChip::Gp104, false));
+    }
+
+    #[test]
     fn p4_vram_requires_completed_post_and_valid_geometry() {
         use crate::gpu::acr_load::tests::model;
 
@@ -1233,6 +1460,39 @@ mod tests {
             let mut io = model("fail=", fields.next().unwrap(), "", &[]);
             gp104_prepare_devinit(&mut io, gpu_4de4).unwrap();
             assert_eq!(io.trace.join(" "), fields.next().unwrap(), "{row}");
+        }
+    }
+
+    #[test]
+    fn gp107_devinit_preparation_matches_original() {
+        use crate::gpu::acr_load::tests::model;
+
+        for row in include_str!("../../../../tests/oracles/gp107-devinit-prepare.txt").lines() {
+            let mut fields = row.split('|');
+            let mut io = model("fail=", fields.next().unwrap(), "", &[]);
+            gp107_prepare_devinit(&mut io).unwrap();
+            assert_eq!(io.trace.join(" "), fields.next().unwrap(), "{row}");
+        }
+    }
+
+    #[test]
+    fn gp107_devinit_preparation_never_writes_e9f8() {
+        use crate::gpu::acr_load::tests::model;
+
+        for e4 in [0u32, 1, 2, 3] {
+            let mut io = model(
+                "fail=",
+                &std::format!("200=40002020 2240c=0 137310=1100000 205e4={e4:x}"),
+                "",
+                &[],
+            );
+            gp107_prepare_devinit(&mut io).unwrap();
+            assert!(io.trace.iter().all(|t| !t.starts_with("w:e9f8:")), "{e4:x}");
+            assert_eq!(
+                io.trace.iter().any(|t| t.starts_with("w:1373f0:")),
+                e4 & 1 == 0,
+                "{e4:x}"
+            );
         }
     }
 
@@ -1519,5 +1779,17 @@ mod tests {
             pack_devinit_buffers(&full_rom, &bad_dst, &mut code_buf, &mut data_buf),
             Err(Error::BufferTooSmall)
         );
+    }
+
+    #[test]
+    fn decode_devinit_posted_word_rejects_pri_and_bus_errors() {
+        assert_eq!(decode_devinit_posted_word(0x0000_0000), Some(false));
+        assert_eq!(
+            decode_devinit_posted_word(DEVINIT_COMPLETED_BIT),
+            Some(true)
+        );
+        assert_eq!(decode_devinit_posted_word(u32::MAX), None);
+        assert_eq!(decode_devinit_posted_word(0xbadf_3002), None);
+        assert_eq!(decode_devinit_posted_word(0xbad0_0002), None);
     }
 }

@@ -35,7 +35,24 @@
       16,
       4,
       16,
-      4
+      4,
+      48,
+      8,
+      16,
+      24,
+      32,
+      40,
+      44,
+      32,
+      8,
+      16,
+      24,
+      28,
+      40,
+      8,
+      16,
+      24,
+      32
     ],
     "64": [
       8,
@@ -70,14 +87,31 @@
       16,
       4,
       16,
-      4
+      4,
+      48,
+      8,
+      16,
+      24,
+      32,
+      40,
+      44,
+      32,
+      8,
+      16,
+      24,
+      28,
+      40,
+      8,
+      16,
+      24,
+      32
     ]
   },
   "all_wire_sizes_offsets_alignment_equal": true,
   "files": {
-    "/home/geodd/nvidia-driver-rs/tests/oracles/compat-layout.c": "085b00a62d0f9cafc8cbeb92ae053d1556053fca19dc2f8532914338c1ca3fe8",
-    "/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/common/inc/nv-ioctl.h": "65778345a796fce81827bbc63bd26fe80c60dbe970007009ae902f0a7f6e730f",
-    "/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/common/inc/nvtypes.h": "e3901c0991b3a3dc77fffc2269fee84661bdda8a5bc43c0fe70a620af05edd5b",
-    "/home/geodd/nvidia-driver/analysis-580.178.04/reference/open-gpu-kernel-modules-580.178.04/src/common/sdk/nvidia/inc/nvos.h": "07f9f453afbf080750663abc9e04e2d3b55500887303ba03bd6855916d2405bd"
+    "/work/nvdriver/tests/oracles/compat-layout.c": "40686c0f4c4b4ef2865502dfb88ed5949c562a1f98fa34a0001f47646233ffec",
+    "/work/open-gpu-kernel-modules-580.178.04/kernel-open/common/inc/nv-ioctl.h": "65778345a796fce81827bbc63bd26fe80c60dbe970007009ae902f0a7f6e730f",
+    "/work/open-gpu-kernel-modules-580.178.04/kernel-open/common/inc/nvtypes.h": "e3901c0991b3a3dc77fffc2269fee84661bdda8a5bc43c0fe70a620af05edd5b",
+    "/work/open-gpu-kernel-modules-580.178.04/src/common/sdk/nvidia/inc/nvos.h": "07f9f453afbf080750663abc9e04e2d3b55500887303ba03bd6855916d2405bd"
   }
 }

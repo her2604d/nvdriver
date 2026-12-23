@@ -9,6 +9,9 @@ pub const PMC_ENABLE: u32 = 0x200;
 /// PMC enable bit selected for MC engine 2 by _nv043619rm.
 pub const ENGINE_2_ENABLE: u32 = 0x4000_0000;
 const SETTLE_US: u32 = 2;
+const GM107_CE0_ENABLE: u32 = 1 << 6;
+const GM107_CE2_ENABLE: u32 = 1 << 21;
+const PMC_ACCESS_FAILED: NvStatus = NvStatus(0xffff);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inputs {
@@ -46,6 +49,39 @@ pub fn load<I: Io>(io: &mut I, inputs: Inputs) -> Result<NvStatus, NvStatus> {
     Ok(NvStatus::OK)
 }
 
+/// Release both GTX 750 Ti copy engines in the observed GM107 bring-up order.
+///
+/// If CE0 latches and CE2 fails, bring-up stops with CE0 enabled. A retry reads
+/// PMC_ENABLE again and enables only the copy engines whose bits are clear.
+pub fn enable_gm107_copy_engines(io: &mut impl Io) -> Result<(), NvStatus> {
+    for mask in [GM107_CE0_ENABLE, GM107_CE2_ENABLE] {
+        let enabled = read_pmc_enable(io)?;
+        if enabled & mask != 0 {
+            continue;
+        }
+        io.write32(PMC_ENABLE, enabled | mask)?;
+        let readback = io.read32(PMC_ENABLE)?;
+        io.delay_us(SETTLE_US)?;
+        if !valid_pmc_enable(readback) || readback & mask == 0 {
+            return Err(PMC_ACCESS_FAILED);
+        }
+    }
+    Ok(())
+}
+
+fn read_pmc_enable(io: &mut impl Io) -> Result<u32, NvStatus> {
+    let value = io.read32(PMC_ENABLE)?;
+    if valid_pmc_enable(value) {
+        Ok(value)
+    } else {
+        Err(PMC_ACCESS_FAILED)
+    }
+}
+
+fn valid_pmc_enable(value: u32) -> bool {
+    value != u32::MAX && value >> 20 != 0xbad
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -76,6 +112,91 @@ mod tests {
             self.trace.push(format!("t:{microseconds:x}"));
             Ok(())
         }
+    }
+
+    #[test]
+    fn gm107_copy_engine_enable_order_and_idempotency() {
+        let mut model = Model {
+            reads: std::vec![0xf011_312c, 0xf011_316c, 0xf011_316c, 0xf031_316c],
+            trace: Vec::new(),
+            fail_delay: false,
+        };
+        assert_eq!(enable_gm107_copy_engines(&mut model), Ok(()));
+        assert_eq!(
+            model.trace,
+            [
+                "r:200:f011312c",
+                "w:200:f011316c",
+                "r:200:f011316c",
+                "t:2",
+                "r:200:f011316c",
+                "w:200:f031316c",
+                "r:200:f031316c",
+                "t:2",
+            ]
+        );
+
+        model.trace.clear();
+        model.reads = std::vec![0xf031_316c, 0xf031_316c];
+        assert_eq!(enable_gm107_copy_engines(&mut model), Ok(()));
+        assert_eq!(model.trace, ["r:200:f031316c", "r:200:f031316c"]);
+    }
+
+    #[test]
+    fn gm107_copy_engine_enable_stops_when_ce0_does_not_latch() {
+        let mut model = Model {
+            reads: std::vec![0xf011_312c, 0xf011_312c],
+            trace: Vec::new(),
+            fail_delay: false,
+        };
+        assert_eq!(
+            enable_gm107_copy_engines(&mut model),
+            Err(PMC_ACCESS_FAILED)
+        );
+        assert_eq!(
+            model.trace,
+            ["r:200:f011312c", "w:200:f011316c", "r:200:f011312c", "t:2"]
+        );
+    }
+
+    #[test]
+    fn gm107_copy_engine_enable_resumes_after_ce2_does_not_latch() {
+        let mut model = Model {
+            reads: std::vec![0xf011_312c, 0xf011_316c, 0xf011_316c, 0xf011_316c],
+            trace: Vec::new(),
+            fail_delay: false,
+        };
+        assert_eq!(
+            enable_gm107_copy_engines(&mut model),
+            Err(PMC_ACCESS_FAILED)
+        );
+        assert_eq!(
+            model.trace,
+            [
+                "r:200:f011312c",
+                "w:200:f011316c",
+                "r:200:f011316c",
+                "t:2",
+                "r:200:f011316c",
+                "w:200:f031316c",
+                "r:200:f011316c",
+                "t:2",
+            ]
+        );
+
+        model.trace.clear();
+        model.reads = std::vec![0xf011_316c, 0xf011_316c, 0xf031_316c];
+        assert_eq!(enable_gm107_copy_engines(&mut model), Ok(()));
+        assert_eq!(
+            model.trace,
+            [
+                "r:200:f011316c",
+                "r:200:f011316c",
+                "w:200:f031316c",
+                "r:200:f031316c",
+                "t:2",
+            ]
+        );
     }
 
     #[test]

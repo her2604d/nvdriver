@@ -1,7 +1,10 @@
 //! Scalable unpublished format2 tables with externally retained metadata.
 //! No table/node arrays cross a return ABI or occupy the kernel stack. The
 //! platform owns stable metadata allocations and real coherent page tokens.
-use super::{encode_pte, encode_volta_dual, encode_volta_pde, Aperture, Architecture, Pte, K4};
+use super::{
+    encode_pte, encode_volta_dual, encode_volta_pde, leaf_entry_offset, level_entry_offset,
+    Aperture, Architecture, Pte, K4, LEVEL_SHIFTS,
+};
 use crate::dma::BackendError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -236,9 +239,11 @@ impl<'a, B: Pool> Tree<'a, B> {
             return Err(Error::Backend(error));
         }
         let page = &self.nodes[slot].node.as_ref().ok_or(Error::Conflict)?.page;
-        for offset in (0..K4).step_by(64) {
-            self.pool.write(CpuPage { page }, offset, &[0; 64])?;
-        }
+        // The new page remains unpublished and journal-owned until all edits
+        // commit. One full-page write uses the same backing bounds and ordering
+        // as 64 separate writes, without 63 extra adapter lock/barrier pairs.
+        self.pool
+            .write(CpuPage { page }, 0, &super::table_store::ZERO_PAGE)?;
         Ok(slot)
     }
     pub fn initialize(&mut self) -> Result<(), Error> {
@@ -276,17 +281,9 @@ impl<'a, B: Pool> Tree<'a, B> {
     }
     fn leaf(&mut self, va: u64, create: bool) -> Result<usize, Error> {
         let mut parent = self.root.ok_or(Error::State)?;
-        for (level, shift) in [47u8, 38, 29, 21].into_iter().enumerate() {
+        for (level, shift) in LEVEL_SHIFTS.into_iter().enumerate() {
             let prefix = va >> shift;
-            let width = if level == 0 {
-                2
-            } else if level == 3 {
-                8
-            } else {
-                9
-            };
-            let offset = ((va >> shift) & ((1u64 << width) - 1)) * if level == 3 { 16 } else { 8 }
-                + if level == 3 { 8 } else { 0 };
+            let offset = level_entry_offset(va, level);
             if level == 3 && self.read_word(parent, offset - 8)? != 0 {
                 return Err(Error::Conflict);
             }
@@ -451,30 +448,21 @@ impl<'a, B: Pool> Tree<'a, B> {
         self.validate(va)?;
         let mut result = [0; 5];
         let mut node = self.root.ok_or(Error::State)?;
-        for (index, shift) in [47u8, 38, 29, 21, 12].into_iter().enumerate() {
-            let width = if index == 0 {
-                2
-            } else if index == 3 {
-                8
-            } else {
-                9
-            };
-            let offset = ((va >> shift) & ((1u64 << width) - 1)) * if index == 3 { 16 } else { 8 }
-                + if index == 3 { 8 } else { 0 };
+        for (index, _) in LEVEL_SHIFTS.into_iter().enumerate() {
+            let offset = level_entry_offset(va, index);
             result[index] = self.read_word(node, offset)?;
-            if index < 4 {
-                let prefix = va >> shift;
-                node = self
-                    .nodes
-                    .iter()
-                    .position(|n| {
-                        n.node
-                            .as_ref()
-                            .is_some_and(|n| n.level as usize == index + 1 && n.prefix == prefix)
-                    })
-                    .ok_or(Error::NotMapped)?;
-            }
+            let prefix = va >> LEVEL_SHIFTS[index];
+            node = self
+                .nodes
+                .iter()
+                .position(|n| {
+                    n.node
+                        .as_ref()
+                        .is_some_and(|n| n.level as usize == index + 1 && n.prefix == prefix)
+                })
+                .ok_or(Error::NotMapped)?;
         }
+        result[4] = self.read_word(node, leaf_entry_offset(va))?;
         Ok(result)
     }
     pub fn inspect_addresses_4k(&self, va: u64) -> Result<[u64; 5], Error> {
@@ -484,7 +472,7 @@ impl<'a, B: Pool> Tree<'a, B> {
         self.validate(va)?;
         let mut result = [0; 5];
         result[0] = self.root_address()?;
-        for (level, shift) in [47u8, 38, 29, 21].into_iter().enumerate() {
+        for (level, shift) in LEVEL_SHIFTS.into_iter().enumerate() {
             let prefix = va >> shift;
             let index = self
                 .nodes
@@ -600,6 +588,27 @@ mod tests {
         }
     }
     #[test]
+    fn satisfies_page_table_contract() {
+        let observed = Rc::new(RefCell::new(Seen::default()));
+        let mut nodes = [const { NodeSlot::empty() }; 24];
+        let mut edits = [const { EditSlot::empty() }; 5];
+        let mut new_nodes = [const { NewSlot::empty() }; 5];
+        let mut tree = match Tree::new(
+            Memory(observed),
+            &mut nodes,
+            &mut edits,
+            &mut new_nodes,
+            Architecture::Volta,
+            false,
+        ) {
+            Ok(tree) => tree,
+            Err(_) => panic!("new"),
+        };
+        crate::mmu::page_table::exercise(&mut tree, 0x1000, pte()).unwrap();
+        crate::mmu::page_table::exercise_transitions(&mut tree, 0x2000, pte());
+    }
+
+    #[test]
     fn full_board_sparse_tables_and_mapping_use_stable_external_storage() {
         let observed = Rc::new(RefCell::new(Seen::default()));
         let mut nodes = [const { NodeSlot::empty() }; 24];
@@ -635,8 +644,63 @@ mod tests {
         assert!(observed.borrow().pages.is_empty());
     }
     #[test]
+    fn full_page_clear_is_complete_and_root_failure_never_publishes() {
+        let observed = Rc::new(RefCell::new(Seen::default()));
+        let mut nodes = [const { NodeSlot::empty() }; 5];
+        let mut edits = [const { EditSlot::empty() }; 5];
+        let mut new = [const { NewSlot::empty() }; 5];
+        let mut tree = match Tree::new(
+            Memory(observed.clone()),
+            &mut nodes,
+            &mut edits,
+            &mut new,
+            Architecture::Volta,
+            false,
+        ) {
+            Ok(t) => t,
+            Err(_) => panic!("new"),
+        };
+        observed.borrow_mut().fail_write = 1;
+        assert!(tree.initialize().is_err());
+        assert_eq!(tree.state(), State::Uninitialized);
+        assert!(observed.borrow().pages.is_empty());
+        assert_eq!(tree.root_address(), Err(Error::State));
+        let before = observed.borrow().writes;
+        tree.initialize().unwrap();
+        assert_eq!(observed.borrow().writes - before, 1);
+        assert!(observed
+            .borrow()
+            .pages
+            .values()
+            .all(|p| p.iter().all(|&b| b == 0)));
+        let before = observed.borrow().writes;
+        tree.map_4k(0, pte()).unwrap();
+        assert_eq!(observed.borrow().writes - before, 9);
+        assert_eq!(tree.table_count(), 5);
+        // Every untouched entry in every newly cleared table is zero, not the
+        // mock allocator's dirty 0xab fill. Five entries were committed.
+        assert_eq!(
+            observed
+                .borrow()
+                .pages
+                .values()
+                .map(|p| p
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .filter(|w| w.iter().any(|&b| b != 0))
+                    .count())
+                .sum::<usize>(),
+            5
+        );
+        tree.drain().unwrap();
+        assert!(observed.borrow().pages.is_empty());
+    }
+
+    #[test]
     fn every_partial_child_leaf_or_parent_store_rolls_back_and_retains_free_failures() {
-        for relative in [1, 64, 65, 128, 129, 192, 193, 256, 257, 258, 259, 260, 261] {
+        // Four child-page clears, then the leaf and four parent stores.
+        for relative in 1..=9 {
             let observed = Rc::new(RefCell::new(Seen::default()));
             let mut nodes = [const { NodeSlot::empty() }; 5];
             let mut edits = [const { EditSlot::empty() }; 5];
@@ -682,7 +746,7 @@ mod tests {
         };
         tree.initialize().unwrap();
         let before = observed.borrow().writes;
-        observed.borrow_mut().fail_write = before + 257;
+        observed.borrow_mut().fail_write = before + 5;
         observed.borrow_mut().fail_release = true;
         assert!(tree.map_4k(0, pte()).is_err());
         assert_eq!(tree.state(), State::RecoveryRequired);

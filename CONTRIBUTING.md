@@ -51,15 +51,97 @@ python3 tools/vm/run_guest.py
 python3 tools/vm/run_guest.py --iommu
 ```
 
+### Refreshing the parity ledger
+
+Use the CUDA and NVML libraries from NVIDIA's
+[Linux x86-64 580.178.04 installer](https://download.nvidia.com/XFree86/Linux-x86_64/580.178.04/).
+Extract `libcuda.so.580.178.04` and `libnvidia-ml.so.580.178.04` alongside
+the stock modules in `target/stock-580-kmods` or `NV_RS_STOCK_KMODS_DIR`.
+Use `NV_RS_LIBCUDA` and `NV_RS_LIBNVML` for other paths to those same
+files. Both libraries are verified by SHA-256.
+
+Run `python3 tools/build_parity_ledger.py --strict --check` after rebasing,
+before a full validation run. For an intentional inventory change, run the
+same command without `--check` and review the generated JSON and Markdown
+in the same patch. If it also fails on clean `master` with the same inputs,
+refresh the upstream ledger separately. When stock modules are available,
+`tools/validate_all.sh` runs this check first and stops on failure.
+
+To see what a regenerated ledger actually changes, compare the two JSON files
+with `python3 tools/build_parity_ledger.py --semantic-diff OLD.json NEW.json`.
+It needs no stock inputs. It reports rows whose only change is a moved source
+line (`location_drift`, exit 0) separately from added or removed rows and from
+changed status, verification or evidence (`semantic`, exit 5). Rows of one file
+that share a masked id (several loops in that file) cannot be matched to one
+loop from the ledger; a line-only change among them is reported as
+`uncertain_correspondence` (`uncertain`, exit 6), not as drift.
+
 ## Hardware Testing Safety
 
-- Prefer disposable VFIO QEMU/KVM VMs (`tools/vm/run_vfio_guest.py --bdf <bdf> --driver rust`) over bare-metal testing whenever IOMMU isolation is available.
+- Prefer disposable VFIO QEMU/KVM VMs (`sudo python3 tools/vm/run_vfio_guest.py --bdf <bdf> --driver rust`) over bare-metal testing whenever IOMMU isolation is available.
 - Never issue a sysfs PCI reset (`.../reset`) on a GPU bound to stock `nvidia.ko`, and never run `mmiotrace` across workloads on stock `nvidia.ko`.
 - Check `dmesg` and clean module unload (`rmmod nvidia_rs`) after hardware runs, and report exact commit SHA, kernel version, GPU PCI ID, and logs in your issue or PR.
 
 ## Pull Request Guidelines
 
-- **Keep PRs focused and atomic:** One issue or tightly related change per PR so reviews and rebases against active `master` stay fast.
+`nvdriver` is a fast-moving, pre-1.0 open-source project optimizing for high velocity alongside strict correctness. `master` is protected against direct pushes and requires green CI (`build-gate`) before merging.
+
+- **One issue or subsystem per PR:** Keep PRs small and single-topic—avoid bundling unrelated fixes into a single PR so reviews, rebases against active `master`, and `git bisect` stay fast and conflict-free.
+- **All changes via PR + CI:** Direct pushes to `master` are disabled; every PR must pass `build-gate` and automated review before merging.
 - **Stay in sync with `master`:** Fetch and rebase on `origin/master` before pushing.
 - **Add unit tests:** Every bug fix or new subsystem behavior should include host unit tests (`cargo test` or `tests/` Python tests) that fail without the fix and pass with it.
 - **Kernel compatibility:** Read [docs/KERNEL_COMPAT.md](docs/KERNEL_COMPAT.md) before adding any Linux kernel version guard.
+
+## Sign-off (DCO)
+
+We recommend signing off every commit: `git commit -s` adds a `Signed-off-by:` line with your name and email, saying you wrote the change or have the right to submit it under the project license. No sign-off check blocks a PR today.
+
+- Add it to commits you already made: `git rebase --signoff origin/master`, then `git push --force-with-lease` to **your own** branch.
+- An AI agent never signs off for itself. The person who directed the agent signs off with their own identity. `Co-authored-by:` is optional and does not replace the sign-off.
+
+## Your first pull request
+
+GitHub may hold the first workflow run of a first-time contributor until a maintainer approves it, so `build-gate` can show as pending or missing for a while. This is not a rejection. Maintainers also look more closely at changes to `.github/`, `install.sh`, `dkms.conf`, `packaging/` and the scripts in `tools/`, because these run on other people's machines or in CI.
+
+## Triage, labels and drafts
+
+- Pull requests get `size/XS`..`size/XL` and `area/*` labels automatically after the Build gate has run. Changed lines in `reports/`, `captures/`, `analysis/`, `licenses/`, `HANDOFF.md`, `Cargo.lock` and `*.bin` files are not counted.
+- A maintainer may ask you to split a large PR (one topic per PR) or point out that another open PR touches the same files (`duplicate-candidate`). That is a question, not a verdict.
+- Open a PR as **Draft** while it is work in progress. Mark it ready when `build-gate` is green and you want a review.
+- Nothing closes pull requests automatically at the moment.
+
+## Run the gate locally
+
+The `Build gate` workflow runs these; run them before you push (Python 3.10 or newer):
+
+```sh
+make check                                           # cargo fmt, clippy, lib tests and generated-file checks
+make modules KERNEL_OUTPUT=/path/to/kernel/headers   # builds nvidia_rs.ko; needs Linux kernel headers
+pip install -r requirements-ci.txt                   # pinned ruff, actionlint and pyyaml
+python3 -m unittest discover -s tests/offline
+SHELLCHECK_OPTS='-e SC2012' actionlint               # same shellcheck option as CI
+```
+
+CI also runs the `ruff` error subset below (the `lint` job in `.github/workflows/build.yml` is the authority for the exclusion list; the 14 `tools/` files in it already fail on master and are a baseline):
+
+```sh
+ruff check --select E9,F63,F7,F82 \
+  --extend-exclude reports \
+  --extend-exclude analysis \
+  --extend-exclude tools/check_gpu_acr_construct_binary.py \
+  --extend-exclude tools/check_gpu_acr_load_binary.py \
+  --extend-exclude tools/check_gpu_acr_unload_binary.py \
+  --extend-exclude tools/check_gpu_bar1_setup_binary.py \
+  --extend-exclude tools/check_gpu_falcon_ls_start_binary.py \
+  --extend-exclude tools/check_gpu_falcon_vaspace_binary.py \
+  --extend-exclude tools/check_gpu_pmu_fbq_binary.py \
+  --extend-exclude tools/check_gpu_pmu_level_binary.py \
+  --extend-exclude tools/check_gpu_pmu_ls_start_binary.py \
+  --extend-exclude tools/check_gpu_pmu_service_binary.py \
+  --extend-exclude tools/check_gpu_pmu_unbind_binary.py \
+  --extend-exclude tools/hbm_gate.py \
+  --extend-exclude tools/perf_bench.py \
+  --extend-exclude tools/pmu_original_environment.py
+```
+
+**Do not run `tools/validate_all.sh` on a shared or personal machine.** It has a live step (`sudo -n python3 tools/run_live_control.py`) that runs `insmod` on `nvidia_rs.ko` and opens `/dev/nvidia-rsctl`; `--offline` or `NV_RS_SKIP_LIVE=1` skips it. Run it live only on a dedicated test machine, as described in [Local Validation Gate](#local-validation-gate).

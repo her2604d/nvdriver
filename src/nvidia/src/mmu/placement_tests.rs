@@ -766,3 +766,182 @@ fn a_failed_hs_load_leaves_the_heap_as_it_was() {
     load.release(&mut heap).unwrap();
     assert_eq!(heap.free_ranges(), [(0x10_0000, 0x10_b000)]);
 }
+
+fn v100_first_open_inputs() -> Inputs {
+    let mut model = Model::new(&V100);
+    let hidden_bytes = hidden_aperture_bytes(&mut model, HiddenConfig::GV100_FIRST_OPEN).unwrap();
+    Inputs {
+        framebuffer_range: model.registers[&FRAMEBUFFER_RANGE],
+        hidden_bytes,
+        ltc_geometry: model.registers[&LTC_GEOMETRY],
+        ltc_count: model.registers[&LTC_COUNT],
+        workaround: false,
+        attribute_bytes: 0,
+        other_heap_bytes: 0,
+    }
+}
+
+#[test]
+fn quadro_gv100_display_placement_and_bar2_plan() {
+    let inputs = v100_first_open_inputs();
+
+    // Headless path is unchanged.
+    let headless = first_open(inputs).unwrap();
+    assert_eq!(
+        first_open_with_display(inputs, None, None).unwrap(),
+        headless
+    );
+    assert_eq!(headless.layout.bar1_instance, 0);
+    assert_eq!(headless.bar1_instance_block(), headless.reserved_base);
+
+    // Quadro GV100 32 GiB with NvDisplay v03_00 enabled and inactive VGA workspace (bit 3 == 0).
+    let disp = first_open_with_display(inputs, Some(DisplayReservation::GV100), Some(0)).unwrap();
+    assert_eq!(disp.usable, 0x8_0000_0000);
+    assert_eq!(disp.layout.bar1_instance, 0x1_0000);
+    assert_eq!(disp.layout.bar2_instance, 0x1_1000);
+    assert_eq!(disp.bar1_instance_block(), disp.reserved_base + 0x1_0000);
+    assert_eq!(disp.bar2_instance_block(), disp.reserved_base + 0x1_1000);
+    // Display instance memory (64 KiB) grows reserved_size by 64 KiB over headless.
+    assert_eq!(disp.reserved_size, headless.reserved_size + 0x1_0000);
+    assert_eq!(disp.reserved_base, 0x8_0000_0000 - disp.reserved_size);
+    // ISO heap adds up((4 << 19) + 0x4_0000, 0x1_0000) = 0x24_0000 (2.25 MiB).
+    let headless_internal = headless.internal_end - headless.internal_base;
+    let disp_internal = disp.internal_end - disp.internal_base;
+    assert_eq!(disp_internal - headless_internal, 0x24_0000);
+    // BAR2 plan anchored at bar1_instance_block() fits cleanly above DisplayInstanceMemory
+    // and inside the reserved region without overlapping display instance memory.
+    let plan = bar2_setup::Plan::new(bar2_setup::Inputs {
+        visible_limit: disp.ranges.visible_limit,
+        hidden_base: disp.ranges.hidden_base,
+        hidden_limit: disp.ranges.hidden_limit,
+        rm_aperture_limit: DEFAULT_RM_APERTURE_LIMIT,
+        reserved_base: disp.bar1_instance_block(),
+        default_window: (disp.megabytes << 20) - 0x10_0000,
+        flush_page: disp.flush_page,
+        verify_page: disp.test_page,
+    })
+    .unwrap();
+    assert_eq!(plan.bar1_instance_block(), disp.bar1_instance_block());
+    assert_eq!(plan.instance_block(), disp.bar2_instance_block());
+    assert!(plan.bar1_instance_block() >= disp.reserved_base + 0x1_0000);
+    assert!(
+        plan.page_tables() + disp.levels.tables_bytes <= disp.reserved_base + disp.reserved_size
+    );
+
+    // Active VGA workspace at top - 256 KiB (`0x7_fffc_0000` -> reg = (0x7_fffc << 8) | 0x8).
+    let vga_256k = (0x0007_fffcu32 << 8) | 0x8;
+    assert_eq!(vga_workspace_extra_bytes(32 * 1024, vga_256k), 0x4_0000);
+    let with_vga =
+        first_open_with_display(inputs, Some(DisplayReservation::GV100), Some(vga_256k)).unwrap();
+    assert_eq!(with_vga.reserved_size, disp.reserved_size + 0x4_0000);
+    assert_eq!(
+        with_vga.reserved_base,
+        0x8_0000_0000 - with_vga.reserved_size
+    );
+
+    // `_nv044084rm` edge cases: invalid bit 3, PRI error word, > 0xfffff clamped to 0x1_0000.
+    assert_eq!(vga_workspace_extra_bytes(32 * 1024, 0x07ff_fc00), 0);
+    assert_eq!(vga_workspace_extra_bytes(32 * 1024, 0xbadf_1238), 0);
+    // Top - 1 MiB (`0x7_fff0_0000`) -> diff = 0x10_0000 > 0xf_ffff -> clamped to 0x1_0000.
+    let vga_1m = (0x0007_fff0u32 << 8) | 0x8;
+    assert_eq!(vga_workspace_extra_bytes(32 * 1024, vga_1m), 0x1_0000);
+    // Out-of-range base above top of VRAM wraps > 0xf_ffff -> clamped to 0x1_0000.
+    let vga_oob = (0x0009_0000u32 << 8) | 0x8;
+    assert_eq!(vga_workspace_extra_bytes(32 * 1024, vga_oob), 0x1_0000);
+}
+
+#[test]
+fn verify_vga_display_class_fails_closed_before_engine_transition() {
+    // Headless 3D controller (Tesla V100 `0x030200`): never reads DISPLAY_FUSE.
+    let v100 = verify_vga_display_class(Ok(0x0302_00a1), || {
+        panic!("3D controller must not query DISPLAY_FUSE")
+    })
+    .unwrap();
+    assert_eq!(v100.pci_class, 0x0302_00a1);
+    assert_eq!(v100.vga_display_present, None);
+    assert_eq!(v100.mc_gpu_1f70_190a(), None);
+
+    // VGA-class Quadro GV100 (`0x030000`) with unfused display (`bit 0 == 0`): preserves PDISP.
+    let quadro = verify_vga_display_class(Ok(0x0300_00a1), || Ok(0)).unwrap();
+    assert_eq!(quadro.pci_class, 0x0300_00a1);
+    assert_eq!(quadro.vga_display_present, Some(true));
+    assert_eq!(quadro.mc_gpu_1f70_190a(), Some(false));
+
+    // VGA-class board with display fused off (`bit 0 == 1`): headless placement, PDISP off.
+    let fused = verify_vga_display_class(Ok(0x0300_00a1), || Ok(1)).unwrap();
+    assert_eq!(fused.vga_display_present, Some(false));
+    assert_eq!(fused.mc_gpu_1f70_190a(), None);
+
+    // Unreadable / PRI-error / bus-error PCI class or DISPLAY_FUSE must fail closed
+    // instead of silently treating a VGA board as display-absent, and report the
+    // exact offending register offset.
+    assert_eq!(
+        verify_vga_display_class(Err(-5), || Ok(0)),
+        Err(DisplayVerifyError::Io {
+            errno: -5,
+            register: PCI_CLASS_REGISTER,
+        })
+    );
+    assert_eq!(
+        verify_vga_display_class(Ok(0xbad0_0001), || Ok(0)),
+        Err(DisplayVerifyError::BadRegisterWord(PCI_CLASS_REGISTER))
+    );
+    assert_eq!(
+        verify_vga_display_class(Ok(u32::MAX), || Ok(0)),
+        Err(DisplayVerifyError::BadRegisterWord(PCI_CLASS_REGISTER))
+    );
+    assert_eq!(
+        verify_vga_display_class(Ok(0x0300_00a1), || Err(-5)),
+        Err(DisplayVerifyError::Io {
+            errno: -5,
+            register: DISPLAY_FUSE,
+        })
+    );
+    assert_eq!(
+        verify_vga_display_class(Ok(0x0300_00a1), || Ok(0xbadf_0100)),
+        Err(DisplayVerifyError::BadRegisterWord(DISPLAY_FUSE))
+    );
+    assert_eq!(
+        verify_vga_display_class(Ok(0x0300_00a1), || Ok(u32::MAX)),
+        Err(DisplayVerifyError::BadRegisterWord(DISPLAY_FUSE))
+    );
+    assert_eq!(
+        DisplayVerifyError::BadRegisterWord(DISPLAY_FUSE).errno(),
+        -95
+    );
+}
+
+#[test]
+fn display_instance_memory_tracks_reservation_independently_of_workaround_prefix() {
+    let base_inputs = v100_first_open_inputs();
+    let headless = first_open(base_inputs).unwrap();
+    assert_eq!(headless.display_instance_memory(), None);
+
+    let mut wa_inputs = base_inputs;
+    wa_inputs.workaround = true;
+    let headless_wa = first_open(wa_inputs).unwrap();
+    assert_eq!(headless_wa.layout.bar1_instance, BIG_PAGE);
+    assert_eq!(headless_wa.display_instance_memory(), None);
+
+    let disp_no_wa =
+        first_open_with_display(base_inputs, Some(DisplayReservation::GV100), None).unwrap();
+    assert_eq!(
+        disp_no_wa.display_instance_memory(),
+        Some(disp_no_wa.reserved_base)
+    );
+    assert_eq!(
+        disp_no_wa.bar1_instance_block(),
+        disp_no_wa.reserved_base + BIG_PAGE
+    );
+
+    let disp_with_wa =
+        first_open_with_display(wa_inputs, Some(DisplayReservation::GV100), None).unwrap();
+    assert_eq!(
+        disp_with_wa.display_instance_memory(),
+        Some(disp_with_wa.reserved_base + BIG_PAGE)
+    );
+    assert_eq!(
+        disp_with_wa.bar1_instance_block(),
+        disp_with_wa.reserved_base + 2 * BIG_PAGE
+    );
+}

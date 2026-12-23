@@ -30,6 +30,7 @@
 //!
 //! Storage here is fixed: replies longer than [`ENTRY_BYTES`] and more than [`ENTRIES`]
 //! entries are not stored and keep reaching their handler.
+use crate::rmapi::control_access::PrivLevel;
 use crate::rmapi::control_table::ControlMethod;
 
 pub const MODE_DISABLED: u32 = 0;
@@ -101,14 +102,6 @@ pub fn cacheable(method: &ControlMethod, mode: u32) -> bool {
         && method.flags & FLAG_INTERNAL == 0
 }
 
-/// `rmControlValidateClientPrivilegeAccess` `_nv054096rm` for a user caller.
-fn privileged_enough(flags: u32, admin: bool) -> bool {
-    if flags & FLAG_PRIVILEGED != 0 && !admin {
-        return false;
-    }
-    flags & (FLAG_PRIVILEGED | FLAG_NON_PRIVILEGED | FLAG_INTERNAL) != 0
-}
-
 /// The (index, value) pairs of a 0x20808159 block, when its count and indexes are valid.
 fn byte_table_indexes(params: &[u8]) -> Option<impl Iterator<Item = (usize, usize)> + '_> {
     if params.len() < 4 {
@@ -149,7 +142,7 @@ impl ControlCache {
     /// Whether a request for `method` under key `instance` could be answered: the entry
     /// exists and the caller may see it. A by-input request still needs its indexes.
     pub fn may_hit(&self, instance: u8, method: &ControlMethod, admin: bool) -> bool {
-        if self.mode != MODE_ENABLED || !privileged_enough(method.flags, admin) {
+        if self.mode != MODE_ENABLED || !method.privilege_allows(PrivLevel::of_user(admin)) {
             return false;
         }
         if method.flags & FLAG_CACHEABLE != 0 {
@@ -171,7 +164,9 @@ impl ControlCache {
         admin: bool,
         params: &mut [u8],
     ) -> bool {
-        if !self.may_hit(instance, method, admin) {
+        // A prepare-time may_hit is only a hint: recheck permissions and
+        // resolve the entry here, but do not scan the reply cache twice.
+        if self.mode != MODE_ENABLED || !method.privilege_allows(PrivLevel::of_user(admin)) {
             return false;
         }
         if method.flags & FLAG_CACHEABLE != 0 {
@@ -187,8 +182,13 @@ impl ControlCache {
             }
             return true;
         }
-        let table = &self.byte_tables[usize::from(instance)];
-        if byte_table_indexes(params).is_none() {
+        if method.id != CMD_BYTE_TABLE {
+            return false;
+        }
+        let Some(table) = self.byte_tables.get(usize::from(instance)) else {
+            return false;
+        };
+        if !table.present || byte_table_indexes(params).is_none() {
             return false;
         }
         let count = word(params, 0) as usize;
@@ -299,6 +299,27 @@ mod tests {
         cache.flush(0);
         assert!(!cache.get(0, arch, false, &mut block));
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn cached_reply_keeps_permission_and_instance_checks() {
+        let mut cache = ControlCache::new();
+        let mut method = *control_info(0x2080_1701).unwrap();
+        method.flags = FLAG_CACHEABLE | FLAG_PRIVILEGED;
+        assert!(cache.set(0, &method, &[7; 16]));
+        let mut out = [0xa5; 16];
+        assert!(!cache.may_hit(0, &method, false));
+        assert!(!cache.get(0, &method, false, &mut out));
+        assert_eq!(out, [0xa5; 16]);
+        assert!(!cache.get(1, &method, true, &mut out));
+        assert!(!cache.get(0, &method, true, &mut out[..8]));
+        assert!(cache.may_hit(0, &method, true));
+        assert!(cache.get(0, &method, true, &mut out));
+        assert_eq!(out, [7; 16]);
+        cache.flush(0);
+        assert!(!cache.get(0, &method, true, &mut out));
+        let indexed = control_info(CMD_BYTE_TABLE).unwrap();
+        assert!(!cache.get(u8::MAX, indexed, true, &mut out));
     }
 
     #[test]

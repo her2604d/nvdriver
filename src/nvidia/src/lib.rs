@@ -17,9 +17,10 @@
 #![allow(clippy::manual_memcpy)]
 
 mod discard;
-mod le;
+pub mod le;
 mod note;
 
+pub mod backend_generation;
 pub mod channels;
 pub mod compute;
 pub mod controls;
@@ -52,3 +53,6 @@ pub mod device_share;
 pub mod system_memory;
 
 pub mod uvm;
+pub mod vgpu_mediator;
+
+pub mod profile;

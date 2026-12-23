@@ -6,6 +6,8 @@
 //! - Exact `_nv058425rm` (`0x20802069` utilization query) domain mapping and
 //!   `0..=100%` clamping.
 
+use crate::gpu::gr_golden::is_pri_error;
+
 /// Base BAR0 register for `NV_THERM_TEMP1_SENSOR_TSENSE(i)` (`0x20460 + i * 4`,
 /// verified in `_nv059300rm`, `_nv059302rm`, `_nv059303rm`).
 pub const NV_THERM_TEMP1_SENSOR_TSENSE_BASE: u32 = 0x0002_0460;
@@ -44,7 +46,7 @@ impl NvTemp {
         }
     }
 
-    /// Decodes an Ada/Hopper/Blackwell `0x20460` TSENSE reading matching `_nv059302rm`/`_nv059303rm`:
+    /// Decodes a `0x20460` TSENSE reading matching `_nv059302rm`/`_nv059303rm` (Pascal, GV100):
     /// bits `[30:29]` (`(raw >> 29) & 3`) must be non-zero or the sensor is invalid (`0x40`).
     pub const fn decode_tsense_ada(raw: u32) -> Option<Self> {
         if ((raw >> 29) & 3) == 0 {
@@ -67,6 +69,142 @@ impl NvTemp {
         }
         Ok(Self::from_tsense_raw(raw))
     }
+
+    /// Temperature for the thermal control tick from the live `0x20460` and `0x20400` words.
+    ///
+    /// A PRI error or bus-loss word is not a reading. GM107 has no `0x20460` and returns
+    /// `0xbadf5040`, which has bit 29 set and would decode to -175.75 °C. Falls back to the
+    /// integer `0x20400` sensor; `None` when neither word is usable.
+    pub const fn from_control_sensors(tsense: u32, i2cs: u32) -> Option<Self> {
+        if let Some(temp) = DieSensor::Indexed.decode(tsense) {
+            return Some(temp);
+        }
+        match i2cs_celsius(i2cs) {
+            Some(celsius) => Some(Self::from_celsius(celsius)),
+            None => None,
+        }
+    }
+}
+
+/// `0x20400`, read as whole degrees in bits 8:0. nvidia_rs's sensor for chips whose stock
+/// sensor is not modelled here ([`DieSensor::for_chip_index`] gives `None`). Stock 580.178.04
+/// reads no such register on the chips it is modelled for (`therm_sensor_vectors.rs`).
+pub const I2CS_SENSOR: u32 = 0x0002_0400;
+
+/// The whole degrees of a `0x20400` word, `None` for a PRI error, all ones, 0 or above 125.
+const fn i2cs_celsius(raw: u32) -> Option<i32> {
+    let celsius = raw & 0x1ff;
+    if is_pri_error(raw) || celsius == 0 || celsius > 125 {
+        None
+    } else {
+        Some(celsius as i32)
+    }
+}
+
+/// The internal temperature sensor that 580.178.04 reads for a chip: the function the thermal
+/// HAL constructor `_nv006048rm` stores at slot `+0x1b0` for the chip index
+/// (`therm_sensor_vectors.rs`, from `tools/generate_therm_sensor_oracle.py`). The temperature
+/// path (`_nv059099rm`) asks it for sensor 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DieSensor {
+    /// `_nv059301rm`: one sensor at `0x200f8` (chip indices `0x18..=0x1c`, GM107 to GM206).
+    Single,
+    /// `_nv059302rm` / `_nv059303rm`: sensor 0 at `0x20460` (chip indices `0x1d..=0x22`, GP100
+    /// to GP108, then `0x23` (GV100), `0x25..=0x29` (Turing TU102–TU117) and `0x2a` (GA100)).
+    Indexed,
+    /// `_nv059300rm`: sensor 0 at `0x20460` with the bit-30 validity rule (chip indices
+    /// `0x2b..=0x2f` Ampere GA102–GA107, `0x33` GA10x, `0x34..=0x38` Ada AD102–AD107,
+    /// `0x3b`, `0x3c` GH100).
+    Gsp,
+}
+
+impl DieSensor {
+    /// `None` where stock stores `_nv059299rm` (no sensor, `NOT_SUPPORTED`).
+    pub const fn for_chip_index(index: u32) -> Option<Self> {
+        let bit = 1u32 << (index & 0x1f);
+        match index >> 5 {
+            0 if 0x1f00_0000 & bit != 0 => Some(Self::Single),
+            0 if 0xe000_0000 & bit != 0 => Some(Self::Indexed),
+            1 if 0x0000_07ef & bit != 0 => Some(Self::Indexed),
+            1 if 0x19f8_f800 & bit != 0 => Some(Self::Gsp),
+            _ => None,
+        }
+    }
+
+    /// The sensor of a chip, by its stock chip index: the legacy Maxwell/Pascal profile
+    /// index where one exists, otherwise the index of the matching 580 chip tuple (`CHIPS`,
+    /// whose entry `n` is the `_nv006048rm` input; Turing through Hopper). `None` for every
+    /// other chip: those keep [`I2CS_SENSOR`] (GV100 is not in the profiles; its own control
+    /// tick already reads `0x20460`).
+    pub fn for_pmc_boot0(boot0: u32) -> Option<Self> {
+        if let Some(profile) = crate::gpu::legacy_hal::chip::profile_for_pmc_boot(boot0, 0) {
+            return Self::for_chip_index(profile.hal_index);
+        }
+        let arch = (boot0 >> 24) & 0x1f;
+        if arch < 0x16 {
+            // Pre-Turing (GV100): its own control tick reads 0x20460 and the temperature
+            // path keeps the 0x20400 sensor.
+            return None;
+        }
+        let impl_id = (boot0 >> 20) & 0x0f;
+        let (index, _) = crate::hardware::CHIPS
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.soc == 0 && t.architecture == arch && t.implementation == impl_id)?;
+        Self::for_chip_index(index as u32)
+    }
+
+    /// The register stock reads for sensor 0.
+    pub const fn register(self) -> u32 {
+        match self {
+            Self::Single => NV_THERM_TEMP1_SENSOR_TSENSE_0,
+            Self::Indexed | Self::Gsp => NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
+        }
+    }
+
+    /// The reading of a sensor 0 word, as stock decodes it: `None` when bits 30:29 are 0
+    /// (stock's `INVALID_STATE`). Also `None` for a PRI error or all-ones word, which stock
+    /// does not test: it reads only a register the chip has, so such a word is a lost bus.
+    pub const fn decode(self, raw: u32) -> Option<NvTemp> {
+        if is_pri_error(raw) {
+            return None;
+        }
+        match self {
+            Self::Single => match NvTemp::decode_tsense_0x200f8(0, raw) {
+                Ok(temp) => Some(temp),
+                Err(_) => None,
+            },
+            Self::Indexed => NvTemp::decode_tsense_ada(raw),
+            Self::Gsp => NvTemp::decode_tsense_turing(raw),
+        }
+    }
+}
+
+/// The one register [`die_temperature_celsius`] reads for `sensor`: sensor 0 of the chip's die
+/// sensor, or [`I2CS_SENSOR`] when the chip's sensor is not modelled.
+pub const fn temperature_register(sensor: Option<DieSensor>) -> u32 {
+    match sensor {
+        Some(sensor) => sensor.register(),
+        None => I2CS_SENSOR,
+    }
+}
+
+/// The GPU temperature in whole degrees (`GpuFacts::temp_celsius`) from the word of
+/// [`temperature_register`]. `read` is called once, with that register. `None` when the word
+/// is no reading or the degrees are outside 1..=125. Degrees are rounded down, as
+/// `NvTemp::whole_celsius` does, so the 1/32 °C fraction is not kept. One read, no retry:
+/// stock's `_nv059099rm` spins on an invalid word until the GPU timeout, which the callers
+/// (holding the RM API lock) do not (`reports/therm-sensor-rea/README.md`).
+pub fn die_temperature_celsius(
+    sensor: Option<DieSensor>,
+    read: impl FnOnce(u32) -> u32,
+) -> Option<i32> {
+    let raw = read(temperature_register(sensor));
+    let Some(sensor) = sensor else {
+        return i2cs_celsius(raw);
+    };
+    let celsius = sensor.decode(raw)?.whole_celsius();
+    (1..=125).contains(&celsius).then_some(celsius)
 }
 
 /// Maps `0x20802069` (`_nv058425rm`) public utilization domain (`1` = GPU/GPC, `2` = FB/MCLK)
@@ -409,11 +547,14 @@ impl PowerPolicyState {
     }
 }
 
-/// Closed-loop & open-loop GPC NAFLL power-cap governor (`#136`).
+/// Closed-loop & open-loop GPC NAFLL power-cap governor (`#136`, `#853`).
 ///
-/// Enforces `nvidia-smi -pl <watts>` (`gpu.power_limit_mw`) live inside the 1 Hz governor loop:
-/// - When live board power (`hw_power_mw: Some(mw)`) is available, steps GPC NAFLL down by 2 NDIV
-///   (15 MHz) per tick while `mw > limit_mw` and steps back up with 10 W hysteresis.
+/// Enforces `nvidia-smi -pl <watts>` (`gpu.power_limit_mw`) live inside the 5 Hz (`200 ms`)
+/// power-cap loop:
+/// - When live board power (`hw_power_mw: Some(mw)`) is available, steps GPC NAFLL down
+///   proportionally to overshoot (`((mw - limit_mw) / 4_000).clamp(2, 24)` NDIV per 200 ms tick)
+///   so a 95 W overshoot (`280 W -> 185 W`) converges within `<= 2 s`, and steps back up smoothly
+///   (`((limit_mw - mw) / 15_000).clamp(2, 6)` NDIV) once power sits >= 10 W below the limit.
 /// - When no live power sensor is present (`hw_power_mw: None`, e.g., third-party SXM2-to-PCIe
 ///   adapters), proportionally caps GPC NAFLL between boot floor (`74` = 555 MHz) and `target_ndiv`
 ///   according to `limit_mw / max_tdp_mw`.
@@ -433,7 +574,7 @@ impl PowerCapGovernor {
         }
     }
 
-    /// Computes the effective GPC NAFLL NDIV cap for this 1 Hz tick.
+    /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
     pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
         if target_ndiv <= self.floor_ndiv || limit_mw == 0 {
             self.closed_loop_cap = target_ndiv;
@@ -444,9 +585,16 @@ impl PowerCapGovernor {
                 self.closed_loop_cap = target_ndiv;
             }
             if mw > limit_mw {
-                self.closed_loop_cap = self.closed_loop_cap.saturating_sub(2).max(self.floor_ndiv);
+                let overshoot_mw = mw - limit_mw;
+                let step = (overshoot_mw / 4_000).clamp(2, 24) as u16;
+                self.closed_loop_cap = self
+                    .closed_loop_cap
+                    .saturating_sub(step)
+                    .max(self.floor_ndiv);
             } else if mw.saturating_add(10_000) < limit_mw {
-                self.closed_loop_cap = self.closed_loop_cap.saturating_add(2).min(target_ndiv);
+                let headroom_mw = limit_mw - mw;
+                let step = (headroom_mw / 15_000).clamp(2, 6) as u16;
+                self.closed_loop_cap = self.closed_loop_cap.saturating_add(step).min(target_ndiv);
             }
             return self.closed_loop_cap;
         }
@@ -464,6 +612,21 @@ impl PowerCapGovernor {
             .saturating_add(((ndiv_span * avail_mw) / span_mw) as u16);
         self.closed_loop_cap = cap.clamp(self.floor_ndiv, target_ndiv);
         self.closed_loop_cap
+    }
+
+    /// Returns the current closed-loop GPC NDIV ceiling enforced by the board-power governor.
+    #[inline]
+    pub const fn closed_loop_cap(&self) -> u16 {
+        self.closed_loop_cap
+    }
+
+    /// Synchronizes `closed_loop_cap` down to an externally applied clock cap (such as a thermal
+    /// clamp) so releasing that clamp resumes ramping by at most one governor up-step from the
+    /// applied NDIV.
+    pub fn clamp_closed_loop_cap(&mut self, max_ndiv: u16) {
+        if self.closed_loop_cap > max_ndiv {
+            self.closed_loop_cap = max_ndiv;
+        }
     }
 }
 
@@ -616,9 +779,132 @@ impl FanPolicyState {
     }
 }
 
+/// Evaluates whether the GR engine is busy for the BAR0 fallback utilization
+/// sampler when hardware PMU/PERF utilization counters are unavailable.
+///
+/// Mirrors the `_nv033729rm` (`gr_golden::wait_gr_idle`) idle gate: if `PMC_ENABLE`
+/// (`0x200`) has `PGRAPH` (bit 12) disabled or `NV_PGRAPH_PRI_FECS_CURRENT_CTX`
+/// (`0x409b00`) has bit 31 (`VALID`) clear, no GR context is resident and stale
+/// uninitialized status bits (e.g., `0x400700 = 0x00400081` and `0x2640 = 0x80000000`
+/// observed on idle GM200 before GR bring-up) are treated as idle (`false`).
+pub const fn gr_fallback_busy(
+    pmc_enable: u32,
+    gr_cur_ctx: u32,
+    gr_status: u32,
+    eng_status: u32,
+) -> bool {
+    if is_pri_error(pmc_enable) || is_pri_error(gr_cur_ctx) {
+        return false;
+    }
+    if (pmc_enable & (1 << 12)) == 0 || (gr_cur_ctx & 0x8000_0000) == 0 {
+        return false;
+    }
+    let gr_busy = !is_pri_error(gr_status) && (gr_status & 1) != 0;
+    let eng_busy = !is_pri_error(eng_status) && (eng_status & 0x8000_0000) != 0;
+    gr_busy || eng_busy
+}
+
+#[cfg(test)]
+#[path = "therm_sensor_vectors.rs"]
+mod therm_sensor_vectors;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sensor the vectors' reader stands for.
+    fn sensor_of(reader: &str) -> Option<DieSensor> {
+        match reader {
+            "_nv059301rm" => Some(DieSensor::Single),
+            "_nv059302rm" | "_nv059303rm" => Some(DieSensor::Indexed),
+            "_nv059300rm" => Some(DieSensor::Gsp),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn die_sensor_per_chip_index_matches_nv006048rm() {
+        let vectors = super::therm_sensor_vectors::PROVIDER_VECTORS;
+        assert_eq!(vectors.len(), 0x80);
+        for &(index, reader) in vectors {
+            assert_eq!(
+                DieSensor::for_chip_index(index),
+                sensor_of(reader),
+                "chip index {index:#x} ({reader})"
+            );
+        }
+        // GM107 (0x18) to GM206 (0x1c) read 0x200f8; GP100 (0x1d) to GP108 (0x22), GV100
+        // (0x23), Turing (0x25..=0x29) and GA100 (0x2a) read 0x20460 with the bits 30:29 rule;
+        // GA102+ Ampere, Ada and GH100 (0x2b..=0x2f, 0x33..=0x38, 0x3b, 0x3c) use the bit-30 rule.
+        assert_eq!(DieSensor::for_chip_index(0x18), Some(DieSensor::Single));
+        assert_eq!(DieSensor::for_chip_index(0x22), Some(DieSensor::Indexed));
+        assert_eq!(DieSensor::for_chip_index(0x23), Some(DieSensor::Indexed));
+        assert_eq!(DieSensor::for_chip_index(0x25), Some(DieSensor::Indexed));
+        assert_eq!(DieSensor::for_chip_index(0x29), Some(DieSensor::Indexed));
+        assert_eq!(DieSensor::for_chip_index(0x2a), Some(DieSensor::Indexed));
+        assert_eq!(DieSensor::for_chip_index(0x2b), Some(DieSensor::Gsp));
+        assert_eq!(DieSensor::for_chip_index(0x38), Some(DieSensor::Gsp));
+        assert_eq!(DieSensor::for_chip_index(0x3c), Some(DieSensor::Gsp));
+    }
+
+    #[test]
+    fn die_sensor_decode_matches_the_stock_readers() {
+        for &(reader, sensor, raw, register, status, value) in
+            super::therm_sensor_vectors::READ_VECTORS
+        {
+            let die = sensor_of(reader).unwrap();
+            if sensor != 0 {
+                // The temperature path asks for sensor 0 only; stock refuses sensor 1 here.
+                assert_ne!(status, 0, "{reader} sensor {sensor} {raw:#x}");
+                continue;
+            }
+            assert_eq!(register, die.register(), "{reader}");
+            let stock = (status == 0).then_some(NvTemp(value));
+            // nvidia_rs's own rule: a PRI error or all-ones word is no reading.
+            let expected = if is_pri_error(raw) { None } else { stock };
+            assert_eq!(die.decode(raw), expected, "{reader} {raw:#x}");
+        }
+    }
+
+    #[test]
+    fn die_temperature_reads_one_register_of_the_chip() {
+        const GM107: u32 = 0x1170_00a2;
+        const GP104: u32 = 0x1340_00a1;
+        const GV100: u32 = 0x1400_00a1;
+        const TU102: u32 = 0x1620_00a1;
+        const GA102: u32 = 0x1720_00a1;
+        let read = |boot0: u32, word: u32| {
+            let mut seen = 0;
+            let celsius = die_temperature_celsius(DieSensor::for_pmc_boot0(boot0), |reg| {
+                seen = reg;
+                word
+            });
+            (seen, celsius)
+        };
+        // [O] stock-clock.HCQg1REx (GTX 750 Ti): the lowest and highest 0x200f8 words,
+        // 27.94 and 31.03 C.
+        assert_eq!(read(GM107, 0x2000_1bf0), (0x2_00f8, Some(27)));
+        assert_eq!(read(GM107, 0x2000_1f08), (0x2_00f8, Some(31)));
+        assert_eq!(read(GP104, 0x2000_1f08), (0x2_0460, Some(31)));
+        // Turing (chip index 0x25, `_nv059303rm`) and GA100 (0x2a) read 0x20460 with the
+        // bits 30:29 validity rule; GA102+ Ampere (0x2b, `_nv059300rm`) requires bit 30.
+        assert_eq!(read(TU102, 0x2000_1f08), (0x2_0460, Some(31)));
+        assert_eq!(read(GA102, 0x4000_1f08), (0x2_0460, Some(31)));
+        assert_eq!(read(GA102, 0x2000_1f08).1, None);
+        // Chips outside the profiles and the GSP sensor table keep the integer 0x20400 sensor.
+        assert_eq!(read(GV100, 0x1f), (I2CS_SENSOR, Some(31)));
+        // No reading: bits 30:29 clear, a PRI error, all ones, or outside 1..=125 degrees.
+        assert_eq!(read(GM107, 0x0000_1f08).1, None);
+        assert_eq!(read(GM107, 0xbadf_1100).1, None);
+        assert_eq!(read(GP104, 0xbadf_5040).1, None);
+        assert_eq!(read(GM107, u32::MAX).1, None);
+        assert_eq!(read(GM107, 0x2000_0000 | (126 << 8)).1, None);
+        assert_eq!(read(GM107, 0x2000_0000 | (125 << 8)).1, Some(125));
+        assert_eq!(read(GM107, 0x2000_0000 | (1 << 8)).1, Some(1));
+        assert_eq!(read(GM107, 0x2000_0000 | 0xf8).1, None);
+        assert_eq!(read(GV100, 0).1, None);
+        assert_eq!(read(GV100, 0xbadf_5040).1, None);
+    }
 
     #[test]
     fn nvtemp_fixed_point_and_tsense_decode() {
@@ -640,6 +926,37 @@ mod tests {
         assert_eq!(NvTemp::decode_tsense_0x200f8(0, raw_neg), Ok(NvTemp(-2624)));
         assert_eq!(NvTemp::decode_tsense_0x200f8(0, 0x0000_2380), Err(0x40));
         assert_eq!(NvTemp::decode_tsense_0x200f8(1, raw_35_5), Err(0x56));
+    }
+
+    #[test]
+    fn control_temperature_ignores_pri_errors_gtx_850m() {
+        // [O] GTX 850M (GM107, 10de:1391), stock 580.178.04, read-only, three samples:
+        // (0x200f8, 0x20400, nvidia-smi degrees C). 0x20460 read 0xbadf5040 throughout.
+        assert_eq!(
+            NvTemp::decode_tsense_ada(0xbadf_5040),
+            Some(NvTemp(-44_992))
+        );
+        for (tsense_0, i2cs, smi) in [
+            (0x2000_3498, 0x34, 52),
+            (0x2000_3a48, 0x3a, 58),
+            (0x2000_38c0, 0x38, 56),
+        ] {
+            let single = NvTemp::decode_tsense_0x200f8(0, tsense_0).unwrap();
+            assert_eq!(single.whole_celsius(), smi);
+            assert_eq!(
+                NvTemp::from_control_sensors(0xbadf_5040, i2cs),
+                Some(NvTemp::from_celsius(smi))
+            );
+        }
+        // A valid TSENSE word wins over the integer sensor.
+        let raw_35 = 0x4000_0000 | ((35u32 << 5) << 3);
+        assert_eq!(
+            NvTemp::from_control_sensors(raw_35, 52),
+            Some(NvTemp::from_celsius(35))
+        );
+        assert_eq!(NvTemp::from_control_sensors(u32::MAX, u32::MAX), None);
+        assert_eq!(NvTemp::from_control_sensors(0, 0), None);
+        assert_eq!(NvTemp::from_control_sensors(0xbadf_5040, 0xbadf_5040), None);
     }
 
     #[test]
@@ -729,13 +1046,13 @@ mod tests {
     #[test]
     fn power_cap_governor_enforces_closed_loop_and_open_loop_limits() {
         let mut gov = PowerCapGovernor::new(300_000, 74, 172);
-        // Closed-loop: above 200 W cap steps down by 2 NDIV/tick.
-        assert_eq!(gov.tick(200_000, 172, Some(220_000)), 170);
-        assert_eq!(gov.tick(200_000, 172, Some(205_000)), 168);
+        // Closed-loop: 20 W overshoot steps down proportionally by 5 NDIV; 5 W overshoot by 2 NDIV.
+        assert_eq!(gov.tick(200_000, 172, Some(220_000)), 167);
+        assert_eq!(gov.tick(200_000, 172, Some(205_000)), 165);
         // Within 10 W hysteresis band holds steady.
-        assert_eq!(gov.tick(200_000, 172, Some(195_000)), 168);
-        // Below hysteresis band steps back up.
-        assert_eq!(gov.tick(200_000, 172, Some(180_000)), 170);
+        assert_eq!(gov.tick(200_000, 172, Some(195_000)), 165);
+        // Below hysteresis band steps back up smoothly.
+        assert_eq!(gov.tick(200_000, 172, Some(180_000)), 167);
 
         // Open-loop (no INA3221 sensor): 200 W cap lowers 172 NDIV proportionally.
         let cap_200 = gov.tick(200_000, 172, None);
@@ -800,5 +1117,84 @@ mod tests {
         for gov in &mut govs {
             assert_eq!(gov.tick(0, 172, Some(280_000)), 172);
         }
+    }
+
+    #[test]
+    fn power_cap_governor_fast_convergence_within_2s_at_5hz() {
+        // #853: Starting from 280 W under sustained FP16 GEMM (NDIV 172), applying -pl 185 W
+        // must converge to <= 185 W within <= 10 ticks (<= 2.0 s at 5 Hz) and hold stably.
+        let mut gov = PowerCapGovernor::new(300_000, 74, 172);
+        let mut ndiv = 172u16;
+        let mut converged_tick = None;
+        for tick in 1..=25u32 {
+            let sim_mw = 80_000u32 + u32::from(ndiv.saturating_sub(74)) * 2_040;
+            ndiv = gov.tick(185_000, 172, Some(sim_mw));
+            let next_mw = 80_000u32 + u32::from(ndiv.saturating_sub(74)) * 2_040;
+            if converged_tick.is_none() && next_mw <= 185_000 {
+                converged_tick = Some(tick);
+            }
+        }
+        let t = converged_tick.expect("governor must converge <= 185 W");
+        assert!(
+            t <= 10,
+            "expected convergence within <= 10 ticks (2 s), took {t}"
+        );
+        let steady_mw = 80_000u32 + u32::from(ndiv.saturating_sub(74)) * 2_040;
+        assert!(
+            (175_000..=185_000).contains(&steady_mw),
+            "expected steady power in [175, 185] W, got {steady_mw} mW"
+        );
+    }
+
+    #[test]
+    fn gr_fallback_busy_treats_no_resident_context_as_idle() {
+        // Physical idle GM200 (MSI GTX 980 Ti) before GR context load:
+        // 0x200 = 0xdc2df1e1, 0x409b00 = 0, 0x400700 = 0x00400081, 0x2640 = 0x80000000.
+        assert!(!gr_fallback_busy(
+            0xdc2d_f1e1,
+            0x0000_0000,
+            0x0040_0081,
+            0x8000_0000
+        ));
+        // GR disabled in PMC_ENABLE (bit 12 clear) -> idle.
+        assert!(!gr_fallback_busy(
+            0xdc2d_e1e1,
+            0x8000_1234,
+            0x0000_0001,
+            0x8000_0000
+        ));
+        // Resident context + non-STATE_BUSY bit 22 only -> idle.
+        assert!(!gr_fallback_busy(
+            0xdc2d_f1e1,
+            0x8000_1234,
+            0x0040_0000,
+            0x0000_0000
+        ));
+        // Resident context + STATE_BUSY bit 0 or ENGINE_STATUS bit 31 -> busy.
+        assert!(gr_fallback_busy(
+            0xdc2d_f1e1,
+            0x8000_1234,
+            0x0000_0001,
+            0x0000_0000
+        ));
+        assert!(gr_fallback_busy(
+            0xdc2d_f1e1,
+            0x8000_1234,
+            0x0000_0000,
+            0x8000_0000
+        ));
+        // PRI errors -> idle.
+        assert!(!gr_fallback_busy(
+            0xbadf_5000,
+            0x8000_1234,
+            0x0000_0001,
+            0x8000_0000
+        ));
+        assert!(!gr_fallback_busy(
+            0xdc2d_f1e1,
+            0x8000_1234,
+            0xbadf_1100,
+            u32::MAX
+        ));
     }
 }

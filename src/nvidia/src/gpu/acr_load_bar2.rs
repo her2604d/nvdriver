@@ -55,7 +55,7 @@ use super::{
     nvdec_hs_run::{self as flcn},
     registers::RegisterIo,
 };
-use crate::mmu::bar2_setup::{self, Plan};
+use crate::mmu::bar2_setup::{self, entry_offset, status, Plan};
 use nv_rs_abi::NvStatus;
 
 const PAGE: u64 = 0x1000;
@@ -149,16 +149,6 @@ pub struct Bar2Services<'a, I: Io> {
     bar2_base: u32,
     slots: [Option<Slot>; SLOTS],
     space: Option<Space>,
-}
-
-fn status(error: bar2_setup::Error) -> NvStatus {
-    match error {
-        bar2_setup::Error::Register(status)
-        | bar2_setup::Error::Wait(_, status)
-        | bar2_setup::Error::Cache(status) => status,
-        bar2_setup::Error::Timeout(_) => bar2_setup::TIMEOUT,
-        _ => NvStatus::INVALID_ARGUMENT,
-    }
 }
 
 impl<'a, I: Io> Bar2Services<'a, I> {
@@ -316,17 +306,6 @@ impl<'a, I: Io> Bar2Services<'a, I> {
         bar2_setup::invalidate_space(self.io, root, INVALIDATE_SPACE).map_err(status)?;
         bar2_setup::flush_bus(self.io).map_err(status)?;
         bar2_setup::flush_bus(self.io).map_err(status)
-    }
-    /// Byte offset of the entry of `va` in the page level `level`
-    /// (0 the root with four entries, 3 the dual directory, 4 the table).
-    fn index(level: usize, va: u64) -> u32 {
-        (match level {
-            0 => (va >> 47 & 3) * 8,
-            1 => (va >> 38 & 0x1ff) * 8,
-            2 => (va >> 29 & 0x1ff) * 8,
-            3 => (va >> 21 & 0xff) * 16,
-            _ => (va >> 12 & 0x1ff) * 8,
-        }) as u32
     }
 }
 
@@ -613,7 +592,7 @@ impl<I: Io> acr_load::Services for Bar2Services<'_, I> {
                 .slot(space.levels[level - 1].ok_or(NvStatus::INVALID_ARGUMENT)?)?
                 .mapped
                 .ok_or(NvStatus::INVALID_ARGUMENT)?;
-            let at = parent + Self::index(level - 1, va);
+            let at = parent + entry_offset(level - 1, va);
             let pointer = bar2_setup::directory_pointer(child).to_le_bytes();
             if level == LEVELS {
                 // A dual entry: no big-page table, then the 4 KiB page table.
@@ -634,7 +613,7 @@ impl<I: Io> acr_load::Services for Bar2Services<'_, I> {
         for page in 0..pages {
             let entry = bar2_setup::page_entry(address + page * PAGE).map_err(status)?;
             self.io.bar2_copy_to(
-                table + Self::index(LEVELS, va + page * PAGE),
+                table + entry_offset(LEVELS, va + page * PAGE),
                 &entry.to_le_bytes(),
             )?;
         }
@@ -665,7 +644,7 @@ impl<I: Io> acr_load::Services for Bar2Services<'_, I> {
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         for _ in 0..2 {
             self.io
-                .bar2_fill(table + Self::index(LEVELS, va), 0, (pages * 8) as u32)?;
+                .bar2_fill(table + entry_offset(LEVELS, va), 0, (pages * 8) as u32)?;
             self.unmap_kept()?;
         }
         for index in (0..LEVELS).rev() {
@@ -676,7 +655,7 @@ impl<I: Io> acr_load::Services for Bar2Services<'_, I> {
             // The directory above the page table holds a dual entry.
             let bytes = if index == LEVELS - 1 { 16 } else { 8 };
             self.io
-                .bar2_fill(parent + Self::index(index, va), 0, bytes)?;
+                .bar2_fill(parent + entry_offset(index, va), 0, bytes)?;
             self.unmap_kept()?;
             self.release_level(&mut space, index + 1)?;
             self.space = Some(space);

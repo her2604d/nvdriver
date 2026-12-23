@@ -97,7 +97,12 @@ def load_defined_symbols(binary: Path) -> set[str]:
         text=True,
         env=dict(os.environ, LC_ALL="C"),
     )
-    return set(SYM_RE.findall(out))
+    symbols = set()
+    for line in out.splitlines():
+        fields = line.split(maxsplit=2)
+        if len(fields) == 3 and SYM_RE.fullmatch(fields[2]):
+            symbols.add(fields[2])
+    return symbols
 
 
 def parse_objdump_inspect(sym: str, out: str) -> dict[str, object]:

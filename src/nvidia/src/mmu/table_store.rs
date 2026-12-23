@@ -3,13 +3,13 @@
 //! must remain unpublished while edited. Freeze pins every backing allocation;
 //! subsequent edits are refused until the owner quiesces GPU use and thaws it.
 use super::{
-    encode_pte, encode_volta_dual, encode_volta_pde, Aperture, Architecture, Error as MmuError,
-    Pte, K4,
+    encode_pte, encode_volta_dual, encode_volta_pde, leaf_entry_offset, level_entry_offset,
+    Aperture, Architecture, Error as MmuError, Pte, K4, LEVEL_SHIFTS,
 };
 use crate::dma::{self, CpuAccessBackend, Handle, Manager, Pin, PinKind};
 use core::sync::atomic::{AtomicU64, Ordering};
 static NEXT_TREE: AtomicU64 = AtomicU64::new(1);
-static ZERO_PAGE: [u8; 4096] = [0; 4096];
+pub(super) static ZERO_PAGE: [u8; 4096] = [0; 4096];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Mmu(MmuError),
@@ -250,15 +250,11 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
         path: &mut [usize; 5],
         links: &mut [Option<Edit>; 4],
     ) -> Result<(), Error> {
-        let shifts = [47, 38, 29, 21];
-        let widths = [2, 9, 9, 8];
         path[0] = self.root.ok_or(Error::NotInitialized)?;
         for level in 0..4 {
             let parent = self.node(path[level])?;
-            let prefix = va >> shifts[level];
-            let offset = ((va >> shifts[level]) & ((1u64 << widths[level]) - 1))
-                * if level == 3 { 16 } else { 8 }
-                + if level == 3 { 8 } else { 0 };
+            let prefix = va >> LEVEL_SHIFTS[level];
+            let offset = level_entry_offset(va, level);
             if level == 3 && self.read_word(parent.handle, offset - 8)? != 0 {
                 return Err(Error::Conflict);
             }
@@ -314,13 +310,13 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
         let mut path = [0; 5];
         let mut links = core::array::from_fn(|_| core::hint::black_box(None));
         self.path(va, false, &mut path, &mut links)?;
-        let shifts = [47, 38, 29, 21, 12];
-        let widths = [2, 9, 9, 8, 9];
         let mut result = [0; 5];
         for i in 0..5 {
-            let offset = ((va >> shifts[i]) & ((1u64 << widths[i]) - 1))
-                * if i == 3 { 16 } else { 8 }
-                + if i == 3 { 8 } else { 0 };
+            let offset = if i == 4 {
+                leaf_entry_offset(va)
+            } else {
+                level_entry_offset(va, i)
+            };
             result[i] = self.read_word(self.node(path[i])?.handle, offset)?;
         }
         Ok(result)
@@ -743,6 +739,12 @@ mod tests {
         }
     }
     #[test]
+    fn satisfies_page_table_contract() {
+        let (mut table, _) = new::<8>();
+        crate::mmu::page_table::exercise(&mut table, 0x1000, pte()).unwrap();
+        crate::mmu::page_table::exercise_transitions(&mut table, 0x2000, pte());
+    }
+    #[test]
     fn bottom_up_published_tree_and_adjacent_mapping() {
         let (mut t, s) = new::<8>();
         t.initialize().unwrap();
@@ -934,6 +936,74 @@ mod tests {
         assert_eq!(other.state(), State::Editable);
         assert!(tree.thaw(pins.take().unwrap()).is_ok());
         tree.drain().unwrap();
+        other.drain().unwrap();
+    }
+    #[test]
+    fn partial_freeze_retaining_recovers_by_thawing_the_retained_pins() {
+        let (mut tree, _) = new::<5>();
+        tree.initialize().unwrap();
+        tree.map_4k(0, pte()).unwrap();
+        // Replace the leaf's handle with one from another manager so the pin loop
+        // fails after pinning the upper levels: the documented partial state.
+        let leaf = tree.nodes.iter().rposition(|n| n.is_some()).unwrap();
+        let original = tree.nodes[leaf].as_ref().unwrap().handle;
+        let (mut other, _) = new::<5>();
+        other.initialize().unwrap();
+        let foreign = other.nodes.iter().find_map(|n| n.as_ref()).unwrap().handle;
+        tree.nodes[leaf].as_mut().unwrap().handle = foreign;
+
+        let mut pins = None;
+        assert!(tree.freeze_retaining(&mut pins).is_err());
+        assert!(pins.is_some(), "the partial pins stay retained");
+        assert_eq!(tree.state(), State::Frozen);
+        // Thawing the retained set releases the pins that were taken and returns
+        // the tree to editable.
+        assert!(tree.thaw(pins.take().unwrap()).is_ok());
+        assert_eq!(tree.state(), State::Editable);
+
+        tree.nodes[leaf].as_mut().unwrap().handle = original;
+        tree.drain().unwrap();
+    }
+
+    #[test]
+    fn thaw_partial_failure_retains_the_remaining_pins_for_retry() {
+        let (mut table, _) = new::<5>();
+        table.initialize().unwrap();
+        table.map_4k(0, pte()).unwrap();
+        let mut pins = match table.freeze() {
+            Ok(pins) => pins,
+            Err(_) => panic!("freeze"),
+        };
+        let last = pins.pins.iter().rposition(|p| p.is_some()).unwrap();
+        let original = pins.pins[last].take().unwrap();
+
+        let (mut other, _) = new::<5>();
+        other.initialize().unwrap();
+        other.map_4k(0, pte()).unwrap();
+        let mut other_pins = match other.freeze() {
+            Ok(pins) => pins,
+            Err(_) => panic!("freeze"),
+        };
+        let foreign_idx = other_pins.pins.iter().position(|p| p.is_some()).unwrap();
+        let foreign = other_pins.pins[foreign_idx].take().unwrap();
+        pins.pins[last] = Some(foreign);
+
+        // Unpinning the foreign pin fails after the earlier pins were released:
+        // the state stays Frozen and the remaining pins are returned for retry.
+        let mut failure = match table.thaw(pins) {
+            Ok(()) => panic!("thaw must fail"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(failure.error, Error::Dma(_)));
+        assert_eq!(table.state(), State::Frozen);
+
+        let foreign = failure.pins.pins[last].take().unwrap();
+        other_pins.pins[foreign_idx] = Some(foreign);
+        failure.pins.pins[last] = Some(original);
+        assert!(other.thaw(other_pins).is_ok());
+        assert!(table.thaw(failure.pins).is_ok());
+        assert_eq!(table.state(), State::Editable);
+        table.drain().unwrap();
         other.drain().unwrap();
     }
 }

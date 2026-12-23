@@ -12,6 +12,9 @@ void *nv_rs_fixture_owner(void)
  fail_at=0;lookup_calls=0;lookup_gets=0;lookup_puts=0;mmio_reads=0;mmio_writes=0;config_reads=0;config_read_error=0;memset(config_space,0,sizeof config_space);
  lookup_device=&target;current=&owner;(void)current;return &owner;
 }
+void nv_rs_fixture_command_read_error(int error) { owner.command_read_error = error; }
+bool nv_rs_fixture_bus_master_enabled(void) { return owner.master; }
+unsigned int nv_rs_fixture_bus_master_clears(void) { return owner.master_clears; }
 u32 nv_rs_fixture_queries(void){return lookup_calls;}
 bool nv_rs_fixture_balanced(void){return target.references==1&&lookup_gets==lookup_puts;}
 bool nv_rs_fixture_clean(void){return !allocations&&owner.references==1&&!owner.enables&&!owner.region&&!owner.mappings;}

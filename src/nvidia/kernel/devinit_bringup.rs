@@ -18,7 +18,7 @@ use nv_rs_core::{
         nvdec_hs_run::{self as flcn, GpuFlags},
         registers::RegisterIo,
         rom,
-        vbios_devinit::{self, GV100_DEVINIT_PROM_BYTES},
+        vbios_devinit::{self, PascalDevinitChip, GV100_DEVINIT_PROM_BYTES},
     },
 };
 
@@ -62,7 +62,7 @@ impl HeapBuf {
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -360,7 +360,8 @@ pub(crate) fn cold_post_if_needed(
     let Ok(post_reg) = guard.read(vbios_devinit::REG_DEVINIT_COMPLETED) else {
         return;
     };
-    if post_reg & vbios_devinit::DEVINIT_COMPLETED_BIT != 0 {
+    // Only launch cold-POST Devinit when `0x2240c` is a valid non-PRI-error word with bit 1 clear.
+    if vbios_devinit::decode_devinit_posted_word(post_reg) != Some(false) {
         return;
     }
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 1) };
@@ -648,6 +649,7 @@ fn run_gp104_devinit(
     workspace: &mut Workspace,
     scratch: &mut [u8],
     descriptor: &[u8; 0x54],
+    chip: PascalDevinitChip,
 ) -> Result<(), i32> {
     let pci = guard.pci_token();
     let mut io = DevinitIo {
@@ -655,7 +657,14 @@ fn run_gp104_devinit(
         monotonic_timeout: true,
     };
     io.guard.devinit_progress().set(DevinitProgress::LaunchIncomplete);
-    if vbios_devinit::gp104_prepare_devinit(&mut io, false).is_err() {
+    // The chip was validated against PMC_BOOT_0 by gp104_runtime_vram before any
+    // chip-specific register is programmed; GP107/GP108 take their stock sequence.
+    let prepared = if chip.uses_gp107_sequence() {
+        vbios_devinit::gp107_prepare_devinit(&mut io)
+    } else {
+        vbios_devinit::gp104_prepare_devinit(&mut io, false)
+    };
+    if prepared.is_err() {
         return Err(-5);
     }
     let mut falcon = acr_unload::PmuFalcon {
@@ -749,6 +758,7 @@ fn gp104_cold_post(
     guard: &mut LockedGpuRegisters,
     firmware: &LoadedPack,
     prom: &[u8],
+    chip: PascalDevinitChip,
 ) -> Result<(), i32> {
     let pci = guard.pci_token();
     // The Pascal startup path has already enabled bus mastering.
@@ -788,7 +798,7 @@ fn gp104_cold_post(
             code_dma.as_ref().ok_or(-5)?.1.address,
             data_dma.as_ref().ok_or(-5)?.1.address,
         );
-        run_gp104_devinit(guard, &pack, workspace, scratch.as_mut_slice(), &descriptor)
+        run_gp104_devinit(guard, &pack, workspace, scratch.as_mut_slice(), &descriptor, chip)
     })();
     if guard.devinit_progress().get() != DevinitProgress::DmaRetained {
         for (backing, mapping) in [data_dma, code_dma].into_iter().flatten() {
@@ -811,14 +821,42 @@ fn gp104_cold_post(
 pub(crate) fn gp104_runtime_vram(
     guard: &mut LockedGpuRegisters,
     device: u16,
+    allow_unverified: bool,
     firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
     const TESLA_P4: u16 = 0x1bb3;
     const GTX_1070: u16 = 0x1b81;
-    if !matches!(device, TESLA_P4 | GTX_1070) {
+    // Quadro P400 (GP107GL): never POSTed by the system BIOS when it is not the boot display.
+    const QUADRO_P400: u16 = 0x1cb3;
+    if vbios_devinit::is_gtx_1080(device) {
+        return Ok(None);
+    }
+    let verified_device = matches!(device, TESLA_P4 | GTX_1070 | QUADRO_P400);
+    if !allow_unverified && !verified_device {
         return Ok(None);
     }
     let progress = guard.devinit_progress().get();
+    let mut prechecked_posted = None;
+    if allow_unverified
+        && !verified_device
+        && matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle)
+    {
+        // Use PR #1788's posted-marker leg; its additional scratch-bit gate is absent here.
+        match vbios_devinit::gp104_posted(guard) {
+            Some(false) => prechecked_posted = Some(false),
+            Some(true) | None => return Ok(None),
+        }
+    }
+    // Bind the chip-specific Devinit preparation to the device that admitted this path:
+    // refuse before programming anything when PMC_BOOT_0 cannot be read or disagrees.
+    let chip = PascalDevinitChip::from_boot0(guard.read(0x0).ok()).ok_or(-5)?;
+    if verified_device && !chip.matches_verified_device(device) {
+        return Err(-5);
+    }
+    if !vbios_devinit::cold_post_admitted(device, chip, allow_unverified) {
+        // #545 reports cold GP102 and GTX 1080 legacy-path failures; #545/#1580 own those boards.
+        return Ok(None);
+    }
     if progress == DevinitProgress::DmaRetained {
         return Err(-5);
     }
@@ -836,16 +874,31 @@ pub(crate) fn gp104_runtime_vram(
             return Ok(Some(bytes));
         }
     }
-    let posted = vbios_devinit::gp104_posted(guard).ok_or(-5)?;
+    let posted = match prechecked_posted.or_else(|| vbios_devinit::gp104_posted(guard)) {
+        Some(posted) => posted,
+        // An unreadable completion marker is not evidence of a cold board: on a P400 that this
+        // driver has not touched yet, fall back to the plain geometry probe (the pre-cold-POST
+        // behaviour). Only a readable "not posted" marker starts the cold POST.
+        None if device == QUADRO_P400
+            && matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) =>
+        {
+            return Ok(None);
+        }
+        None => return Err(-5),
+    };
     if !posted || progress == DevinitProgress::LaunchIncomplete {
         let firmware = firmware.as_ref().map_err(|e| match e {
             crate::firmware_pack::Error::Request(status) => *status,
             crate::firmware_pack::Error::Format(_) => -22,
         })?;
         let prom = capture_gp104_prom(guard)?;
-        gp104_cold_post(guard, firmware, prom.as_slice())?;
+        gp104_cold_post(guard, firmware, prom.as_slice(), chip)?;
     } else {
         reconcile_gp104_bus(guard)?;
     }
     vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
 }
+
+#[cfg(test)]
+#[path = "devinit_bringup_tests.rs"]
+mod runtime_vram_tests;

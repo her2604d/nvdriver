@@ -6,6 +6,8 @@
 //! cross-checked against the GV100 `OBJGPU` in Unicorn. All handlers and [`dispatch`]
 //! are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and buffer clears
 //! use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
+use crate::le::idx::{put_u32, u16 as get_u16, u32 as get_u32};
+use crate::rmapi::ctrl_common::{zero_and_return, zero_slice};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -127,7 +129,10 @@ pub const CMD_BUS_1828: u32 = 0x2080_1828;
 pub const CMD_BUS_182E: u32 = 0x2080_182e;
 /// `_nv057468rm` -> `_nv057469rm` (32 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
 pub const CMD_BUS_182F: u32 = 0x2080_182f;
-/// `_nv057437rm` -> `_nv057438rm` (4 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
+/// `_nv057437rm` -> `_nv057438rm` (4 B): PF monolithic returns the BIF's cached PCIe completer-atomics
+/// mask (`OBJBIF+0xc64`); VF `_nv057439rm` writes 0. The mask stays 0: the `KernelBif+0x308` probe
+/// that would fill it is a no-op on every non-Blackwell chip and only `RMOverridePcieCplAtomicOps`
+/// writes it otherwise. Stock answers OK/0 on GM107 and GV100 [E] and on a P40 (GP102) [O].
 pub const CMD_BUS_1830: u32 = 0x2080_1830;
 /// `_nv057423rm` -> `_nv057424rm` (80 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x40`, `stA=0x40`).
 pub const CMD_BUS_1831: u32 = 0x2080_1831;
@@ -269,42 +274,6 @@ pub const CMD_PMGR_E6_E634: u32 = 0x2080_e634;
 pub const CMD_PMGR_E6_E635: u32 = 0x2080_e635;
 /// `_nv058568rm` (34 B): GV100 REA-verified [T1_UNICORN] (`st0=0x56`, `stA=0x56`).
 pub const CMD_PMGR_E6_E639: u32 = 0x2080_e639;
-
-#[inline(always)]
-fn get_u16(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
-}
-
-#[inline(always)]
-fn get_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline(always)]
-fn put_u32(buf: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    let mut i = 0;
-    while i < 4 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-#[inline(never)]
-fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
-    if params.len() < len {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(&mut params[..len]);
-    ret
-}
 
 /// `0x20801109` (`_nv057711rm`): `u32@0 > 0x100` -> `INVALID_PARAM_STRUCT` (`0x3a`), `0` -> `OK`,
 /// else `INVALID_ARGUMENT`.
@@ -637,7 +606,7 @@ fn check_ff_inv_else_unsup(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20801805` / `0x2080206f`: `1` -> `NOT_SUPPORTED`, else `INVALID_ARGUMENT`.
+/// `0x20801805`: `1` -> `NOT_SUPPORTED`, else `INVALID_ARGUMENT`.
 #[inline(never)]
 fn check_1unsup_else_inv(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
@@ -647,6 +616,29 @@ fn check_1unsup_else_inv(params: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     } else {
         status::INVALID_ARGUMENT
+    }
+}
+
+/// `0x2080206f` (`_nv058509rm` -> `_nv058510rm`, 12 B): client (`u32@0`) must be in `1..=4`
+/// (else `INVALID_ARGUMENT`), flags (`u32@8`) `> 1` is cleared to `0`, and `mode` (`u32@4`)
+/// `== 0` (reset, called by `nvidia-smi -rgc` / `nvmlDeviceResetGpuLockedClocks` with
+/// `client=2, mode=0, flags=0`) returns `OK` (else `NOT_SUPPORTED`).
+#[inline(never)]
+fn perf_206f(params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let client = get_u32(params, 0);
+    if !(1..=4).contains(&client) {
+        return status::INVALID_ARGUMENT;
+    }
+    if get_u32(params, 8) > 1 {
+        put_u32(params, 8, 0);
+    }
+    if get_u32(params, 4) == 0 {
+        status::OK
+    } else {
+        status::NOT_SUPPORTED
     }
 }
 
@@ -741,12 +733,13 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_GR_120A => gr_120a_ms(params),
         CMD_GR_120E => gr_120e_ms(params),
         CMD_GR_1228 => gr_1228_ms(params),
-        CMD_GR_1236 | CMD_RC_220E => zero_and_return(params, 4, status::OK),
+        CMD_GR_1236 | CMD_RC_220E | CMD_BUS_1830 => zero_and_return(params, 4, status::OK),
         CMD_FB_1328 => fb_1328_ms(params),
         CMD_FB_1346 => fb_1346_ms(params),
         CMD_FB_1351 => fb_1351(params),
         CMD_FB_1356 | CMD_BIF3B_3B03 => check_ff_inv_else_unsup(params),
-        CMD_BUS_1805 | CMD_PERF20_206F => check_1unsup_else_inv(params),
+        CMD_BUS_1805 => check_1unsup_else_inv(params),
+        CMD_PERF20_206F => perf_206f(params),
         CMD_PERF20_205A => perf_205a(params),
         CMD_PERF20_205D => perf_205d_ms(params),
         CMD_PERF20_2093 => perf_2093_ms(params),
@@ -770,16 +763,16 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         | CMD_FB_133C | CMD_FB_1344 | CMD_FB_1347 | CMD_FB_1348 | CMD_FB_1358 | CMD_FB_1362
         | CMD_MC17_170D | CMD_BUS_1812 | CMD_BUS_1815 | CMD_BUS_1816 | CMD_BUS_1818
         | CMD_BUS_1820 | CMD_BUS_1824 | CMD_BUS_1826 | CMD_BUS_1827 | CMD_BUS_1828
-        | CMD_BUS_182E | CMD_BUS_182F | CMD_BUS_1830 | CMD_PERF20_200B | CMD_PERF20_2092
-        | CMD_PERF20_2096 | CMD_PMGR26_2621 | CMD_CE_2A01 | CMD_CE_2A03 | CMD_NVLINK_3028
-        | CMD_NVLINK_3029 | CMD_NVLINK_3042 | CMD_NVLINK_3043 | CMD_NVLINK_3046
-        | CMD_LPWR31_3124 | CMD_LPWR31_3125 | CMD_FLA_3501 | CMD_FLA_3503 | CMD_VGPU_4004
-        | CMD_VGPU_4005 | CMD_VGPU_4006 | CMD_VGPU_4007 | CMD_VGPU_4009 | CMD_VGPU_400C
-        | CMD_VGPU_400E | CMD_VGPU_400F | CMD_PERF_A043 | CMD_PERF_A0AB | CMD_PERF_A0BC
-        | CMD_PERF_A0C5 | CMD_PERF_A0CD | CMD_PERF_A0E6 | CMD_PERF_A0E8 | CMD_PMGR_A643
-        | CMD_PMGR_A644 | CMD_PMGR_A645 | CMD_CTRL_2080A7_A7D7 | CMD_CTRL_2080B7_B703
-        | CMD_PERF_E0_E019 | CMD_PERF_E0_E08A | CMD_PERF_E0_E0E1 | CMD_PMGR_E6_E634
-        | CMD_PMGR_E6_E635 | CMD_PMGR_E6_E639 => status::NOT_SUPPORTED,
+        | CMD_BUS_182E | CMD_BUS_182F | CMD_PERF20_200B | CMD_PERF20_2092 | CMD_PERF20_2096
+        | CMD_PMGR26_2621 | CMD_CE_2A01 | CMD_CE_2A03 | CMD_NVLINK_3028 | CMD_NVLINK_3029
+        | CMD_NVLINK_3042 | CMD_NVLINK_3043 | CMD_NVLINK_3046 | CMD_LPWR31_3124
+        | CMD_LPWR31_3125 | CMD_FLA_3501 | CMD_FLA_3503 | CMD_VGPU_4004 | CMD_VGPU_4005
+        | CMD_VGPU_4006 | CMD_VGPU_4007 | CMD_VGPU_4009 | CMD_VGPU_400C | CMD_VGPU_400E
+        | CMD_VGPU_400F | CMD_PERF_A043 | CMD_PERF_A0AB | CMD_PERF_A0BC | CMD_PERF_A0C5
+        | CMD_PERF_A0CD | CMD_PERF_A0E6 | CMD_PERF_A0E8 | CMD_PMGR_A643 | CMD_PMGR_A644
+        | CMD_PMGR_A645 | CMD_CTRL_2080A7_A7D7 | CMD_CTRL_2080B7_B703 | CMD_PERF_E0_E019
+        | CMD_PERF_E0_E08A | CMD_PERF_E0_E0E1 | CMD_PMGR_E6_E634 | CMD_PMGR_E6_E635
+        | CMD_PMGR_E6_E639 => status::NOT_SUPPORTED,
         CMD_FIFO_1104 | CMD_FIFO_1122 | CMD_HSHUB3D_3D03 => status::OK,
         _ => return None,
     };

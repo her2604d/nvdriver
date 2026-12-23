@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Pascal SM numbering: which TPC gets which SM id, and how a TPC is named in each table.
 //!
-//! Generalises dcr000's GP100 fix (2 PES per GPC) to `ppc_nr` PES groups (`1..=3`: 1 on GP107,
-//! 2 on GP100, 3 on GP102/GP104/GP106).
+//! Covers `ppc_nr` PES groups per GPC (`1..=3`: 1 on GP107, 2 on GP100, 3 on
+//! GP102/GP104/GP106).
 //!
 //! The PES masks each GPC reports (`GPC 0x0c30 + 4 * pes`, `gr_gpc0_gpm_pd_pes_tpc_id_mask`)
 //! name a GPC's active TPCs in a *PES-aware* numbering interleaved across PES units (for
@@ -96,8 +96,9 @@ impl SmOrder {
     /// Populates the distributor tables (`0x405b60..` and `0x405ba0..`) in place so kernel
     /// callers do not return a large struct by value.
     ///
-    /// `gpc_stride` is the chip's architectural `gpc_nr` (`ChipGr::gpc_nr`: 2 on GP107, 6 on
-    /// GP100/GP102/GP104/GP106). Returns `false` if any slot or table index is out of range.
+    /// `gpc_stride` is the chip's architectural `gpc_nr` (Nouveau `gf100_gr_func.gpc_nr`: 2 on GP107, 6 on
+    /// GP100/GP102/GP104/GP106). Returns `false` if any slot or table index is out of range, or if
+    /// a GPC is not below the stride: its ids would land in the bytes of another GPC.
     #[inline(never)]
     pub fn fill_distributor_tables(
         &self,
@@ -125,7 +126,7 @@ impl SmOrder {
             };
             let gpc = usize::from(slot.gpc);
             let pes_tpc = u32::from(slot.pes_tpc);
-            if gpc >= MAX_GPCS || pes_tpc >= MAX_TPCS_PER_GPC {
+            if gpc >= MAX_GPCS || gpc >= gpc_stride as usize || pes_tpc >= MAX_TPCS_PER_GPC {
                 return false;
             }
             let Some(table) = (gpc_stride as usize)
@@ -416,9 +417,9 @@ mod tests {
         ],
     };
 
-    /// Tesla P100 `09:00.0` (GP100, 6 GPCs, 2 PES/GPC; GPC 0 & 1 have 4 TPCs, GPC 1 has 3 in PES 0).
-    /// Source: dcr000's GP100 commit `2b9a06ce` (bring-up notes `0x4c470336..3b`).
-    const P100_09: PesMasks = PesMasks {
+    /// A Tesla P100 (GP100, 6 GPCs, 2 PES/GPC; GPC 0 & 1 have 4 TPCs, GPC 1 has 3 in PES 0).
+    /// Read from `GPC 0x0c30 + 4 * pes` with graphics running.
+    const P100_A: PesMasks = PesMasks {
         gpcs: 6,
         ppc_nr: 2,
         masks: [
@@ -431,9 +432,8 @@ mod tests {
         ],
     };
 
-    /// Tesla P100 `0a:00.0` (GP100, 6 GPCs, 2 PES/GPC; GPC 1 & 2 have 4 TPCs).
-    /// Source: dcr000's GP100 commit `2b9a06ce`.
-    const P100_0A: PesMasks = PesMasks {
+    /// A second Tesla P100 (GPC 1 & 2 have 4 TPCs).
+    const P100_B: PesMasks = PesMasks {
         gpcs: 6,
         ppc_nr: 2,
         masks: [
@@ -550,31 +550,31 @@ mod tests {
     }
 
     #[test]
-    fn both_tesla_p100s_match_dcr000_stock_vectors() {
-        // NVIDIA 580.178.04 answers to 0x2080121b and final register writes from dcr000's
-        // commit 2b9a06ce.
-        let stock_09 = "2.0 3.0 4.0 5.0 0.0 1.0 2.3 3.3 4.3 5.3 0.2 1.1 2.1 3.1 4.1 5.1 \
+    fn two_tesla_p100s_match_stock_order_and_tables() {
+        // Recorded on both cards: stock 580.178.04's answers to 0x2080121b, and its register
+        // writes (mmiotrace).
+        let stock_a = "2.0 3.0 4.0 5.0 0.0 1.0 2.3 3.3 4.3 5.3 0.2 1.1 2.1 3.1 4.1 5.1 \
                         0.1 1.3 2.4 3.4 4.4 5.4 0.3 1.2 2.2 3.2 4.2 5.2";
-        let stock_09_virt: [u8; 28] = [
+        let stock_a_virt: [u8; 28] = [
             0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 1, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4,
         ];
-        let stock_0a = "0.0 3.0 4.0 5.0 1.0 2.0 0.3 3.3 4.3 5.3 1.2 2.2 0.1 3.1 4.1 5.1 \
+        let stock_b = "0.0 3.0 4.0 5.0 1.0 2.0 0.3 3.3 4.3 5.3 1.2 2.2 0.1 3.1 4.1 5.1 \
                         1.1 2.1 0.4 3.4 4.4 5.4 0.2 1.3 2.3 3.2 4.2 5.2";
-        let stock_0a_virt: [u8; 28] = [
+        let stock_b_virt: [u8; 28] = [
             0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 3, 3, 4, 4, 4,
         ];
 
         for (pes, stock, virt) in [
-            (P100_09, stock_09, stock_09_virt),
-            (P100_0A, stock_0a, stock_0a_virt),
+            (P100_A, stock_a, stock_a_virt),
+            (P100_B, stock_b, stock_b_virt),
         ] {
             let expected: Vec<&str> = stock.split_whitespace().collect();
             assert_eq!(listed(&pes), (expected.join(" "), virt.to_vec()));
         }
 
-        let t09 = P100_09.distributor_tables(6).unwrap();
+        let ta = P100_A.distributor_tables(6).unwrap();
         assert_eq!(
-            t09.dist_words(),
+            ta.dist_words(),
             &[
                 0x5040_3020,
                 0x3121_1000,
@@ -586,7 +586,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            &t09.gpc_ids[..12],
+            &ta.gpc_ids[..12],
             &[
                 0x1610_0a04,
                 0x170b_1105,
@@ -603,7 +603,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            reg_rows(&P100_09),
+            reg_rows(&P100_A),
             std::vec![
                 std::vec![4, 0x10, 0x0a, 0x16],
                 std::vec![5, 0x0b, 0x17, 0x11],
@@ -614,9 +614,9 @@ mod tests {
             ]
         );
 
-        let t0a = P100_0A.distributor_tables(6).unwrap();
+        let tb = P100_B.distributor_tables(6).unwrap();
         assert_eq!(
-            t0a.dist_words(),
+            tb.dist_words(),
             &[
                 0x5040_3000,
                 0x3101_2010,
@@ -628,7 +628,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            &t0a.gpc_ids[..12],
+            &tb.gpc_ids[..12],
             &[
                 0x120c_0600,
                 0x1710_0a04,
@@ -645,7 +645,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            reg_rows(&P100_0A),
+            reg_rows(&P100_B),
             std::vec![
                 std::vec![0, 0x0c, 0x16, 6, 0x12],
                 std::vec![4, 0x10, 0x0a, 0x17],
@@ -657,8 +657,8 @@ mod tests {
         );
     }
 
-    /// Reference implementation of the previous round-robin loop in `gp107_gr.rs`.
-    fn legacy_round_robin(
+    /// Reference: SM ids handed out round-robin across GPCs by TPC register index.
+    fn round_robin(
         gpcs: usize,
         tpcs_per_gpc: u32,
         gpc_stride: u32,
@@ -680,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn single_pes_no_fuse_equals_legacy_round_robin_exactly() {
+    fn single_pes_no_fuse_equals_round_robin_exactly() {
         // Proves GP107 (2 GPCs x 3 TPCs, ppc_nr = 1, gpc_stride = 2) and every uniform
         // single-PES Pascal topology produce bit-for-bit identical tables and per-TPC SM ids.
         for gpcs in 1..=MAX_GPCS {
@@ -691,7 +691,7 @@ mod tests {
                     dst[0] = mask;
                 }
                 let gpc_stride = if gpcs <= 2 { 2 } else { 6 };
-                let (old_dist, old_gpc_ids, old_reg) = legacy_round_robin(gpcs, tpcs, gpc_stride);
+                let (old_dist, old_gpc_ids, old_reg) = round_robin(gpcs, tpcs, gpc_stride);
 
                 for ppc_nr in [1u8, 3u8] {
                     let pes = PesMasks {
@@ -744,7 +744,45 @@ mod tests {
         let tables_102 = full_gp102.distributor_tables(6).unwrap();
         assert_eq!(tables_102.sm_count, 30);
         assert_eq!(tables_102.dist_words().len(), MAX_DIST_WORDS);
+        // Stock 580.178.04 on a Tesla P40, which has all 30 SMs (greg-a-atkinson's capture, #2323).
+        assert_eq!(
+            tables_102.dist,
+            [
+                0x3020_1000,
+                0x1101_5040,
+                0x5141_3121,
+                0x3222_1202,
+                0x1303_5242,
+                0x5343_3323,
+                0x3424_1404,
+                0x0000_5444,
+            ]
+        );
+        assert_eq!(
+            tables_102.gpc_ids,
+            [
+                0x120c_0600,
+                0x130d_0701,
+                0x140e_0802,
+                0x150f_0903,
+                0x1610_0a04,
+                0x1711_0b05,
+                0x18,
+                0x19,
+                0x1a,
+                0x1b,
+                0x1c,
+                0x1d,
+                0,
+                0,
+                0,
+                0,
+            ]
+        );
         let reg_102 = full_gp102.reg_sm_ids(&order_102).unwrap();
+        for (gpc, row) in (0u8..).zip(&reg_102[..6]) {
+            assert_eq!(row[..5], [0, 0x12, 6, 0x18, 0x0c].map(|id| gpc + id));
+        }
         let mut seen = [false; MAX_TPCS];
         for row in &reg_102[..6] {
             for &sm in &row[..5] {
@@ -805,7 +843,7 @@ mod tests {
         assert_eq!(wide.sm_order(), None);
 
         // Non-zero mask beyond ppc_nr.
-        let mut extra_pes = P100_09;
+        let mut extra_pes = P100_A;
         extra_pes.masks[0][2] = 0x04;
         assert!(!extra_pes.valid());
         assert_eq!(extra_pes.sm_order(), None);
@@ -855,5 +893,9 @@ mod tests {
         assert_eq!(GTX_1080_TI.distributor_tables(u32::MAX), None);
         // gpc_stride = 12 puts GPC 5, pes_tpc 4 at slot 5 + 12 = 17 >= 16.
         assert_eq!(GTX_1080_TI.distributor_tables(12), None);
+        // A stride below the GPC count would put two SM ids into one byte.
+        for gpc_stride in 1..6 {
+            assert_eq!(GTX_1080_TI.distributor_tables(gpc_stride), None);
+        }
     }
 }

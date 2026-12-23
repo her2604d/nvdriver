@@ -69,6 +69,12 @@ def main():
     if not a.release:
         bl = labels(gen / "g_bindata_ksec2GetBinArchiveBlUcode_TU102.c")
         images["falcon_bl_tu102.bin"] = bl["BINDATA_LABEL_UCODE_IMAGE"]
+        # GA100 Booters: 580.178.04 only
+        for name, src in (("booter_load_ga100.bin", "BooterLoadUcode_GA100"),
+                          ("booter_unload_ga100.bin", "BooterUnloadUcode_GA100")):
+            images[name] = booter(gen / f"g_bindata_kgspGetBinArchive{src}.c")
+        rm_boot = labels(gen / "g_bindata_kgspGetBinArchiveGspRmBoot_GA100.c")
+        images["gsp_rm_boot_ga100.bin"] = rm_boot["BINDATA_LABEL_UCODE_IMAGE"]
     if not a.check:
         out.mkdir(exist_ok=True)
     bad = 0

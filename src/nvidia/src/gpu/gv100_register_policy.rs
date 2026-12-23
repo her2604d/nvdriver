@@ -2,6 +2,7 @@
 //! regions. Original _nv030976 ->031034 ->031133/134; all three RM variants
 //! select the same030423/030519/030894/031029 methods for GV100. Other regions,
 //! including proxy/virtual400000..400003, are deliberately outside this API.
+use super::{bytes, word};
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -19,14 +20,7 @@ impl Inputs {
         child_11d8: Option<&[u8]>,
     ) -> Result<Self, NvStatus> {
         fn ptr(b: &[u8], o: usize) -> Result<bool, NvStatus> {
-            let v = b.get(o..o + 8).ok_or(NvStatus::INVALID_ARGUMENT)?;
-            Ok(u64::from_le_bytes(v.try_into().map_err(|_| NvStatus::INVALID_ARGUMENT)?) != 0)
-        }
-        fn word(b: &[u8], o: usize) -> Result<u32, NvStatus> {
-            let v = b.get(o..o + 4).ok_or(NvStatus::INVALID_ARGUMENT)?;
-            Ok(u32::from_le_bytes(
-                v.try_into().map_err(|_| NvStatus::INVALID_ARGUMENT)?,
-            ))
+            Ok(u64::from_le_bytes(bytes(b, o)?) != 0)
         }
         let child_183 = if ptr(gpu, 0x22c8)? {
             let owner = owner_22c8.ok_or(NvStatus::INVALID_ARGUMENT)?;

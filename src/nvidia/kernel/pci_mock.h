@@ -14,12 +14,20 @@ typedef uint64_t resource_size_t;
 #define __iomem
 #define GFP_KERNEL 0
 #define IORESOURCE_MEM 0x200
+#define IORESOURCE_MEM_64 0x00100000UL
 #define IORESOURCE_UNSET 0x20000000UL
+#define IORESOURCE_BUSY 0x80000000UL
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MEMORY 0x02
+#define PCI_PM_CTRL 4
+#define PCI_PM_CTRL_STATE_MASK 0x0003
+#define PCI_PM_CTRL_NO_SOFT_RESET 0x0008
 #define PCI_COMMAND_MASTER 0x04
+#define PCI_EXP_DEVCTL 0x08
+#define PCI_EXP_DEVCTL_RELAX_EN 0x0010
 #define PCI_EXP_DEVSTA 0x0a
 #define PCI_EXP_DEVSTA_TRPND 0x20
+#define PCI_DEV_FLAGS_NO_RELAXED_ORDERING (1u << 11)
 #define U16_MAX UINT16_MAX
 #define PCI_BASE_CLASS_DISPLAY 3
 #define PCIBIOS_SUCCESSFUL 0
@@ -42,8 +50,10 @@ typedef uint64_t resource_size_t;
 #define IS_ENABLED(option) NV_RS_IS_ENABLED_1(option)
 #endif
 static unsigned int fixture_pci_module_refs;
+static bool fixture_pci_module_going;
 #define THIS_MODULE NULL
 #define __module_get(m) ((void)(m), ++fixture_pci_module_refs)
+#define try_module_get(m) (!fixture_pci_module_going && (__module_get(m), true))
 #define module_put(m) do { (void)(m); assert(fixture_pci_module_refs); --fixture_pci_module_refs; } while (0)
 struct mutex {int placeholder;};
 #define DEFINE_MUTEX(name) struct mutex name = {0}
@@ -60,31 +70,67 @@ typedef struct { bool held; } raw_spinlock_t;
 } while (0)
 struct kref {unsigned int count;};
 static void kref_init(struct kref*k){k->count=1;}
+static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
 struct device {u64 mask,stream;bool locked;};
+static inline void device_lock(struct device *d)
+{ assert(!d->locked); d->locked = true; }
 static inline bool device_trylock(struct device *d)
 { if (d->locked) return false; d->locked = true; return true; }
 static inline void device_unlock(struct device *d)
 { assert(d->locked); d->locked = false; }
 struct pci_driver {const char *name;};
 #ifdef NV_RS_PCI_TEST_REBAR
-struct resource {struct resource *child; resource_size_t start,len; unsigned long flags;};
+struct resource {struct resource *child; resource_size_t start,end; unsigned long flags;};
+static inline resource_size_t resource_size(const struct resource *r){return r->end-r->start+1;}
 struct pci_host_bridge {bool preserve_config;};
 #endif
-struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
-bool pcie, pending_timeout;
+#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+struct pci_dev;
+struct pci_bus {struct pci_dev *self;};
+#endif
+struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain;
+#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+struct pci_bus *bus;
+unsigned int bus_nr;
+u32 dev_flags;
+u16 device_control;
+int devctl_read_error, devctl_write_error;
+unsigned int devctl_read_fail_at, devctl_reads;
+bool devctl_ignore_set;
+unsigned int devctl_sets, devctl_clears;
+#else
+unsigned int bus;
+#endif
+unsigned int slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
+bool pcie, pending_timeout, state_saved, save_corrupts_command;
+u32 saved_config_space[16];
+unsigned int saves;
 int command_read_error, device_status_read_error;
+bool ignore_set_master;
+unsigned int master_clears;
+bool no_flr, d3, dead_after_reset;
+unsigned char pm_cap;
+u16 pmcsr;
+/* What the GPU's registers hold once a reset has completed. */
+u32 boot0_after_reset, gsp_after_reset[5], scratch30_after_reset, scratch30_at_reset;
+bool scratch30_survives;
+int power_error, reset_error;
+unsigned int resets;
 u16 device_status;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource resource[6];
 #endif
 };
 static int fail_at,allocations,warnings;
+#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+static unsigned int kzalloc_calls,kzalloc_fail_at;
+#endif
 static struct pci_dev *current,*lookup_device;
 static unsigned int lookup_calls,lookup_gets,lookup_puts,mmio_reads,mmio_writes;
 #ifndef NV_RS_PCI_MOCK_MMIO_DWORDS
-#define NV_RS_PCI_MOCK_MMIO_DWORDS 1024
+#define NV_RS_PCI_MOCK_MMIO_DWORDS 2048
 #endif
 static u32 mmio[NV_RS_PCI_MOCK_MMIO_DWORDS],config_space[1024];
 static unsigned int config_reads;
@@ -94,13 +140,28 @@ static int config_read_error;
 static int dev_infos,dev_warns;
 #define dev_info(d,...) ((void)(d),++dev_infos)
 #define dev_warn(d,...) ((void)(d),++dev_warns)
-static void *kzalloc(size_t n,int flags){(void)flags;if(fail_at==1)return NULL;void*p=calloc(1,n);if(p)allocations++;return p;}
+#ifdef NV_RS_PCI_TEST_REBAR
+/* Only the ReBAR paths log errors. */
+static int dev_errs;
+#define dev_err(d,...) ((void)(d),++dev_errs)
+static int dev_debugs;
+#define dev_dbg(d,...) ((void)(d),++dev_debugs)
+#endif
+static void *kzalloc(size_t n,int flags){(void)flags;if(fail_at==1)return NULL;
+#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+kzalloc_calls++;if(kzalloc_fail_at&&kzalloc_calls==kzalloc_fail_at)return NULL;
+#endif
+void*p=calloc(1,n);if(p)allocations++;return p;}
 static void kfree(void*p){if(p){allocations--;free(p);}}
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
 static void pci_dev_put(struct pci_dev*p){assert(p->references>1);p->references--;if(p==lookup_device)lookup_puts++;}
 static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,unsigned int devfn){
  assert(domain>=0&&bus<=255&&devfn<=255);lookup_calls++;
+#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+ if(!lookup_device || lookup_device->domain!=(unsigned int)domain || lookup_device->bus_nr!=bus || PCI_DEVFN(lookup_device->slot,lookup_device->function)!=devfn)return NULL;
+#else
  if(!lookup_device || lookup_device->domain!=(unsigned int)domain || lookup_device->bus!=bus || PCI_DEVFN(lookup_device->slot,lookup_device->function)!=devfn)return NULL;
+#endif
  lookup_gets++;return pci_dev_get(lookup_device);
 }
 static int pci_read_config_dword(struct pci_dev*p,unsigned int offset,u32*value){
@@ -110,12 +171,15 @@ static int pci_read_config_dword(struct pci_dev*p,unsigned int offset,u32*value)
 #ifdef NV_RS_PCI_TEST_REBAR
 static unsigned long pci_resource_flags(struct pci_dev*p,int bar){return bar==0?p->flags:p->resource[bar].flags;}
 static resource_size_t pci_resource_start(struct pci_dev*p,int bar){return bar==0?p->start:p->resource[bar].start;}
-static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:p->resource[bar].len;}
+/* As in Linux: a resource whose end is 0 has no length. */
+static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:(p->resource[bar].end?resource_size(&p->resource[bar]):0);}
 static unsigned long rebar_possible_sizes;
 static struct pci_host_bridge rebar_host_bridge;
 static struct pci_dev *rebar_vga_default;
 static bool rebar_video_primary;
 static u16 rebar_pci_cmd;
+static bool rebar_cmd_read_fail;
+static unsigned int rebar_cmd_write_fail_at; /* 1-based PCI_COMMAND write that fails; 0 = none */
 static unsigned int rebar_cmd_writes,rebar_releases,rebar_release_mask,rebar_resize_calls,rebar_assign_calls;
 static int rebar_resize_history[8];
 static int rebar_enospc_above_size;
@@ -123,33 +187,73 @@ static int rebar_resize_error_size;
 static bool rebar_assign_leaves_bar1_unset;
 static bool rebar_assign_leaves_bar3_unset;
 static bool rebar_assign_fail_once;
+static bool rebar_assign_zeroes_bar1_flags,rebar_assign_zeroes_bar3_flags;
+static int pf_assign_history[2], pf_assign_count, pf_fail_bar;
+static int pci_assign_resource(struct pci_dev *p, int bar)
+{
+    assert(p == current && pf_assign_count < 2);
+    pf_assign_history[pf_assign_count++] = bar;
+    return bar == pf_fail_bar ? -ENOSPC : 0;
+}
+int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
 static int fls(unsigned long x){int r=0;while(x){x>>=1;r++;}return r;}
 static void clear_bit(int nr,unsigned long *addr){*addr &= ~(1UL<<nr);}
 static unsigned long pci_rebar_get_possible_sizes(struct pci_dev *p,int bar){(void)p;(void)bar;return rebar_possible_sizes;}
-static int pci_rebar_bytes_to_size(u64 bytes){if(bytes<(1ULL<<20))return -1;int s=0;u64 sz=1ULL<<20;while(sz<bytes&&s<30){sz<<=1;s++;}return sz==bytes?s:-1;}
+static int pci_rebar_bytes_to_size(u64 bytes)
+{
+    u64 remaining;
+    int size = 0;
+
+    if (!bytes)
+        return -1;
+    remaining = (bytes - 1) >> 20;
+    while (remaining) {
+        remaining >>= 1;
+        size++;
+    }
+    return size;
+}
 static struct pci_host_bridge *pci_find_host_bridge(unsigned int bus){(void)bus;return &rebar_host_bridge;}
 static struct pci_dev *vga_default_device(void){return rebar_vga_default;}
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 static inline bool video_is_primary_device(struct device *dev){(void)dev;return rebar_video_primary;}
 #endif
-static int pci_read_config_word(struct pci_dev *p,int where,u16 *val){(void)p;assert(where==PCI_COMMAND);*val=rebar_pci_cmd;return 0;}
-static int pci_write_config_word(struct pci_dev *p,int where,u16 val){(void)p;assert(where==PCI_COMMAND);rebar_pci_cmd=val;rebar_cmd_writes++;return 0;}
+static int pci_read_config_word(struct pci_dev *p,int where,u16 *val){(void)p;assert(where==PCI_COMMAND);if(rebar_cmd_read_fail)return -EIO;*val=rebar_pci_cmd;return 0;}
+static int pci_write_config_word(struct pci_dev *p,int where,u16 val){(void)p;assert(where==PCI_COMMAND);rebar_cmd_writes++;if(rebar_cmd_writes==rebar_cmd_write_fail_at)return -EIO;rebar_pci_cmd=val;return 0;}
 static void pci_release_resource(struct pci_dev *p,int bar){rebar_releases++;rebar_release_mask|=(1u<<bar);p->resource[bar].flags|=IORESOURCE_UNSET;}
 static int pci_resize_resource(struct pci_dev *p,int bar,int size){
  if(rebar_resize_calls<8)rebar_resize_history[rebar_resize_calls]=size;
  rebar_resize_calls++;
+ /* Linux requires memory decoding disabled and the BAR released for resize. */
+ if(rebar_pci_cmd&PCI_COMMAND_MEMORY)return -EBUSY;
+ if(!(p->resource[bar].flags&IORESOURCE_UNSET))return -EBUSY;
+ if(size<0 || size >= (int)(sizeof(rebar_possible_sizes)*8) ||
+    !(rebar_possible_sizes&(1UL<<size)))return -EINVAL;
  if(rebar_resize_error_size>=0&&size==rebar_resize_error_size)return -EIO;
  if(rebar_enospc_above_size>=0&&size>rebar_enospc_above_size)return -ENOSPC;
- p->resource[bar].len=(1ULL<<20)<<size;
+ p->resource[bar].end=p->resource[bar].start+((1ULL<<20)<<size)-1;
  return 0;
 }
 static void pci_assign_unassigned_bus_resources(unsigned int bus){
  (void)bus;rebar_assign_calls++;
  bool fail_this = !rebar_assign_fail_once || rebar_assign_calls == 1;
+ /* Index-aware, so the 64-bit BAR0 layout (BAR1 = resource 2, BAR3 = resource 4) is covered too. */
+ int bar1=nv_rs_pci_bar_index(current,1),bar3=nv_rs_pci_bar_index(current,2);
+ if(fail_this && rebar_assign_zeroes_bar1_flags){
+  /* Linux 6.18+ resets a BAR it fails to assign: start, size and flags all become 0. */
+  current->resource[bar1]=(struct resource){0};
+  current->resource[bar3].flags &= ~IORESOURCE_UNSET;
+  return;
+ }
+ if(fail_this && rebar_assign_zeroes_bar3_flags){
+  current->resource[bar3]=(struct resource){0};
+  current->resource[bar1].flags &= ~IORESOURCE_UNSET;
+  return;
+ }
  if(!(fail_this && rebar_assign_leaves_bar1_unset))
-  current->resource[1].flags &= ~IORESOURCE_UNSET;
+  current->resource[bar1].flags &= ~IORESOURCE_UNSET;
  if(!(fail_this && rebar_assign_leaves_bar3_unset))
-  current->resource[3].flags &= ~IORESOURCE_UNSET;
+  current->resource[bar3].flags &= ~IORESOURCE_UNSET;
 }
 #else
 static unsigned long pci_resource_flags(struct pci_dev*p,int bar){(void)bar;return p->flags;}
@@ -160,7 +264,8 @@ static int pci_enable_device_mem(struct pci_dev*p){if(fail_at==2)return -EIO;p->
 static void pci_disable_device(struct pci_dev*p){assert(p->enables);p->enables--;}
 static int pci_request_region(struct pci_dev*p,int bar,const char*name){(void)bar;(void)name;if(fail_at==3||p->region)return -EBUSY;p->region=1;return 0;}
 static void pci_release_region(struct pci_dev*p,int bar){(void)bar;assert(p->region);p->region=0;}
-static void*pci_iomap(struct pci_dev*p,int bar,int length){(void)bar;(void)length;if(fail_at==4)return NULL;p->mappings++;return mmio;}
+static int last_iomap_bar=-1;
+static void*pci_iomap(struct pci_dev*p,int bar,int length){(void)length;last_iomap_bar=bar;if(fail_at==4)return NULL;p->mappings++;return mmio;}
 /* A partial mapping of one BAR; the mock has a single window. */
 static void*pci_iomap_range(struct pci_dev*p,int bar,unsigned long offset,unsigned long length){(void)offset;return pci_iomap(p,bar,(int)length);}
 static void pci_iounmap(struct pci_dev*p,void*mem){assert(mem==mmio&&p->mappings);p->mappings--;}
@@ -172,8 +277,16 @@ static int dma_set_mask(struct device*d,u64 mask){if(fail_at==6)return -EIO;d->s
 static void dma_set_max_seg_size(struct device*d,unsigned int size){(void)d;(void)size;}
 static u64 dma_get_mask(struct device*d){return d->stream;}
 static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
-static void pci_set_master(struct pci_dev*p){p->master=true;}
-static void pci_clear_master(struct pci_dev*p){p->master=false;}
+static void pci_set_master(struct pci_dev*p){if(!p->ignore_set_master)p->master=true;}
+static void pci_clear_master(struct pci_dev*p){p->master=false;p->master_clears++;}
+static int pci_save_state(struct pci_dev *p)
+{
+    p->saved_config_space[PCI_COMMAND / 4] =
+        p->save_corrupts_command ? UINT32_MAX : (p->master ? PCI_COMMAND_MASTER : 0);
+    p->state_saved = true;
+    p->saves++;
+    return 0;
+}
 static bool pci_is_pcie(struct pci_dev *p)
 {
     return p->pcie;
@@ -181,21 +294,104 @@ static bool pci_is_pcie(struct pci_dev *p)
 #ifndef NV_RS_PCI_TEST_REBAR
 static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 {
+    if (p->pm_cap && where == p->pm_cap + PCI_PM_CTRL) {
+        *value = p->pmcsr;
+        return 0;
+    }
     assert(where == PCI_COMMAND);
     *value = p->master ? PCI_COMMAND_MASTER : 0;
     return p->command_read_error;
 }
 #endif
+#define PCI_D0 0
+#define SZ_2M 0x200000
+static unsigned long slept_ms;
+static inline void msleep(unsigned int ms) { slept_ms += ms; }
+#ifndef NV_RS_PCI_TEST_EDU
+/* Four small offsets stand in for the real registers. The rule itself is tested in Rust (gpu/ga10x_gsp.rs). */
+#define NV_RS_MOCK_GSP_REG 0x20
+bool nv_rs_gsp_after_reset_regs(u32 boot0, u32 boot42, u32 (*regs)[5])
+{
+    (void)boot42;
+    for (u32 i = 0; i < 5; ++i) (*regs)[i] = NV_RS_MOCK_GSP_REG + 4 * i;
+    return boot0 >> 24 == 0x16;
+}
+int nv_rs_gsp_after_reset(u32 boot0, u32 boot42, const u32 (*values)[5])
+{
+    (void)boot0; (void)boot42;
+    return !(*values)[0] || !(*values)[1] ? -EAGAIN : (*values)[3] || (*values)[4] ? -EIO : 0;
+}
+#endif
+static int pci_set_power_state(struct pci_dev *p, int state)
+{
+    assert(state == PCI_D0);
+    if (p->power_error) return p->power_error;
+    p->d3 = false;
+    return 0;
+}
+/* A reset clears the function's registers; it needs a saved state to come back from. */
+static int pcie_reset_flr(struct pci_dev *p, bool probe)
+{
+    if (p->no_flr) return -ENOTTY;
+    if (probe) return 0;
+    assert(!p->driver && !p->d3 && !p->master && p->state_saved);
+    p->resets++;
+    p->command_read_error = p->dead_after_reset ? -EIO : 0;
+    mmio[0] = p->boot0_after_reset;
+    memcpy(&mmio[NV_RS_MOCK_GSP_REG / 4], p->gsp_after_reset, sizeof p->gsp_after_reset);
+    p->scratch30_at_reset = mmio[0x1478 / 4];
+    if (!p->scratch30_survives)
+        mmio[0x1478 / 4] = p->scratch30_after_reset;
+    return p->reset_error;
+}
+static bool pci_device_is_present(struct pci_dev *p) { return !p->disconnected && !p->command_read_error; }
+static void pci_restore_state(struct pci_dev *p)
+{
+    assert(p->state_saved);
+    p->master = p->saved_config_space[PCI_COMMAND / 4] & PCI_COMMAND_MASTER;
+    p->state_saved = false;
+}
 static int pci_wait_for_pending_transaction(struct pci_dev *p)
 {
     return !p->pending_timeout;
 }
+static void udelay(unsigned long us) { (void)us; }
 static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
 {
+#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+    if (where == PCI_EXP_DEVCTL) {
+        p->devctl_reads++;
+        *value = p->device_control;
+        if (p->devctl_read_fail_at && p->devctl_reads == p->devctl_read_fail_at)
+            return -EIO;
+        return p->devctl_read_error;
+    }
+#endif
     assert(where == PCI_EXP_DEVSTA);
     *value = p->device_status;
     return p->device_status_read_error;
 }
+#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+static int pcie_capability_set_word(struct pci_dev *p, int where, u16 set)
+{
+    assert(where == PCI_EXP_DEVCTL);
+    p->devctl_sets++;
+    if (p->devctl_write_error)
+        return p->devctl_write_error;
+    if (!p->devctl_ignore_set)
+        p->device_control |= set;
+    return 0;
+}
+static int pcie_capability_clear_word(struct pci_dev *p, int where, u16 clear)
+{
+    assert(where == PCI_EXP_DEVCTL);
+    p->devctl_clears++;
+    if (p->devctl_write_error)
+        return p->devctl_write_error;
+    p->device_control &= (u16)~clear;
+    return 0;
+}
+#endif
 #ifdef NV_RS_PCI_MOCK_FALCON
 static u32 nv_rs_fixture_mmio_read(const u32 *address);
 #endif

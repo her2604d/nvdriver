@@ -22,23 +22,53 @@ pub mod device;
 pub mod external_ptes;
 pub mod fault_packet;
 pub mod gpu_ops;
+pub mod gpu_slots;
 pub mod hmm;
 pub mod interface_abi;
 pub mod interface_dispatch;
 pub mod ioctl;
+pub mod lock_order;
+pub mod managed;
 pub mod mmu_v1;
 pub mod mmu_v2;
 pub mod mmu_v3;
 pub mod objects;
+pub mod pde0_split;
 pub mod perf_heuristics;
 pub mod pushbuffer;
+pub mod r620_faults;
+pub mod r620_irq;
+pub mod r620_nonreplay;
+pub mod r620_poll;
+pub mod r620_service;
+pub mod range_cursor;
 pub mod replayable_faults;
 pub mod status;
+mod table;
+pub mod tools;
 pub mod va_space;
 
 #[cfg(test)]
 mod gpu_ops2_tests;
 #[cfg(test)]
 mod gpu_ops_tests;
+#[cfg(test)]
+mod lock_order_tests;
+#[cfg(test)]
+mod managed_tests;
+#[cfg(test)]
+mod pde0_split_tests;
+#[cfg(test)]
+mod r620_faults_tests;
+#[cfg(test)]
+mod r620_irq_tests;
+#[cfg(test)]
+mod r620_nonreplay_tests;
+#[cfg(test)]
+mod r620_poll_tests;
+#[cfg(test)]
+mod r620_service_tests;
+#[cfg(test)]
+mod tools_tests;
 #[cfg(test)]
 mod va_space_tests;

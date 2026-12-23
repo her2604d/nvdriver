@@ -2,8 +2,8 @@
  *
  * Uses unmodified NVIDIA CUDA libraries via dlopen:
  *   - libcuda.so.1      (CUDA Driver API + CUDA Graph capture & replay)
- *   - libcublas.so.11   (cublasGemmEx with CUBLAS_COMPUTE_32F_FAST_16F Tensor Cores)
- *   - libnvrtc.so.11.2  (runtime CUDA C++ -> PTX compilation for compute_70)
+ *   - cuBLAS (cublasGemmEx with CUBLAS_COMPUTE_32F_FAST_16F Tensor Cores)
+ *   - NVRTC (runtime CUDA C++ -> PTX compilation)
  *   - libcurand.so.10   (CURAND_RNG_PSEUDO_PHILOX4_32_10 weight & batch init)
  *
  * Build:
@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_parity_math_libs.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -93,7 +94,7 @@ static void *must_calloc(size_t nmemb, size_t size) {
         }                                                                  \
     } while (0)
 
-/* NVRTC CUDA C++ training kernels compiled at runtime for compute_70 */
+/* NVRTC CUDA C++ training kernels compiled at runtime */
 static const char TRAINING_KERNELS_CU[] =
     "__device__ __forceinline__ unsigned short f32_to_f16_bits(float x) {\n"
     "    unsigned short h;\n"
@@ -590,14 +591,15 @@ int main(void) {
         fprintf(stderr, "dlopen libcuda.so.1 failed: %s\n", dlerror());
         return 2;
     }
-    void *cublas_lib = dlopen("libcublas.so.11", RTLD_NOW);
+    void *cublas_lib = open_parity_cublas();
     if (!cublas_lib) {
-        fprintf(stderr, "dlopen libcublas.so.11 failed: %s\n", dlerror());
+        fprintf(stderr, "dlopen cuBLAS failed: %s\n", dlerror());
         return 2;
     }
-    void *nvrtc_lib = dlopen("libnvrtc.so.11.2", RTLD_NOW);
+    int nvrtc_major = 0;
+    void *nvrtc_lib = open_parity_nvrtc(&nvrtc_major);
     if (!nvrtc_lib) {
-        fprintf(stderr, "dlopen libnvrtc.so.11.2 failed: %s\n", dlerror());
+        fprintf(stderr, "dlopen NVRTC failed: %s\n", dlerror());
         return 2;
     }
     void *curand_lib = dlopen("libcurand.so.10", RTLD_NOW);
@@ -665,9 +667,10 @@ int main(void) {
     st.cuLaunchKernel = must_sym(cuda_lib, "cuLaunchKernel");
     st.cublasGemmEx = must_sym(cublas_lib, "cublasGemmEx");
 
-    /* Compile training kernels at runtime with NVRTC for compute_70 */
+    /* Compile training kernels at runtime with NVRTC */
     nvrtcProgram prog = NULL;
-    const char *nvrtc_opts[] = {"--gpu-architecture=compute_70"};
+    /* CUDA 13 NVRTC dropped the Volta target. */
+    const char *nvrtc_opts[] = {nvrtc_major >= 13 ? "--gpu-architecture=compute_75" : "--gpu-architecture=compute_70"};
     CHECK_LIB(nvrtcCreateProgram(&prog, TRAINING_KERNELS_CU, "ml_training_kernels.cu", 0, NULL, NULL));
     int compile_rc = nvrtcCompileProgram(prog, 1, nvrtc_opts);
     if (compile_rc != 0) {

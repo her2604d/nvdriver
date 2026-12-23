@@ -28,7 +28,7 @@ pub struct Route {
     pub heap: bool,
 }
 
-const fn route(
+pub const fn route(
     command: u32,
     name: &'static str,
     size: usize,
@@ -127,9 +127,32 @@ pub const MAX_GPUS: usize = 0x100;
 /// `sizeof(UvmGpuMappingAttributes)`: UUID (16 bytes), mapping type, caching type, format
 /// type, element bits, compression type.
 pub const ATTRIBUTES_SIZE: usize = 0x24;
-/// `UVM_INIT_FLAGS_MASK` (DISABLE_HMM | MULTI_PROCESS_SHARING_MODE).
+/// `UVM_INIT_FLAGS_MASK` (DISABLE_HMM | MULTI_PROCESS_SHARING_MODE), 580.178.04 `uvm_types.h:69-71`.
 pub const INIT_FLAGS_MASK: u64 = 3;
 pub const INIT_FLAGS_MULTI_PROCESS_SHARING_MODE: u64 = 2;
+/// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS`, from R610 on (610.43.02 and 620.73.04
+/// `uvm_types.h:68`); 580.178.04, 590.44.01 and 595.112.13 have no such flag.
+pub const INIT_FLAGS_DISABLE_PAGEABLE_ACCESS: u64 = 4;
+/// `UVM_INIT_FLAGS_MASK` from R610 on (610.43.02, 615.71.09 and 620.73.04 `uvm_types.h:63-69`):
+/// DISABLE_PAGEABLE_MIGRATIONS (bit 0, the old DISABLE_HMM) | MULTI_PROCESS_SHARING_MODE |
+/// DISABLE_PAGEABLE_ACCESS.
+pub const INIT_FLAGS_MASK_R610: u64 = 7;
+/// The first RM major whose `UVM_INIT_FLAGS_MASK` is [`INIT_FLAGS_MASK_R610`]. The public
+/// releases before it (590.44.01, 590.48.01, 595.44.02 through 595.112.13, `uvm_types.h:62-64`)
+/// still have 0x3; there is no public release between 595.112.13 and 610.43.02.
+pub const INIT_FLAGS_MASK_R610_MIN_MAJOR: u32 = 610;
+
+/// The `UVM_INIT_FLAGS_MASK` that `uvm_va_space_create` checks (580.178.04 `uvm_va_space.c:188`,
+/// 595.112.07 `uvm_va_space.c:191`, 620.73.04 `uvm_va_space.c:253`) in the stock release of the
+/// RM major the opening process negotiated: R610's mask from 610 on, 0x3 before it and when no
+/// major is known. This is a different cutover from the R595+ `UVM_FREE` and
+/// `UVM_UNREGISTER_CHANNEL` layout latch of [`route_for_file`].
+pub const fn init_flags_mask_for_rm_major(negotiated_major: Option<u32>) -> u64 {
+    match negotiated_major {
+        Some(major) if major >= INIT_FLAGS_MASK_R610_MIN_MAJOR => INIT_FLAGS_MASK_R610,
+        _ => INIT_FLAGS_MASK,
+    }
+}
 
 /// The routing table of `uvm_ioctl`, in source order.
 pub const ROUTES: [Route; 45] = [
@@ -271,8 +294,11 @@ pub const ROUTES: [Route; 45] = [
     route(0x4f, "UVM_CLEAR_ALL_ACCESS_COUNTERS", 0x4, 0x0, true, false),
 ];
 
-/// Extended UVM ioctls (MPS, GPU UUID table, UVM_TOOLS, and legacy region/session/test ioctls)
-/// verified against stock 580.178.04 `uvm_ioctl.h`.
+/// The other commands of stock 580.178.04 `uvm_ioctl.h` (MPS, GPU UUID table, UVM_TOOLS, and legacy
+/// region/session/test ioctls), with their header sizes. `uvm_ioctl` in `uvm.c` routes none of them on
+/// `/dev/nvidia-uvm`; only [`TOOLS_NODE_COMMANDS`] are dispatched under the 580 interface (see [`route_in`]).
+/// The table stays complete because `tools/driver_profile.py` and `tools/diff_uvm_ioctls.py` read it as
+/// the 580 header inventory.
 pub const EXT_ROUTES: [Route; 28] = [
     route(0x01, "UVM_RESERVE_VA", 0x18, 0x10, true, false),
     route(0x02, "UVM_RELEASE_VA", 0x18, 0x10, true, false),
@@ -339,11 +365,71 @@ pub const EXT_ROUTES: [Route; 28] = [
     route(0x7ff, "UVM_IS_8_SUPPORTED", 0x08, 0x04, true, false),
 ];
 
+/// The commands stock serves on `/dev/nvidia-uvm-tools` (`uvm_tools.c` `uvm_tools_unlocked_ioctl`:
+/// INIT_EVENT_TRACKER(_V2), SET_NOTIFICATION_THRESHOLD, EVENT_QUEUE_ENABLE/DISABLE_EVENTS,
+/// ENABLE/DISABLE_COUNTERS). nvidia_rs has no separate tools node and answers them on the UVM file.
+pub const TOOLS_NODE_COMMANDS: [u32; 7] = [0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x4c];
+
 pub fn route_of(command: u32) -> Option<&'static Route> {
     ROUTES
         .iter()
         .chain(EXT_ROUTES.iter())
         .find(|route| route.command == command)
+}
+
+/// The route 580.178.04 dispatches `command` with: one of the 45 `uvm_ioctl` routes of `uvm.c`, or a
+/// tools-node command. Every other number, the legacy ones of [`EXT_ROUTES`] included, falls through
+/// to `uvm_test_ioctl`, which returns `-ENOSYS` without reading the block while the module parameter
+/// `uvm_enable_builtin_tests` is 0 (`uvm_test.c`).
+pub fn route_580(command: u32) -> Option<&'static Route> {
+    route_of(command).filter(|route| {
+        ROUTES.iter().any(|r| r.command == route.command)
+            || TOOLS_NODE_COMMANDS.contains(&route.command)
+    })
+}
+
+/// The route of `command` under the active RM API (see `rmapi::abi`).
+pub fn route_in(abi: crate::rmapi::abi::Abi, command: u32) -> Option<&'static Route> {
+    match abi {
+        crate::rmapi::abi::Abi::R580 => route_580(command),
+        // a GMCAPI release: the profile's routes (blocks that changed, new commands), its removed commands
+        // unknown, everything else as 580.178.04 (`tools/driver_profile.py`, from the release's `uvm_ioctl.h`)
+        crate::rmapi::abi::Abi::Gmc => {
+            let uvm = &crate::profile::current().uvm;
+            if uvm.removed.contains(&command) {
+                return None;
+            }
+            uvm.routes
+                .iter()
+                .find(|route| route.command == command)
+                .or_else(|| route_of(command))
+        }
+    }
+}
+
+/// R615+/R620+ `UVM_UNREGISTER_CHANNEL_PARAMS` (`{ hClient: u32, hChannel: u32, rmStatus: u32 }`, 12 bytes, `gpuUuid` removed).
+pub const UVM_UNREGISTER_CHANNEL_ROUTE_615: Route =
+    route(0x1c, "UVM_UNREGISTER_CHANNEL", 0x0c, 0x08, true, false);
+
+/// R615+/R620+ `UVM_FREE_PARAMS` (`{ base: u64, rmStatus: u32 }`, 16 bytes, `length` removed).
+pub const UVM_FREE_ROUTE_615: Route = route(0x22, "UVM_FREE", 0x10, 0x08, true, false);
+
+/// [`route_in`] for the interface the driver presents.
+pub fn route_active(command: u32) -> Option<&'static Route> {
+    route_in(crate::rmapi::abi::current(), command)
+}
+
+/// [`route_active`] with per-file R615+/R620+ layout selection latched at open (#849).
+pub fn route_for_file(r615_uvm_free: bool, command: u32) -> Option<&'static Route> {
+    let abi = crate::rmapi::abi::current();
+    if abi == crate::rmapi::abi::Abi::R580 && r615_uvm_free {
+        match command {
+            UVM_FREE => return Some(&UVM_FREE_ROUTE_615),
+            UVM_UNREGISTER_CHANNEL => return Some(&UVM_UNREGISTER_CHANNEL_ROUTE_615),
+            _ => {}
+        }
+    }
+    route_in(abi, command)
 }
 
 /// Linux error numbers the module returns from the system call itself.
@@ -433,5 +519,55 @@ mod tests {
             let r = route_of(cmd).expect("main-device tools route must exist");
             assert!(r.needs_va_space, "{} must require UVM_INITIALIZE", r.name);
         }
+    }
+
+    #[test]
+    fn the_580_dispatcher_routes_what_uvm_c_routes() {
+        // uvm.c uvm_ioctl: the 45 UVM_ROUTE_CMD_* entries; the tools node's commands are served on this file.
+        for route in ROUTES.iter() {
+            assert_eq!(route_580(route.command), Some(route), "{}", route.name);
+        }
+        for command in TOOLS_NODE_COMMANDS {
+            assert!(route_580(command).is_some(), "{command:#x}");
+        }
+        // Everything else in uvm_ioctl.h reaches uvm_test_ioctl -> -ENOSYS (no builtin tests).
+        let legacy: [u32; 21] = [
+            UVM_RESERVE_VA,
+            UVM_RELEASE_VA,
+            UVM_REGION_COMMIT,
+            UVM_REGION_DECOMMIT,
+            UVM_REGION_SET_STREAM,
+            UVM_SET_STREAM_RUNNING,
+            UVM_SET_STREAM_STOPPED,
+            UVM_RUN_TEST,
+            UVM_ADD_SESSION,
+            UVM_REMOVE_SESSION,
+            UVM_ENABLE_COUNTERS,
+            UVM_MAP_COUNTER,
+            UVM_CREATE_EVENT_QUEUE,
+            UVM_REMOVE_EVENT_QUEUE,
+            UVM_MAP_EVENT_QUEUE,
+            UVM_EVENT_CTRL,
+            UVM_REGISTER_MPS_SERVER,
+            UVM_REGISTER_MPS_CLIENT,
+            UVM_GET_GPU_UUID_TABLE,
+            UVM_MEM_MAP,
+            UVM_IS_8_SUPPORTED,
+        ];
+        for command in legacy {
+            assert!(
+                route_of(command).is_some(),
+                "{command:#x} stays in the header inventory"
+            );
+            assert_eq!(route_580(command), None, "{command:#x}");
+        }
+        assert_eq!(
+            ROUTES.len() + TOOLS_NODE_COMMANDS.len() + legacy.len(),
+            ROUTES.len() + EXT_ROUTES.len()
+        );
+        assert_eq!(
+            route_in(crate::rmapi::abi::Abi::R580, UVM_IS_8_SUPPORTED),
+            None
+        );
     }
 }

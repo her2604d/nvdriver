@@ -218,10 +218,14 @@ pub struct EngineSet {
     records: [Record; MAX_ENGINES],
 }
 
-pub fn class_of(descriptor: u32) -> Option<&'static Class> {
-    CLASSES
+fn class_in(classes: &[Class], descriptor: u32) -> Option<&Class> {
+    classes
         .iter()
         .find(|class| class.class_id == descriptor >> 8)
+}
+
+pub fn class_of(descriptor: u32) -> Option<&'static Class> {
+    class_in(&CLASSES, descriptor)
 }
 
 impl EngineSet {
@@ -393,9 +397,21 @@ pub trait Locks {
     fn not_owned(&mut self, line: u32) -> Result<(), NvStatus>;
 }
 
+/// Invalid metadata for an explicit prospective class table. These are
+/// pre-dispatch errors, not statuses returned by the original GPU callbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassTableError {
+    InvalidClass(u32),
+    DuplicateClass(u32),
+    UnknownDescriptor(u32),
+    DuplicateDescriptor(List, u32),
+    DifferentMembership(List),
+}
+
 pub struct Dispatcher<'a, B: Bodies> {
     pub set: &'a mut EngineSet,
     pub bodies: &'a mut B,
+    classes: &'a [Class],
     /// The first callback whose body the provider did not have.
     pub unavailable: Option<Callback>,
 }
@@ -405,8 +421,51 @@ impl<'a, B: Bodies> Dispatcher<'a, B> {
         Self {
             set,
             bodies,
+            classes: &CLASSES,
             unavailable: None,
         }
+    }
+
+    /// Dispatch against an explicitly supplied, reviewed class table instead
+    /// of the baseline GV100 table. Validate a fresh engine plan before any
+    /// stage callback. This is metadata validation only: the caller must
+    /// establish real class layouts, bindings, and compatible Bodies.
+    /// It must not substitute baseline default slots for unknown behavior.
+    pub fn with_classes(
+        set: &'a mut EngineSet,
+        bodies: &'a mut B,
+        classes: &'a [Class],
+    ) -> Result<Self, ClassTableError> {
+        for (i, class) in classes.iter().enumerate() {
+            if class.class_id == 0 || class.class_id > 0xff_ffff || class.class_id == TOMBSTONE >> 8
+            {
+                return Err(ClassTableError::InvalidClass(class.class_id));
+            }
+            if classes[..i].iter().any(|c| c.class_id == class.class_id) {
+                return Err(ClassTableError::DuplicateClass(class.class_id));
+            }
+        }
+        let baseline = set.list(List::Init);
+        for list in List::ALL {
+            let descriptors = set.list(list);
+            for (i, &descriptor) in descriptors.iter().enumerate() {
+                if descriptor == TOMBSTONE || class_in(classes, descriptor).is_none() {
+                    return Err(ClassTableError::UnknownDescriptor(descriptor));
+                }
+                if descriptors[..i].contains(&descriptor) {
+                    return Err(ClassTableError::DuplicateDescriptor(list, descriptor));
+                }
+                if !baseline.contains(&descriptor) {
+                    return Err(ClassTableError::DifferentMembership(list));
+                }
+            }
+        }
+        Ok(Self {
+            set,
+            bodies,
+            classes,
+            unavailable: None,
+        })
     }
 
     /// The slot of a constructed engine: `Ok(None)` is the default body. A
@@ -416,7 +475,7 @@ impl<'a, B: Bodies> Dispatcher<'a, B> {
         if !self.set.constructed(descriptor) {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let class = class_of(descriptor).ok_or(NvStatus::INVALID_CLASS)?;
+        let class = class_in(self.classes, descriptor).ok_or(NvStatus::INVALID_CLASS)?;
         Ok(class.stage[slot.index()])
     }
 

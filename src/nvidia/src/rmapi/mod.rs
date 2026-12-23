@@ -12,12 +12,17 @@
 //!
 //! No userspace pointer is dereferenced here: the OS adapter copies the escape block and
 //! the parameter block in and out.
+pub mod abi;
 pub mod alloc_registry;
+pub mod build_versions;
 pub mod cache;
 pub mod channel;
 pub mod channel_image;
 pub mod client;
+pub mod control_access;
+mod control_lookup;
 pub mod control_table;
+mod ctrl_common;
 pub mod ctrl_ext;
 pub mod ctrl_ext10;
 pub mod ctrl_ext2;
@@ -31,24 +36,52 @@ pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
 pub mod gpu;
+mod hdmi_frl;
+pub mod mem_mapper;
 pub mod memory;
 pub mod node;
 pub mod nvml_ctrl;
 pub mod pid_info;
 pub mod providers;
 pub mod r620_translate;
+pub mod rusd;
 pub mod server;
 pub mod slab;
 pub mod status;
 pub mod system;
 pub mod vaspace;
 
+/// Runs an extended control through the REA batches in their established order.
+///
+/// The batch order is part of the original dispatch behavior: the first batch
+/// that knows the command wins. Keep every caller on this path so a new batch
+/// cannot be added to one call site and forgotten at another.
+pub(crate) fn dispatch_extended(cmd: u32, params: &mut [u8]) -> Option<nv_rs_abi::NvStatus> {
+    ctrl_ext::dispatch(cmd, params)
+        .or_else(|| ctrl_ext2::dispatch(cmd, params))
+        .or_else(|| ctrl_ext3::dispatch(cmd, params))
+        .or_else(|| ctrl_ext4::dispatch(cmd, params))
+        .or_else(|| ctrl_ext5::dispatch(cmd, params))
+        .or_else(|| ctrl_ext6::dispatch(cmd, params))
+        .or_else(|| ctrl_ext7::dispatch(cmd, params))
+        .or_else(|| ctrl_ext8::dispatch(cmd, params))
+        .or_else(|| ctrl_ext9::dispatch(cmd, params))
+        .or_else(|| ctrl_ext10::dispatch(cmd, params))
+}
+
+#[cfg(test)]
+mod bios_info_v2_tests;
+#[cfg(test)]
+#[rustfmt::skip]
+mod bios_info_v2_vectors;
 #[cfg(test)]
 mod channel_oracle_tests;
 #[cfg(test)]
 mod channel_tests;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod gp100_clock_stock_tests;
 #[cfg(test)]
 mod gpu_tests;
 #[cfg(test)]
@@ -57,5 +90,7 @@ mod memory_tests;
 mod oracle_tests;
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+mod scrub_glue_tests;
 #[cfg(test)]
 mod server_tests;

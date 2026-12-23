@@ -319,3 +319,51 @@ fn volta_integrated_sysmem_coherent_and_non_coherent_ptes() {
         );
     }
 }
+#[test]
+fn level_geometry_reconstructs_the_virtual_address() {
+    // Root, two 9-bit levels, one 8-bit level, and the 9-bit leaf index
+    // concatenate back into bits 12..49 of the address.
+    for va in [
+        0u64,
+        0x0000_1234_5678_9000,
+        0x0000_7fff_ffff_f000,
+        0x0000_8000_0000_0000,
+        (1u64 << 48) | 0x0000_0123_4567_8000,
+    ] {
+        let mut joined = 0u64;
+        for (level, width) in LEVEL_WIDTHS.into_iter().enumerate() {
+            let index = level_index(va, level);
+            assert!(index < (1u64 << width));
+            assert_eq!(
+                level_entry_offset(va, level),
+                index * if level == 3 { 16 } else { 8 } + if level == 3 { 8 } else { 0 }
+            );
+            if level == 3 {
+                assert_eq!(level_entry_offset(va, level) % 16, 8);
+            }
+            joined = (joined << width) | index;
+        }
+        assert_eq!(level_entry_offset(va, 0) % 8, 0);
+        assert_eq!(level_entry_offset(va, 1) % 8, 0);
+        assert_eq!(level_entry_offset(va, 2) % 8, 0);
+        assert_eq!(leaf_entry_offset(va), ((va >> 12) & 0x1ff) * 8);
+        assert!(leaf_entry_offset(va) < 4096);
+        joined = (joined << 9) | ((va >> 12) & 0x1ff);
+        assert_eq!(joined, (va >> 12) & ((1u64 << 37) - 1));
+    }
+}
+
+#[test]
+fn level_geometry_known_vector() {
+    let va = 0x0000_1234_5678_9000;
+    assert_eq!(level_index(va, 0), 0);
+    assert_eq!(level_index(va, 1), 0x48);
+    assert_eq!(level_index(va, 2), 0x1a2);
+    assert_eq!(level_index(va, 3), 0xb3);
+    assert_eq!(level_entry_offset(va, 0), 0x000);
+    assert_eq!(level_entry_offset(va, 1), 0x240);
+    assert_eq!(level_entry_offset(va, 2), 0xd10);
+    // Level 3 selects the odd half of the dual entry.
+    assert_eq!(level_entry_offset(va, 3), 0xb38);
+    assert_eq!(leaf_entry_offset(va), 0xc48);
+}

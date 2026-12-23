@@ -255,20 +255,21 @@ impl VramOwner {
         let mut guard = self.operation().map_err(ServiceError::Unavailable)?;
         self.read_with_operation(mapping, bytes, &mut guard)
     }
-    /// Reuse the exact retained same-GPU operation guard, without recursive
-    /// mutex acquisition. Partial reads retain mapping and window recovery.
-    pub fn read_with_operation(
+    /// The checks [`Self::read_with_operation`] and [`Self::copy_with_operation`] share: the mapping is this
+    /// workspace's, pinned and at least `len` bytes long, `guard` holds this GPU, the window needs no recovery,
+    /// and the BAR0 window register (`0x1700`) as read now is what the window expects.
+    fn operation_window(
         &mut self,
-        mapping: &mut CpuMapping,
-        bytes: &mut [u8],
+        mapping: &CpuMapping,
+        len: usize,
         guard: &mut LockedGpuRegisters,
-    ) -> Result<(), ServiceError<Error>> {
+    ) -> Result<&mut Workspace, ServiceError<Error>> {
         let err = |e| ServiceError::Unavailable(e);
         let w = self.work_mut().map_err(err)?;
         if w.retired
             || mapping.owner != w.id
             || mapping.pin.is_none()
-            || bytes.len() as u64 > mapping.range.end - mapping.range.start
+            || len as u64 > mapping.range.end - mapping.range.start
             || !guard.matches_gpu(w.gpu.as_ref().ok_or(err(Error::State))?)
         {
             return Err(err(Error::Input));
@@ -280,6 +281,18 @@ impl VramOwner {
         w.window
             .observe_window(raw)
             .map_err(|e| err(Error::Window(e)))?;
+        Ok(w)
+    }
+    /// Reuse the exact retained same-GPU operation guard, without recursive
+    /// mutex acquisition. Partial reads retain mapping and window recovery.
+    pub fn read_with_operation(
+        &mut self,
+        mapping: &mut CpuMapping,
+        bytes: &mut [u8],
+        guard: &mut LockedGpuRegisters,
+    ) -> Result<(), ServiceError<Error>> {
+        let err = |e| ServiceError::Unavailable(e);
+        let w = self.operation_window(mapping, bytes.len(), guard)?;
         let mut io = RegisterIo { guard, last: None };
         w.window
             .read(&mut io, mapping.range.start, bytes)
@@ -293,22 +306,7 @@ impl VramOwner {
         guard: &mut LockedGpuRegisters,
     ) -> Result<(), ServiceError<Error>> {
         let err = |e| ServiceError::Unavailable(e);
-        let w = self.work_mut().map_err(err)?;
-        if w.retired
-            || mapping.owner != w.id
-            || mapping.pin.is_none()
-            || source.len() as u64 > mapping.range.end - mapping.range.start
-            || !guard.matches_gpu(w.gpu.as_ref().ok_or(err(Error::State))?)
-        {
-            return Err(err(Error::Input));
-        }
-        if w.window.recovery_required() {
-            return Err(err(Error::State));
-        }
-        let raw = guard.read(0x1700).map_err(|e| err(Error::Kernel(e)))?;
-        w.window
-            .observe_window(raw)
-            .map_err(|e| err(Error::Window(e)))?;
+        let w = self.operation_window(mapping, source.len(), guard)?;
         let mut io = RegisterIo { guard, last: None };
         w.window
             .write(&mut io, mapping.range.start, source)

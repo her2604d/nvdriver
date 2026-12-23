@@ -10,11 +10,38 @@ SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "analyze_mmiotrace.py"
 
 
 class RecordedResourceTests(unittest.TestCase):
+    def test_kernel_loss_marker_breaks_sequences_without_changing_phase(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            resources = root / "resource"
+            resources.write_text("0x1000 0x1fff 0x200\n")
+            trace = root / "trace"
+            trace.write_text(
+                "MARK 1.0 start\n"
+                "R 4 1.1 1 0x1004 0x7 0x0 1\n"
+                "MARK 0.000000 Lost 12 events.\n"
+                "W 4 1.2 1 0x1008 0x9 0x0 1\n"
+                "R 4 1.3 1 0x1004 0x7 0x0 1\n"
+                "W 4 1.4 1 0x1008 0x9 0x0 1\n"
+                "MARK 0.000000 Lost 3 events.\n"
+            )
+            cmd = [sys.executable, str(SCRIPT), str(trace), "--pci", "0000:00:00.0",
+                   "--resource-file", str(resources)]
+            summary = json.loads(subprocess.check_output(cmd))
+            hits = json.loads(subprocess.check_output(cmd + ["--find", "r:4 w:8:9"]))["hits"]
+            with self.subTest("sequence"):
+                self.assertEqual([hit["bar0_access_index"] for hit in hits], [2])
+            with self.subTest("phase"):
+                self.assertEqual(list(summary["phases"]), ["start"])
+                self.assertEqual(summary["phases"]["start"]["writes"], {"PMC": 2})
+            with self.subTest("lost events"):
+                self.assertEqual(summary["reported_lost_events"], 15)
+
     def test_summarize_and_find_use_the_supplied_resource_map(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             resources = root / "resource"
-            resources.write_text("0x1000 0x1fff 0x0\n")
+            resources.write_text("0x1000 0x1fff 0x200\n")
             trace = root / "trace"
             trace.write_text(
                 "MARK 1.0 synthetic-phase\n"

@@ -3,6 +3,7 @@
 //!
 //! Zero-allocation, `no_std`, bounds-checked wire encoding/decoding matching
 //! `nv-kernel.o_binary` (580.178.04).
+use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
 /// `rpc_message_header_v` byte size (`0x20`).
@@ -29,6 +30,8 @@ pub const NV_PGSP_QUEUE_HEAD_0: u32 = 0x0011_0c00;
 pub const NV_PGSP_CMDQ_TAIL_0: u32 = 0x0011_0c04;
 /// `NV_PGSP_MSGQ_HEAD(0)` BAR0 status-queue head register (`_nv034199rm`, stride 8, count 8 `[A]`).
 pub const NV_PGSP_QUEUE_TAIL_0: u32 = 0x0011_0c80;
+/// Canonical alias for `NV_PGSP_MSGQ_HEAD(0)` (`0x110c80`).
+pub const NV_PGSP_MSGQ_HEAD_0: u32 = 0x0011_0c80;
 /// `NV_PGSP_MSGQ_TAIL(0)` BAR0 status-queue tail register (`_nv034199rm`, stride 8, count 8 `[A]`).
 pub const NV_PGSP_MSGQ_TAIL_0: u32 = 0x0011_0c84;
 /// Maximum GSP queue count verified in `_nv041429rm` (`queue_id < 8`).
@@ -107,13 +110,23 @@ pub const GMCAPI_HEADER_BYTES: usize = 0x28;
 pub const GMCAPI_HEADER_COMMAND_ID_MASK: u32 = 0x00ff_ffff;
 pub const GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE: u32 = 0x0100_0000;
 
-/// Exact 620.70.06 `GMCAPI_COMMANDS` IDs (`gmcapi_table.h`, category `GSP_MGMT = 0x01`).
+/// Exact 615/620 `GMCAPI_COMMANDS` IDs (`gmcapi_table.h`).
 pub mod gmcapi_cmd {
+    // Category 0x01: GSP_MGMT
     pub const GSP_INIT: u32 = 0x0001_0001;
     pub const EXEC_GENERIC_BOOTLOADER: u32 = 0x0001_0002;
     pub const EXEC_HS_BINARY: u32 = 0x0001_0003;
     pub const GSP_SUSPEND: u32 = 0x0001_0004;
     pub const GSP_RESUME_DONE: u32 = 0x0001_0005;
+    // Category 0x03: SCHED
+    pub const SCHED_CONTROL: u32 = 0x0003_0001;
+    pub const SCHED_RC_DONE: u32 = 0x0003_0002;
+    pub const SCHED_RC_RECOVER_RUNLIST: u32 = 0x0003_0003;
+    // Category 0x04: MEMORY_MGMT
+    pub const MMU_FAULT_QUEUED: u32 = 0x0004_0001;
+    // Category 0x05: GR (620+)
+    pub const GR_GET_GOLDEN_CTX_IMAGE_INFO: u32 = 0x0005_0001;
+    pub const GR_COPY_GOLDEN_CTX_IMAGE: u32 = 0x0005_0002;
 }
 
 /// Exact `mctpCreateTransportHeader(som, eom, seid, deid, seq)` (`mctp_format.h:82`).
@@ -193,7 +206,9 @@ pub mod func {
     pub const NUM_FUNCTIONS_620: u32 = 233;
 }
 
-/// Exact 580.178.04 & 620.70.06 `NV_VGPU_MSG_EVENT_*` IDs (`rpc_global_enums.h`).
+/// `NV_VGPU_MSG_EVENT_*` IDs (`rpc_global_enums.h`): 580.178.04 up to `RECOVERY_ACTION`, then the 6xx numbering
+/// (`TRIGGER_BUGCHECK` is 0x1023 from 615.71.09; 580.178.04 gives 0x1023 to `NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE`).
+/// Each release's numbering: `gpu::gsp_event`.
 pub mod event {
     pub const FIRST_EVENT: u32 = 0x1000;
     pub const GSP_INIT_DONE: u32 = 0x1001;
@@ -208,8 +223,9 @@ pub mod event {
     pub const FECS_ERROR: u32 = 0x1021;
     pub const RECOVERY_ACTION: u32 = 0x1022;
     pub const TRIGGER_BUGCHECK: u32 = 0x1023;
+    /// 580.178.04's count (its 0x1023 is `NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE`).
     pub const NUM_EVENTS: u32 = 0x1024;
-    // 620.70.06 additions (`rpc_global_enums.h`):
+    // 615.71.09 / 620.70.06 additions (`rpc_global_enums.h`):
     pub const BIND_BAR2: u32 = 0x1024;
     pub const FORCED_DRIVER_SHUTDOWN: u32 = 0x1025;
     pub const GSP_LOAD_EXEC_GENERIC_BOOTLOADER: u32 = 0x1026;
@@ -300,6 +316,22 @@ impl RpcHeader {
         }
     }
 
+    /// Constructs an outbound `CONTINUATION_RECORD` (`0x47`) header matching stock `rpc.c`
+    /// `_issueRpcLarge` (`portMemSet(pVgpuRpcHeader, 0, sizeof(rpc_message_header_v))` followed
+    /// by `header_version`, `signature`, `length`, `function = CONTINUATION_RECORD`, `sequence`).
+    pub const fn continuation(payload_bytes: u32, sequence: u32) -> Self {
+        Self {
+            header_version: RPC_HEADER_VERSION,
+            signature: RPC_SIGNATURE,
+            length: payload_bytes.saturating_add(RPC_HEADER_BYTES as u32),
+            function: func::CONTINUATION_RECORD,
+            rpc_result: 0,
+            rpc_result_private: 0,
+            sequence,
+            cpu_rm_gfid: 0,
+        }
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Result<(), Error> {
         if out.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
@@ -319,18 +351,7 @@ impl RpcHeader {
         if bytes.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let hdr = Self {
-            header_version: rd(0),
-            signature: rd(4),
-            length: rd(8),
-            function: rd(12),
-            rpc_result: rd(16),
-            rpc_result_private: rd(20),
-            sequence: rd(24),
-            cpu_rm_gfid: rd(28),
-        };
+        let hdr = Self::read(bytes);
         if hdr.header_version != RPC_HEADER_VERSION {
             return Err(Error::BadVersion);
         }
@@ -341,6 +362,22 @@ impl RpcHeader {
             return Err(Error::BadLength);
         }
         Ok(hdr)
+    }
+
+    /// The header's fields as stored, without [`Self::decode`]'s checks; panics when `bytes` is shorter
+    /// than [`RPC_HEADER_BYTES`]. Stock's status queue (`GspMsgQueueReceiveStatus`, `_nv000342rm`) and
+    /// `_kgspRpcDrainOneEvent` never look at `header_version` or `signature` of a received message.
+    pub fn read(bytes: &[u8]) -> Self {
+        Self {
+            header_version: idx::u32(bytes, 0),
+            signature: idx::u32(bytes, 4),
+            length: idx::u32(bytes, 8),
+            function: idx::u32(bytes, 12),
+            rpc_result: idx::u32(bytes, 16),
+            rpc_result_private: idx::u32(bytes, 20),
+            sequence: idx::u32(bytes, 24),
+            cpu_rm_gfid: idx::u32(bytes, 28),
+        }
     }
 
     pub const fn status(&self) -> NvStatus {
@@ -690,6 +727,52 @@ pub const FREE_PAYLOAD_BYTES: usize = 0x10;
 /// Fixed payload byte size of `DUP_OBJECT` (`func::DUP_OBJECT = 0x15`, `_nv054887rm`).
 pub const DUP_OBJECT_PAYLOAD_BYTES: usize = 0x1c;
 
+/// Encodes a fixed header of little-endian `u32` fields followed by `params`.
+/// The last field is the header's `params_size`. Byte loops keep the kernel
+/// object free of `memcpy`/`memset`.
+fn encode_header(
+    fields: &[u32],
+    params: &[u8],
+    out: &mut [u8],
+    header_bytes: usize,
+) -> Result<usize, Error> {
+    let total = header_bytes
+        .checked_add(params.len())
+        .ok_or(Error::BadLength)?;
+    if out.len() < total || fields.last().copied().unwrap_or(0) as usize != params.len() {
+        return Err(Error::BufferTooSmall);
+    }
+    idx::zero(&mut out[..header_bytes]);
+    for (i, &field) in fields.iter().enumerate() {
+        idx::put_u32(out, i * 4, field);
+    }
+    idx::copy(&mut out[header_bytes..total], params);
+    Ok(total)
+}
+
+/// Decodes a fixed header and returns its fields and the bounded body. The last
+/// field is the header's `params_size`.
+fn decode_header<'a, const N: usize>(
+    bytes: &'a [u8],
+    header_bytes: usize,
+    fields: &mut [u32; N],
+) -> Result<&'a [u8], Error> {
+    if bytes.len() < header_bytes {
+        return Err(Error::BufferTooSmall);
+    }
+    for (i, field) in fields.iter_mut().enumerate() {
+        let o = i * 4;
+        *field = u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    }
+    let total = header_bytes
+        .checked_add(fields[N - 1] as usize)
+        .ok_or(Error::BadLength)?;
+    if total > bytes.len() {
+        return Err(Error::BadLength);
+    }
+    Ok(&bytes[header_bytes..total])
+}
+
 /// Exact 40-byte `rpc_gsp_rm_control_v03_00` header (`_nv054869rm` `[A]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RmControlHeader {
@@ -702,44 +785,33 @@ pub struct RmControlHeader {
 
 impl RmControlHeader {
     pub fn encode(&self, params: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        let total = RM_CONTROL_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(Error::BadLength)?;
-        if out.len() < total || self.params_size as usize != params.len() {
-            return Err(Error::BufferTooSmall);
-        }
-        for b in &mut out[..RM_CONTROL_HEADER_BYTES] {
-            *b = core::hint::black_box(0);
-        }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.object.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.cmd.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.status.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.params_size.to_le_bytes());
-        out[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
-        Ok(total)
+        encode_header(
+            &[
+                self.client,
+                self.object,
+                self.cmd,
+                self.status,
+                self.params_size,
+            ],
+            params,
+            out,
+            RM_CONTROL_HEADER_BYTES,
+        )
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
-        if bytes.len() < RM_CONTROL_HEADER_BYTES {
-            return Err(Error::BufferTooSmall);
-        }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let hdr = Self {
-            client: rd(0x00),
-            object: rd(0x04),
-            cmd: rd(0x08),
-            status: rd(0x0c),
-            params_size: rd(0x10),
-        };
-        let total = RM_CONTROL_HEADER_BYTES
-            .checked_add(hdr.params_size as usize)
-            .ok_or(Error::BadLength)?;
-        if total > bytes.len() {
-            return Err(Error::BadLength);
-        }
-        Ok((hdr, &bytes[RM_CONTROL_HEADER_BYTES..total]))
+        let mut f = [0u32; 5];
+        let body = decode_header(bytes, RM_CONTROL_HEADER_BYTES, &mut f)?;
+        Ok((
+            Self {
+                client: f[0],
+                object: f[1],
+                cmd: f[2],
+                status: f[3],
+                params_size: f[4],
+            },
+            body,
+        ))
     }
 }
 
@@ -756,46 +828,35 @@ pub struct RmAllocHeader {
 
 impl RmAllocHeader {
     pub fn encode(&self, params: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        let total = RM_ALLOC_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(Error::BadLength)?;
-        if out.len() < total || self.params_size as usize != params.len() {
-            return Err(Error::BufferTooSmall);
-        }
-        for b in &mut out[..RM_ALLOC_HEADER_BYTES] {
-            *b = core::hint::black_box(0);
-        }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.class.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.status.to_le_bytes());
-        out[0x14..0x18].copy_from_slice(&self.params_size.to_le_bytes());
-        out[RM_ALLOC_HEADER_BYTES..total].copy_from_slice(params);
-        Ok(total)
+        encode_header(
+            &[
+                self.client,
+                self.parent,
+                self.object,
+                self.class,
+                self.status,
+                self.params_size,
+            ],
+            params,
+            out,
+            RM_ALLOC_HEADER_BYTES,
+        )
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
-        if bytes.len() < RM_ALLOC_HEADER_BYTES {
-            return Err(Error::BufferTooSmall);
-        }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let hdr = Self {
-            client: rd(0x00),
-            parent: rd(0x04),
-            object: rd(0x08),
-            class: rd(0x0c),
-            status: rd(0x10),
-            params_size: rd(0x14),
-        };
-        let total = RM_ALLOC_HEADER_BYTES
-            .checked_add(hdr.params_size as usize)
-            .ok_or(Error::BadLength)?;
-        if total > bytes.len() {
-            return Err(Error::BadLength);
-        }
-        Ok((hdr, &bytes[RM_ALLOC_HEADER_BYTES..total]))
+        let mut f = [0u32; 6];
+        let body = decode_header(bytes, RM_ALLOC_HEADER_BYTES, &mut f)?;
+        Ok((
+            Self {
+                client: f[0],
+                parent: f[1],
+                object: f[2],
+                class: f[3],
+                status: f[4],
+                params_size: f[5],
+            },
+            body,
+        ))
     }
 }
 
@@ -866,55 +927,13 @@ impl DupObjectPayload {
     }
 }
 
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-fn copy_slice(dst: &mut [u8], src: &[u8]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = core::hint::black_box(s);
-    }
-}
-
-fn rd_u32(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-}
-
-fn rd_u64(bytes: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[off],
-        bytes[off + 1],
-        bytes[off + 2],
-        bytes[off + 3],
-        bytes[off + 4],
-        bytes[off + 5],
-        bytes[off + 6],
-        bytes[off + 7],
-    ])
-}
-
-fn wr_u32(out: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    out[off] = b[0];
-    out[off + 1] = b[1];
-    out[off + 2] = b[2];
-    out[off + 3] = b[3];
-}
-
-#[allow(clippy::manual_memcpy)]
-fn wr_u64(out: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    for i in 0..8 {
-        out[off + i] = b[i];
-    }
-}
-
 /// Fixed payload byte size of `ALLOC_ROOT` (`func::ALLOC_ROOT = 0x02`, `_nv054434rm`).
 pub const ALLOC_ROOT_PAYLOAD_BYTES: usize = 0x6c;
 /// Fixed header byte size of `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`, `_nv054409rm`).
 pub const ALLOC_MEMORY_HEADER_BYTES: usize = 0x38;
+/// Fixed header byte size of `ALLOC_MEMORY` for the `rpc_alloc_memory_v30_0A` layout used by
+/// the 620+ GSP-RM (pageArrayGranularity, numaNode, pteDesc at +0x38).
+pub const ALLOC_MEMORY_HEADER_BYTES_V30: usize = 0x40;
 /// Fixed payload byte size of `MAP_MEMORY_DMA` (`func::MAP_MEMORY_DMA = 0x0e`, `_nv054844rm`).
 pub const MAP_MEMORY_DMA_PAYLOAD_BYTES: usize = 0x38;
 /// Extended payload byte size of `UNLOADING_GUEST_DRIVER` (`func::UNLOADING_GUEST_DRIVER = 0x2f`, `_nv054924rm`).
@@ -936,7 +955,7 @@ impl AllocRootPayload {
     pub fn new(client: u32, process_id: u32, name: &[u8]) -> Self {
         let mut process_name = [0u8; 100];
         let copy_len = name.len().min(99);
-        copy_slice(&mut process_name[..copy_len], &name[..copy_len]);
+        idx::copy(&mut process_name[..copy_len], &name[..copy_len]);
         Self {
             client,
             process_id,
@@ -948,9 +967,9 @@ impl AllocRootPayload {
         if out.len() < ALLOC_ROOT_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        wr_u32(out, 0x00, self.client);
-        wr_u32(out, 0x04, self.process_id);
-        copy_slice(&mut out[0x08..0x6c], &self.process_name);
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.process_id);
+        idx::copy(&mut out[0x08..0x6c], &self.process_name);
         Ok(ALLOC_ROOT_PAYLOAD_BYTES)
     }
 
@@ -959,10 +978,10 @@ impl AllocRootPayload {
             return Err(Error::BufferTooSmall);
         }
         let mut process_name = [0u8; 100];
-        copy_slice(&mut process_name, &bytes[0x08..0x6c]);
+        idx::copy(&mut process_name, &bytes[0x08..0x6c]);
         Ok(Self {
-            client: rd_u32(bytes, 0x00),
-            process_id: rd_u32(bytes, 0x04),
+            client: idx::u32(bytes, 0x00),
+            process_id: idx::u32(bytes, 0x04),
             process_name,
         })
     }
@@ -989,56 +1008,77 @@ pub struct AllocMemoryHeader {
 }
 
 impl AllocMemoryHeader {
+    /// The wire header size for the active GSP-RM profile: the 620+ `v30_0A` layout or the
+    /// 580 `v13_01` layout.
+    pub fn wire_header_bytes() -> usize {
+        match crate::profile::active() {
+            Some(p) if p.major() >= 620 => ALLOC_MEMORY_HEADER_BYTES_V30,
+            _ => ALLOC_MEMORY_HEADER_BYTES,
+        }
+    }
+
     /// Encodes header + PTE descriptor + `page_addrs` (physical addresses shifted right by 12,
     /// matching `_nv013889rm` `*(u64*)(pbVar5 + i*8 + 8) = pa[i] >> 12`).
     pub fn encode(&self, page_addrs: &[u64], out: &mut [u8]) -> Result<usize, Error> {
         if self.page_count as usize != page_addrs.len() || page_addrs.len() > u16::MAX as usize {
             return Err(Error::BadLength);
         }
+        let hdr_bytes = Self::wire_header_bytes();
+        let v30 = hdr_bytes == ALLOC_MEMORY_HEADER_BYTES_V30;
         let pte_bytes = page_addrs.len().checked_mul(8).ok_or(Error::BadLength)?;
-        let total = ALLOC_MEMORY_HEADER_BYTES
-            .checked_add(pte_bytes)
-            .ok_or(Error::BadLength)?;
+        let total = hdr_bytes.checked_add(pte_bytes).ok_or(Error::BadLength)?;
         if out.len() < total {
             return Err(Error::BufferTooSmall);
         }
-        zero_slice(&mut out[..ALLOC_MEMORY_HEADER_BYTES]);
-        wr_u32(out, 0x00, self.client);
-        wr_u32(out, 0x04, self.device);
-        wr_u32(out, 0x08, self.memory);
-        wr_u32(out, 0x0c, self.class);
-        wr_u32(out, 0x10, self.flags);
-        wr_u32(out, 0x14, self.pte_adjust);
-        wr_u32(out, 0x18, self.format);
-        wr_u64(out, 0x20, self.length);
-        wr_u32(out, 0x28, self.page_count);
-        // PTE descriptor at +0x30 (RPC +0x50): idr=0 (& 0xfc), numPtes at +0x32 (u16).
+        idx::zero(&mut out[..hdr_bytes]);
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.device);
+        idx::put_u32(out, 0x08, self.memory);
+        idx::put_u32(out, 0x0c, self.class);
+        idx::put_u32(out, 0x10, self.flags);
+        idx::put_u32(out, 0x14, self.pte_adjust);
+        idx::put_u32(out, 0x18, self.format);
+        idx::put_u64(out, 0x20, self.length);
+        idx::put_u32(out, 0x28, self.page_count);
+        let pte_desc = if v30 {
+            // rpc_alloc_memory_v30_0A: pageArrayGranularity +0x2c (live 620 capture: 0x1000),
+            // numaNode +0x30 (live capture: 0xffffffff = NV_NUMA_NODE_NONE).
+            idx::put_u32(out, 0x2c, 0x1000);
+            idx::put_u32(out, 0x30, u32::MAX);
+            0x38
+        } else {
+            0x30
+        };
+        // PTE descriptor: idr=0 (& 0xfc), numPtes at +2 (u16).
         let num_ptes = (page_addrs.len() as u16).to_le_bytes();
-        out[0x32] = num_ptes[0];
-        out[0x33] = num_ptes[1];
+        out[pte_desc + 2] = num_ptes[0];
+        out[pte_desc + 3] = num_ptes[1];
         for (i, &pa) in page_addrs.iter().enumerate() {
-            wr_u64(out, ALLOC_MEMORY_HEADER_BYTES + i * 8, pa >> 12);
+            idx::put_u64(out, hdr_bytes + i * 8, pa >> 12);
         }
         Ok(total)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize), Error> {
-        if bytes.len() < ALLOC_MEMORY_HEADER_BYTES {
+        let hdr_bytes = Self::wire_header_bytes();
+        let v30 = hdr_bytes == ALLOC_MEMORY_HEADER_BYTES_V30;
+        if bytes.len() < hdr_bytes {
             return Err(Error::BufferTooSmall);
         }
         let hdr = Self {
-            client: rd_u32(bytes, 0x00),
-            device: rd_u32(bytes, 0x04),
-            memory: rd_u32(bytes, 0x08),
-            class: rd_u32(bytes, 0x0c),
-            flags: rd_u32(bytes, 0x10),
-            pte_adjust: rd_u32(bytes, 0x14),
-            format: rd_u32(bytes, 0x18),
-            length: rd_u64(bytes, 0x20),
-            page_count: rd_u32(bytes, 0x28),
+            client: idx::u32(bytes, 0x00),
+            device: idx::u32(bytes, 0x04),
+            memory: idx::u32(bytes, 0x08),
+            class: idx::u32(bytes, 0x0c),
+            flags: idx::u32(bytes, 0x10),
+            pte_adjust: idx::u32(bytes, 0x14),
+            format: idx::u32(bytes, 0x18),
+            length: idx::u64(bytes, 0x20),
+            page_count: idx::u32(bytes, 0x28),
         };
-        let num_ptes = u16::from_le_bytes([bytes[0x32], bytes[0x33]]) as usize;
-        let total = ALLOC_MEMORY_HEADER_BYTES
+        let pte_desc = if v30 { 0x38 } else { 0x30 };
+        let num_ptes = u16::from_le_bytes([bytes[pte_desc + 2], bytes[pte_desc + 3]]) as usize;
+        let total = hdr_bytes
             .checked_add(num_ptes.checked_mul(8).ok_or(Error::BadLength)?)
             .ok_or(Error::BadLength)?;
         if total > bytes.len() {
@@ -1066,15 +1106,15 @@ impl MapMemoryDmaPayload {
         if out.len() < MAP_MEMORY_DMA_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        zero_slice(&mut out[..MAP_MEMORY_DMA_PAYLOAD_BYTES]);
-        wr_u32(out, 0x00, self.client);
-        wr_u32(out, 0x04, self.device);
-        wr_u32(out, 0x08, self.dma);
-        wr_u32(out, 0x0c, self.memory);
-        wr_u64(out, 0x10, self.offset);
-        wr_u64(out, 0x18, self.length);
-        wr_u32(out, 0x20, self.flags);
-        wr_u64(out, 0x28, self.dma_offset);
+        idx::zero(&mut out[..MAP_MEMORY_DMA_PAYLOAD_BYTES]);
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.device);
+        idx::put_u32(out, 0x08, self.dma);
+        idx::put_u32(out, 0x0c, self.memory);
+        idx::put_u64(out, 0x10, self.offset);
+        idx::put_u64(out, 0x18, self.length);
+        idx::put_u32(out, 0x20, self.flags);
+        idx::put_u64(out, 0x28, self.dma_offset);
         Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES)
     }
 
@@ -1083,14 +1123,14 @@ impl MapMemoryDmaPayload {
             return Err(Error::BufferTooSmall);
         }
         Ok(Self {
-            client: rd_u32(bytes, 0x00),
-            device: rd_u32(bytes, 0x04),
-            dma: rd_u32(bytes, 0x08),
-            memory: rd_u32(bytes, 0x0c),
-            offset: rd_u64(bytes, 0x10),
-            length: rd_u64(bytes, 0x18),
-            flags: rd_u32(bytes, 0x20),
-            dma_offset: rd_u64(bytes, 0x28),
+            client: idx::u32(bytes, 0x00),
+            device: idx::u32(bytes, 0x04),
+            dma: idx::u32(bytes, 0x08),
+            memory: idx::u32(bytes, 0x0c),
+            offset: idx::u64(bytes, 0x10),
+            length: idx::u64(bytes, 0x18),
+            flags: idx::u32(bytes, 0x20),
+            dma_offset: idx::u64(bytes, 0x28),
         })
     }
 }
@@ -1110,10 +1150,10 @@ impl UnloadingGuestDriverPayload {
         if out.len() < UNLOADING_GUEST_DRIVER_V1_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        zero_slice(&mut out[..UNLOADING_GUEST_DRIVER_V1_BYTES]);
+        idx::zero(&mut out[..UNLOADING_GUEST_DRIVER_V1_BYTES]);
         out[0x00] = u8::from(self.in_pm_transition);
         out[0x01] = u8::from(self.gc6_entering);
-        wr_u32(out, 0x04, self.new_level);
+        idx::put_u32(out, 0x04, self.new_level);
         Ok(UNLOADING_GUEST_DRIVER_V1_BYTES)
     }
 
@@ -1124,35 +1164,40 @@ impl UnloadingGuestDriverPayload {
         Ok(Self {
             in_pm_transition: bytes[0x00] != 0,
             gc6_entering: bytes[0x01] != 0,
-            new_level: rd_u32(bytes, 0x04),
+            new_level: idx::u32(bytes, 0x04),
         })
     }
 }
 
 /// Compact representation of `GSP_SET_SYSTEM_INFO` (`func::GSP_SET_SYSTEM_INFO = 0x48`,
-/// `_nv054780rm` `[A]`, wire size `0x3a8` bytes).
+/// matching 580 `GspSystemInfo` in `open-gpu-kernel-modules` `gsp_static_config.h:172-226`
+/// and `ga10x_gsp::write_system_info`, wire size `0x3a8` bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct GspSetSystemInfo {
-    pub gpu_phys_addr: u64,              // +0x00 (RPC +0x20)
-    pub gpu_phys_fb_addr: u64,           // +0x08 (RPC +0x28)
-    pub gpu_phys_inst_addr: u64,         // +0x10 (RPC +0x30)
-    pub gpu_phys_io_addr: u64,           // +0x18 (RPC +0x38)
-    pub nv_domain_bus_device_func: u64,  // +0x20 (RPC +0x40)
-    pub sim_access_buf_phys_addr: u64,   // +0x28 (RPC +0x48)
-    pub notify_op_shared_surf_addr: u64, // +0x30 (RPC +0x50)
-    pub pcie_power_control_value: u64,   // +0x38 (RPC +0x58)
-    pub pcie_config_bdf: u64,            // +0x40 (RPC +0x60)
-    pub os_tick_freq: u64,               // +0x48 (RPC +0x68)
-    pub max_user_va: u64,                // +0x50..+0x58 (RPC +0x70..+0x78)
-    pub pci_vendor_device_id: u32,       // +0x58 (RPC +0x78)
-    pub pci_sub_id: u32,                 // +0x5c (RPC +0x7c)
-    pub pci_rev_id: u32,                 // +0x60 (RPC +0x80)
-    pub pcie_power_control_present: u32, // +0x64 (RPC +0x84)
-    pub is_passthru: bool,               // +0x68 (RPC +0x88)
-    pub chip_flags: u32,                 // +0x344 (RPC +0x364)
-    pub pci_domain: u16,                 // +0x348 (RPC +0x368)
-    pub gsp_log_timestamp_freq: u64,     // +0x350 (RPC +0x370)
-    pub os_wall_clock_ns: u64,           // +0x398 (RPC +0x3b8)
+    pub gpu_phys_addr: u64,                    // +0x00 (`gpuPhysAddr`)
+    pub gpu_phys_fb_addr: u64,                 // +0x08 (`gpuPhysFbAddr`)
+    pub gpu_phys_inst_addr: u64,               // +0x10 (`gpuPhysInstAddr`)
+    pub gpu_phys_io_addr: u64,                 // +0x18 (`gpuPhysIoAddr`)
+    pub nv_domain_bus_device_func: u64,        // +0x20 (`nvDomainBusDeviceFunc`)
+    pub sim_access_buf_phys_addr: u64,         // +0x28 (`simAccessBufPhysAddr`)
+    pub notify_op_shared_surf_addr: u64,       // +0x30 (`notifyOpSharedSurfacePhysAddr`)
+    pub pcie_atomics_op_mask: u64,             // +0x38 (`pcieAtomicsOpMask`)
+    pub console_mem_size: u64,                 // +0x40 (`consoleMemSize`)
+    pub max_user_va: u64,                      // +0x48 (`maxUserVa`)
+    pub pci_config_mirror_base: u32,           // +0x50 (`pciConfigMirrorBase`)
+    pub pci_config_mirror_size: u32,           // +0x54 (`pciConfigMirrorSize`)
+    pub pci_vendor_device_id: u32,             // +0x58 (`PCIDeviceID`)
+    pub pci_sub_id: u32,                       // +0x5c (`PCISubDeviceID`)
+    pub pci_rev_id: u32,                       // +0x60 (`PCIRevisionID`)
+    pub pcie_atomics_cpl_device_cap_mask: u32, // +0x64 (`pcieAtomicsCplDeviceCapMask`)
+    pub oor_arch: u8,                          // +0x68 (`oorArch`, 0 = X86_64)
+    pub cl_pdb_properties: u64,                // +0x70 (`clPdbProperties`)
+    pub hypervisor_type: u32,                  // +0x344 (`hypervisorType`, 4 = UNKNOWN)
+    pub virtual_config_bits: u16,              // +0x348 (`virtualConfigBits`)
+    pub is_passthru: bool,                     // +0x34a (`bIsPassthru`)
+    pub sys_timer_offset_ns: u64,              // +0x350 (`sysTimerOffsetNs`)
+    pub is_primary: bool,                      // +0x380 (`bIsPrimary`)
+    pub host_page_size: u64,                   // +0x398 (`hostPageSize`)
 }
 
 impl GspSetSystemInfo {
@@ -1160,30 +1205,33 @@ impl GspSetSystemInfo {
         if out.len() < GSP_SET_SYSTEM_INFO_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        zero_slice(&mut out[..GSP_SET_SYSTEM_INFO_BYTES]);
-        wr_u64(out, 0x00, self.gpu_phys_addr);
-        wr_u64(out, 0x08, self.gpu_phys_fb_addr);
-        wr_u64(out, 0x10, self.gpu_phys_inst_addr);
-        wr_u64(out, 0x18, self.gpu_phys_io_addr);
-        wr_u64(out, 0x20, self.nv_domain_bus_device_func);
-        wr_u64(out, 0x28, self.sim_access_buf_phys_addr);
-        wr_u64(out, 0x30, self.notify_op_shared_surf_addr);
-        wr_u64(out, 0x38, self.pcie_power_control_value);
-        wr_u64(out, 0x40, self.pcie_config_bdf);
-        wr_u64(out, 0x48, self.os_tick_freq);
-        wr_u32(out, 0x50, self.max_user_va as u32);
-        wr_u32(out, 0x54, (self.max_user_va >> 32) as u32);
-        wr_u32(out, 0x58, self.pci_vendor_device_id);
-        wr_u32(out, 0x5c, self.pci_sub_id);
-        wr_u32(out, 0x60, self.pci_rev_id);
-        wr_u32(out, 0x64, self.pcie_power_control_present);
-        out[0x68] = u8::from(self.is_passthru);
-        wr_u32(out, 0x344, self.chip_flags);
-        let dom = self.pci_domain.to_le_bytes();
-        out[0x348] = dom[0];
-        out[0x349] = dom[1];
-        wr_u64(out, 0x350, self.gsp_log_timestamp_freq);
-        wr_u64(out, 0x398, self.os_wall_clock_ns);
+        idx::zero(&mut out[..GSP_SET_SYSTEM_INFO_BYTES]);
+        idx::put_u64(out, 0x00, self.gpu_phys_addr);
+        idx::put_u64(out, 0x08, self.gpu_phys_fb_addr);
+        idx::put_u64(out, 0x10, self.gpu_phys_inst_addr);
+        idx::put_u64(out, 0x18, self.gpu_phys_io_addr);
+        idx::put_u64(out, 0x20, self.nv_domain_bus_device_func);
+        idx::put_u64(out, 0x28, self.sim_access_buf_phys_addr);
+        idx::put_u64(out, 0x30, self.notify_op_shared_surf_addr);
+        idx::put_u64(out, 0x38, self.pcie_atomics_op_mask);
+        idx::put_u64(out, 0x40, self.console_mem_size);
+        idx::put_u64(out, 0x48, self.max_user_va);
+        idx::put_u32(out, 0x50, self.pci_config_mirror_base);
+        idx::put_u32(out, 0x54, self.pci_config_mirror_size);
+        idx::put_u32(out, 0x58, self.pci_vendor_device_id);
+        idx::put_u32(out, 0x5c, self.pci_sub_id);
+        idx::put_u32(out, 0x60, self.pci_rev_id);
+        idx::put_u32(out, 0x64, self.pcie_atomics_cpl_device_cap_mask);
+        out[0x68] = self.oor_arch;
+        idx::put_u64(out, 0x70, self.cl_pdb_properties);
+        idx::put_u32(out, 0x344, self.hypervisor_type);
+        let vcb = self.virtual_config_bits.to_le_bytes();
+        out[0x348] = vcb[0];
+        out[0x349] = vcb[1];
+        out[0x34a] = u8::from(self.is_passthru);
+        idx::put_u64(out, 0x350, self.sys_timer_offset_ns);
+        out[0x380] = u8::from(self.is_primary);
+        idx::put_u64(out, 0x398, self.host_page_size);
         Ok(GSP_SET_SYSTEM_INFO_BYTES)
     }
 
@@ -1192,26 +1240,30 @@ impl GspSetSystemInfo {
             return Err(Error::BufferTooSmall);
         }
         Ok(Self {
-            gpu_phys_addr: rd_u64(bytes, 0x00),
-            gpu_phys_fb_addr: rd_u64(bytes, 0x08),
-            gpu_phys_inst_addr: rd_u64(bytes, 0x10),
-            gpu_phys_io_addr: rd_u64(bytes, 0x18),
-            nv_domain_bus_device_func: rd_u64(bytes, 0x20),
-            sim_access_buf_phys_addr: rd_u64(bytes, 0x28),
-            notify_op_shared_surf_addr: rd_u64(bytes, 0x30),
-            pcie_power_control_value: rd_u64(bytes, 0x38),
-            pcie_config_bdf: rd_u64(bytes, 0x40),
-            os_tick_freq: rd_u64(bytes, 0x48),
-            max_user_va: u64::from(rd_u32(bytes, 0x50)) | (u64::from(rd_u32(bytes, 0x54)) << 32),
-            pci_vendor_device_id: rd_u32(bytes, 0x58),
-            pci_sub_id: rd_u32(bytes, 0x5c),
-            pci_rev_id: rd_u32(bytes, 0x60),
-            pcie_power_control_present: rd_u32(bytes, 0x64),
-            is_passthru: bytes[0x68] != 0,
-            chip_flags: rd_u32(bytes, 0x344),
-            pci_domain: u16::from_le_bytes([bytes[0x348], bytes[0x349]]),
-            gsp_log_timestamp_freq: rd_u64(bytes, 0x350),
-            os_wall_clock_ns: rd_u64(bytes, 0x398),
+            gpu_phys_addr: idx::u64(bytes, 0x00),
+            gpu_phys_fb_addr: idx::u64(bytes, 0x08),
+            gpu_phys_inst_addr: idx::u64(bytes, 0x10),
+            gpu_phys_io_addr: idx::u64(bytes, 0x18),
+            nv_domain_bus_device_func: idx::u64(bytes, 0x20),
+            sim_access_buf_phys_addr: idx::u64(bytes, 0x28),
+            notify_op_shared_surf_addr: idx::u64(bytes, 0x30),
+            pcie_atomics_op_mask: idx::u64(bytes, 0x38),
+            console_mem_size: idx::u64(bytes, 0x40),
+            max_user_va: idx::u64(bytes, 0x48),
+            pci_config_mirror_base: idx::u32(bytes, 0x50),
+            pci_config_mirror_size: idx::u32(bytes, 0x54),
+            pci_vendor_device_id: idx::u32(bytes, 0x58),
+            pci_sub_id: idx::u32(bytes, 0x5c),
+            pci_rev_id: idx::u32(bytes, 0x60),
+            pcie_atomics_cpl_device_cap_mask: idx::u32(bytes, 0x64),
+            oor_arch: bytes[0x68],
+            cl_pdb_properties: idx::u64(bytes, 0x70),
+            hypervisor_type: idx::u32(bytes, 0x344),
+            virtual_config_bits: u16::from_le_bytes([bytes[0x348], bytes[0x349]]),
+            is_passthru: bytes[0x34a] != 0,
+            sys_timer_offset_ns: idx::u64(bytes, 0x350),
+            is_primary: bytes[0x380] != 0,
+            host_page_size: idx::u64(bytes, 0x398),
         })
     }
 }
@@ -1270,38 +1322,38 @@ pub fn encode_packed_registry(
     if out.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    zero_slice(&mut out[..total]);
-    wr_u32(out, 0x00, total as u32);
-    wr_u32(out, 0x04, entries.len() as u32);
+    idx::zero(&mut out[..total]);
+    idx::put_u32(out, 0x00, total as u32);
+    idx::put_u32(out, 0x04, entries.len() as u32);
     let mut data_off = 8 + entries.len() * 16;
     for (idx, entry) in entries.iter().enumerate() {
         let eoff = 8 + idx * 16;
         let name_bytes = entry.name.as_bytes();
-        wr_u32(out, eoff, data_off as u32);
-        copy_slice(&mut out[data_off..data_off + name_bytes.len()], name_bytes);
+        idx::put_u32(out, eoff, data_off as u32);
+        idx::copy(&mut out[data_off..data_off + name_bytes.len()], name_bytes);
         out[data_off + name_bytes.len()] = 0;
         data_off += name_bytes.len() + 1;
         match entry.value {
             RegistryValue::Dword(v) => {
                 out[eoff + 4] = RegistryEntryType::Dword as u8;
-                wr_u32(out, eoff + 8, v);
-                wr_u32(out, eoff + 12, 4);
+                idx::put_u32(out, eoff + 8, v);
+                idx::put_u32(out, eoff + 12, 4);
             }
             RegistryValue::Binary(b) => {
                 out[eoff + 4] = RegistryEntryType::Binary as u8;
                 if !b.is_empty() {
-                    wr_u32(out, eoff + 8, data_off as u32);
-                    wr_u32(out, eoff + 12, b.len() as u32);
-                    copy_slice(&mut out[data_off..data_off + b.len()], b);
+                    idx::put_u32(out, eoff + 8, data_off as u32);
+                    idx::put_u32(out, eoff + 12, b.len() as u32);
+                    idx::copy(&mut out[data_off..data_off + b.len()], b);
                     data_off += b.len();
                 }
             }
             RegistryValue::String(s) => {
                 out[eoff + 4] = RegistryEntryType::String as u8;
                 if !s.is_empty() {
-                    wr_u32(out, eoff + 8, data_off as u32);
-                    wr_u32(out, eoff + 12, s.len() as u32);
-                    copy_slice(&mut out[data_off..data_off + s.len()], s);
+                    idx::put_u32(out, eoff + 8, data_off as u32);
+                    idx::put_u32(out, eoff + 12, s.len() as u32);
+                    idx::copy(&mut out[data_off..data_off + s.len()], s);
                     data_off += s.len();
                 }
             }
@@ -1404,13 +1456,13 @@ impl GspPostNocatRecord {
             return Err(Error::BufferTooSmall);
         }
         Ok(Self {
-            timestamp: rd_u64(payload, 0x08),
+            timestamp: idx::u64(payload, 0x08),
             source: payload[0x10],
-            error_code: rd_u32(payload, 0x14),
-            pstate: rd_u32(payload, 0x5c),
-            error_id: rd_u64(payload, 0x60),
-            bugcheck: rd_u32(payload, 0xac),
-            flags: rd_u32(payload, 0xb0),
+            error_code: idx::u32(payload, 0x14),
+            pstate: idx::u32(payload, 0x5c),
+            error_id: idx::u64(payload, 0x60),
+            bugcheck: idx::u32(payload, 0xac),
+            flags: idx::u32(payload, 0xb0),
         })
     }
 }
@@ -1504,6 +1556,7 @@ pub struct ContinuationAssembler {
     received_bytes: usize,
     received_primary: bool,
     primary_status: u32,
+    has_gap: bool,
 }
 
 impl ContinuationAssembler {
@@ -1515,11 +1568,12 @@ impl ContinuationAssembler {
             received_bytes: 0,
             received_primary: false,
             primary_status: RPC_RESULT_SENTINEL,
+            has_gap: false,
         }
     }
 
     pub const fn is_complete(&self) -> bool {
-        self.received_primary && self.received_bytes >= self.expected_payload_len
+        self.received_primary && !self.has_gap && self.received_bytes >= self.expected_payload_len
     }
 
     pub const fn received_bytes(&self) -> usize {
@@ -1538,33 +1592,43 @@ impl ContinuationAssembler {
         self.received_primary
     }
 
+    /// Whether `hdr` is the packet this reassembly waits for: `expected_func` at the start sequence, then
+    /// `CONTINUATION_RECORD` at each next one. Stock `_kgspRpcDrainOneEvent` (`_nv013982rm`) completes a
+    /// wait only on such a match of `function` and `sequence` (`0x6885af5`, `0x6885afe`).
+    pub const fn expects(&self, hdr: &RpcHeader) -> bool {
+        let function = if self.received_primary {
+            func::CONTINUATION_RECORD
+        } else {
+            self.expected_func
+        };
+        hdr.function == function && hdr.sequence == self.expected_seq
+    }
+
     /// Feeds one decoded `(RpcHeader, payload)` packet into `out`, validating function/sequence
-    /// progression (`expected_func @ start_seq`, then `CONTINUATION_RECORD @ start_seq + k`).
+    /// progression ([`Self::expects`]) and preserving the payload span declared by `hdr.length`.
     pub fn push(&mut self, hdr: &RpcHeader, payload: &[u8], out: &mut [u8]) -> Result<bool, Error> {
-        if hdr.sequence != self.expected_seq {
-            return Err(Error::BadLength);
+        let declared_span = hdr.length.saturating_sub(RPC_HEADER_BYTES as u32) as usize;
+        if !self.expects(hdr) {
+            return Err(Error::BadSignature);
         }
+        let had_gap = self.has_gap;
         if !self.received_primary {
-            if hdr.function != self.expected_func {
-                return Err(Error::BadSignature);
-            }
             self.received_primary = true;
             self.primary_status = hdr.rpc_result;
-        } else if hdr.function != func::CONTINUATION_RECORD {
-            return Err(Error::BadSignature);
         }
         let rem = self
             .expected_payload_len
             .saturating_sub(self.received_bytes);
-        let take = payload.len().min(rem);
+        let take = if had_gap { 0 } else { payload.len().min(rem) };
         if self.received_bytes + take > out.len() {
             return Err(Error::BufferTooSmall);
         }
-        copy_slice(
+        idx::copy(
             &mut out[self.received_bytes..self.received_bytes + take],
             &payload[..take],
         );
         self.received_bytes += take;
+        self.has_gap = had_gap || payload.len() < declared_span;
         self.expected_seq = self.expected_seq.wrapping_add(1);
         Ok(self.is_complete())
     }
@@ -1754,8 +1818,8 @@ mod tests {
         let (dec_amem, num_ptes) = AllocMemoryHeader::decode(&buf[..n]).unwrap();
         assert_eq!(dec_amem, amem);
         assert_eq!(num_ptes, 2);
-        assert_eq!(rd_u64(&buf, 0x38), 0x0012_3456);
-        assert_eq!(rd_u64(&buf, 0x40), 0x0012_3457);
+        assert_eq!(idx::u64(&buf, 0x38), 0x0012_3456);
+        assert_eq!(idx::u64(&buf, 0x40), 0x0012_3457);
 
         // 3. MAP_MEMORY_DMA (0x0e, 0x38 bytes, _nv054844rm)
         let mdma = MapMemoryDmaPayload {
@@ -1785,19 +1849,33 @@ mod tests {
             unload
         );
 
-        // 5. GSP_SET_SYSTEM_INFO (0x48, 0x3a8 bytes, _nv054780rm)
+        // 5. GSP_SET_SYSTEM_INFO (0x48, 0x3a8 bytes, 580 GspSystemInfo)
         let si = GspSetSystemInfo {
             gpu_phys_addr: 0xfb00_0000,
             gpu_phys_fb_addr: 0x100_0000_0000,
-            pci_vendor_device_id: 0x2684_10de,
-            pci_domain: 0x0001,
             max_user_va: 0x0000_7fff_ffff_0000,
-            gsp_log_timestamp_freq: 1_000_000_000,
+            pci_config_mirror_base: 0x0008_8000,
+            pci_config_mirror_size: 0x0000_1000,
+            pci_vendor_device_id: 0x2684_10de,
+            oor_arch: 0,
+            cl_pdb_properties: 1,
+            hypervisor_type: 4,
+            virtual_config_bits: 0x0001,
             is_passthru: true,
+            sys_timer_offset_ns: 1_000_000_000,
+            is_primary: true,
+            host_page_size: 0x1000,
             ..GspSetSystemInfo::default()
         };
         let n = si.encode(&mut buf).unwrap();
         assert_eq!(n, GSP_SET_SYSTEM_INFO_BYTES);
+        assert_eq!(idx::u64(&buf, 0x48), si.max_user_va);
+        assert_eq!(idx::u32(&buf, 0x50), 0x0008_8000);
+        assert_eq!(idx::u32(&buf, 0x54), 0x0000_1000);
+        assert_eq!(buf[0x68], 0);
+        assert_eq!(buf[0x34a], 1);
+        assert_eq!(buf[0x380], 1);
+        assert_eq!(idx::u64(&buf, 0x398), 0x1000);
         assert_eq!(GspSetSystemInfo::decode(&buf[..n]).unwrap(), si);
 
         // 6. SET_REGISTRY (0x49, _nv000813rm + _nv053902rm)
@@ -1812,23 +1890,23 @@ mod tests {
             },
         ];
         let n = encode_packed_registry(&entries, &mut buf).unwrap();
-        assert_eq!(rd_u32(&buf, 0), n as u32);
-        assert_eq!(rd_u32(&buf, 4), 2);
+        assert_eq!(idx::u32(&buf, 0), n as u32);
+        assert_eq!(idx::u32(&buf, 4), 2);
         assert_eq!(buf[8 + 4], RegistryEntryType::Dword as u8);
-        assert_eq!(rd_u32(&buf, 8 + 8), 1);
-        assert_eq!(rd_u32(&buf, 8 + 12), 4);
+        assert_eq!(idx::u32(&buf, 8 + 8), 1);
+        assert_eq!(idx::u32(&buf, 8 + 12), 4);
         assert_eq!(buf[24 + 4], RegistryEntryType::String as u8);
-        assert_eq!(rd_u32(&buf, 24 + 12), 4);
+        assert_eq!(idx::u32(&buf, 24 + 12), 4);
 
         // 7. GSP_POST_NOCAT_RECORD (0x1020, _nv013982rm)
         let mut nocat = [0u8; GSP_POST_NOCAT_RECORD_MIN_BYTES];
-        wr_u64(&mut nocat, 0x08, 0x1122_3344_5566_7788);
+        idx::put_u64(&mut nocat, 0x08, 0x1122_3344_5566_7788);
         nocat[0x10] = 2;
-        wr_u32(&mut nocat, 0x14, 0x65);
-        wr_u32(&mut nocat, 0x5c, 8);
-        wr_u64(&mut nocat, 0x60, 0xabcd_ef01);
-        wr_u32(&mut nocat, 0xac, 0x77);
-        wr_u32(&mut nocat, 0xb0, 0x1);
+        idx::put_u32(&mut nocat, 0x14, 0x65);
+        idx::put_u32(&mut nocat, 0x5c, 8);
+        idx::put_u64(&mut nocat, 0x60, 0xabcd_ef01);
+        idx::put_u32(&mut nocat, 0xac, 0x77);
+        idx::put_u32(&mut nocat, 0xb0, 0x1);
         let dec = GspPostNocatRecord::decode(&nocat).unwrap();
         assert_eq!(dec.timestamp, 0x1122_3344_5566_7788);
         assert_eq!(dec.source, 2);
@@ -1867,6 +1945,72 @@ mod tests {
         assert!(asm.is_complete());
         assert_eq!(asm.primary_status(), NvStatus::OK);
         assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn continuation_assembler_never_fills_a_short_declared_span_from_later_bytes() {
+        let mut asm = ContinuationAssembler::new(0x1234, 7, 4);
+        let mut out = [0u8; 4];
+        let primary = RpcHeader::request(0x1234, 4, 7, 0);
+        assert!(!asm.push(&primary, b"AB", &mut out).unwrap());
+        let continuation = RpcHeader::continuation(2, 8);
+        assert!(
+            !asm.push(&continuation, b"CD", &mut out).unwrap(),
+            "assembler completed with shifted bytes {:?}",
+            out
+        );
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 2);
+        assert_eq!(&out[..2], b"AB");
+    }
+
+    #[test]
+    fn continuation_assembler_keeps_a_short_continuation_gap() {
+        let mut asm = ContinuationAssembler::new(0x1234, 20, 6);
+        let mut out = [0xEE; 6];
+        let primary = RpcHeader::request(0x1234, 2, 20, 0);
+        assert!(!asm.push(&primary, b"AB", &mut out).unwrap());
+        let short_cont = RpcHeader::continuation(4, 21);
+        assert!(!asm.push(&short_cont, b"CD", &mut out).unwrap());
+        let later_cont = RpcHeader::continuation(2, 22);
+        assert!(!asm.push(&later_cont, b"EF", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        assert_eq!(&out, b"ABCD\xee\xee");
+    }
+
+    #[test]
+    fn continuation_assembler_keeps_over_declared_bytes_incomplete() {
+        let mut asm = ContinuationAssembler::new(0x1234, 30, 4);
+        let mut out = [0u8; 4];
+        let primary = RpcHeader::request(0x1234, 6, 30, 0);
+        assert!(!asm.push(&primary, b"ABCD", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        let continuation = RpcHeader::continuation(2, 31);
+        assert!(
+            !asm.push(&continuation, b"EF", &mut out).unwrap(),
+            "a later continuation must not clear the over-declaration gap"
+        );
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        assert_eq!(&out, b"ABCD");
+    }
+
+    #[test]
+    fn continuation_header_matches_stock_rpc_c() {
+        let hdr = RpcHeader::continuation(0x1234, 99);
+        let mut raw = [0xffu8; RPC_HEADER_BYTES];
+        hdr.encode(&mut raw).unwrap();
+        let dec = RpcHeader::decode(&raw).unwrap();
+        assert_eq!(dec.header_version, RPC_HEADER_VERSION);
+        assert_eq!(dec.signature, RPC_SIGNATURE);
+        assert_eq!(dec.length, RPC_HEADER_BYTES as u32 + 0x1234);
+        assert_eq!(dec.function, func::CONTINUATION_RECORD);
+        assert_eq!(dec.rpc_result, 0);
+        assert_eq!(dec.rpc_result_private, 0);
+        assert_eq!(dec.sequence, 99);
+        assert_eq!(dec.cpu_rm_gfid, 0);
     }
 
     #[test]
@@ -2029,5 +2173,72 @@ mod tests {
         ring2.consume(4);
         assert_eq!(ring2.read_ptr, 12);
         assert_eq!(ring2.free_pages(), 4);
+    }
+    #[test]
+    fn gsp_rm_headers_reject_bad_sizes_and_short_bodies() {
+        let ctrl = RmControlHeader {
+            client: 1,
+            object: 2,
+            cmd: 3,
+            status: 0,
+            params_size: 4,
+        };
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            ctrl.encode(&[1, 2, 3], &mut buf),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(
+            ctrl.encode(&[1, 2, 3, 4], &mut [0u8; 8]),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(
+            RmControlHeader::decode(&[0u8; 8]),
+            Err(Error::BufferTooSmall)
+        );
+        let mut short_body = [0u8; RM_CONTROL_HEADER_BYTES];
+        idx::put_u32(&mut short_body, 0x10, 16);
+        assert_eq!(RmControlHeader::decode(&short_body), Err(Error::BadLength));
+
+        let alloc = RmAllocHeader {
+            client: 1,
+            parent: 2,
+            object: 3,
+            class: 4,
+            status: 0,
+            params_size: 2,
+        };
+        assert_eq!(alloc.encode(&[1], &mut buf), Err(Error::BufferTooSmall));
+        assert_eq!(RmAllocHeader::decode(&[0u8; 4]), Err(Error::BufferTooSmall));
+        let mut short_body = [0u8; RM_ALLOC_HEADER_BYTES];
+        idx::put_u32(&mut short_body, 0x14, 16);
+        assert_eq!(RmAllocHeader::decode(&short_body), Err(Error::BadLength));
+    }
+    #[test]
+    fn alloc_memory_v30_layout_matches_live_620_capture() {
+        crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+        let pages = [0x0000_0000_1234_5000u64];
+        let hdr = AllocMemoryHeader {
+            client: 0xc1e0_000a,
+            device: 0xcaf0_0000,
+            memory: 0xcaf0_0002,
+            class: 0x81,
+            flags: 0x4c00_0000,
+            pte_adjust: 0,
+            format: 6,
+            length: 0x1000,
+            page_count: 1,
+        };
+        let mut buf = [0u8; 0x48];
+        let n = hdr.encode(&pages, &mut buf).unwrap();
+        assert_eq!(n, 0x48);
+        assert_eq!(idx::u32(&buf, 0x2c), 0x1000);
+        assert_eq!(idx::u32(&buf, 0x30), u32::MAX);
+        assert_eq!(u16::from_le_bytes([buf[0x3a], buf[0x3b]]), 1);
+        assert_eq!(idx::u64(&buf, 0x40), 0x12345);
+        let (dec, num_ptes) = AllocMemoryHeader::decode(&buf[..n]).unwrap();
+        assert_eq!(dec, hdr);
+        assert_eq!(num_ptes, 1);
+        crate::profile::set_thread_override(None);
     }
 }

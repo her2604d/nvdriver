@@ -52,12 +52,78 @@ pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
 ];
 const GRCE_SHARED: u32 = 1 << 30;
 const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
-fn register_unreadable(word: u32) -> bool {
+pub(crate) fn register_unreadable(word: u32) -> bool {
     word == u32::MAX || word >> 20 == 0xbad
 }
 
 /// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
 pub const ENGINES_BYTES: usize = 340;
+
+/// P4 class-bearing CEs and their graphics peers in the discovered FIFO table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp104Topology {
+    pub(crate) present: u8,
+    graphics: u8,
+}
+
+impl Gp104Topology {
+    /// _nv018962rm with the GP104 OBJCE property and HAL selections. +45b is
+    /// set, +462 is clear, +278 reports both directions and +2f0 returns zero.
+    /// _nv019004rm reads the two selectors and the GRCE shared bit from 0x104034.
+    pub(crate) fn caps(self, instance: u32, config: u32) -> u16 {
+        // Callers enumerate GP104's six class-bearing CE descriptors.
+        let graphics = self.graphics & (1 << instance) != 0;
+        // Each of the two GRCE selectors has a shared flag in bit 3 of its byte.
+        let shared =
+            graphics && instance < GRCE_COUNT as u32 && config & (8 << (instance * 8)) != 0;
+        let selected = config & 7 == instance || (config >> 8) & 7 == instance;
+        0x03e0 | u16::from(graphics) | (u16::from(shared || selected) << 1)
+    }
+}
+
+impl Gp104Topology {
+    /// Read the GP104 PFIFO table before publishing its copy engines to RM.
+    #[inline(never)]
+    pub fn read(
+        io: &mut impl crate::gpu::registers::RegisterIo,
+        table: &mut crate::mmu::engine_discovery::Topology,
+    ) -> Result<Self, crate::mmu::engine_discovery::Error> {
+        use crate::mmu::engine_discovery::{Error, Profile};
+        table.read_into_for(io, crate::gpu::RuntimeVariant::PfMonolithic, Profile::Gp104)?;
+        let masks = &table.runlist_masks[..usize::from(table.pbdma_count)];
+        if masks.is_empty() || masks.iter().copied().any(register_unreadable) {
+            return Err(Error::NoPbdma);
+        }
+        let mut graphics_runlist = None;
+        let mut copy_runlists = [None; 6];
+        for row in table.engines_for(Profile::Gp104) {
+            let row = row?;
+            if row.descriptor == crate::gpu::clock_gating::GRAPHICS_DESCRIPTOR {
+                graphics_runlist.get_or_insert(row.runlist);
+            } else if let Some(slot) =
+                copy_runlists.get_mut(row.descriptor.wrapping_sub(class_db::ENGINE_COPY) as usize)
+            {
+                slot.get_or_insert(row.runlist);
+            }
+        }
+        let mut topology = Self {
+            present: 0,
+            graphics: 0,
+        };
+        for (i, runlist) in copy_runlists.into_iter().enumerate() {
+            if let Some(runlist) = runlist {
+                topology.present |= 1 << i;
+                // _nv018998rm requires the same runlist and a matching first PBDMA.
+                // PFIFO assigns lanes by runlist. Both rows have passed the nonempty
+                // lane check, so any lane selected for CE is also a GR lane.
+                if graphics_runlist == Some(runlist) {
+                    topology.graphics |= 1 << i;
+                }
+            }
+        }
+        Ok(topology)
+    }
+}
 
 /// The PCE-LCE words of the first copy-engine shim as read from the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,6 +302,49 @@ impl CeMapping {
     pub const fn grce_shared(&self, lce: usize) -> bool {
         lce < GRCE_COUNT && (self.grce[lce] & GRCE_SHARED) != 0
     }
+
+    /// Returns the bitmask of physical copy engines (PCE `0..9`) backing logical copy engine
+    /// `lce`, following GRCE sharing when `lce < GRCE_COUNT` and `GRCE_SHARED` is set.
+    pub fn pce_mask_for_lce(&self, lce: usize) -> u32 {
+        if lce >= LCE_COUNT {
+            return 0;
+        }
+        let target = if self.grce_shared(lce) {
+            (self.grce[lce] & 0xf) as usize
+        } else {
+            lce
+        };
+        if target >= LCE_COUNT {
+            return 0;
+        }
+        let mut mask = 0u32;
+        let mut pce = 0usize;
+        while pce < PCE_COUNT {
+            if (self.pce2lce[pce] & 0xf) as usize == target {
+                mask |= 1u32 << pce;
+            }
+            pce += 1;
+        }
+        mask
+    }
+
+    /// Returns `true` when `lce` shares its physical PCE(s) with another LCE via `GRCE_CONFIG`.
+    pub fn is_lce_shared(&self, lce: usize) -> bool {
+        if lce >= LCE_COUNT {
+            return false;
+        }
+        if self.grce_shared(lce) {
+            return true;
+        }
+        let mut g = 0usize;
+        while g < GRCE_COUNT {
+            if g != lce && self.grce_shared(g) && (self.grce[g] & 0xf) as usize == lce {
+                return true;
+            }
+            g += 1;
+        }
+        false
+    }
 }
 
 /// The class database after KernelCE StateLoad.
@@ -311,11 +420,16 @@ pub static ENGINE_TABLE: [(u32, u32, bool, u32); 57] = [
 /// for each valid table entry whose engine descriptor still owns a class record. Words
 /// after the list are not written.
 pub fn engines(stage: Stage, params: &mut [u8]) -> NvStatus {
+    engines_for_arch([0x140, 0, 0], stage, params)
+}
+
+pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvStatus {
     let mut count = 0usize;
     // By reference: iterating the table by value copies it with a memcpy call, which the
     // kernel build of this crate does not link.
     for (_, descriptor, valid, reported) in ENGINE_TABLE.iter() {
-        if !valid || !class_db::records(stage).any(|(_, engine)| engine == *descriptor) {
+        if !valid || !class_db::stage_records(arch, stage).any(|(_, engine)| engine == *descriptor)
+        {
             continue;
         }
         let offset = 4 + 4 * count;
@@ -377,6 +491,52 @@ mod tests {
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(params, [0xa5; ENGINES_BYTES - 1]);
+    }
+
+    #[test]
+    fn tegra194_keeps_the_legacy_video_engine_list() {
+        let mut block = [0xa5; ENGINES_BYTES];
+        assert_eq!(
+            engines_for_arch([0x150, 0, 0], Stage::Constructed, &mut block),
+            status::OK
+        );
+        let count = u32::from_le_bytes(block[..4].try_into().unwrap()) as usize;
+        let ids = &block[4..4 + 4 * count];
+        for id in [0x13u32, 0x1b, 0x1c, 0x1d] {
+            assert!(ids.as_chunks::<4>().0.contains(&id.to_le_bytes()));
+        }
+    }
+
+    #[test]
+    fn gm107_engine_list_matches_stock_gtx_850m() {
+        // NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 under stock 580.178.04, 10de:1391.
+        let arch = [0x110, 7, 0xa2];
+        let fuse = DisplayFuse { jtag: 2, fuse: 1 };
+        let mut block = [0u8; ENGINES_BYTES];
+        let loaded = stage(fuse, &CeMapping::default_for_arch(arch).unwrap());
+        assert_eq!(engines_for_arch(arch, loaded, &mut block), status::OK);
+        let word =
+            |index: usize| u32::from_le_bytes(block[4 * index..4 * index + 4].try_into().unwrap());
+        assert_eq!(word(0), 7);
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7].map(word),
+            [0x1, 0x9, 0xb, 0x13, 0x1b, 0x22, 0x26]
+        );
+    }
+
+    #[test]
+    fn gp104_shared_flags_only_apply_to_the_two_grce_selectors() {
+        let topology = Gp104Topology {
+            present: 0x3f,
+            graphics: 0x3f,
+        };
+        // Both selectors point at CE5. Set bit 3 in all four bytes.
+        let config = 0x0808_0d0d;
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(|i| topology.caps(i, config)),
+            [0x3e3, 0x3e3, 0x3e1, 0x3e1, 0x3e1, 0x3e3]
+        );
+        assert_eq!(topology.caps(5, 0x0808_0c0c), 0x3e1);
     }
 
     #[test]

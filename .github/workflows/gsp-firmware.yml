@@ -1,0 +1,68 @@
+name: Persistent GSP firmware
+
+on:
+  pull_request:
+    paths:
+      - 'kernel-open/nvidia/firmware_store.h'
+      - 'kernel-open/nvidia/gpu_owner.c'
+      - 'tools/install_gsp_firmware.py'
+      - 'tests/firmware-store/**'
+      - 'tests/offline/test_gsp_firmware_store.py'
+      - 'packaging/arch/51-nvdriver-firmware.conf'
+      - '.github/workflows/gsp-firmware.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'kernel-open/nvidia/firmware_store.h'
+      - 'kernel-open/nvidia/gpu_owner.c'
+      - 'tools/install_gsp_firmware.py'
+      - 'tests/firmware-store/**'
+      - 'tests/offline/test_gsp_firmware_store.py'
+      - 'packaging/arch/51-nvdriver-firmware.conf'
+      - '.github/workflows/gsp-firmware.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware-store:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.10', '3.12']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test production lookup, installer and early-boot files
+        run: python3 tests/offline/test_gsp_firmware_store.py
+      - name: Stage official R580 and R620 release archives
+        if: matrix.python == '3.12'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          for version in 580.178.04 620.70.06; do
+            asset="nvidia-linux-x86_64-$version-firmware.tar.zst"
+            gh release download "linux-v$version" --repo nvdriver/nvdriver-firmware \
+              --pattern "$asset" --pattern "$asset.sha256" --dir "$work"
+            (cd "$work" && sha256sum --check "$asset.sha256")
+            mkdir "$work/$version"
+            tar --zstd -xf "$work/$asset" -C "$work/$version"
+          done
+          python3 tools/install_gsp_firmware.py --destdir "$work/package" \
+            "$work/580.178.04" "$work/620.70.06"
+          for version in 580.178.04 620.70.06; do
+            for image in gsp_tu10x.bin gsp_ga10x.bin; do
+              staged="$work/package/usr/lib/firmware/nvdriver/$version/$image"
+              cmp "$work/$version/files/firmware/$image" "$staged"
+              readelf -p .fwversion "$staged" | grep -F "$version"
+            done
+          done

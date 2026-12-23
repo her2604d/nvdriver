@@ -178,6 +178,18 @@ pub const fn stop_by_reset_after_refused_start(transport_failed: bool) -> bool {
     transport_failed
 }
 
+/// Returns whether PMU teardown cleanup may unmap deferred PMU surfaces and release the
+/// PMU address space (`pmu_bar2::Space::release`).
+///
+/// Confirmed PMU stop (`pmu_stopped`) and no unconfirmed fan stop (`!fan_stop_unconfirmed`)
+/// are always required before unmapping deferred surfaces or clearing address-space
+/// descriptors (instance block and surface descriptors can remain initialized even when
+/// `pmu_bar2::Space::in_use()` is false).
+#[must_use]
+pub const fn cleanup_may_release_mappings(pmu_stopped: bool, fan_stop_unconfirmed: bool) -> bool {
+    pmu_stopped && !fan_stop_unconfirmed
+}
+
 #[cfg(test)]
 #[path = "pmu_unload_tests.rs"]
 mod tests;

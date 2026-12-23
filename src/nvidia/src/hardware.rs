@@ -2,6 +2,13 @@
 //! Provenance: abi/hardware; original580.178.04 ELF and packaged product matrix.
 #[rustfmt::skip]
 mod generated;
+#[rustfmt::skip]
+mod device_names;
+#[cfg(test)]
+#[rustfmt::skip]
+mod device_name_vectors;
+#[cfg(test)]
+mod device_name_tests;
 pub use generated::{CHIPS, LEGACY, PRODUCTS};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -53,6 +60,26 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         subdevice: None,
         name: "NVIDIA CMP 100-210 (GV100 Unlocked)",
         route: Route::Proprietary,
+    },
+    // CMP 100-200 (pci.ids `1d83  GV100 [CMP 100-200]`): 6 GB HBM2.
+    // It has no row in the 580.178.04 product matrix, so it is admitted here.
+    Product {
+        device: 0x1d83,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 100-200 (GV100 Unlocked)",
+        route: Route::Proprietary,
+    },
+    // Tesla T10 16GB (pci.ids `1e37  TU102GL [Tesla T10 16GB / GRID RTX T10-2/T10-4/T10-8]`,
+    // subsystems 10de:1304/1370). Headless datacenter TU102GL, same silicon and GSP route as the
+    // Quadro RTX 6000 (0x1e30); it has no row in the 580.178.04 product matrix, so without this
+    // entry KernelGpu::prepare ends the probe in -ENODEV after BAR setup.
+    Product {
+        device: 0x1e37,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA Tesla T10 16GB",
+        route: Route::BothGsp,
     },
     // Second CMP 100-210 PCI ID (pci.ids `1df4  GV100 [CMP 100-210]`, #399). Like 0x1d84 it
     // has no row in the 580.178.04 product matrix, so it is admitted from this list only.
@@ -135,14 +162,113 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         name: "NVIDIA P102-100 (GP102 Unlocked)",
         route: Route::Proprietary,
     },
+    // NVIDIA GB10 / GB20B (shipping DGX Spark P4242 reports subsystem 10de:0000, whereas
+    // the pinned 580.178.04 product matrix only lists 10de:21ec; without this fallback
+    // KernelGpu::prepare rejects shipping DGX Spark silicon with -ENODEV).
+    Product {
+        device: 0x2e12,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GB10",
+        route: Route::OpenOnly,
+    },
 ];
+
+/// Post-580.178.04 products that do not exist in the hash-pinned fixtures.
+///
+/// `abi/hardware/{provenance,product-matrix,chip-tuples,pci-blacklist}.json`
+/// remain the untouched 580.178.04 `nv-kernel.o_binary` baseline. Entries here
+/// are consulted only after the pinned tables, so existing IDs keep precedence.
+///
+/// NVIDIA 620.85.02 userspace / R620 driver release:
+/// - `10de:2f06` = GB205 GeForce RTX 5060 (live silicon: GALAX `1b4c:2294`,
+///   VBIOS `98.05.5F.00.C7`, 8 GiB; GSP-RM boot verified with R620).
+pub const POST_580_PRODUCTS: &[Product] = &[Product {
+    device: 0x2f06,
+    subvendor: None,
+    subdevice: None,
+    name: "NVIDIA GeForce RTX 5060",
+    route: Route::OpenOnly,
+}];
+
+/// Post-580.178.04 chip tuples kept outside the pinned 113-entry `CHIPS`
+/// factory gate. `CHIPS` and `chip_dispatch` stay byte-for-byte the original
+/// 580.178.04 dispatch table; runtime admission consults this overlay too.
+///
+/// R620 620.85.02: `(arch 0x1b, impl 0x0a)` = GB205 (RTX 5060 `10de:2f06`).
+pub const POST_580_CHIPS: &[ChipTuple] = &[ChipTuple {
+    architecture: 0x1b,
+    implementation: 0x0a,
+    soc: 0,
+}];
+
+/// The board name stock prints as `Model:` in `/proc/driver/nvidia/gpus/<bdf>/information`:
+/// `rm_get_device_name` of 580.178.04 (`0x06ed6330`) [D].
+///
+/// It walks its own `.rodata` table (`device_names.rs`, 6,793 rows, extracted and checked by
+/// `tools/generate_device_names.py`) in table order. A row of `device` with both subsystem
+/// IDs 0 sets the candidate and the walk goes on; a row whose subsystem vendor and device
+/// both match returns its name at once; otherwise the last candidate, or `"Unknown"`.
+///
+/// This is not [`product`]: that one searches the packaged product matrix
+/// (`abi/hardware/product-matrix.json`), whose rows and names differ from the RM table for
+/// many boards (vGPU profiles, OEM Quadro variants, Tesla M10), and keeps the CMP unlock rows.
+/// Stock uses this table for the procfs name, so the two lookups stay separate.
+/// Devices with no 580.178.04 row fall back to `POST_580_PRODUCTS`.
+pub fn device_name(device: u16, subvendor: u16, subdevice: u16) -> &'static str {
+    let mut name = None;
+    for &(row_device, row_subvendor, row_subdevice, row_name) in &device_names::DEVICE_NAMES {
+        if row_device != device {
+            continue;
+        }
+        if row_subvendor == 0 && row_subdevice == 0 {
+            name = Some(row_name);
+        } else if row_subvendor == subvendor && row_subdevice == subdevice {
+            name = Some(row_name);
+            break;
+        }
+    }
+    if let Some(name) = name
+        .and_then(|index| device_names::NAMES.get(usize::from(index)))
+        .copied()
+    {
+        return name;
+    }
+    if let Some(p) = POST_580_PRODUCTS.iter().find(|p| p.device == device) {
+        return p.name;
+    }
+    // Shipping DGX Spark P4242 reports 10de:2e12 with subsystem 10de:0000 while keeping
+    // pinned 580.178.04 lookup vectors (such as 0xffff:0xffff -> "Unknown") intact.
+    if device == 0x2e12 && subvendor == 0x10de && subdevice == 0 {
+        return "NVIDIA GB10";
+    }
+    "Unknown"
+}
 
 /// Product listing is scope metadata, not proof the replacement can drive this GPU.
 pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static Product> {
     let mut generic = None;
-    for p in &PRODUCTS {
+    // Keep the original cheap early exact match for the first device group.
+    // Generic matches still fall through, since a later specific row wins.
+    if device == PRODUCTS[0].device {
+        for p in &PRODUCTS {
+            if p.device != device {
+                break;
+            }
+            if (p.subvendor.is_some() || p.subdevice.is_some())
+                && p.subvendor.is_none_or(|v| v == subvendor)
+                && p.subdevice.is_none_or(|v| v == subdevice)
+            {
+                return Some(p);
+            }
+        }
+    }
+    let index = &generated::PRODUCT_INDEX;
+    let first = index.partition_point(|&i| PRODUCTS[usize::from(i)].device < device);
+    for &i in &index[first..] {
+        let p = &PRODUCTS[usize::from(i)];
         if p.device != device {
-            continue;
+            break;
         }
         if p.subvendor.is_none() && p.subdevice.is_none() {
             generic = Some(p)
@@ -155,7 +281,10 @@ pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static P
     if generic.is_some() {
         return generic;
     }
-    CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == device)
+    CMP_UNLOCK_PRODUCTS
+        .iter()
+        .chain(POST_580_PRODUCTS.iter())
+        .find(|p| p.device == device)
 }
 /// Original rm_is_supported_pci_device legacy blacklist. Unknown current IDs may pass.
 pub fn pci_admitted(
@@ -172,11 +301,20 @@ pub fn pci_admitted(
     if CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == device) {
         return true;
     }
-    !LEGACY.iter().any(|r| {
-        r.device == device
-            && r.branch != 0
+    let index = &generated::LEGACY_INDEX;
+    let first = index.partition_point(|&i| LEGACY[usize::from(i)].device < device);
+    for &i in &index[first..] {
+        let r = &LEGACY[usize::from(i)];
+        if r.device != device {
+            break;
+        }
+        if r.branch != 0
             && (r.subdevice == 0 || (r.subdevice == subdevice && r.subvendor == subvendor))
-    })
+        {
+            return false;
+        }
+    }
+    true
 }
 pub fn soc_key(boot0: u32) -> u32 {
     let a = (boot0 >> 8) & 255;
@@ -203,6 +341,25 @@ pub fn chip_dispatch(boot0: u32, boot42: u32, factory_slots: &[bool; 113]) -> Op
                 }
         })
         .map(|(i, _)| i)
+}
+
+/// Runtime chip-tuple admission: the exact 580.178.04 `CHIPS` gate plus the
+/// post-580 overlay. `chip_dispatch` itself stays the untouched factory-slot
+/// dispatch of the original 113-entry table.
+pub fn runtime_chip_admitted(boot0: u32, boot42: u32) -> bool {
+    let architecture = (boot42 >> 24) & 63;
+    let implementation = (boot42 >> 20) & 15;
+    let soc = soc_key(boot0);
+    CHIPS.iter().chain(POST_580_CHIPS.iter()).any(|t| {
+        if t.soc == 0 {
+            boot42 != 0
+                && t.architecture != 0
+                && t.architecture == architecture
+                && t.implementation == implementation
+        } else {
+            t.soc == soc
+        }
+    })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootRegisters {
@@ -333,6 +490,63 @@ pub const REMAINING_COVERAGE: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stable_indexes_preserve_all_original_admission_and_product_precedence() {
+        fn old_product(d: u16, v: u16, s: u16) -> Option<&'static Product> {
+            let mut generic = None;
+            for p in &PRODUCTS {
+                if p.device != d {
+                    continue;
+                }
+                if p.subvendor.is_none() && p.subdevice.is_none() {
+                    generic = Some(p);
+                } else if p.subvendor.is_none_or(|x| x == v) && p.subdevice.is_none_or(|x| x == s) {
+                    return Some(p);
+                }
+            }
+            generic
+                .or_else(|| CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == d))
+                .or_else(|| POST_580_PRODUCTS.iter().find(|p| p.device == d))
+        }
+        fn check(d: u16, v: u16, s: u16) {
+            match (product(d, v, s), old_product(d, v, s)) {
+                (Some(a), Some(b)) => {
+                    // The unlocked fallback is a const slice, so identical
+                    // promoted values need not have pointer identity across
+                    // call sites in debug builds. Compare every public field.
+                    assert_eq!(
+                        (a.device, a.subvendor, a.subdevice, a.name, a.route),
+                        (b.device, b.subvendor, b.subdevice, b.name, b.route),
+                        "device {d:#x}"
+                    );
+                    if PRODUCTS.iter().any(|p| core::ptr::eq(p, b)) {
+                        assert!(core::ptr::eq(a, b), "source row precedence {d:#x}");
+                    }
+                }
+                (None, None) => {}
+                _ => panic!("product mismatch {d:#x}"),
+            }
+            let old = d > 0x1f
+                && (CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == d)
+                    || !LEGACY.iter().any(|r| {
+                        r.device == d
+                            && r.branch != 0
+                            && (r.subdevice == 0 || (r.subdevice == s && r.subvendor == v))
+                    }));
+            assert_eq!(pci_admitted(3, 2, 0x10de, d, v, s), old);
+        }
+        for d in 0..=u16::MAX {
+            check(d, 0, 0);
+            check(d, 0xffff, 0xffff);
+        }
+        for p in &PRODUCTS {
+            check(p.device, p.subvendor.unwrap_or(0), p.subdevice.unwrap_or(0));
+        }
+        for r in &LEGACY {
+            check(r.device, r.subvendor, r.subdevice);
+        }
+    }
+
     #[test]
     fn matrix_specificity_and_scope() {
         assert_eq!(PRODUCTS.len(), 1129);
@@ -568,6 +782,72 @@ mod tests {
         assert!(!PRODUCTS.iter().any(|p| p.device == 0x1b07));
     }
     #[test]
+    fn cmp_100_200_pci_id_unlocked() {
+        // CMP 100-200 (0x1d83, GV100, 6 GB HBM2) is not in the pinned 580.178.04 product
+        // matrix or its legacy blacklist; without the entry the probe ends in -ENODEV.
+        let card = product(0x1d83, 0x10de, 0x12b5).expect("CMP 100-200 product entry");
+        assert_eq!(card.name, "NVIDIA CMP 100-200 (GV100 Unlocked)");
+        assert_eq!(card.route, Route::Proprietary);
+        assert!(pci_admitted(3, 2, 0x10de, 0x1d83, 0x10de, 0x12b5));
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x1d83));
+        assert!(!LEGACY.iter().any(|r| r.device == 0x1d83));
+        assert_eq!(
+            CMP_UNLOCK_PRODUCTS
+                .iter()
+                .filter(|p| p.device == 0x1d83)
+                .count(),
+            1
+        );
+    }
+    #[test]
+    fn tu102_quadro_products_and_names() {
+        // Quadro RTX 6000 (10de:1e30) as in the TU102 VFIO guest: subsystem 10de:12ba has no
+        // specific row and falls back to the generic product; the 8000 rows match subsystem
+        // 0x129e; TITAN RTX (1e02) is the third TU102 workstation/consumer product.
+        let rtx6000 = product(0x1e30, 0x10de, 0x12ba).expect("Quadro RTX 6000");
+        assert_eq!(rtx6000.name, "Quadro RTX 6000");
+        assert_eq!(rtx6000.route, Route::BothGsp);
+        assert!(pci_admitted(3, 0, 0x10de, 0x1e30, 0x10de, 0x12ba));
+        let rtx8000 = product(0x1e30, 0x10de, 0x129e).expect("Quadro RTX 8000");
+        assert_eq!(rtx8000.name, "Quadro RTX 8000");
+        assert_eq!(rtx8000.route, Route::BothGsp);
+        let rtx6000_1e36 = product(0x1e36, 0x10de, 0).expect("Quadro RTX 6000 (1e36)");
+        assert_eq!(rtx6000_1e36.name, "Quadro RTX 6000");
+        let titan = product(0x1e02, 0x10de, 0).expect("TITAN RTX");
+        assert_eq!(titan.name, "NVIDIA TITAN RTX");
+        assert_eq!(titan.route, Route::BothGsp);
+
+        // RM procfs names from the stock device_names table for the same boards.
+        assert_eq!(device_name(0x1e30, 0x10de, 0x12ba), "Quadro RTX 6000");
+        assert_eq!(device_name(0x1e30, 0x10de, 0x129e), "Quadro RTX 8000");
+        assert_eq!(device_name(0x1e02, 0x10de, 0), "NVIDIA TITAN RTX");
+
+        // TU102 is a real discrete chip tuple (architecture 0x16, implementation 2).
+        assert!(CHIPS
+            .iter()
+            .any(|c| c.architecture == 0x16 && c.implementation == 2 && c.soc == 0));
+    }
+
+    #[test]
+    fn tesla_t10_pci_id_admitted() {
+        // 10de:1e37 TU102GL Tesla T10 16GB: not in the pinned product matrix or legacy blacklist.
+        for subdevice in [0x1304u16, 0x1370, 0] {
+            let card = product(0x1e37, 0x10de, subdevice).expect("Tesla T10 product entry");
+            assert_eq!(card.name, "NVIDIA Tesla T10 16GB");
+            assert_eq!(card.route, Route::BothGsp);
+            assert!(pci_admitted(3, 2, 0x10de, 0x1e37, 0x10de, subdevice));
+        }
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x1e37));
+        assert!(!LEGACY.iter().any(|r| r.device == 0x1e37));
+        assert_eq!(
+            CMP_UNLOCK_PRODUCTS
+                .iter()
+                .filter(|p| p.device == 0x1e37)
+                .count(),
+            1
+        );
+    }
+    #[test]
     fn cmp_100_210_both_pci_ids_unlocked() {
         // #399: CMP 100-210 ships under two PCI IDs, 0x1d84 and 0x1df4 (12 GB, 3 HBM2 stacks).
         // Neither is in the pinned 580.178.04 product matrix or its legacy blacklist.
@@ -586,5 +866,36 @@ mod tests {
                 1
             );
         }
+    }
+    #[test]
+    fn post_580_rtx_5060_overlay_without_touching_580_fixtures() {
+        let card = product(0x2f06, 0x1b4c, 0x2294).expect("RTX 5060 product entry");
+        assert_eq!(card.name, "NVIDIA GeForce RTX 5060");
+        assert_eq!(card.route, Route::OpenOnly);
+        assert_eq!(product(0x2f06, 0, 0).unwrap().name, card.name);
+        assert_eq!(device_name(0x2f06, 0x1b4c, 0x2294), card.name);
+        assert_eq!(device_name(0x2f06, 0, 0), card.name);
+        assert!(pci_admitted(3, 2, 0x10de, 0x2f06, 0x1b4c, 0x2294));
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x2f06));
+        assert!(!CHIPS
+            .iter()
+            .any(|t| { t.soc == 0 && t.architecture == 0x1b && t.implementation == 0x0a }));
+        let boot42 = (0x1b << 24) | (0x0a << 20);
+        assert!(runtime_chip_admitted(0, boot42));
+        assert_eq!(chip_dispatch(0, boot42, &[true; 113]), None);
+    }
+
+    #[test]
+    fn gb10_dgx_spark_subsystem_zero_admitted() {
+        // Shipping DGX Spark GB10 reports PCI ID 10de:2e12 with subsystem 10de:0000.
+        let spark = product(0x2e12, 0x10de, 0x0000).expect("GB10 subsystem 0x0000 fallback");
+        assert_eq!(spark.name, "NVIDIA GB10");
+        assert_eq!(spark.route, Route::OpenOnly);
+        assert_eq!(device_name(0x2e12, 0x10de, 0), "NVIDIA GB10");
+        assert!(pci_admitted(3, 0, 0x10de, 0x2e12, 0x10de, 0x0000));
+        // The pinned 10de:21ec row still takes precedence when matched.
+        let matrix = product(0x2e12, 0x10de, 0x21ec).expect("GB10 matrix row");
+        assert_eq!(matrix.name, "NVIDIA GB10");
+        assert_eq!(matrix.route, Route::OpenOnly);
     }
 }

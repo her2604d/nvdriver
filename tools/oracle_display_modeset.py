@@ -10,6 +10,7 @@ Exports `run_checks()` returning a list of `{"name": ..., "passed": bool, "diffs
 from __future__ import annotations
 
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -661,6 +662,19 @@ def check_rm_kernel_rmapi_op_dispatch_unicorn(emu: Emulator) -> dict:
     }
 
 
+def stock_drm_include_root() -> Path:
+    override = os.environ.get("STOCK_NVIDIA_SRC")
+    candidates = [Path(override).expanduser()] if override else [
+        ORIGINAL.parent.parent,
+        Path("/usr/src/nvidia-580.178.04"),
+        Path("/usr/src/nvidia-srv-580.178.04"),
+    ]
+    for root in candidates:
+        if (root / "nvidia-drm/nvidia-drm-ioctl.h").is_file():
+            return root
+    raise FileNotFoundError("580.178.04 nvidia-drm-ioctl.h missing; set STOCK_NVIDIA_SRC to the kernel source tree")
+
+
 def check_modeset_and_drm_gem_c_abi() -> dict:
     """Compile a C probe against installed 580.178.04 headers to verify exact struct sizes."""
     c_src = r"""
@@ -668,7 +682,7 @@ def check_modeset_and_drm_gem_c_abi() -> dict:
 #include <stddef.h>
 #include <stdint.h>
 #include "kernel-open/modeset_bridge/nv_modeset_abi.h"
-#include "/usr/src/nvidia-srv-580.178.04/nvidia-drm/nvidia-drm-ioctl.h"
+#include <nvidia-drm/nvidia-drm-ioctl.h>
 
 int main(void) {
     printf("nv_gpu_info_t=%zu:%zu,%zu,%zu\n",
@@ -706,7 +720,8 @@ int main(void) {
         exe = Path(td) / "probe"
         src.write_text(c_src)
         subprocess.check_call(
-            ["gcc", "-O2", "-I", str(ROOT), "-I", "/usr/include/libdrm", str(src), "-o", str(exe)]
+            ["gcc", "-O2", "-I", str(ROOT), "-I", str(stock_drm_include_root()),
+             "-I", "/usr/include/libdrm", str(src), "-o", str(exe)]
         )
         out = subprocess.check_output([str(exe)], text=True)
     got = dict(line.split("=", 1) for line in out.strip().splitlines())

@@ -1,6 +1,6 @@
 //! Exact selected GV100 _nv031156 access validator; GPU+0x2c8 binds
 //! _nv031157 (return0), proven by the original HAL binder at chip index0x23 / PF monolithic RMindex2 (reaffirmed from prior RM0).
-use super::LoadIo;
+use super::{byte, bytes, LoadIo};
 use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PciAddress {
@@ -26,15 +26,6 @@ impl AccessInputs {
     /// Decode bounded original-layout snapshots; a non-null original peer slot
     /// requires its provided snapshot, never a fabricated false property.
     pub fn decode_original_layout(gpu: &[u8], peer_2430: Option<&[u8]>) -> Result<Self, NvStatus> {
-        fn byte(b: &[u8], o: usize) -> Result<u8, NvStatus> {
-            b.get(o).copied().ok_or(NvStatus::INVALID_ARGUMENT)
-        }
-        fn bytes<const N: usize>(b: &[u8], o: usize) -> Result<[u8; N], NvStatus> {
-            b.get(o..o + N)
-                .ok_or(NvStatus::INVALID_ARGUMENT)?
-                .try_into()
-                .map_err(|_| NvStatus::INVALID_ARGUMENT)
-        }
         let address = u64::from_le_bytes(bytes(gpu, 0xd70)?);
         let peer = u64::from_le_bytes(bytes(gpu, 0x2430)?);
         Ok(Self {

@@ -69,24 +69,34 @@ impl VideoEngine {
         self.class_id_for_arch(0x140)
     }
 
-    /// Architecture-parameterized RM class ID (Maxwell `0xb0b0`, Pascal `0xc1b0`/`0xc2b0`,
-    /// Volta `0xc3b0`/`0xc3b7`, Turing `0xc4b0`/`0xc4b7`, Ampere+ `0xc6b0`/`0xc7b7`).
-    pub const fn class_id_for_arch(self, arch_id: u32) -> u32 {
-        match (arch_id, self) {
-            (_, Self::Sec2) => 0xb6b9,
-            (0x110..=0x12f, Self::Nvdec0) => 0xb0b0,
-            (0x110..=0x12f, _) => 0xb0b7,
-            (0x130, Self::Nvdec0) => 0xc1b0,
-            (0x130, _) => 0xc1b7,
-            (0x131..=0x13f, Self::Nvdec0) => 0xc2b0,
-            (0x131..=0x13f, _) => 0xc2b7,
-            (0x140..=0x14f, Self::Nvdec0) => 0xc3b0,
-            (0x140..=0x14f, _) => 0xc3b7,
-            (0x160..=0x16f, Self::Nvdec0) => 0xc4b0,
-            (0x160..=0x16f, _) => 0xc4b7,
-            (_, Self::Nvdec0) => 0xc6b0,
-            (_, _) => 0xc7b7,
+    /// Architecture-parameterized RM class ID for `arch_id` and `implementation` (Maxwell
+    /// `0xb0b0`, Pascal `0xc1b0`/`0xc2b0`, Volta `0xc3b0`/`0xc3b7`, Turing `0xc4b0`/`0xc4b7`
+    /// and TU117 `0xb4b7`, Ampere+ `0xc6b0`/`0xc7b7`).
+    pub const fn class_id_for_chip(self, arch_id: u32, implementation: u32) -> u32 {
+        match (arch_id, implementation, self) {
+            (_, _, Self::Sec2) => 0xb6b9,
+            (0x110..=0x12f, _, Self::Nvdec0) => 0xb0b0,
+            (0x110..=0x12f, _, _) => 0xb0b7,
+            (0x130, _, Self::Nvdec0) => 0xc1b0,
+            (0x130, _, _) => 0xc1b7,
+            (0x131..=0x13f, _, Self::Nvdec0) => 0xc2b0,
+            (0x131..=0x13f, _, _) => 0xc2b7,
+            (0x140..=0x14f, _, Self::Nvdec0) => 0xc3b0,
+            (0x140..=0x14f, _, _) => 0xc3b7,
+            (0x160..=0x16f, 7, Self::Nvdec0) => 0xc4b0,
+            (0x160..=0x16f, 7, _) => 0xb4b7,
+            (0x160..=0x16f, _, Self::Nvdec0) => 0xc4b0,
+            (0x160..=0x16f, _, _) => 0xc4b7,
+            (_, _, Self::Nvdec0) => 0xc6b0,
+            (_, _, _) => 0xc7b7,
         }
+    }
+
+    /// Architecture-parameterized RM class ID when the implementation is not supplied
+    /// (Maxwell `0xb0b0`, Pascal `0xc1b0`/`0xc2b0`, Volta `0xc3b0`/`0xc3b7`, Turing
+    /// `0xc4b0`/`0xc4b7`, Ampere+ `0xc6b0`/`0xc7b7`).
+    pub const fn class_id_for_arch(self, arch_id: u32) -> u32 {
+        self.class_id_for_chip(arch_id, 0)
     }
 
     /// PFIFO runlist ID on GV100.
@@ -194,9 +204,17 @@ pub fn boot_video_engines_for_arch(
     io: &mut impl RegisterIo,
     arch_id: u32,
 ) -> Result<VideoBootReport, NvStatus> {
+    boot_selected_video_engines_for_arch(io, arch_id, u32::MAX)
+}
+
+fn boot_selected_video_engines_for_arch(
+    io: &mut impl RegisterIo,
+    arch_id: u32,
+    present: u32,
+) -> Result<VideoBootReport, NvStatus> {
     let mut report = VideoBootReport::empty();
     for engine in VideoEngine::ALL {
-        if is_ls_authenticated_for_arch(io, engine, arch_id)? {
+        if present & engine.bit() != 0 && is_ls_authenticated_for_arch(io, engine, arch_id)? {
             report.ls_authenticated_mask |= engine.bit();
             let ready = start_ls_falcon_for_arch(io, engine, arch_id, 0)?;
             report.started_mask |= engine.bit();
@@ -213,12 +231,21 @@ pub fn boot_video_engines(io: &mut impl RegisterIo) -> Result<VideoBootReport, N
     boot_video_engines_for_arch(io, 0x140)
 }
 
+/// Boot only the registered video/security Falcons on GV100.
+pub fn boot_selected_video_engines(
+    io: &mut impl RegisterIo,
+    present: u32,
+) -> Result<VideoBootReport, NvStatus> {
+    boot_selected_video_engines_for_arch(io, 0x140, present)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     struct MockVideoRegs {
         sctl_mask: u32,
+        unavailable: u32,
         started: u32,
     }
 
@@ -226,6 +253,9 @@ mod tests {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             for eng in VideoEngine::ALL {
                 if offset == eng.base() + FALCON_SCTL {
+                    if self.unavailable & eng.bit() != 0 {
+                        return Err(NvStatus::NOT_SUPPORTED);
+                    }
                     return Ok(if (self.sctl_mask & eng.bit()) != 0 {
                         FALCON_SCTL_LSMODE
                     } else {
@@ -253,9 +283,27 @@ mod tests {
     }
 
     #[test]
+    fn turing_video_class_ids_follow_580_descriptor_lists() {
+        for impl_id in [2u32, 4, 6, 8] {
+            assert_eq!(
+                VideoEngine::Nvdec0.class_id_for_chip(0x160, impl_id),
+                0xc4b0
+            );
+            assert_eq!(
+                VideoEngine::Nvenc0.class_id_for_chip(0x160, impl_id),
+                0xc4b7
+            );
+        }
+        assert_eq!(VideoEngine::Nvdec0.class_id_for_chip(0x160, 7), 0xc4b0);
+        assert_eq!(VideoEngine::Nvenc0.class_id_for_chip(0x160, 7), 0xb4b7);
+        assert_eq!(VideoEngine::Nvenc0.class_id_for_arch(0x160), 0xc4b7);
+    }
+
+    #[test]
     fn boots_only_acr_authenticated_video_falcons() {
         let mut regs = MockVideoRegs {
             sctl_mask: VideoEngine::Nvdec0.bit() | VideoEngine::Sec2.bit(),
+            unavailable: 0,
             started: 0,
         };
         let report = boot_video_engines(&mut regs).unwrap();
@@ -267,6 +315,21 @@ mod tests {
         assert_eq!(regs.started, report.ls_authenticated_mask);
         assert_eq!(VideoEngine::Sec2.class_id(), 0xb6b9);
         assert_eq!(VideoEngine::Nvdec0.runlist_id(), 1);
+    }
+
+    #[test]
+    fn boots_sec2_when_video_falcons_are_absent() {
+        let sec2 = VideoEngine::Sec2.bit();
+        let mut regs = MockVideoRegs {
+            sctl_mask: sec2,
+            unavailable: !sec2,
+            started: 0,
+        };
+        let report = boot_selected_video_engines(&mut regs, sec2).unwrap();
+        assert_eq!(report.ls_authenticated_mask, sec2);
+        assert_eq!(report.started_mask, sec2);
+        assert_eq!(report.ready_mask, sec2);
+        assert_eq!(regs.started, sec2);
     }
 
     #[test]

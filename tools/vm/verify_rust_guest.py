@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reject unsupported Rust module code generation before starting a guest."""
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import os
@@ -16,22 +17,12 @@ def run(*args):
 
 
 def resolve_rustc():
-    rustc_env = os.environ.get("RUSTC")
-    if rustc_env:
-        candidate = Path(rustc_env)
-    else:
-        rustup_bin = shutil.which("rustup") or (
-            str(Path.home() / ".cargo/bin/rustup")
-            if (Path.home() / ".cargo/bin/rustup").exists()
-            else None
-        )
-        if rustup_bin:
-            candidate = Path(run(rustup_bin, "which", "rustc").strip())
-        else:
-            candidate = Path(shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc"))
-    if not candidate.is_file():
-        raise SystemExit(f"cannot find rustc binary at {candidate}")
-    return candidate
+    requested = os.environ.get("RUSTC") or shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc")
+    compiler = shutil.which(requested)
+    if compiler is None:
+        raise SystemExit(f"cannot find an executable rustc at {requested}")
+    # Keep the executable name: rustup selects its proxy tool via argv[0].
+    return Path(compiler).absolute()
 
 
 def has_defined_symbol(nm_output, symbol):
@@ -42,7 +33,10 @@ def has_defined_symbol(nm_output, symbol):
     )
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-flags", help="resolved common Rust flags used to build the guest")
+    args = parser.parse_args(argv)
     O = R / "target/vm-module"
     obj = O / "rust_backing.o_binary"
     module = O / "nv_rs_edu_test.ko"
@@ -81,17 +75,35 @@ def main():
         "entrypoint_present": has_defined_symbol(nm_output, "vm_rust_backing"),
     }
     compiler = resolve_rustc()
-    build_script = R / "tools/vm/build_guest_test.sh"
-    flags = next(
-        (
-            l.split("=", 1)[1].strip('"')
-            for l in build_script.read_text().splitlines()
-            if l.startswith("RUSTFLAGS=")
-        ),
-        None,
-    )
-    if flags is None:
-        raise SystemExit(f"missing RUSTFLAGS= definition in {build_script}")
+    # objdump includes instruction prefixes, for example "repz ret" and "notrack jmp".
+    mnemonic = r"\t(?:[a-z][a-z0-9]*[ \t]+)*"
+    # The selected kernel may differ from the one running the build.
+    output = os.environ.get("KERNEL_OUTPUT")
+    if output is not None:
+        config = Path(output) / ".config"
+        checks["target_kernel_config"] = bool(output) and config.is_file()
+        options = set(config.read_text().splitlines()) if checks["target_kernel_config"] else set()
+        if "CONFIG_X86_KERNEL_IBT=y" in options:
+            flags = args.build_flags or ""
+            checks["target_kernel_ibt_flags"] = (
+                "-Z cf-protection=branch" in flags and "-C jump-tables=no" in flags
+            )
+        if options & {"CONFIG_SLS=y", "CONFIG_MITIGATION_SLS=y"}:
+            # Later target-feature entries can disable an earlier hardening flag.
+            features = {}
+            for group in re.findall(r"(?:^|\s)-C\s*target-feature=([^\s]+)", args.build_flags or ""):
+                for flag in group.split(","):
+                    if flag.startswith(("+", "-")):
+                        features[flag[1:]] = flag[0] == "+"
+            checks["target_kernel_sls_flags"] = all(
+                features.get(name) for name in ("harden-sls-ret", "harden-sls-ijmp")
+            )
+        if options & {"CONFIG_RETHUNK=y", "CONFIG_MITIGATION_RETHUNK=y"}:
+            checks["no_naked_ret_under_rethunk"] = not re.search(mnemonic + r"retq?\b", assembly)
+        if options & {"CONFIG_RETPOLINE=y", "CONFIG_MITIGATION_RETPOLINE=y"}:
+            checks["no_bare_indirect_branch_under_retpoline"] = not re.search(
+                mnemonic + r"(?:callq?|jmpq?)\s+\*", assembly
+            )
     d = {
         "passed": all(checks.values()),
         "checks": checks,
@@ -103,7 +115,7 @@ def main():
             "sha256": hashlib.sha256(compiler.read_bytes()).hexdigest(),
             "version": run(str(compiler), "-vV"),
         },
-        "flags": flags,
+        "flags": args.build_flags,
         "module_sha256": hashlib.sha256(module.read_bytes()).hexdigest(),
         "rust_object_sha256": hashlib.sha256(obj.read_bytes()).hexdigest(),
         "scope": "Guest-only image structure/codegen checks. Runtime success is recorded separately. Per-function bound is not a full call-chain proof.",

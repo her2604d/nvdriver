@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -52,8 +56,62 @@ class DualGpuParityTests(unittest.TestCase):
             "starting test",
             '{"passed": true, "digest": "abc"}',
             "{non-json diagnostic line}",
+            '{"diagnostic": "valid JSON but not a CUDA result"}',
         ])
         self.assertEqual(dual_gpu_parity.parse_last_json(stdout), {"passed": True, "digest": "abc"})
+
+    def test_compare_distinct_gpu_uuids_but_keep_all_functional_fields(self) -> None:
+        stock = {"passed": True, "uuid": "a" * 32, "attributes": {"clock_rate": 1300}}
+        rust = {**stock, "uuid": "b" * 32}
+        self.assertEqual(dual_gpu_parity.compare_suite_results(stock, rust), [])
+        rust["attributes"] = {"clock_rate": 1200}
+        diff = dual_gpu_parity.compare_suite_results(stock, rust)
+        self.assertEqual(diff, [{"field": "attributes.clock_rate", "stock": 1300, "rust": 1200}])
+        self.assertEqual(stock["uuid"], "a" * 32)
+        self.assertEqual(rust["uuid"], "b" * 32)
+
+    def test_compare_rejects_missing_invalid_and_shared_gpu_uuids(self) -> None:
+        stock = {"passed": True, "uuid": "a" * 32}
+        for uuid in (None, "malformed", "0" * 32, stock["uuid"]):
+            with self.subTest(uuid=uuid):
+                diffs = dual_gpu_parity.compare_suite_results(stock, {**stock, "uuid": uuid})
+                self.assertEqual([diff["field"] for diff in diffs], ["uuid"])
+
+    def test_main_passes_for_identical_results_from_distinct_devices(self) -> None:
+        stock = {"passed": True, "uuid": "a" * 32, "kernel_digests": ["0x1234"]}
+        rust = {**stock, "uuid": "b" * 32}
+        stdout = iter([
+            json.dumps(stock), "[   1.0] nvidia_rs: previous run", "", "", json.dumps(rust),
+            "[   2.0] nvidia_rs: 0000:b3:00.0 4752001a 00000000",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            suite = base / "suite"
+            suite.touch()
+            report = base / "report.json"
+
+            def fake_exists(path):
+                if path == Path(f"/sys/bus/pci/devices/{dual_gpu_parity.RUST_BDF}/driver"):
+                    return True
+                return path == suite
+
+            def fake_run(cmd, **_kwargs):
+                return subprocess.CompletedProcess(cmd, 0, next(stdout), "")
+
+            with (mock.patch.object(sys, "argv", ["dual_gpu_parity", "--no-rebind"]),
+                  mock.patch.object(Path, "exists", fake_exists),
+                  mock.patch.multiple(dual_gpu_parity, SUITE_BIN=suite, SUITE_SRC=suite,
+                                      REPORT_OUT=report, OUT_DIR=base),
+                  mock.patch.object(dual_gpu_parity, "check_health", return_value=(0, True)),
+                  mock.patch.object(dual_gpu_parity, "sh", side_effect=fake_run),
+                  mock.patch.object(dual_gpu_parity, "teardown_nvidia_rs", return_value=[]),
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(dual_gpu_parity.main(), 0)
+            result = json.loads(report.read_text())
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["stock_result"], stock)
+            self.assertEqual(result["rust_result"], rust)
+            self.assertEqual(result["diffs"], [])
 
     def test_has_new_oops_taint(self) -> None:
         self.assertFalse(dual_gpu_parity.has_new_oops_taint(12288, 12288))

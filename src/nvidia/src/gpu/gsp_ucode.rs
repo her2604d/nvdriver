@@ -36,6 +36,19 @@ pub struct GspBootUcode {
 
 /// The GSP-FMC of GB202..GB207, as `tools/extract_gsp_boot_ucode.py --chip gb202` writes it.
 pub const FMC_GB202_FIRMWARE: &str = "nvidia/gb202/gsp/fmc-580.bin";
+/// The RSA-3K GSP-FMC of GB20B/GB20C (DGX Spark GB10).
+pub const FMC_GB20B_FIRMWARE: &str = "nvidia/gb20b/gsp/fmc-580.bin";
+/// Optional GB20B-specific RISC-V bootloader path (falls back to `bootloader_firmware_name`).
+pub const BOOTLOADER_GB20B_FIRMWARE: &str = "nvidia/gb20b/gsp/bootloader-580.bin";
+
+/// Returns the external `fmc-580.bin` path for families that boot GSP-FMC via `COTv2`.
+pub const fn fmc_firmware_name(family: GspFirmwareChipFamily) -> Option<&'static str> {
+    match family {
+        GspFirmwareChipFamily::Gb20x => Some(FMC_GB202_FIRMWARE),
+        GspFirmwareChipFamily::Gb20y => Some(FMC_GB20B_FIRMWARE),
+        _ => None,
+    }
+}
 
 const TU10X: GspBootUcode = GspBootUcode {
     image: include_bytes!("ucode/gsp_rm_boot_tu10x.bin"),
@@ -43,6 +56,14 @@ const TU10X: GspBootUcode = GspBootUcode {
     data_offset: 0,
     manifest_offset: 0,
     version: 4,
+};
+
+/// GA100: `g_bindata_kgspGetBinArchiveGspRmBoot_GA100.c` at tag 580.178.04 (MIT, the notice in
+/// `licenses/gsp-rm-boot-tu10x-mit.txt`), 4096 bytes; the TU102 layout (`RM_RISCV_UCODE_DESC` version 4,
+/// all offsets 0) with two bytes changed.
+const GA100: GspBootUcode = GspBootUcode {
+    image: include_bytes!("ucode/gsp_rm_boot_ga100.bin"),
+    ..TU10X
 };
 
 /// GA102..GA107: `g_bindata_kgspGetBinArchiveGspRmBoot_GA102.c` at tag 580.178.04 (MIT, the notice in
@@ -71,6 +92,9 @@ pub const BOOTER_LOAD_TU102: &[u8] = include_bytes!("ucode/booter_load_tu102.bin
 pub const BOOTER_UNLOAD_TU102: &[u8] = include_bytes!("ucode/booter_unload_tu102.bin");
 pub const BOOTER_LOAD_TU116: &[u8] = include_bytes!("ucode/booter_load_tu116.bin");
 pub const BOOTER_UNLOAD_TU116: &[u8] = include_bytes!("ucode/booter_unload_tu116.bin");
+/// GA100 (`kgspGetBinArchiveBooter{Load,Unload}Ucode_GA100`), same layout and notice; 580.178.04 only.
+pub const BOOTER_LOAD_GA100: &[u8] = include_bytes!("ucode/booter_load_ga100.bin");
+pub const BOOTER_UNLOAD_GA100: &[u8] = include_bytes!("ucode/booter_unload_ga100.bin");
 
 /// The generic falcon bootloader (`ksec2GetBinArchiveBlUcode_TU102`, `g_sec2_bl_gp10x.h`) that loads a FWSEC with a
 /// `FALCON_UCODE_DESC_V2` on the GSP falcon (`s_prepareHsFalconWithLoader`, `kernel_gsp_falcon_tu102.c`). Its
@@ -102,6 +126,9 @@ pub const fn booters_for(
     family: GspFirmwareChipFamily,
     release: GspFwRelease,
 ) -> Option<(&'static [u8], &'static [u8])> {
+    if let (GspFirmwareChipFamily::Ga100, GspFwRelease::V580_178_04) = (family, release) {
+        return Some((BOOTER_LOAD_GA100, BOOTER_UNLOAD_GA100));
+    }
     let i = match family {
         GspFirmwareChipFamily::Tu10x => 0,
         GspFirmwareChipFamily::Tu11x => 1,
@@ -127,6 +154,7 @@ pub const fn booters_for(
 pub const fn bootloader_for(family: GspFirmwareChipFamily) -> Option<GspBootUcode> {
     match family {
         GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => Some(TU10X),
+        GspFirmwareChipFamily::Ga100 => Some(GA100),
         GspFirmwareChipFamily::Ga10x => Some(GA10X),
         _ => None,
     }
@@ -146,9 +174,8 @@ pub const fn bootloader_firmware_name(family: GspFirmwareChipFamily) -> &'static
         GspFirmwareChipFamily::Gb10x | GspFirmwareChipFamily::Gb10y => {
             "nvidia/gb100/gsp/bootloader-580.bin"
         }
-        GspFirmwareChipFamily::Gb20x | GspFirmwareChipFamily::Gb20y => {
-            "nvidia/gb202/gsp/bootloader-580.bin"
-        }
+        GspFirmwareChipFamily::Gb20x => "nvidia/gb202/gsp/bootloader-580.bin",
+        GspFirmwareChipFamily::Gb20y => BOOTLOADER_GB20B_FIRMWARE,
         GspFirmwareChipFamily::Null => "",
     }
 }
@@ -235,7 +262,34 @@ mod tests {
         let (l, u) = booters_for(Tu11x, v).unwrap();
         assert_eq!((l.len(), u.len()), (59016, 39048));
         assert_eq!(FALCON_BL_TU102.len(), 768);
-        assert!(booters_for(Ga100, v).is_none());
+    }
+
+    #[test]
+    fn ga100_booters_are_bundled_for_580_178_04() {
+        use GspFirmwareChipFamily::*;
+        let (l, u) = booters_for(Ga100, GspFwRelease::V580_178_04).unwrap();
+        assert_eq!((l.len(), u.len()), (60664, 40440));
+        let (tl, _) = booters_for(Tu10x, GspFwRelease::V580_178_04).unwrap();
+        assert_ne!(l, tl);
+        // no 580.196.07 GA100 Booter is bundled: that release falls back to 580.178.04
+        assert!(booters_for(Ga100, GspFwRelease::V580_196_07).is_none());
+    }
+
+    #[test]
+    fn ga100_bootloader_is_the_turing_layout_with_its_own_image() {
+        use GspFirmwareChipFamily::*;
+        let b = bootloader_for(Ga100).unwrap();
+        let t = bootloader_for(Tu10x).unwrap();
+        assert_eq!(b.image.len(), 4096);
+        assert_eq!(
+            (b.version, b.code_offset, b.data_offset, b.manifest_offset),
+            (4, 0, 0, 0)
+        );
+        // `kgspGetBinArchiveGspRmBoot_GA100` differs from TU102's in two bytes
+        assert_eq!(
+            b.image.iter().zip(t.image).filter(|(a, c)| a != c).count(),
+            2
+        );
     }
 
     #[test]
@@ -258,7 +312,6 @@ mod tests {
     #[test]
     fn families_without_a_bundled_image_are_reported_unsupported() {
         for f in [
-            GspFirmwareChipFamily::Ga100,
             GspFirmwareChipFamily::Ad10x,
             GspFirmwareChipFamily::Gh100,
             GspFirmwareChipFamily::Gb10x,
@@ -267,5 +320,18 @@ mod tests {
         ] {
             assert!(bootloader_for(f).is_none());
         }
+    }
+
+    #[test]
+    fn fmc_firmware_name_maps_gb20x_and_gb20y() {
+        assert_eq!(
+            fmc_firmware_name(GspFirmwareChipFamily::Gb20x),
+            Some(FMC_GB202_FIRMWARE)
+        );
+        assert_eq!(
+            fmc_firmware_name(GspFirmwareChipFamily::Gb20y),
+            Some(FMC_GB20B_FIRMWARE)
+        );
+        assert_eq!(fmc_firmware_name(GspFirmwareChipFamily::Ad10x), None);
     }
 }

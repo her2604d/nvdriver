@@ -1,7 +1,7 @@
 SPDX-FileCopyrightText: Copyright (c) 2016-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: MIT
 
-This notice covers five Turing falcon ucode images in src/nvidia/src/gpu/ucode/, taken from the MIT-licensed
+This notice covers the Turing and GA100 falcon ucode images in src/nvidia/src/gpu/ucode/, taken from the MIT-licensed
 open-kernel source at tag 580.178.04 (src/nvidia/generated/, stored there deflate-compressed) by
 tools/extract_gsp_bindata.py:
  - booter_load_tu102.bin and booter_unload_tu102.bin: the SEC2 Booter Load / Unload ucode for TU102, TU104 and
@@ -10,7 +10,9 @@ tools/extract_gsp_bindata.py:
    g_bindata_kgspGetBinArchiveBooter{Load,Unload}Ucode_TU116.c;
    all four in the nvfw_bin_hdr + nvfw_hs_header_v2 + nvfw_hs_load_header_v2 layout nouveau and linux-firmware use;
  - falcon_bl_tu102.bin: the 768-byte generic falcon bootloader, g_bindata_ksec2GetBinArchiveBlUcode_TU102.c
-   (kernel/inc/sec2/bin/g_sec2_bl_gp10x.h).
+   (kernel/inc/sec2/bin/g_sec2_bl_gp10x.h);
+ - booter_load_ga100.bin and booter_unload_ga100.bin: the same Booters for GA100,
+   g_bindata_kgspGetBinArchiveBooter{Load,Unload}Ucode_GA100.c, in the same layout (580.178.04 only).
 The same four Booters of tag 580.196.07 are in src/nvidia/src/gpu/ucode/580.196.07/, from the same files at that tag
 (tools/extract_gsp_bindata.py --release 580.196.07).
 They are not NVIDIA proprietary firmware and are not taken from gsp_tu10x.bin.

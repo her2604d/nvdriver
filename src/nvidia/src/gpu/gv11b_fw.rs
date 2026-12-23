@@ -4,6 +4,7 @@
 //! Pure bounds-checked parsing only: no firmware bytes are embedded, signed, or
 //! authenticated by this module.
 use super::gr_netlist::{self, Limits, Netlist};
+pub(crate) use crate::le::get::u32 as read_u32_le;
 
 /// NVIDIA Tegra/nvgpu firmware binary header magic (`nvfw_bin_hdr::bin_magic`).
 pub const NVFW_BIN_MAGIC: u32 = 0x10de;
@@ -42,7 +43,7 @@ pub enum Gv11bFwFile {
     FecsSig = 6,
     Gpccs = 7,
     GpccsSig = 8,
-    NetlistA = 9,
+    Netlist = 9,
 }
 
 impl Gv11bFwFile {
@@ -57,7 +58,7 @@ impl Gv11bFwFile {
         Self::FecsSig,
         Self::Gpccs,
         Self::GpccsSig,
-        Self::NetlistA,
+        Self::Netlist,
     ];
 
     /// Relative firmware path passed to Linux `request_firmware()`.
@@ -72,7 +73,7 @@ impl Gv11bFwFile {
             Self::FecsSig => "gv11b/fecs_sig.bin",
             Self::Gpccs => "gv11b/gpccs.bin",
             Self::GpccsSig => "gv11b/gpccs_sig.bin",
-            Self::NetlistA => "gv11b/NETA_img.bin",
+            Self::Netlist => "gv11b/NETD_img.bin",
         }
     }
 }
@@ -267,11 +268,6 @@ impl PmuUcodeDesc {
     }
 }
 
-pub(crate) fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
 /// Parses and bounds-checks a `GV11B` GR netlist (`NETA_img.bin`..`NETD_img.bin`).
 pub fn parse_netlist(bytes: &[u8]) -> Result<Netlist<'_>, gr_netlist::Error> {
     Netlist::parse(bytes, GV11B_NETLIST_LIMITS)
@@ -447,10 +443,7 @@ pub fn parse_pmu_desc(bytes: &[u8]) -> Result<PmuUcodeDesc, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn put_u32(buf: &mut [u8], offset: usize, value: u32) {
-        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
+    use crate::le::idx::put_u32;
 
     #[test]
     fn gv11b_policy_constants() {
@@ -636,7 +629,7 @@ mod tests {
     fn fw_bundle_validates_all_ten_assets_and_rejects_bad_inputs() {
         assert_eq!(Gv11bFwFile::ALL_REQUIRED.len(), 10);
         assert_eq!(Gv11bFwFile::AcrUcodeProd.path(), "gv11b/acr_ucode_prod.bin");
-        assert_eq!(Gv11bFwFile::NetlistA.path(), "gv11b/NETA_img.bin");
+        assert_eq!(Gv11bFwFile::Netlist.path(), "gv11b/NETD_img.bin");
 
         let mut acr = [0u8; 24832];
         for (i, w) in [0x10de, 1, 0x6100, 0x100, 0x200, 0x5f00]

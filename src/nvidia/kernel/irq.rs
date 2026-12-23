@@ -64,7 +64,10 @@ unsafe extern "C" {
     fn nv_rs_irq_msix_boot_timeout(pci: *mut c_void, progress: u8);
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
+    #[cfg(nv_rs_edu_guest)]
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_irq_close_notify(irq: *mut c_void, retire: extern "C" fn(*mut c_void)) -> i32;
     fn nv_rs_irq_vectors(irq: *const c_void) -> u32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
 }
@@ -163,6 +166,31 @@ impl msix::Io for MsixIo<'_> {
     }
 }
 
+/// Borrows the read-only module load parameters `NVreg_EnableMSI`, `NVreg_RegistryDwords`,
+/// and `NVreg_RegistryDwordsPerDevice` for the lifetime of the loaded module.
+pub(crate) fn module_registry_options() -> (u32, &'static [u8], &'static [u8]) {
+    let mut global = ptr::null();
+    let mut per_device = ptr::null();
+    // SAFETY: `nv_rs_registry_msi_options` reads read-only module parameters and writes
+    // pointers to static NUL-terminated strings (or NULL) valid while the module is loaded.
+    let parameter = unsafe { nv_rs_registry_msi_options(&mut global, &mut per_device) };
+    let global = if global.is_null() {
+        &[]
+    } else {
+        // SAFETY: non-null pointer from `nv_rs_registry_msi_options` is a valid NUL-terminated
+        // module parameter string for the lifetime of the loaded module.
+        unsafe { CStr::from_ptr(global).to_bytes() }
+    };
+    let per_device = if per_device.is_null() {
+        &[]
+    } else {
+        // SAFETY: non-null pointer from `nv_rs_registry_msi_options` is a valid NUL-terminated
+        // module parameter string for the lifetime of the loaded module.
+        unsafe { CStr::from_ptr(per_device).to_bytes() }
+    };
+    (parameter, global, per_device)
+}
+
 impl ColdPciPolicy {
     /// Read Linux PCI capabilities, then apply the original cold MSI-X gate.
     /// Probe facts and the load-time EnableMSI policy come from this adapter.
@@ -172,20 +200,7 @@ impl ColdPciPolicy {
     pub unsafe fn resolve(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
         let pci = guard.pci_token();
         let (identity, boot) = guard.probe_inputs()?;
-        let mut global = ptr::null();
-        let mut per_device = ptr::null();
-        // Read-only module parameters remain valid for the guarded call.
-        let parameter = unsafe { nv_rs_registry_msi_options(&mut global, &mut per_device) };
-        let global = if global.is_null() {
-            &[]
-        } else {
-            unsafe { CStr::from_ptr(global).to_bytes() }
-        };
-        let per_device = if per_device.is_null() {
-            &[]
-        } else {
-            unsafe { CStr::from_ptr(per_device).to_bytes() }
-        };
+        let (parameter, global, per_device) = module_registry_options();
         let msi_config = msix::startup_msi(
             parameter,
             global,
@@ -323,12 +338,21 @@ impl LinuxIrq {
     }
     /// Failed close preserves the registration and all leases, allowing retry.
     pub fn close(&mut self) -> Result<(), i32> {
-        let raw = self.pointer()?.as_ptr();
-        let status = unsafe { nv_rs_irq_close(raw) };
+        unsafe { Self::close_raw(self.pointer()?)? };
+        self.raw = None;
+        Ok(())
+    }
+
+    unsafe fn close_raw(raw: NonNull<c_void>) -> Result<(), i32> {
+        #[cfg(not(nv_rs_edu_guest))]
+        extern "C" fn retire(owner: *mut c_void) {
+            crate::ga10x_events::gv100_owner_closed(owner);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        let status = unsafe { nv_rs_irq_close_notify(raw.as_ptr(), retire) };
+        #[cfg(nv_rs_edu_guest)]
+        let status = unsafe { nv_rs_irq_close(raw.as_ptr()) };
         if status == 0 {
-            self.raw = None;
-            #[cfg(not(nv_rs_edu_guest))]
-            crate::ga10x_events::gv100_owner_closed(raw);
             Ok(())
         } else {
             Err(status)
@@ -345,15 +369,9 @@ impl LinuxIrq {
 }
 impl Drop for LinuxIrq {
     fn drop(&mut self) {
-        if let Some(raw) = self.raw {
-            // A failed hardware mask must not turn into freed callback state.
-            // C retains module/PCI leases. Callers should close explicitly and
-            // recover failures; a failed Drop leaks safely rather than freeing.
-            if unsafe { nv_rs_irq_close(raw.as_ptr()) } == 0 {
-                self.raw = None;
-                #[cfg(not(nv_rs_edu_guest))]
-                crate::ga10x_events::gv100_owner_closed(raw.as_ptr());
-            }
+        if self.raw.is_some() {
+            // On failed masking C retains the handlers, module and PCI references.
+            let _ = self.close();
         }
     }
 }

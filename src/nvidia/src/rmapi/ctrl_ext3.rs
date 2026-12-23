@@ -6,6 +6,8 @@
 //! cross-checked bit-for-bit against the original GV100 `OBJGPU` in Unicorn. All handlers
 //! and [`dispatch`] are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and
 //! buffer clears use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
+use crate::le::idx::{put_u32, put_u64, u32 as get_u32, u64 as get_u64};
+use crate::rmapi::ctrl_common::{zero_and_return, zero_slice};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -17,11 +19,11 @@ pub const CMD_DEV_GR_1102: u32 = 0x0080_1102;
 pub const CMD_DEV_GR_1110: u32 = 0x0080_1110;
 /// `_nv022151rm` (273 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_CIPHER_1204: u32 = 0x0080_1204;
-/// `_nv022177rm` (16 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
+/// `_nv022177rm`: device framebuffer capabilities returned through a nested table.
 pub const CMD_DEV_FB_1301: u32 = 0x0080_1301;
 /// `_nv022230rm` (16 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
 pub const CMD_DEV_HOST_1401: u32 = 0x0080_1401;
-/// `_nv022182rm` (16 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
+/// `_nv022182rm`: device FIFO capabilities returned through a nested table.
 pub const CMD_DEV_FIFO_1701: u32 = 0x0080_1701;
 /// `_nv022262rm` (64 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_DMA_1815: u32 = 0x0080_1815;
@@ -289,61 +291,6 @@ pub const CMD_BIF3B_3B02: u32 = 0x2080_3b02;
 pub const CMD_HSHUB_3D01: u32 = 0x2080_3d01;
 /// `_nv058347rm` (4 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
 pub const CMD_HSHUB_3D02: u32 = 0x2080_3d02;
-
-#[inline(always)]
-fn get_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline(always)]
-fn get_u64(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
-}
-
-#[inline(always)]
-fn put_u32(buf: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    let mut i = 0;
-    while i < 4 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
-#[inline(always)]
-fn put_u64(buf: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    let mut i = 0;
-    while i < 8 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-#[inline(never)]
-fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
-    if params.len() < len {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(&mut params[..len]);
-    ret
-}
 
 /// `0x00801e01` (`_nv022255rm`): mode 3 -> `OK`, modes != 1,2,3 -> `INVALID_ARGUMENT`.
 #[inline(never)]
@@ -841,7 +788,7 @@ fn nvlink_le1_ok_inv(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20803b01` / `0x20803b02`: `u32@0 == 1` -> `OK`; `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
+/// `0x20803b01` / `0x20803b02` (`_nv057384rm` / `_nv057390rm`): `u32@0 == 1` -> `OK`; `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
 /// else writes `u32@0x104 = 0x56` and returns `NOT_SUPPORTED`.
 #[inline(never)]
 fn bif_3b01_3b02_ms(params: &mut [u8]) -> NvStatus {
@@ -856,34 +803,6 @@ fn bif_3b01_3b02_ms(params: &mut [u8]) -> NvStatus {
         put_u32(params, 0x104, 0x56);
         status::NOT_SUPPORTED
     }
-}
-
-/// `0x20803b01` (`_nv057384rm`): `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
-/// else writes `u32@0x104 = 0x56` and returns `NOT_SUPPORTED`.
-#[inline(never)]
-fn bif_3b01(params: &mut [u8]) -> NvStatus {
-    if params.len() < 268 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0x108) > 0x20 {
-        return status::INVALID_ARGUMENT;
-    }
-    put_u32(params, 0x104, status::NOT_SUPPORTED.0);
-    status::NOT_SUPPORTED
-}
-
-/// `0x20803b02` (`_nv057390rm`): `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
-/// else writes `u32@0x104 = 0x56` and returns `NOT_SUPPORTED`.
-#[inline(never)]
-fn bif_3b02(params: &mut [u8]) -> NvStatus {
-    if params.len() < 268 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0x108) > 0x20 {
-        return status::INVALID_ARGUMENT;
-    }
-    put_u32(params, 0x104, status::NOT_SUPPORTED.0);
-    status::NOT_SUPPORTED
 }
 
 /// `0x20800123` (`_nv057801rm`): if `u64@8 == 0` writes GV100 count `u32@0 = 16`, `OK`;
@@ -1029,10 +948,11 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
                 status::INVALID_ARGUMENT
             }
         }
-        CMD_DEV_GR_1102 | CMD_DEV_FB_1301 | CMD_DEV_HOST_1401 | CMD_DEV_FIFO_1701
-        | CMD_GPU_013D | CMD_GPIO_0620 | CMD_INTERNAL_0A1D | CMD_INTERNAL_0A4E
-        | CMD_INTERNAL_0A64 | CMD_INTERNAL_0ACD | CMD_INTERNAL_0AD9 | CMD_RC_2204 | CMD_CE_2A07
-        | CMD_CE_2A0C | CMD_FIFO_3101 | CMD_FIFO_3118 => status::INVALID_ARGUMENT,
+        CMD_DEV_GR_1102 | CMD_DEV_HOST_1401 | CMD_GPU_013D | CMD_GPIO_0620 | CMD_INTERNAL_0A1D
+        | CMD_INTERNAL_0A4E | CMD_INTERNAL_0A64 | CMD_INTERNAL_0ACD | CMD_INTERNAL_0AD9
+        | CMD_RC_2204 | CMD_CE_2A07 | CMD_CE_2A0C | CMD_FIFO_3101 | CMD_FIFO_3118 => {
+            status::INVALID_ARGUMENT
+        }
         CMD_GR_1124 => status::INVALID_PARAMETER,
         CMD_INTERNAL_0ACE | CMD_INTERNAL_0ACF => status::INVALID_POINTER,
         CMD_INTERNAL_0A1B | CMD_INTERNAL_0A79 | CMD_INTERNAL_0A88 | CMD_INTERNAL_0A8A

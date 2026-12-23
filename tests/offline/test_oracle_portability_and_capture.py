@@ -77,6 +77,37 @@ class TestOraclePortabilityAndCapture(unittest.TestCase):
         self.assertFalse(cases[0]["passed"])
         self.assertTrue(any("unsupported ioctl kind" in issue for issue in cases[0]["issues"]))
 
+    def test_numeric_gpu_ids_are_not_renamed_as_client_handles(self):
+        mod = _load("tools/compare_software_controls.py", "compare_software_controls")
+
+        def case(client, command):
+            def wrap(*words):
+                return b"".join(w.to_bytes(4, "little") for w in words).hex()
+            alloc = dict(request="0x2b", label="client", linux_errno=0, status=0,
+                         input_top=wrap(0, 0, 0, 0x41), response=wrap(0, 0, client, 0x41))
+            payload = wrap(client)
+            ctrl = dict(request="0x2a", label="query", linux_errno=0, status=0,
+                        input_top=wrap(client, client, command), response=wrap(client, client, command),
+                        input_payload=payload, payload=payload)
+            return {"records": [alloc, ctrl]}
+
+        # CLIENT_GET_HANDLE_INFO starts with hObject. GPU_GET_ATTACHED_IDS returns GPU IDs.
+        for command, expected in ((0xd02, True), (0x201, False)):
+            with self.subTest(command=hex(command)):
+                rows = mod.compare_records(case(0xc1, command), case(0xc2, command))
+                self.assertTrue(rows[0]["passed"])
+                self.assertEqual(rows[1]["passed"], expected)
+                if not expected:
+                    self.assertIn("normalized output payload differs", rows[1]["issues"])
+
+        for index, expected in ((1, True), (2, False)):
+            old, new = case(0xc1, 0xd02), case(0xc2, 0xd02)
+            for run, client in ((old, 0xc1), (new, 0xc2)):
+                ctrl = run["records"][1]
+                ctrl["input_payload"] += index.to_bytes(4, "little").hex() + "00" * 8
+                ctrl["payload"] += index.to_bytes(4, "little").hex() + client.to_bytes(8, "little").hex()
+            self.assertEqual(mod.compare_records(old, new)[1]["passed"], expected)
+
     def test_cuda_basic_binds_64bit_argtypes(self):
         mod = _load("tools/ioctl_capture/cuda_basic.py", "ioctl_capture_cuda_basic")
 
@@ -101,9 +132,39 @@ class TestOraclePortabilityAndCapture(unittest.TestCase):
 
         fake = mod._bind_cuda(FakeCuda())
         self.assertEqual(fake.cuMemAlloc_v2.argtypes[1], ctypes.c_size_t)
-        self.assertEqual(fake.cuMemcpyHtoD_v2.argtypes, [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t])
-        self.assertEqual(fake.cuMemcpyDtoH_v2.argtypes, [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t])
-        self.assertEqual(fake.cuMemFree_v2.argtypes, [ctypes.c_uint64])
+        self.assertEqual(tuple(fake.cuMemcpyHtoD_v2.argtypes), (ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t))
+        self.assertEqual(tuple(fake.cuMemcpyDtoH_v2.argtypes), (ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t))
+        self.assertEqual(tuple(fake.cuMemFree_v2.argtypes), (ctypes.c_uint64,))
+
+    def test_cuda_basic_can_pin_and_record_pci_bus_id(self):
+        mod = _load("tools/ioctl_capture/cuda_basic.py", "ioctl_capture_cuda_basic")
+
+        class FakeCuda:
+            def __init__(self):
+                self.requested = None
+
+            def cuDeviceGetByPCIBusId(self, device, pci_bus_id):
+                self.requested = pci_bus_id.decode()
+                device._obj.value = 7
+                return 0
+
+            def cuDeviceGetPCIBusId(self, bus_id, length, device):
+                self.device = device
+                bus_id.value = b"0000:B3:00.0"
+                return 0
+
+        fake = FakeCuda()
+
+        def logged(function, *args):
+            result = function(*args)
+            self.assertEqual(result, 0)
+            return result
+
+        with mock.patch.dict(os.environ, {"NV_CAPTURE_PCI_BUS_ID": "0000:b3:00.0"}):
+            device = mod._select_device(fake, logged)
+        self.assertEqual(fake.requested, "0000:b3:00.0")
+        self.assertEqual(fake.device, 7)
+        self.assertEqual(device.value, 7)
 
 
 if __name__ == "__main__":

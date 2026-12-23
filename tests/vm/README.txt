@@ -7,6 +7,9 @@ module is admitted only to QEMU's EDU device (1234:11e8). No host GPU or PCI
 device is passed through. The production build's NVIDIA admission predicate
 is not replaced: NV_RS_PCI_TEST_EDU exists only in this guest test build.
 
+On a host without KVM, set NV_RS_VM_ACCEL=tcg to use QEMU's emulated CPU.
+The EDU and desktop DRM runners default to KVM.
+
 The guest verifies BAR MMIO, coherent allocation and a 64-byte DMA round trip,
 MSI and shared INTx delivery, interrupt acknowledgement and clean unload.
 A second boot enables an emulated Intel IOMMU and requires a DMA-translating

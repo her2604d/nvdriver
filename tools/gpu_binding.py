@@ -3,12 +3,12 @@
 
   status                 record every NVIDIA display function and its driver
   release <bdf>          unbind an idle GPU from the original `nvidia` driver
-  restore <bdf>          unload nvidia_rs if present, rebind to `nvidia`, verify
+  restore <bdf>          rebind to `nvidia`, unloading nvidia_rs only if no peers use it
   cycle <bdf>            release then restore, as a recovery rehearsal
 
 `release` refuses a GPU that has compute processes or allocated memory, and
-refuses when nvidia_rs is already loaded. `restore` is the recovery route: it
-is safe to run at any time and verifies the result through nvidia-smi. Nothing
+refuses when nvidia_rs is already loaded. `restore` checks that unloading
+would not remove another GPU, then verifies the target through nvidia-smi. Nothing
 here loads the replacement driver. Run with sudo.
 """
 import argparse
@@ -149,23 +149,52 @@ def release(bdf, report):
 def restore(bdf, report):
     check_no_d_state()
     steps = []
+    before = functions()
+    if bdf not in before:
+        raise SystemExit(f"{bdf} is not an inventoried NVIDIA display function")
+    current = before[bdf]
+    if current not in (None, "nvidia", "nvidia_rs"):
+        raise SystemExit(f"{bdf} is held by {current}; unbind that driver first")
     if REPLACEMENT.exists():
-        result = subprocess.run(["rmmod", "nvidia_rs"], capture_output=True, text=True, timeout=120)
-        steps.append({"rmmod_nvidia_rs": result.returncode, "stderr": result.stderr.strip()})
-        if result.returncode != 0:
-            report["restore_steps"] = steps
-            raise SystemExit("could not unload nvidia_rs; the GPU stays with it")
+        # Inspect the driver's own bindings, including functions outside the
+        # display-class inventory, before any module-wide removal.
+        try:
+            peers = sorted(dev.name for dev in (ORIGINAL.parent / "nvidia_rs").iterdir()
+                           if dev.name != bdf and BDF_RE.fullmatch(dev.name))
+        except OSError as error:
+            raise SystemExit(f"cannot inspect nvidia_rs bindings: {error}") from error
+        if peers and current == "nvidia_rs":
+            raise SystemExit(f"cannot unload nvidia_rs for {bdf}; also bound to {', '.join(peers)}")
+        if not peers:
+            if current == "nvidia_rs":
+                # Once nvidia_rs has enabled DMA it pins its own module ("DMA ownership pins
+                # nvidia_rs; unbind this GPU before unloading", pci_adapter.c), so rmmod fails
+                # with "in use" while the GPU is still bound. Unbind it first.
+                try:
+                    write(ORIGINAL.parent / "nvidia_rs" / "unbind", bdf)
+                except OSError as error:
+                    report["restore_steps"] = steps
+                    raise SystemExit(f"could not unbind {bdf} from nvidia_rs: {error}") from error
+                steps.append("unbound from nvidia_rs")
+            result = subprocess.run(["rmmod", "nvidia_rs"], capture_output=True, text=True, timeout=120)
+            steps.append({"rmmod_nvidia_rs": result.returncode, "stderr": result.stderr.strip()})
+            if result.returncode != 0:
+                report["restore_steps"] = steps
+                # After the unbind above the GPU is no longer with nvidia_rs: say where it is now.
+                now = functions().get(bdf)
+                where = f"bound to {now}" if now else "unbound"
+                raise SystemExit(f"could not unload nvidia_rs; {bdf} is {where}")
+    current_bindings = functions()
+    if bdf not in current_bindings or current_bindings[bdf] not in (None, "nvidia"):
+        report["restore_steps"] = steps
+        raise SystemExit(f"{bdf} is no longer available for restore: {current_bindings.get(bdf)}")
     override = DEVICES / bdf / "driver_override"
     if override.exists() and override.read_text().strip() not in ("", "(null)"):
         write(override, "\n")
         steps.append("cleared driver_override")
-    current = functions().get(bdf)
-    if current is None:
+    if current_bindings[bdf] is None:
         write(ORIGINAL / "bind", bdf)
         steps.append("bound to nvidia")
-    elif current != "nvidia":
-        report["restore_steps"] = steps
-        raise SystemExit(f"{bdf} is held by {current}; unbind that driver first")
     row = None
     for _ in range(30):
         row = smi_row(bdf, allow_error=True)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract packed pre-GSP firmware from the user's NVIDIA 580.178.04 driver.
+"""Extract the packed GV100 firmware payloads from the user's 580.178.04 driver.
 
 The original driver carries its signed GPU firmware as packed descriptors in the
 kernel object's read-only data. This tool copies the selected descriptors'
@@ -96,6 +96,35 @@ LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
     "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
+    # ACR load, SEC2 boot loader, ACR unload image and signatures, PMU boot loader.
+    "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),
+}
+
+# Direct descriptors used by the GP104 protected-region image writer.
+GP104_WPR_DESCRIPTORS = (
+    0x11484f8,  # Graphics netlist
+    0x11492f0, 0x11493f8, 0x1148cc0,  # FECS boot loader, metadata, signature
+    0x114a478, 0x114a568, 0x1149e60,  # GPCCS
+    0x1147148, 0x1147118, 0x1147160, 0x1147130, 0x11475e0,  # Both NVDEC images and shared signature
+    0x114f698, 0x114f680, 0x114b120,  # PMU image, layout, signature
+    0x1153af0, 0x1153b08, 0x1153b20,  # SEC2
+)
+# Direct descriptors for the GP100 protected-region image. The addresses are GP100_WPR_DIRECT of the
+# P100 diagnostic patch published with PR #382
+# (docs/pascal-validation-2026-12-03/p100-runtime-diagnostic.patch). The roles follow the order of the
+# GP104 list above. The PMU LS bundle 0x1143740 has the PMU image and layout but not its signature.
+# The image writer in src/nvidia/src/gpu/wpr_blob.rs leaves the NVDEC and SEC2 records unread.
+GP100_WPR_DESCRIPTORS = (
+    0x1147e20,  # Graphics netlist
+    0x11492f0, 0x11493f8, 0x11486c0,  # FECS boot loader, metadata, signature
+    0x114a478, 0x114a568, 0x1149878,  # GPCCS
+    0x1147100, 0x11470d0, 0x11475c8,  # NVDEC image, layout, signature
+    0x114f6c8, 0x114f6b0, 0x114b108,  # PMU image, layout, signature
+    0x1153898, 0x11538b0, 0x11538f8,  # SEC2
+)
+FAMILY_DESCRIPTORS = {
+    "gp100": GP100_WPR_DESCRIPTORS,
+    "gp104-runtime": GP104_WPR_DESCRIPTORS,
 }
 
 # GP107 chip selector 0x21 binds _nv052098rm to the PMU image getter.
@@ -241,9 +270,9 @@ def parse_args(argv=None):
                                      formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--family", choices=("gv100", "gm20x", "gp100", "gp10x", "all"),
+    selection.add_argument("--family", choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
                            default="gv100",
-                           help="target firmware family (default: gv100; all includes GP107 packs)")
+                           help="target firmware family to extract (default: gv100; 'all' extracts all firmware packs)")
     selection.add_argument("--gp107-pmu", dest="family", action="store_const", const="gp107-pmu",
                            help="extract the GP107 light-secure controller firmware")
     selection.add_argument("--gp107-acr", dest="family", action="store_const", const="gp107-acr",
@@ -253,7 +282,6 @@ def parse_args(argv=None):
     parser.add_argument("--check", action="store_true",
                         help="fail if the existing container or manifest would change")
     return parser.parse_args(argv)
-
 
 def main(argv=None) -> int:
     arguments = parse_args(argv)
@@ -266,24 +294,44 @@ def main(argv=None) -> int:
             ROOT / "target/firmware" / PACK_DIRECTORY / f"{default_name}.json"
             if gp107_only else ROOT / "reports/gv100-firmware-pack.json"
         )
-    destinations = [arguments.out, arguments.manifest]
-    if arguments.family == "all":
-        destinations.extend(arguments.out.parent / f"{family}.fw"
-                            for family in (*LEGACY_FAMILY_BUNDLES, "gp107-acr", "gp107-pmu"))
-        destinations.extend(arguments.out.parent / f"{family}.json"
-                            for family in ("gp107-acr", "gp107-pmu"))
-    elif arguments.family in LEGACY_FAMILY_BUNDLES:
-        destinations = [arguments.out.parent / f"{arguments.family}.fw"]
-    resolved_destinations = {path.resolve() for path in destinations}
-    if len(resolved_destinations) != len(destinations):
-        raise SystemExit("firmware container and manifest output paths must be distinct")
-    if arguments.rm_object.resolve() in resolved_destinations:
-        raise SystemExit("firmware outputs must not replace the source object")
+    legacy_outputs = {
+        family: arguments.out.parent / f"{family}.fw"
+        for family in LEGACY_FAMILY_BUNDLES
+        if arguments.family in (family, "all")
+    }
+    outputs = dict(legacy_outputs)
+    if arguments.family in ("gv100", "all"):
+        outputs.update(gv100=arguments.out, manifest=arguments.manifest)
+    if gp107_only:
+        outputs.update({arguments.family: arguments.out, f"{arguments.family}-manifest": arguments.manifest})
+    elif arguments.family == "all":
+        for name in ("gp107-acr", "gp107-pmu"):
+            outputs[name] = arguments.out.parent / f"{name}.fw"
+            outputs[f"{name}-manifest"] = arguments.out.parent / f"{name}.json"
+    destinations = {}
+    for name, path in outputs.items():
+        # os.replace replaces the final symlink itself. A directory link
+        # may be needed to reach the RM object even if its final component
+        # resolves outside that directory.
+        if not arguments.check and path.is_dir():
+            raise SystemExit(f"output path conflict: {name} ({path}) is a directory")
+        destination = path.resolve()
+        for previous, other in destinations.items():
+            if destination == other or destination in other.parents or other in destination.parents:
+                raise SystemExit(f"output path conflict: {name} ({path}) and {previous} ({other})")
+        destinations[name] = destination
+
     if not arguments.rm_object.is_file():
         raise SystemExit(
             f"kernel object not found: {arguments.rm_object}\n"
             "Pass --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary"
         )
+    if not arguments.check:
+        source_path = arguments.rm_object.resolve()
+        for name, destination in destinations.items():
+            if (source_path in destination.parents or destination in source_path.parents
+                    or (destination.exists() and destination.samefile(source_path))):
+                raise SystemExit(f"output path conflict: {name} ({destination}) and RM source ({source_path})")
     source = arguments.rm_object.read_bytes()
     if hashlib.sha256(source).hexdigest() != DIGEST:
         raise SystemExit("the kernel object is not the 580.178.04 build this list was recovered from")
@@ -315,69 +363,6 @@ def main(argv=None) -> int:
                 "stored_bytes": stored_bytes, "flags": flags, "stored": stored,
                 "consumed": consumed, "produced": len(decoded),
                 "decoded_sha256": hashlib.sha256(decoded).hexdigest()}
-
-    def gp107_bundle_records(bundle, tag_count):
-        if word(bundle) != tag_count:
-            raise SystemExit(f"GP107 bundle {bundle:#x} has an unexpected number of tags")
-        records = []
-        for index in range(tag_count):
-            entry = bundle + 8 + 16 * index
-            records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
-        return records
-
-
-    def checked_gp107_records(records, expected):
-        fields = ("tag", "descriptor", "decoded_size", "stored_bytes", "flags")
-        actual = tuple(tuple(record[field] for field in fields) for record in records)
-        if actual != expected:
-            raise SystemExit("GP107 firmware records differ from the selected descriptors")
-        if any(record["produced"] != record["decoded_size"] for record in records):
-            raise SystemExit("GP107 firmware has an unexpected decoded size")
-        return records
-
-
-    def gp107_pmu_records():
-        records = gp107_bundle_records(GP107_PMU_BUNDLE, 2)
-        records.append(descriptor(GP107_PMU_RECORDS[-1][1]))
-        records += gp107_bundle_records(GP107_SEC2_BUNDLE, 3)
-        records += gp107_bundle_records(GP107_DPU_BUNDLE, 2)
-        records.append(descriptor(GP107_DPU_RECORDS[-1][1]))
-        records.extend(descriptor(offset) for _, offset, *_ in GP107_NVDEC_RECORDS)
-        return checked_gp107_records(
-            records, GP107_PMU_RECORDS + GP107_SEC2_RECORDS + GP107_DPU_RECORDS + GP107_NVDEC_RECORDS,
-        )
-
-
-    def build_gp107_pack(name, records, out_path, manifest_path):
-        blob = pack_container(records)
-        gp107_manifest = {
-            "source_sha256": DIGEST,
-            "container": (PACK_DIRECTORY / f"{name}.fw").as_posix(),
-            "container_bytes": len(blob),
-            "container_sha256": hashlib.sha256(blob).hexdigest(),
-            "records": record_manifest(records),
-        }
-        manifest_text = json.dumps(gp107_manifest, indent=1) + "\n"
-        if arguments.check:
-            if (not out_path.is_file() or out_path.read_bytes() != blob
-                    or not manifest_path.is_file() or manifest_path.read_text() != manifest_text):
-                raise SystemExit(f"the {name} firmware container or manifest is stale")
-        else:
-            _atomic_write_bytes(out_path, blob)
-            _atomic_write_bytes(manifest_path, manifest_text.encode("utf-8"))
-        print(f"{name}.fw: {len(records)} records, {len(blob)} bytes, "
-              f"sha256 {gp107_manifest['container_sha256']}")
-
-    gp107_records = {
-        "gp107-acr": lambda: checked_gp107_records(
-            gp107_bundle_records(GP107_HS_ACR_BUNDLE, 6), GP107_HS_ACR_RECORDS,
-        ),
-        "gp107-pmu": gp107_pmu_records,
-    }
-    if gp107_only:
-        build_gp107_pack(arguments.family, gp107_records[arguments.family](),
-                         arguments.out, arguments.manifest)
-        return 0
 
     records = []
     seen = {}
@@ -461,7 +446,7 @@ def main(argv=None) -> int:
     }
     manifest_text = json.dumps(manifest, indent=1) + "\n"
 
-    def build_legacy_pack(family_name):
+    def build_legacy_pack(family_name, out_path):
         fam_records = []
         fam_seen = {}
         for bundle in LEGACY_FAMILY_BUNDLES[family_name]:
@@ -473,8 +458,9 @@ def main(argv=None) -> int:
                 rec = descriptor(desc_addr, bundle, word(entry))
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
+        fam_records.extend(descriptor(address) for address in FAMILY_DESCRIPTORS.get(family_name, ())
+                           if address not in fam_seen)
         blob = pack_container(fam_records)
-        out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:
             if not out_path.exists() or out_path.read_bytes() != blob:
                 raise SystemExit(f"the {family_name}.fw firmware container is missing or stale: {out_path}")
@@ -494,14 +480,79 @@ def main(argv=None) -> int:
             _atomic_write_bytes(arguments.manifest, manifest_text.encode("utf-8"))
         print(f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}")
 
-    if arguments.family == "all":
-        for fam in ("gm20x", "gp100", "gp10x"):
-            build_legacy_pack(fam)
+    def gp107_bundle_records(bundle, tag_count):
+        if word(bundle) != tag_count:
+            raise SystemExit(f"GP107 bundle {bundle:#x} has an unexpected number of tags")
+        records = []
+        for index in range(tag_count):
+            entry = bundle + 8 + 16 * index
+            records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
+        return records
+
+
+    def checked_gp107_records(records, expected):
+        fields = ("tag", "descriptor", "decoded_size", "stored_bytes", "flags")
+        actual = tuple(tuple(record[field] for field in fields) for record in records)
+        if actual != expected:
+            raise SystemExit("GP107 firmware records differ from the selected descriptors")
+        if any(record["produced"] != record["decoded_size"] for record in records):
+            raise SystemExit("GP107 firmware has an unexpected decoded size")
+        return records
+
+
+    def gp107_pmu_records():
+        records = gp107_bundle_records(GP107_PMU_BUNDLE, 2)
+        records.append(descriptor(GP107_PMU_RECORDS[-1][1]))
+        records += gp107_bundle_records(GP107_SEC2_BUNDLE, 3)
+        records += gp107_bundle_records(GP107_DPU_BUNDLE, 2)
+        records.append(descriptor(GP107_DPU_RECORDS[-1][1]))
+        records.extend(descriptor(offset) for _, offset, *_ in GP107_NVDEC_RECORDS)
+        return checked_gp107_records(
+            records, GP107_PMU_RECORDS + GP107_SEC2_RECORDS + GP107_DPU_RECORDS + GP107_NVDEC_RECORDS,
+        )
+
+
+    def build_gp107_pack(name, records, out_path, manifest_path):
+        blob = pack_container(records)
+        gp107_manifest = {
+            "source_sha256": DIGEST,
+            "container": (PACK_DIRECTORY / f"{name}.fw").as_posix(),
+            "container_bytes": len(blob),
+            "container_sha256": hashlib.sha256(blob).hexdigest(),
+            "records": record_manifest(records),
+        }
+        manifest_text = json.dumps(gp107_manifest, indent=1) + "\n"
+        if arguments.check:
+            if (not out_path.is_file() or out_path.read_bytes() != blob
+                    or not manifest_path.is_file() or manifest_path.read_text() != manifest_text):
+                raise SystemExit(f"the {name} firmware container or manifest is stale")
+        else:
+            _atomic_write_bytes(out_path, blob)
+            _atomic_write_bytes(manifest_path, manifest_text.encode("utf-8"))
+        print(f"{name}.fw: {len(records)} records, {len(blob)} bytes, "
+              f"sha256 {gp107_manifest['container_sha256']}")
+
+    gp107_records = {
+        "gp107-acr": lambda: checked_gp107_records(
+            gp107_bundle_records(GP107_HS_ACR_BUNDLE, 6), GP107_HS_ACR_RECORDS,
+        ),
+        "gp107-pmu": gp107_pmu_records,
+    }
+    gp107_records = {
+        "gp107-acr": lambda: checked_gp107_records(
+            gp107_bundle_records(GP107_HS_ACR_BUNDLE, 6), GP107_HS_ACR_RECORDS,
+        ),
+        "gp107-pmu": gp107_pmu_records,
+    }
+    for family, path in legacy_outputs.items():
+        build_legacy_pack(family, path)
+    if gp107_only:
+        build_gp107_pack(arguments.family, gp107_records[arguments.family](),
+                         arguments.out, arguments.manifest)
+    elif arguments.family == "all":
         for name, load_records in gp107_records.items():
             build_gp107_pack(name, load_records(), arguments.out.parent / f"{name}.fw",
                              arguments.out.parent / f"{name}.json")
-    elif arguments.family in LEGACY_FAMILY_BUNDLES:
-        build_legacy_pack(arguments.family)
     return 0
 
 

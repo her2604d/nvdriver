@@ -1,7 +1,6 @@
-//! Proprietary580 selected GV100 PF time programming and StateInitLocked.
-//! Static timer vtable+168=059663; selected HAL+190=059661. The latter is
-//! not the empty public-source counterpart. StateLoad/event restoration is a
-//! separate required operation and is not implemented by this module.
+//! Proprietary580 PF time programming and StateInitLocked. Static timer
+//! vtable+168 is _nv059663rm. HAL+190 selects _nv059661rm on GV100 and
+//! _nv059660rm on GM107. StateLoad and event restoration are separate stages.
 use super::{super::registers::RegisterIo, ExecutedStatus};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
@@ -34,14 +33,15 @@ pub struct Selection {
 }
 pub struct InitState {
     busy_2518: AtomicU32,
+    started_251c: bool,
     unavailable: Option<NvStatus>,
 }
 impl InitState {
-    /// Seed from the actual owned timer. The original zeroed constructor has
-    /// busy=0; this does not construct its lock, events, methods or GPU state.
+    /// Seed the busy marker from the owner. ConstructEngine clears +251c.
     pub const fn from_owner(busy_2518: u32) -> Self {
         Self {
             busy_2518: AtomicU32::new(busy_2518),
+            started_251c: false,
             unavailable: None,
         }
     }
@@ -50,6 +50,9 @@ impl InitState {
     }
     pub fn unavailable(&self) -> Option<NvStatus> {
         self.unavailable
+    }
+    pub fn started_251c(&self) -> bool {
+        self.started_251c
     }
 }
 /// 059661: check control, take wall-clock sample, then write HI before LO.
@@ -62,14 +65,24 @@ pub fn program_time<I: Io>(io: &mut I) -> Result<ExecutedStatus, NvStatus> {
         io.diagnostic(Diagnostic::Assertion50)?;
         return Ok(ExecutedStatus::completed(NvStatus(0x6b)));
     }
+    write_time(io)?;
+    Ok(ExecutedStatus::completed(NvStatus::OK))
+}
+
+fn write_time<I: Io>(io: &mut I) -> Result<(), NvStatus> {
     let time = io.system_time()?;
     // Both original inputs are widened before multiplication. A scripted
     // noncanonical useconds input is not silently normalized or truncated.
     let ns = (u64::from(time.seconds) * 1_000_000 + u64::from(time.microseconds)) * 1000;
     io.write32(super::TIME_HI, (ns >> 32) as u32)?;
-    io.write32(super::TIME_LO, ns as u32)?;
-    Ok(ExecutedStatus::completed(NvStatus::OK))
+    io.write32(super::TIME_LO, ns as u32)
 }
+
+enum TimeProgramming {
+    Gv100,
+    Gm107,
+}
+
 /// 059663: the atomic field is a busy marker, not a mutual-exclusion lock.
 /// Original CAS loops set it even when already1. The owning lock is required
 /// independently. Executed helper failures are ignored exactly as original.
@@ -77,6 +90,25 @@ pub fn initialize_locked<I: Io>(
     io: &mut I,
     state: &mut InitState,
     selection: &Selection,
+) -> Result<ExecutedStatus, NvStatus> {
+    initialize_locked_with(io, state, selection, TimeProgramming::Gv100)
+}
+
+/// The GM107 wrapper reaches _nv059660rm, which programs TIME_HI and TIME_LO
+/// and then sets the owned timer's +251c byte. The same owner lock is required.
+pub fn gm107_initialize_locked<I: Io>(
+    io: &mut I,
+    state: &mut InitState,
+    selection: &Selection,
+) -> Result<ExecutedStatus, NvStatus> {
+    initialize_locked_with(io, state, selection, TimeProgramming::Gm107)
+}
+
+fn initialize_locked_with<I: Io>(
+    io: &mut I,
+    state: &mut InitState,
+    selection: &Selection,
+    programming: TimeProgramming,
 ) -> Result<ExecutedStatus, NvStatus> {
     if let Some(error) = state.unavailable {
         return Err(error);
@@ -86,7 +118,11 @@ pub fn initialize_locked<I: Io>(
     }
     state.busy_2518.swap(1, Ordering::SeqCst);
     if !(selection.gpu_998 && selection.gpu_69e4 == 4) && !selection.gpu_e01 {
-        if let Err(error) = program_time(io) {
+        let outcome = match programming {
+            TimeProgramming::Gv100 => program_time(io).map(|_| ()),
+            TimeProgramming::Gm107 => write_time(io).map(|()| state.started_251c = true),
+        };
+        if let Err(error) = outcome {
             // Replacement-only unavailable state: preserve partial side effects
             // and quarantine retries instead of falsely completing recovery.
             state.unavailable = Some(error);

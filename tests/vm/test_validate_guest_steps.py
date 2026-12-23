@@ -27,11 +27,23 @@ bash() {
 }
 python3() {
     case "$*" in
+        tests/offline/test_dev_health_module_state.py) [ "$FAILED_STEP" != early_validation ] ;;
+        tests/offline/test_generation_integration.py) return 0 ;;
         tools/vm/run_guest.py) [ "$FAILED_STEP" != guest ] ;;
+        tools/build_compat32_probe.py*) [ "$FAILED_STEP" != compat32_build ] ;;
         *) return 0 ;;
     esac
 }
-sudo() { return 0; }
+env() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            *=*) shift ;;
+            *) break ;;
+        esac
+    done
+    "$@"
+}
+sudo() { touch target/fixture-live-invoked; }
 modinfo() { return 0; }
 sha256sum() { return 0; }
 """
@@ -89,6 +101,17 @@ class GuestStepTests(unittest.TestCase):
         self.assertIn("FAIL guest ", result.stdout)
         self.assertIn("PASS guest_iommu\n", result.stdout)
 
+    def test_earlier_failure_stops_before_live_control(self):
+        result, root = self.simulate("early_validation")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL dev_health_module_state ", result.stdout)
+        self.assertIn("SKIP live (an earlier validation step failed)", result.stdout)
+        self.assertFalse((root / "target/fixture-live-invoked").exists())
+        self.assertEqual(
+            (root / "target/validate-logs/live.log").read_text(encoding="utf-8"),
+            "an earlier validation step failed\n",
+        )
+
     def test_offline_flag_skips_live_step(self):
         result, root = self.simulate("", extra_args=("--offline",))
         self.assertEqual(result.returncode, 0)
@@ -108,6 +131,13 @@ class GuestStepTests(unittest.TestCase):
             (root / "target/validate-logs/live.log").read_text(encoding="utf-8"),
             "--offline / NV_RS_SKIP_LIVE=1\n",
         )
+
+    def test_invalid_skip_live_setting_stops_before_any_validation(self):
+        result, root = self.simulate("", extra_env={"NV_RS_SKIP_LIVE": "true"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("NV_RS_SKIP_LIVE", result.stderr)
+        self.assertNotIn("PASS live", result.stdout)
+        self.assertFalse((root / "target/validate-logs").exists())
 
     def test_skip_live_overwrites_stale_live_log(self):
         for label, kwargs in (
@@ -134,6 +164,23 @@ class GuestStepTests(unittest.TestCase):
         result, _ = self.simulate("")
         self.assertEqual(result.returncode, 0)
         self.assertIn("PASS live\n", result.stdout)
+
+    def test_failed_compat32_build_skips_live_control(self):
+        result, root = self.simulate("compat32_build")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL compat32_build ", result.stdout)
+        self.assertIn("SKIP live (compat32 probe build failed)", result.stdout)
+        self.assertFalse((root / "target/fixture-live-invoked").exists())
+
+    def test_existing_compat32_probe_runs_without_rebuilding(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            probe = root / "target/compat32-rust-driver"
+            probe.parent.mkdir()
+            probe.touch(mode=0o755)
+            result, _ = self.simulate("compat32_build", root=root)
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue((root / "target/fixture-live-invoked").exists())
 
     def test_gp106_oracles_pass(self):
         result, _ = self.simulate("", extra_args=("--offline",))

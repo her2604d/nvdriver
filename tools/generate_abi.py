@@ -135,8 +135,11 @@ def render_source() -> str:
 
 
 def main() -> None:
-    TARGET.write_text(render_source(), encoding='utf-8')
-    subprocess.run([find_rustfmt(), '--edition', '2024', str(TARGET)], check=True)
+    formatted = subprocess.check_output(
+        [find_rustfmt(), '--edition', '2024', '--emit', 'stdout', '--config-path', str(ROOT / 'rustfmt.toml')],
+        input=render_source(), text=True,
+    )
+    TARGET.write_text(formatted, encoding='utf-8')
 
 
 if __name__ == '__main__':

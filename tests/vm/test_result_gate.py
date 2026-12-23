@@ -12,8 +12,8 @@ from guest_results import validate_guest_results
 
 class ResultGate(unittest.TestCase):
     def test_incomplete_and_differently_typed_json_records_are_rejected(self):
-        report = json.loads((ROOT / "reports/vm-adapter-validation.json").read_text())
-        serial = (ROOT / "reports/vm-adapter-serial.log").read_text()
+        report = json.loads((ROOT / "reports/vm-adapter-validation.json").read_text(encoding="utf-8"))
+        serial = (ROOT / "reports/vm-adapter-serial.log").read_text(encoding="utf-8")
         results = report["guest_results"]
 
         with self.subTest(row=None):
@@ -40,8 +40,8 @@ class ResultGate(unittest.TestCase):
 
     def test_recorded_runs_and_tampered_evidence(self):
         for iommu, suffix in ((False, ""), (True, "-iommu")):
-            report = json.loads((ROOT / f"reports/vm-adapter{suffix}-validation.json").read_text())
-            serial = (ROOT / f"reports/vm-adapter{suffix}-serial.log").read_text()
+            report = json.loads((ROOT / f"reports/vm-adapter{suffix}-validation.json").read_text(encoding="utf-8"))
+            serial = (ROOT / f"reports/vm-adapter{suffix}-serial.log").read_text(encoding="utf-8")
             results = report["guest_results"]
             with self.subTest(iommu=iommu, mutation="unchanged"):
                 self.assertEqual(validate_guest_results(results, serial, iommu), [])
@@ -69,14 +69,36 @@ class ResultGate(unittest.TestCase):
                 modified[0][field] = value
                 with self.subTest(iommu=iommu, mutation=(field, value)):
                     self.assertTrue(validate_guest_results(modified, serial, iommu))
-            for modified_serial in (serial.replace("NV_RS_VM_CLEAN_UNLOAD_4", "missing"),
+            mutations = [serial.replace("NV_RS_VM_CLEAN_UNLOAD_4", "missing"),
                                     serial + "\nNV_RS_VM_FAIL injected\n",
                                     serial + "\nrefcount_t: underflow\n",
                                     serial + "\nBUG: scheduling while atomic\n",
                                     serial + "\nuse-after-free\n",
                                     serial.replace("NV_RS_VM_RMAPI_PASS", "missing", 1),
-                                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":457', 'NV_RS_VM_RMAPI_PASS {"checks":456', 1),
-                                    serial + "\nNV_RS_VM_RMAPI_FAIL line 1 errno 0\n"):
+                                    serial + "\nNV_RS_VM_RMAPI_FAIL line 1 errno 0\n"]
+            mutations.extend([
+                serial.replace("NV_RS_VM_PAGE_BATCH_CAPABILITY", "missing", 1),
+                serial.replace("NV_RS_VM_PAGE_BATCH_USER_MODE", "missing", 1),
+                serial.replace("NV_RS_VM_PAGE_BATCH_USER_MODE 1", "NV_RS_VM_PAGE_BATCH_USER_MODE 0", 1)
+                    if "NV_RS_VM_PAGE_BATCH_USER_MODE 1" in serial else
+                    serial.replace("NV_RS_VM_PAGE_BATCH_USER_MODE 0", "NV_RS_VM_PAGE_BATCH_USER_MODE 1", 1),
+            ])
+            if "NV_RS_VM_PAGE_BATCH_CAPABILITY 1" in serial:
+                mutations.extend([
+                    serial.replace("NV_RS_VM_BATCH_PARTIAL_FAIL", "missing", 1),
+                    serial.replace("NV_RS_VM_BATCH_RETRY_PASS", "missing", 1),
+                    serial.replace("NV_RS_VM_BATCH_REFS_RESTORED", "missing", 1),
+                    serial.replace("NV_RS_VM_PAGE_BATCH_PAIR", "missing", 1),
+                    serial.replace('"maps":8', '"maps":7', 1),
+                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":462', 'NV_RS_VM_RMAPI_PASS {"checks":461', 1),
+                ])
+            else:
+                mutations.extend([
+                    serial + "\nNV_RS_VM_BATCH_PARTIAL_FAIL\n",
+                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":460', 'NV_RS_VM_RMAPI_PASS {"checks":459', 1),
+                ])
+            for modified_serial in mutations:
+                self.assertNotEqual(modified_serial, serial)
                 self.assertTrue(validate_guest_results(results, modified_serial, iommu))
             self.assertTrue(validate_guest_results(results[:1], serial, iommu))
 

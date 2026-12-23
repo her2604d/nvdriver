@@ -4,6 +4,8 @@
 //! cross-checked against the GV100 `OBJGPU` in Unicorn. All handlers and [`dispatch`]
 //! are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and buffer clears
 //! use `core::hint::black_box` so LLVM emits zero `memset`/`memcpy` calls.
+use crate::le::idx::{put_u16, put_u32, u32 as get_u32, u64 as get_u64};
+use crate::rmapi::ctrl_common::{fill_slice, zero_and_return, zero_slice};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -316,6 +318,7 @@ pub const CMD_SUBDEV_0309: u32 = 0x2080_0309;
 /// `_nv057620rm` (24 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_030A: u32 = 0x2080_030a;
 /// `_nv058662rm` (16 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
+/// TIMER_SCHEDULE is refused: stock divergence SD-72.
 pub const CMD_SUBDEV_0401: u32 = 0x2080_0401;
 /// `_nv058661rm` (8 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_0403: u32 = 0x2080_0403;
@@ -477,67 +480,6 @@ pub const CMD_SUBDEV_D02D: u32 = 0x2080_d02d;
 pub const CMD_SUBDEV_E09A: u32 = 0x2080_e09a;
 /// `_nv058560rm` (12 B): GV100 REA-verified [T4_GV100_GW] (`st0=0x40`).
 pub const CMD_SUBDEV_E627: u32 = 0x2080_e627;
-
-#[inline(never)]
-fn get_u32(params: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([
-        params[off],
-        params[off + 1],
-        params[off + 2],
-        params[off + 3],
-    ])
-}
-
-#[inline(never)]
-fn get_u64(params: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        params[off],
-        params[off + 1],
-        params[off + 2],
-        params[off + 3],
-        params[off + 4],
-        params[off + 5],
-        params[off + 6],
-        params[off + 7],
-    ])
-}
-
-#[inline(never)]
-fn put_u16(params: &mut [u8], off: usize, v: u16) {
-    let b = v.to_le_bytes();
-    params[off] = b[0];
-    params[off + 1] = b[1];
-}
-
-#[inline(never)]
-fn put_u32(params: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    params[off] = b[0];
-    params[off + 1] = b[1];
-    params[off + 2] = b[2];
-    params[off + 3] = b[3];
-}
-
-#[inline(never)]
-fn fill_slice(buf: &mut [u8], val: u8) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(val);
-    }
-}
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    fill_slice(buf, 0);
-}
-
-#[inline(never)]
-fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
-    if params.len() < len {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(&mut params[..len]);
-    ret
-}
 
 #[inline(never)]
 fn fill_and_return(params: &mut [u8], len: usize, val: u8, ret: NvStatus) -> NvStatus {
@@ -1536,7 +1478,6 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_SUBDEV_01E6 => subdev_01e6(params),
         CMD_SUBDEV_01E8 => subdev_01e8(params),
         CMD_SUBDEV_0303 => subdev_0303(params),
-        CMD_SUBDEV_0403 => zero_and_return(params, 8, status::OK),
         CMD_SUBDEV_0404 => subdev_0404(params),
         CMD_SUBDEV_0407 => subdev_0407(params),
         CMD_SUBDEV_0803 | CMD_SUBDEV_080E => subdev_0803_080e(params),

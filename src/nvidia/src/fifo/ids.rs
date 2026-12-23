@@ -62,20 +62,31 @@ impl Registry {
         Ok(())
     }
     pub fn live_count(&self) -> usize {
-        self.channel_serial.iter().filter(|n| **n != 0).count()
+        self.group_used[..CHANNELS / 64]
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum()
+    }
+    // Lowest free bit preserves the original allocation order. The final
+    // partial word cannot allocate an ID outside the admitted runtime limit.
+    fn first_free(words: &[u64], limit: usize) -> Option<usize> {
+        for (i, &used) in words.iter().take(limit.div_ceil(64)).enumerate() {
+            let id = i * 64 + (!used).trailing_zeros() as usize;
+            if used != u64::MAX && id < limit {
+                return Some(id);
+            }
+        }
+        None
     }
     pub fn reserve_pair(&mut self) -> Result<Reservation, Error> {
         if self.namespace == 0 {
             return Err(Error::State);
         }
-        let channel = self
-            .channel_serial
-            .iter()
-            .position(|n| *n == 0)
+        // A channel and group are exclusively reserved/released together.
+        // Their lowest free IDs are identical by induction from empty state.
+        let channel = Self::first_free(&self.group_used, CHANNELS.min(usize::from(self.groups)))
             .ok_or(Error::Capacity)?;
-        let group = (0..self.groups)
-            .find(|i| self.group_used[usize::from(*i) / 64] & (1u64 << (*i % 64)) == 0)
-            .ok_or(Error::Capacity)?;
+        let group = channel as u16;
         let serial = self.next_serial;
         let next = serial.checked_add(1).ok_or(Error::Capacity)?;
         self.channel_serial[channel] = serial;
@@ -109,6 +120,37 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bitmap_matches_lowest_free_order_at_boundaries_and_after_exhaustion() {
+        extern crate std;
+        for groups in [1, 63, 64, 65, 127, 2048, 4096] {
+            let mut r = Registry::EMPTY;
+            r.initialize(groups).unwrap();
+            let limit = CHANNELS.min(groups as usize);
+            let mut tokens = std::vec::Vec::new();
+            for i in 0..limit {
+                let t = r.reserve_pair().unwrap();
+                assert_eq!((t.channel() as usize, t.group() as usize), (i, i));
+                tokens.push(Some(t));
+            }
+            assert_eq!(r.live_count(), limit);
+            assert!(matches!(r.reserve_pair(), Err(Error::Capacity)));
+            for i in (0..limit).step_by(3) {
+                r.release_pair(tokens[i].take().unwrap()).ok().unwrap();
+            }
+            for i in (0..limit).step_by(3) {
+                let t = r.reserve_pair().unwrap();
+                assert_eq!((t.channel() as usize, t.group() as usize), (i, i));
+                tokens[i] = Some(t);
+            }
+            for t in tokens.into_iter().flatten() {
+                r.release_pair(t).ok().unwrap();
+            }
+            assert_eq!(r.live_count(), 0);
+            assert!(r.group_used.iter().all(|&w| w == 0));
+        }
+    }
+
     #[test]
     fn separate_namespace_epochs_lowest_free_atomic_exhaustion_and_reuse() {
         let mut a = Registry::EMPTY;

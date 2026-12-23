@@ -20,6 +20,9 @@ impl From<small_vm::Error> for Error {
     }
 }
 
+// The acceptance shader expects the same 0xaa sentinel in every output word.
+static OUTPUT_INITIAL: [u8; gv100::OUTPUT_WORDS * 4] = [0xaa; gv100::OUTPUT_WORDS * 4];
+
 /// Metadata only, tied to no hardware readiness or ownership capability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramInfo {
@@ -67,13 +70,7 @@ pub fn populate(
     vm.write_buffer(Role::Code, 0, gv100::CODE)?;
     constants(vm, binding, seed)?;
     qmd(vm, binding, payload)?;
-    for index in 0..gv100::OUTPUT_WORDS {
-        vm.write_buffer(
-            Role::Output,
-            (index * 4) as u64,
-            &0xaaaa_aaaau32.to_le_bytes(),
-        )?;
-    }
+    vm.write_buffer(Role::Output, 0, &OUTPUT_INITIAL)?;
     write_words(vm, Role::Pushbuffer, &pushbuffer)?;
     vm.write_buffer(Role::Gpfifo, 0, &entry.to_le_bytes())?;
     Ok(ProgramInfo {
@@ -86,22 +83,62 @@ pub fn populate(
 
 // Separate bounded frames, using exact production flags. Never create a whole
 // page or all descriptor buffers as a single kernel-stack temporary.
+// Initialize the descriptor's final stack storage directly. Constructing an
+// array with from_fn and then borrowing its bytes can cause LLVM to materialize
+// and move a second array, emitting a forbidden memcpy in the native audit.
+#[inline(always)]
+fn init_words<const N: usize>(storage: &mut core::mem::MaybeUninit<[u32; N]>) -> &mut [u32; N] {
+    let ptr = storage.as_mut_ptr().cast::<u32>();
+    for i in 0..N {
+        // SAFETY: i is within the aligned array's allocated storage.
+        unsafe { core::ptr::write_volatile(ptr.add(i), 0) };
+    }
+    // SAFETY: every word has been initialized above, and no move is needed.
+    unsafe { storage.assume_init_mut() }
+}
 #[inline(never)]
 fn constants(vm: &mut SmallVm, binding: Validated, seed: u32) -> Result<(), Error> {
-    let mut words: [u32; gv100::CONSTANT_WORDS] =
-        core::array::from_fn(|_| core::hint::black_box(0));
-    gv100::write_constants(&mut words, binding, seed);
-    write_words(vm, Role::Constants, &words)
+    let mut storage = core::mem::MaybeUninit::<[u32; gv100::CONSTANT_WORDS]>::uninit();
+    let words = init_words(&mut storage);
+    gv100::write_constants(words, binding, seed);
+    write_words(vm, Role::Constants, words)
 }
 #[inline(never)]
 fn qmd(vm: &mut SmallVm, binding: Validated, payload: NonZeroU32) -> Result<(), Error> {
-    let mut words: [u32; gv100::QMD_WORDS] = core::array::from_fn(|_| core::hint::black_box(0));
-    gv100::write_qmd(&mut words, binding, payload);
-    write_words(vm, Role::Qmd, &words)
+    let mut storage = core::mem::MaybeUninit::<[u32; gv100::QMD_WORDS]>::uninit();
+    let words = init_words(&mut storage);
+    gv100::write_qmd(words, binding, payload);
+    write_words(vm, Role::Qmd, words)
 }
 fn write_words(vm: &mut SmallVm, role: Role, words: &[u32]) -> Result<(), Error> {
-    for (index, word) in words.iter().enumerate() {
-        vm.write_buffer(role, (index * 4) as u64, &word.to_le_bytes())?;
+    // These are initialized CPU words in an unpublished VM. On little-endian
+    // targets their bytes already have the required representation: borrow
+    // them directly instead of generating an unnecessary serialization copy.
+    // Retain the previous bounded write sizes and ordering on every target.
+    #[cfg(target_endian = "big")]
+    let mut encoded = [core::hint::black_box(0u32); 16];
+    for (index, chunk) in words.chunks(16).enumerate() {
+        #[cfg(target_endian = "little")]
+        let source = chunk;
+        #[cfg(target_endian = "big")]
+        let source = {
+            for (i, word) in chunk.iter().enumerate() {
+                // SAFETY: i < chunk.len() <= encoded.len(). Volatile stores
+                // prevent lowering the conversion into external memcpy.
+                unsafe { core::ptr::write_volatile(encoded.as_mut_ptr().add(i), word.to_le()) };
+            }
+            &encoded[..chunk.len()]
+        };
+        // SAFETY: initialized u32 values contain no padding. The shared byte
+        // view borrows the same storage, with exactly four bytes per word;
+        // write_buffer reads it synchronously and does not retain the pointer.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                source.as_ptr().cast::<u8>(),
+                core::mem::size_of_val(source),
+            )
+        };
+        vm.write_buffer(role, (index * 64) as u64, bytes)?;
     }
     Ok(())
 }

@@ -3,7 +3,8 @@
 Runs the exact same CUDA Driver API parity suite on:
   - Stock NVIDIA 580.178.04 driver (0000:1a:00.0, untouched)
   - Rust clean-room nvidia_rs.ko    (0000:b3:00.0, private mount namespace)
-and diffs EVERY output field, attribute, memory transfer, kernel digest, and status!
+and compares attributes, memory transfers, kernel digests and statuses. GPU UUIDs are
+checked for distinct device identity and retained in the report.
 
 Enforces all AGENTS.md safety rules:
   - Health check (tainted + NO_D_STATE) before starting
@@ -52,6 +53,7 @@ def check_health() -> tuple[int, bool]:
     return taint, blocked_nvidia_task() is None
 
 
+CUDA_UUID_RE = re.compile(r"[0-9a-f]{32}")
 DMESG_TS_RE = re.compile(r"^\[\s*([0-9]+\.[0-9]+)\]")
 TAINT_DIE_BIT = 1 << 7
 
@@ -85,9 +87,9 @@ def parse_last_json(stdout: str) -> dict:
                 parsed = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(parsed, dict):
+            if isinstance(parsed, dict) and isinstance(parsed.get("passed"), bool):
                 return parsed
-    raise ValueError(f"No JSON line in stdout:\n{stdout}")
+    raise ValueError(f"No CUDA parity result in stdout:\n{stdout}")
 
 
 def diff_dicts(a: dict, b: dict, prefix: str = "") -> list[dict]:
@@ -103,6 +105,23 @@ def diff_dicts(a: dict, b: dict, prefix: str = "") -> list[dict]:
             diffs.extend(diff_dicts(a[k], b[k], path))
         elif a[k] != b[k]:
             diffs.append({"field": path, "stock": a[k], "rust": b[k]})
+    return diffs
+
+
+def valid_suite_uuid(value) -> bool:
+    return (isinstance(value, str) and CUDA_UUID_RE.fullmatch(value) is not None
+            and value != "0" * 32)
+
+
+def compare_suite_results(stock: dict, rust: dict) -> list[dict]:
+    diffs = diff_dicts(
+        {key: value for key, value in stock.items() if key != "uuid"},
+        {key: value for key, value in rust.items() if key != "uuid"},
+    )
+    stock_uuid, rust_uuid = stock.get("uuid"), rust.get("uuid")
+    if not valid_suite_uuid(stock_uuid) or not valid_suite_uuid(rust_uuid) or stock_uuid == rust_uuid:
+        diffs.append({"field": "uuid", "stock": stock_uuid, "rust": rust_uuid,
+                      "reason": "expected valid, distinct GPU UUIDs"})
     return diffs
 
 
@@ -170,7 +189,14 @@ def main() -> int:
     if stock_proc.returncode != 0:
         print("STDERR:", stock_proc.stderr)
         return 1
-    stock_json = parse_last_json(stock_proc.stdout)
+    try:
+        stock_json = parse_last_json(stock_proc.stdout)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    if stock_json["passed"] is not True or not valid_suite_uuid(stock_json.get("uuid")):
+        print("ERROR: stock CUDA parity suite did not report a pass with a valid GPU UUID.", file=sys.stderr)
+        return 1
 
     # 2. Bind 0000:b3:00.0 to nvidia_rs and run the EXACT same binary in private mount namespace
     print(f"=== Running parity suite on RUST nvidia_rs ({RUST_BDF}) ===")
@@ -240,12 +266,13 @@ def main() -> int:
         rust_json = parse_last_json(rust_proc.stdout)
     except ValueError:
         rust_json = {"passed": False, "raw": rust_proc.stdout[-500:]}
-    diffs = diff_dicts(stock_json, rust_json)
+    diffs = compare_suite_results(stock_json, rust_json)
 
     report = {
         "passed": (
             stock_proc.returncode == 0
             and rust_proc.returncode == 0
+            and rust_json.get("passed") is True
             and len(diffs) == 0
             and clean_unload
             and cleanup_ok

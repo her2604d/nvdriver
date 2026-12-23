@@ -1,0 +1,43 @@
+{
+  "controls": {
+    "0x2080014a": {
+      "name": "NV2080_CTRL_CMD_GPU_GET_GID_INFO",
+      "ignore_ranges": [[0, 4]],
+      "notes": "Ignore flags/index header when comparing same-GPU vs cross-GPU GIDs"
+    },
+    "0x20800403": {
+      "name": "NV2080_CTRL_CMD_TIMER_GET_TIME",
+      "ignore_ranges": [[0, 8]]
+    },
+    "0x20800406": {
+      "name": "NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO",
+      "ignore_ranges": [[8, 256]]
+    },
+    "0x2080a097": {
+      "name": "NV2080_CTRL_CMD_PERF_GET_UTILIZATION_V2",
+      "volatile_ranges": [
+        [8, 4], [24, 4], [40, 4], [56, 4], [72, 4], [88, 4], [104, 4], [120, 4],
+        [136, 4], [152, 4], [168, 4], [184, 4], [200, 4], [216, 4], [232, 4], [248, 4],
+        [264, 4], [280, 4], [296, 4], [312, 4], [328, 4], [344, 4], [360, 4], [376, 4],
+        [392, 4], [408, 4], [424, 4], [440, 4], [456, 4], [472, 4], [488, 4], [504, 4]
+      ]
+    }
+  },
+  "allocs": {
+    "0x0005": {
+      "name": "NV01_EVENT",
+      "ignore_ranges": [[16, 8]],
+      "notes": "Opaque event data differs between drivers"
+    },
+    "0x0079": {
+      "name": "NV01_EVENT_OS_EVENT",
+      "ignore_ranges": [[16, 8]],
+      "notes": "Opaque event data differs between drivers"
+    },
+    "0x0041": {
+      "name": "NV01_ROOT_CLIENT",
+      "ignore_ranges": [[0, 8], [112, 8]],
+      "notes": "Client handle, PID and OS PID info pointer vary by process"
+    }
+  }
+}

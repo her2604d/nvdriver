@@ -81,6 +81,7 @@ def main(argv=None):
             for row in rows
             if number(row) == 0x2b
             and words(row["after"])[3] == 0x2080
+            and words(row["after"])[0] == client
             and words(row["after"])[1] == device
         ),
         None,
@@ -101,6 +102,9 @@ def main(argv=None):
     for index, row in enumerate(rows):
         escape = number(row)
         after = words(row["after"])
+        # RM object handles are local to the root client in the escape block.
+        if not after or after[0] != client:
+            continue
         kind = None
         if escape == 0x2b and after[3] in CLASSES and after[1] in objects:
             kind = "alloc"

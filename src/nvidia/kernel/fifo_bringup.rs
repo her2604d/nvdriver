@@ -604,15 +604,6 @@ fn build_owners(
     Ok(runlists)
 }
 
-#[inline(never)]
-fn log_registers(guard: &mut LockedGpuRegisters, notes: &Notes, list: &[u32], code: u32) {
-    for (index, &offset) in list.iter().enumerate() {
-        if let Ok(value) = guard.read(offset) {
-            notes.note(code + index as u32, value);
-        }
-    }
-}
-
 /// Level 6. `heap` is the heap model after the BAR2 test page released its
 /// page (`placement::Placement::heap_after_test`).
 ///
@@ -828,7 +819,7 @@ fn level(
         let written = load::set_bar1_userd_base(&mut io, 1, 0).map(|()| NvStatus::OK);
         notes.note(NOTE_USERD_BASE, status_code(written));
     }
-    log_registers(io.registers, notes, &READBACK, NOTE_READBACK);
+    notes.registers(io.registers, &READBACK, NOTE_READBACK);
     if let (Some(between), Ok(NvStatus::OK)) = (between, outcome) {
         between.run(io.registers, records, &heap);
     }
@@ -865,7 +856,7 @@ fn level(
         let _ = RegisterIo::write32(&mut io, load::INTERRUPT_ENABLE, 0);
         let _ = RegisterIo::write32(&mut io, 0x2528, 0);
     }
-    log_registers(io.registers, notes, &AFTER_UNLOAD, NOTE_AFTER_UNLOAD);
+    notes.registers(io.registers, &AFTER_UNLOAD, NOTE_AFTER_UNLOAD);
     match (outcome, unloaded) {
         (Ok(NvStatus::OK), Ok(NvStatus::OK)) => {
             notes.note(NOTE_STAGE, STAGE_COMPLETED);
