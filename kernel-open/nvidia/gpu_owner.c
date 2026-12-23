@@ -2609,8 +2609,11 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
                    hbm_rc);
         if (gen2_rc)
-            pr_err("nvidia_rs: PCIe Gen2 declaration-latch restore failed (%d) during removal; retaining snapshot for the same GPU only\n",
-                   gen2_rc);
+            pr_err("nvidia_rs: PCIe Gen2 declaration-latch restore failed (%d) during removal; %s\n",
+                   gen2_rc,
+                   gen2_rc == -6
+                       ? "card has no PCIe DSN: instance snapshot dropped (no cross-removal record), the opt-in re-latches on the next bind"
+                       : "retaining snapshot for the same GPU only");
         if (p0_rc)
             pr_err("nvidia_rs: GV100 P0/VOLT restore incomplete (%d) during removal; pinning module and retaining recovery baseline until the same die rebinds and restores, completes a verified cold reset, or host reboot\n",
                    p0_rc);

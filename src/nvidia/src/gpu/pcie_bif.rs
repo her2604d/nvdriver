@@ -494,7 +494,14 @@ pub fn latch_gen2_declaration<R: RegisterIo>(
         let link = (backup.link_config0 & !LINK_CONFIG_SPEED_MASK)
             | LINK_CONFIG_SPEED_5_0
             | LINK_CONFIG_REQUEST;
-        io.write32(NV_XP_LINK_CONFIG_0, link)
+        io.write32(NV_XP_LINK_CONFIG_0, link)?;
+        // The persistent speed field must read back as 5.0 GT/s; the request strobe in
+        // bit 0 self-clears after sampling and is not required to stay set.
+        let readback = io.read32(NV_XP_LINK_CONFIG_0)?;
+        if (readback & LINK_CONFIG_SPEED_MASK) != LINK_CONFIG_SPEED_5_0 {
+            return Err(NvStatus(0x56));
+        }
+        Ok(())
     })();
     if let Err(err) = result {
         let _ = restore_gen2_unlock(io, backup);
@@ -1122,6 +1129,23 @@ mod tests {
     fn gen2_unlock_rolls_back_when_the_latch_does_not_stick() {
         let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
         io.latch_sticks = false;
+        assert_eq!(unlock_gen2_declaration(&mut io), Err(NvStatus(0x56)));
+        assert_eq!(io.priv_misc1, 0xc0b4_0500);
+        assert_eq!(io.vsec_hier, 0);
+        assert_eq!(io.ltssm, 0);
+        assert_eq!(io.link_config0, 0x2008_5800);
+        assert_eq!(io.xp3g_ovr0, 0);
+        assert_eq!(io.xp3g_ovr3, 0);
+        assert_eq!(io.xp3g_val0, 0);
+        assert_eq!(io.xp3g_val3, 0);
+    }
+
+    #[test]
+    fn gen2_unlock_rolls_back_when_the_speed_field_does_not_stick() {
+        // A write to NV_XP_LINK_CONFIG_0 acknowledged without changing the persistent
+        // speed field must not be reported as Unlocked: roll back and fail 0x56.
+        let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
+        io.stuck_offset = Some(NV_XP_LINK_CONFIG_0);
         assert_eq!(unlock_gen2_declaration(&mut io), Err(NvStatus(0x56)));
         assert_eq!(io.priv_misc1, 0xc0b4_0500);
         assert_eq!(io.vsec_hier, 0);
