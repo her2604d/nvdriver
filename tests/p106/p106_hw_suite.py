@@ -123,7 +123,7 @@ STAGES = (
             "python3 tests/p106/p106_cuda_bench.py --runs 3",
             "timeout 120 python3 tools/rmapi_namespace_launcher.py "
             "--gpu-node 0=/dev/nvidia-rs-rmapi-gpu<MINOR> --bdf 0=<BDF> -- "
-            "target/hardware-hello/cuda-parity-suite target/hardware-hello/native_hello.sm61.ptx <BDF>",
+            "target/hardware-hello/cuda-parity-suite tests/p106/native_hello.sm61.ptx <BDF>",
             "echo <BDF> | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind; sudo rmmod nvidia_rs",
         ],
     },
