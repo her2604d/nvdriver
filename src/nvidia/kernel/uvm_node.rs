@@ -12,6 +12,7 @@ use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::gpu_slots::GpuSlots;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
+use nv_rs_core::uvm::pageable::{self, FaultDecision, PageableMapping};
 use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Split2m, Unmap4k, Write2m, Write4k};
 use nv_rs_core::uvm::range_cursor::RangeCursor;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
@@ -48,6 +49,11 @@ unsafe extern "C" {
         first_dma: u64,
         count: u32,
     ) -> i32;
+    fn nv_rs_hmm_mm_register_notifiers(mm: u64) -> i32;
+    fn nv_rs_hmm_mm_unregister_notifiers(mm: u64);
+    fn nv_rs_hmm_mm_range_fault(mm: u64, va: u64, write: bool, cpu: *mut u64) -> i32;
+    fn nv_rs_uvm_unmap_cpu_dma_ptr(cpu_ptr: *mut c_void);
+    fn nv_rs_uvm_r620_faults_param() -> u32;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_r620(on: bool);
     fn nv_rs_uvm_schedule_deferred_drain();
@@ -3243,6 +3249,15 @@ fn invalidate_semaphore_tlb(gpu_id: u32, root_phys: u64) -> Result<(), NvStatus>
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
+/// The `current->mm` handle `uvm_node.c` passes around a `UVM_INITIALIZE` ioctl (0 otherwise).
+static CURRENT_MM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// # Safety
+/// Called by `uvm_node.c` around `nv_rs_uvm_file_ioctl`: 0 outside `UVM_INITIALIZE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_set_current_mm(mm: u64) {
+    CURRENT_MM.store(mm, core::sync::atomic::Ordering::Release);
+}
 /// Global UVM parent indices, protected by `nv_rs_uvm_lock`.
 static mut PARENT_GPU_SLOTS: GpuSlots = GpuSlots::new();
 
@@ -3571,6 +3586,22 @@ impl Backend for KernelUvmBackend {
     fn free_table<T: 'static>(&mut self, table: &'static mut [T]) {
         // SAFETY: `table` is what `table` returned, and the caller gave up its only reference.
         unsafe { nv_rs_uvm_kvfree(table.as_mut_ptr().cast()) };
+    }
+
+    fn mm_current(&mut self) -> u64 {
+        CURRENT_MM.load(core::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn mm_register_notifiers(&mut self, mm: u64) -> bool {
+        unsafe { nv_rs_hmm_mm_register_notifiers(mm) == 0 }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    fn mm_register_notifiers(&mut self, _mm: u64) -> bool {
+        true
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn mm_unregister_notifiers(&mut self, mm: u64) {
+        unsafe { nv_rs_hmm_mm_unregister_notifiers(mm) }
     }
 
     fn retain_gpu(
@@ -5305,6 +5336,175 @@ fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
     }
 }
 
+static mut PAGEABLE_MAPPINGS: KernelVec<PageableMapping> = KernelVec::new();
+
+/// What the r620 mode-3 servicer does for one pageable fault (the code is logged by the caller).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageableFault {
+    Mapped,
+    Existing,
+    NoTree,
+    NoOwner,
+    /// `environment(file).pageable_memory` false: diagnostic word
+    /// `mask<<24 | module_config_bits<<16 | open_module<<12 | profile<<11 | va_space_mm<<8 | pageable_memory<<4 | mm_ptr!=0`.
+    EnvOff(u64),
+    NoMm,
+    FaultFailed(i32),
+    DmaFailed,
+    MapFailed,
+    TableFull,
+}
+
+impl PageableFault {
+    pub(crate) fn code(self) -> u64 {
+        match self {
+            PageableFault::Mapped => 1,
+            PageableFault::Existing => 2,
+            PageableFault::NoTree => 3,
+            PageableFault::NoOwner => 9,
+            PageableFault::EnvOff(word) => 0x2000_0000 | (word & 0x0fff_ffff),
+            PageableFault::NoMm => 5,
+            PageableFault::FaultFailed(e) => 0x1000_0000 | (e as u32 as u64),
+            PageableFault::DmaFailed => 6,
+            PageableFault::MapFailed => 7,
+            PageableFault::TableFull => 8,
+        }
+    }
+}
+
+/// Unmaps a pageable mapping from its GPU page tree (when the tree still exists),
+/// flushes that tree's TLB and drops the CPU DMA mapping (and page reference)
+/// `nv_rs_uvm_cpu_to_dma` took for the page. The caller holds the RM node lock
+/// (Rust's held flag set), `nv_rs_uvm_lock`, and may hold `mmap_lock`.
+fn drop_pageable_mapping(m: PageableMapping) {
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    if let Some(tree) = trees.iter_mut().find(|t| t.token == m.tree) {
+        let _ = tree.unmap_page_4k_in(m.va, SplitTlb::Locked);
+        let _ = tree.flush_tlb_checked();
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        nv_rs_uvm_unmap_cpu_dma_ptr(m.cpu as *mut c_void);
+    }
+}
+
+/// One H3 pageable fault from the r620 mode-3 servicer (called under the RM API node
+/// lock and `nv_rs_uvm_lock`, with the mmap read lock of every registered mm held by
+/// the fault worker): fault the page through `hmm_range_fault()` on the VA space mm's
+/// whole-mm `mmu_interval_notifier`, map its DMA address in the owning GPU page tree
+/// and record the mapping so the notifier's `invalidate()` can unmap it.
+pub(crate) fn r620_pageable_fault(gpu_id: u32, pdb: u64, va: u64, write: bool) -> PageableFault {
+    let va_page = va & !0xfff;
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    let Some(tree) = trees.iter_mut().find(|t| {
+        t.active && t.gpu_id == gpu_id && t.va_space_key() == pdb && !t.pdb_detached && !t.is_quarantined()
+    }) else {
+        return PageableFault::NoTree;
+    };
+    let owner = tree.owner;
+    if owner == 0 || owner == KEPT_OWNER {
+        return PageableFault::NoOwner;
+    }
+    // SAFETY: the page tree's owner is the live VA-space file state under nv_rs_uvm_lock.
+    let file = unsafe { &*(owner as *const UvmFile) };
+    let env = environment(file);
+    if !env.pageable_memory {
+        let bits = MODULE_CONFIG.load(core::sync::atomic::Ordering::Acquire);
+        let word = ((file.init_flags_mask() & 0xff) << 24)
+            | (u64::from(bits & 0xf) << 16)
+            | (u64::from(file.open_module()) << 12)
+            | (u64::from(nv_rs_core::profile::active().is_some()) << 11)
+            | (u64::from(env.va_space_mm) << 8)
+            | (u64::from(env.pageable_memory) << 4)
+            | u64::from(file.mm() != 0);
+        return PageableFault::EnvOff(word);
+    }
+    let mm = file.mm();
+    if mm == 0 {
+        return PageableFault::NoMm;
+    }
+    let table = unsafe { &mut *ptr::addr_of_mut!(PAGEABLE_MAPPINGS) };
+    let existing = table
+        .iter()
+        .find(|m| m.owner == owner as u64 && m.gpu_id == gpu_id && m.va == va_page)
+        .copied();
+    let write = match pageable::decide_fault(existing.as_ref(), write) {
+        FaultDecision::AlreadyMapped { .. } => return PageableFault::Existing,
+        FaultDecision::Populate { write } => write,
+        FaultDecision::Cancel => return PageableFault::FaultFailed(-22),
+    };
+    if let Some(old) = existing {
+        // A read-only mapping a write fault needs: drop it and re-fault with write.
+        if let Some(i) = table
+            .iter()
+            .position(|m| m.owner == old.owner && m.gpu_id == old.gpu_id && m.va == old.va)
+        {
+            let len = table.len();
+            table.as_mut_slice()[i] = table.as_slice()[len - 1];
+            let _ = table.pop_owned();
+        }
+        drop_pageable_mapping(old);
+    }
+    let mut cpu = 0u64;
+    #[cfg(not(nv_rs_edu_guest))]
+    let rc = unsafe { nv_rs_hmm_mm_range_fault(mm, va_page, write, &mut cpu) };
+    #[cfg(nv_rs_edu_guest)]
+    let rc = -1;
+    if rc != 0 || cpu == 0 {
+        return PageableFault::FaultFailed(rc);
+    }
+    let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu as *mut c_void) };
+    if dma == 0 {
+        #[cfg(not(nv_rs_edu_guest))]
+        unsafe {
+            nv_rs_uvm_unmap_cpu_dma_ptr(cpu as *mut c_void)
+        };
+        return PageableFault::DmaFailed;
+    }
+    let mapping = PageableMapping {
+        owner: owner as u64,
+        gpu_id,
+        va: va_page,
+        dma,
+        cpu,
+        notifier: mm,
+        tree: tree.token,
+        writable: write,
+    };
+    if !tree.map_page_4k_in(
+        va_page,
+        dma,
+        Protection::ReadWriteAtomic,
+        false,
+        SplitTlb::Unavailable,
+    ) {
+        drop_pageable_mapping(mapping);
+        return PageableFault::MapFailed;
+    }
+    if table.push(mapping).is_none() {
+        drop_pageable_mapping(mapping);
+        return PageableFault::TableFull;
+    }
+    PageableFault::Mapped
+}
+
+/// Drops every pageable mapping of a VA-space file (called before its page trees go).
+fn release_pageable_owner(owner: usize) {
+    let table = unsafe { &mut *ptr::addr_of_mut!(PAGEABLE_MAPPINGS) };
+    let mut i = 0usize;
+    while i < table.len() {
+        if table.as_slice()[i].owner == owner as u64 {
+            let len = table.len();
+            let m = table.as_slice()[i];
+            table.as_mut_slice()[i] = table.as_slice()[len - 1];
+            let _ = table.pop_owned();
+            drop_pageable_mapping(m);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// On-demand `FaultPageMapper` bridging GV100 replayable MMU faults to `MANAGED_RANGES`
 /// and active `PAGE_TREES`.
 struct ManagedFaultMapper {
@@ -5595,18 +5795,15 @@ mod r620_table {
 /// ([`ModuleConfig::from_bits`]); 0 until then.
 static MODULE_CONFIG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// The HMM steps of `reports/hmm-rea/README.md` §6 this kernel side implements. H2 is here: a VA space
-/// of a 6xx profile on a kernel with MMU notifiers takes a reference on its mm at `UVM_INITIALIZE`,
-/// `UVM_MM_INITIALIZE` binds it (`NV_OK` as stock, not `NV_WARN_NOTHING_TO_DO`), and closing that file
-/// shuts the VA space down ([`nv_rs_uvm_file_mm_shutdown`], `uvm_node.c`). H3 (GPU faults on pageable
-/// addresses) is not, so `UVM_PAGEABLE_MEM_ACCESS` stays 0 whatever the profile and kernel would give
-/// stock. Of the stock switches (parameters of nvidia_rs, set as `options nvidia_rs`; an `options nvidia_uvm` line
-/// does not reach them), `uvm_enable_va_space_mm` now counts; `uvm_disable_hmm` has no effect until H3, which
-/// `uvm_node.c` reports for a non-default value.
-const HMM_SUPPORT: HmmSupport = HmmSupport {
-    va_space_mm: true,
-    pageable_faults: false,
-};
+/// The HMM steps of `reports/hmm-rea/README.md` §6 this kernel side implements: H2 always; H3
+/// when loaded with `uvm_r620_faults=3` (the r620 mode-3 pageable fault service is active).
+fn hmm_support() -> HmmSupport {
+    #[cfg(not(nv_rs_edu_guest))]
+    if unsafe { nv_rs_uvm_r620_faults_param() } == 3 {
+        return HmmSupport::PAGEABLE_FAULTS;
+    }
+    HmmSupport::VA_SPACE_MM
+}
 
 /// Called once by `nv_rs_uvm_node_init` before the device node exists: the `ModuleConfig` bits.
 #[unsafe(no_mangle)]
@@ -5614,15 +5811,26 @@ pub extern "C" fn nv_rs_uvm_set_module_config(bits: u32) {
     MODULE_CONFIG.store(bits, core::sync::atomic::Ordering::Release);
 }
 
-/// The environment of every UVM request: what the stock module of the active release has on this
-/// kernel with these parameters ([`Environment::stock`]; 580.178.04 without a driver profile),
-/// limited to [`HMM_SUPPORT`].
-fn environment() -> Environment {
+/// The environment of a UVM request on `file`: what the stock module of the release this file's
+/// process expects has on this kernel with these parameters ([`Environment::stock`]). The release
+/// is open-module when a 6xx driver profile is active, or when the process negotiated RM major
+/// >= 610 (stock 610+ ships the open nvidia-uvm with HMM) - the latter covers Turing's 580 GSP-RM
+/// path with 610 userspace. No major negotiated yet: 580.178.04 (proprietary) behaviour.
+/// Limited to [`hmm_support()`].
+fn environment(file: &UvmFile) -> Environment {
+    let support = hmm_support();
+    // The H3 trial (`uvm_r620_faults=3`) is an explicit opt-in to the open-module/HMM
+    // environment for every UVM file: CUDA clients launched through the rmapi namespace
+    // launcher reach UVM without an RM major latched (init_flags_mask 3), so open_module
+    // by mask alone keeps pageable_memory off for them on the 610 userspace stack.
+    let open = nv_rs_core::profile::active().is_some()
+        || file.open_module()
+        || support.pageable_faults;
     let config = ModuleConfig::from_bits(
         MODULE_CONFIG.load(core::sync::atomic::Ordering::Acquire),
-        nv_rs_core::profile::active().is_some(),
+        open,
     );
-    Environment::stock(config).limited_to(HMM_SUPPORT)
+    Environment::stock(config).limited_to(support)
 }
 
 #[unsafe(no_mangle)]
@@ -5786,7 +5994,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let rc = with_rmapi_lock(|| {
             match (&mut *file).ioctl(
-                &environment(),
+                &environment(&*file),
                 &mut backend,
                 command,
                 slice,
@@ -5991,7 +6199,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let rc = match (&mut *file).mmap(&environment(), &mut backend, &desc) {
+        let rc = match (&mut *file).mmap(&environment(&*file), &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
@@ -6016,6 +6224,33 @@ pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u6
     }
 }
 
+/// H3 `mmu_interval_notifier` invalidate callback: a CPU unmap/remap/mprotect over
+/// `[start, end]` of the mm `token` (the registered mm handle) invalidates every
+/// pageable mapping of that mm in the range: its GPU PTE is unmapped, the tree's TLB
+/// is flushed and the page's CPU DMA mapping dropped before the CPU can reuse the VA.
+/// Called from `nv_rs_uvm_hmm_invalidate_with_locks` under the RM node lock and
+/// `nv_rs_uvm_lock` (mmap_lock -> RM node -> UVM), with `mmap_lock` held.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_hmm_invalidate(token: u64, start: u64, end: u64, _seq: u64) {
+    unsafe {
+        with_rmapi_lock(|| {
+            let table = &mut *ptr::addr_of_mut!(PAGEABLE_MAPPINGS);
+            let mut i = 0usize;
+            while i < table.len() {
+                let m = table.as_slice()[i];
+                if m.notifier == token && pageable::invalidated_by(m.va, start, end) {
+                    let len = table.len();
+                    table.as_mut_slice()[i] = table.as_slice()[len - 1];
+                    let _ = table.pop_owned();
+                    drop_pageable_mapping(m);
+                } else {
+                    i += 1;
+                }
+            }
+        });
+    }
+}
+
 /// Whether `file` is a VA space with an mm association (`uvm_va_space_mm_enabled`): after a
 /// successful `UVM_INITIALIZE` the C side takes a reference on the caller's mm for it (`mmgrab`,
 /// `uvm_va_space_mm_register`).
@@ -6024,7 +6259,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u6
 /// `file` was initialized; the caller holds the UVM lock.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_mm_enabled(file: *mut UvmFile) -> bool {
-    unsafe { valid(file) && (&*file).mm_enabled(&environment()) }
+    unsafe { valid(file) && (&*file).mm_enabled(&environment(&*file)) }
 }
 
 /// Whether `file` became the holder of another file's mm (`UVM_FD_MM`) in `UVM_MM_INITIALIZE`.
@@ -6077,6 +6312,7 @@ unsafe fn release_file(file: *mut UvmFile) {
     unsafe {
         let owner = file as usize;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
+        release_pageable_owner(owner);
         let mut backend = KernelUvmBackend {
             releasing_file: true,
             ..KernelUvmBackend::default()
@@ -6358,25 +6594,37 @@ fn retire_page_trees(
 mod tests {
     use super::*;
 
-    /// HMM end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`) and
-    /// whether a driver profile is active, [`environment`] is the stock mapping limited to the implemented steps: since
-    /// H2 the VA space's mm follows the open module (profile, MMU notifiers, `uvm_enable_va_space_mm`), and pageable
-    /// access stays off until H3.
+    /// HMM end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`)
+    /// and whether a driver profile is active, [`environment`] is the stock mapping limited to the
+    /// implemented steps: since H2 the VA space's mm follows the open module (profile, MMU notifiers,
+    /// `uvm_enable_va_space_mm`), and pageable access stays off until H3.
     #[test]
     fn environment_follows_the_stock_mapping_limited_to_the_implemented_steps() {
+        let file = UvmFile::new();
         for profile in [None, Some(0)] {
             nv_rs_core::profile::select(profile);
             for bits in 0..16 {
                 nv_rs_uvm_set_module_config(bits);
-                let env = environment();
+                let env = environment(&file);
                 let open = nv_rs_core::profile::active().is_some();
                 let config = ModuleConfig::from_bits(bits, open);
-                assert_eq!(env, Environment::stock(config).limited_to(HMM_SUPPORT), "bits {bits:#x}");
+                assert_eq!(
+                    env,
+                    Environment::stock(config).limited_to(hmm_support()),
+                    "profile {profile:?} bits {bits:#x}"
+                );
                 let mm = open
                     && bits & ModuleConfig::MMU_NOTIFIERS != 0
                     && bits & ModuleConfig::ENABLE_VA_SPACE_MM != 0;
                 assert_eq!(env.va_space_mm, mm, "profile {profile:?} bits {bits:#x}");
-                assert!(!env.pageable_memory, "profile {profile:?} bits {bits:#x}");
+                let pageable = mm
+                    && bits & ModuleConfig::CONFIG_HMM != 0
+                    && bits & ModuleConfig::DISABLE_HMM == 0
+                    && hmm_support().pageable_faults;
+                assert_eq!(
+                    env.pageable_memory, pageable,
+                    "profile {profile:?} bits {bits:#x}"
+                );
             }
         }
         nv_rs_core::profile::select(None);

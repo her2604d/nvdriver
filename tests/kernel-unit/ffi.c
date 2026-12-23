@@ -396,6 +396,15 @@ u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
 void nv_rs_uvm_fault_poll_start(void) {}
+u64 nv_rs_hmm_grab_current_mm(void) { return 0; }
+bool nv_rs_hmm_mm_get_not_zero(u64 mm) { (void)mm; return false; }
+void nv_rs_hmm_mm_put(u64 mm) { (void)mm; }
+void nv_rs_hmm_mm_drop(u64 mm) { (void)mm; }
+int nv_rs_hmm_mm_register_notifiers(u64 mm) { (void)mm; return 0; }
+void nv_rs_hmm_mm_unregister_notifiers(u64 mm) { (void)mm; }
+int nv_rs_hmm_mm_range_fault(u64 mm, u64 va, bool write, u64 *cpu) { (void)va; (void)write; (void)cpu; (void)mm; return -1; }
+void nv_rs_uvm_unmap_cpu_dma_ptr(void *cpu) { (void)cpu; }
+
 void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
 void nv_rs_uvm_schedule_deferred_drain(void) {}
 

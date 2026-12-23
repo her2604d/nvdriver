@@ -10,6 +10,7 @@
 #include <linux/version.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mmap_lock.h>
 #include <linux/mutex.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
@@ -58,6 +59,10 @@ extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, bool exiting);
 extern void nv_rs_uvm_file_release(void *file);
+extern void nv_rs_uvm_set_current_mm(u64 mm);
+extern int nv_rs_hmm_mm_register_notifiers(u64 mm);
+extern void nv_rs_hmm_mm_unregister_notifiers(u64 mm);
+extern void nv_rs_hmm_notifiers_shutdown(void);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
@@ -123,6 +128,26 @@ bool nv_rs_uvm_drain_deferred_work(void)
     nv_rs_rmapi_node_unlock();
     return pending;
 }
+
+/* H3: mmu_interval_notifier invalidate callback (hmm_adapter.c), called with mmap_lock
+ * held and allowed to sleep. Lock order mmap_lock -> RM node -> UVM, as UVM_INITIALIZE.
+ * Rust unmaps the pageable GPU PTEs in the range. */
+extern void nv_rs_uvm_hmm_invalidate(u64 token, u64 start, u64 end, u64 seq);
+
+void nv_rs_uvm_hmm_invalidate_with_locks(u64 token, u64 start, u64 end, u64 seq)
+{
+    nv_rs_rmapi_node_lock();
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_hmm_invalidate(token, start, end, seq);
+    mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_unlock();
+}
+
+/* H3: the pageable mms whose mmap read lock the fault worker holds for a service pass
+ * (hmm_adapter.c). Locked before the RM node and UVM locks, so the pass runs with
+ * mmap_lock -> RM node -> UVM; trylock only, so a contended mm skips the pass. */
+extern int nv_rs_hmm_pageable_mm_locks(void);
+extern void nv_rs_hmm_pageable_mm_unlocks(int count);
 
 static void nv_rs_uvm_drain_work_fn(struct work_struct *work)
 {
@@ -198,9 +223,19 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
     int active = atomic_read(&nv_rs_uvm_fault_poll_active);
     u32 pass;
+    int pageable_mms;
     (void)work;
     if (!active)
         return;
+    /* H3: hold the mmap read lock of every mm with pageable mappings across the pass
+     * (mmap_lock -> RM node -> UVM order the service takes next). Trylock only: a
+     * contended mm requeues the pass instead of waiting. */
+    pageable_mms = nv_rs_hmm_pageable_mm_locks();
+    if (pageable_mms < 0) {
+        if (atomic_read(&nv_rs_uvm_fault_poll_active))
+            queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
+        return;
+    }
     /* Drain queued cancelled-fault recoveries across channels/GPUs within the same
      * worker tick (bounded to 16 passes, dropping locks between passes so teardown
      * and concurrent RM ioctls are never starved). */
@@ -270,6 +305,7 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
         if (!has_cancelled)
             break;
     }
+    nv_rs_hmm_pageable_mm_unlocks(pageable_mms);
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
         queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
 }
@@ -579,6 +615,13 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
         put_page(rec.page);
         put_device(rec.dev);
     }
+}
+
+/* H3: drop the DMA mapping and page reference nv_rs_uvm_cpu_to_dma() took for
+ * a pageable (user) page, which the module does not free. */
+void nv_rs_uvm_unmap_cpu_dma_ptr(void *cpu_ptr)
+{
+    nv_rs_uvm_unmap_cpu_dma(cpu_ptr);
 }
 
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
@@ -1061,7 +1104,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     struct mm_struct *put_mm = NULL;
     void *mm_other = NULL;
     bool mm_same = false;
-    bool need_rm_lock;
+    bool need_rm_lock, mmap_locked;
     bool mm_live = false;
     bool log_runtime, have_status = false;
     size_t size = 0, status_off = 0;
@@ -1101,9 +1144,17 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
             }
         }
     }
+    /* uvm_va_space_create holds the mm's mmap_write_lock around registration of the
+     * mm's notifier object (uvm_va_space_mm_register); keep the same order before our
+     * own locks (mmap() enters with mmap_lock held and then takes nv_rs_uvm_lock). */
+    mmap_locked = (cmd == NV_RS_UVM_INITIALIZE && current->mm);
+    if (mmap_locked)
+        mmap_write_lock(current->mm);
     need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd);
     rc = need_rm_lock ? nv_rs_uvm_lock_with_node(true) : mutex_lock_interruptible(&nv_rs_uvm_lock);
     if (rc) {
+        if (mmap_locked)
+            mmap_write_unlock(current->mm);
         if (target_file)
             fput(target_file);
         if (buf != stack_buf)
@@ -1120,8 +1171,11 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         bool was_mm = nv_rs_uvm_file_is_mm(handle->state);
         bool had_mm_association = nv_rs_uvm_file_mm_enabled(handle->state);
 
+        nv_rs_uvm_set_current_mm(cmd == NV_RS_UVM_INITIALIZE && current->mm
+                                     ? (u64)(unsigned long)current->mm : 0);
         rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other, mm_live,
                                   &diagnostic, need_rm_lock);
+        nv_rs_uvm_set_current_mm(0);
         if (cmd == NV_RS_UVM_MM_INITIALIZE && put_mm && !was_mm && nv_rs_uvm_file_is_mm(handle->state)) {
             /* bound: this file now holds the user reference and the VA-space file */
             handle->mm_uvm_file = target_file;
@@ -1144,6 +1198,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     mutex_unlock(&nv_rs_uvm_lock);
     if (need_rm_lock)
         nv_rs_rmapi_node_unlock();
+    if (mmap_locked)
+        mmap_write_unlock(current->mm);
     /* an unbound user reference and the target file go with no lock held */
     if (put_mm)
         mmput(put_mm);
@@ -1385,6 +1441,7 @@ void nv_rs_uvm_node_exit(void)
     nv_rs_uvm_fault_poll_shutdown();
     misc_deregister(&nv_rs_uvm_device);
     cancel_work_sync(&nv_rs_uvm_drain_work);
+    nv_rs_hmm_notifiers_shutdown();
     nv_rs_rm_api_lock();
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_lock);
