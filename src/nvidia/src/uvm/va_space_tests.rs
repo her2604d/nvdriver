@@ -250,6 +250,10 @@ impl Backend for Mock {
         }
         Ok(())
     }
+    fn pageable_range_taken(&mut self, start: u64, end: u64) {
+        self.log
+            .push(format!("pageable_range_taken {start:x}-{end:x}"));
+    }
     fn hold_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("hold_gpu_va_space {token:x}"));
         if let Some(tree) = self.tree(token) {
@@ -1312,6 +1316,64 @@ fn a_pageable_fault_needs_the_mm_pageable_access_and_no_range() {
     // the mm released: no HMM any more
     target.mm_shutdown(&mut mock).unwrap();
     assert!(!target.pageable_fault(&MM_ENV, OUT));
+}
+
+/// nvidia_rs (HMM H3): a page deferred to the pageable-fault service, then covered by a 2 MiB external range before the
+/// worker commits it. The commit's recheck sees the address owned by the range (no pageable fault any more), and the
+/// range creation hands the addresses over first (`Backend::pageable_range_taken`), so a page HMM had already mapped
+/// gives its PTE up before the range maps its own.
+#[test]
+fn an_external_range_over_a_deferred_pageable_page_takes_the_page_over() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    let mut caller = KernelFile::<16, 4>::new();
+    let mut block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut block,
+            false,
+            Some(&mut target),
+            Some(&MM_ENV),
+            true
+        ),
+        Ok(0)
+    );
+    const PAGE: u64 = 0x4012_3000;
+    // the GPU fault was deferred: the page is pageable when the fault is taken
+    assert!(target.pageable_fault(&MM_ENV, PAGE));
+    let mut range = [0u8; 0x18];
+    range[..8].copy_from_slice(&0x4000_0000u64.to_le_bytes());
+    range[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    mock.log.clear();
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), 0);
+    assert!(
+        mock.log
+            .iter()
+            .any(|l| l == "pageable_range_taken 40000000-401fffff"),
+        "{:?}",
+        mock.log
+    );
+    // the worker's commit: no longer a pageable page, so it writes no PTE
+    assert!(!target.pageable_fault(&MM_ENV, PAGE));
+    // past the range it still is one
+    assert!(target.pageable_fault(&MM_ENV, 0x4020_0000));
 }
 
 /// `uvm_va_space_mm_shutdown` ([OGKM 615] `uvm_va_space_mm.c:328-427`): channels stopped, then detached; no
