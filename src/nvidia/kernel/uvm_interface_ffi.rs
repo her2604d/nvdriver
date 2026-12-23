@@ -2908,6 +2908,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
             &mut TeardownLockSet,
             || {
                 let iface = iface_mut();
+                #[cfg(not(nv_rs_edu_guest))]
+                let retired = iface.confirm_retained_channel_engine_retired(retained_channel, |lifetime| {
+                    unsafe { crate::rmapi_node::uvm_channel_engine_retired(lifetime) }
+                });
+                #[cfg(nv_rs_edu_guest)]
+                let retired = iface.retained_channel_device_retired(retained_channel);
+                if retired {
+                    return None;
+                }
                 let gpu = iface
                     .retained_channel_va_space(retained_channel)
                     .and_then(|va_space| iface.vas_hw_info(va_space))
@@ -4985,7 +4994,7 @@ fn retained_channel_bind_takes_node_lock_once() {
         let (session, _) = iface.session_create().unwrap();
         let device = iface.device_create(session, &uuid).unwrap();
         let (va_space, _) = iface.address_space_create(device, 0, 1 << 20, false).unwrap();
-        let channel = iface.retain_channel(va_space, 1, 2).unwrap();
+        let channel = iface.retain_channel(va_space, 1, 2, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default()).unwrap();
         (session, device, va_space, channel)
     };
 
@@ -4998,10 +5007,10 @@ fn retained_channel_bind_takes_node_lock_once() {
         let iface = iface_mut();
         assert_eq!(iface.release_channel(channel), NvStatus::OK);
         assert_eq!(iface.address_space_destroy(va_space), NvStatus::OK);
-        iface.device_destroy(device);
-        iface.session_destroy(session);
+        iface.device_destroy(device, |_| {});
+        let _ = iface.session_destroy(session, |_| {});
     }
-    assert_eq!(st, status::INVALID_CHANNEL.0);
+    assert_eq!(st, status::OBJECT_NOT_FOUND.0);
     assert_eq!(test_node_lock_depth(), 0);
     assert_eq!(depth, Some(0));
 }

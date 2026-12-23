@@ -23341,7 +23341,7 @@ mod tests {
             pci_class: 0x30000,
         };
         // SAFETY: `node` is a live node and `gpu` a live local of the call.
-        assert!(unsafe { crate::rmapi_node::nv_rs_rmapi_gpu_add(&mut *node, &gpu) } >= 0);
+        assert!(unsafe { crate::rmapi_node::nv_rs_rmapi_gpu_add(&mut *node, &gpu, 0) } >= 0);
         node.gpu_open(0).unwrap();
 
         let call = Call {

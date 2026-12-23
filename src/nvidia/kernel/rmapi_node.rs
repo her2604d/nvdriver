@@ -7845,7 +7845,11 @@ fn add_test_gpu(node: *mut Node, bus: u8, device: u16, boot0: u32) -> u32 {
         boot0,
         pci_class: 0x30000,
     };
-    assert!(unsafe { nv_rs_rmapi_gpu_add(node, &gpu) } >= 0);
+    let mut minor = 0u32;
+    while unsafe { (*node).gpus.gpu_id_of_minor(minor) }.is_some() {
+        minor += 1;
+    }
+    assert!(unsafe { nv_rs_rmapi_gpu_add(node, &gpu, minor) } >= 0);
     u32::from(bus) << 8
 }
 

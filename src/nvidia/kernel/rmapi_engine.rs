@@ -16577,7 +16577,7 @@ mod tests {
         let mut gv = pascal_engine_with_mmu_fault(&mock, &[(0x2630, 0), (0x2100, 0), (0x259c, 0)]);
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().latching_regs.push(0x2630));
         gv.arch_mode = EngineArchMode::VoltaGv100;
-        assert!(gv.tracked_tsgs.push(TsgTrack { tsg_id: 6, runlist: 2 }).is_some());
+        assert!(gv.tracked_tsgs.push(TsgTrack { preempt_command: Some(0x0100_0006), staged_command: None, tsg_id: 6, runlist: 2 }).is_some());
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::OK);
         let sched = || MOCK_PRAMIN.with(|m| m.borrow().as_ref().unwrap().plain_regs[&0x2630]);
         assert_eq!(sched(), 0);
@@ -16723,12 +16723,19 @@ mod tests {
             EngineArchMode::Pascal(ChipId::Gp102),
             EngineArchMode::Pascal(ChipId::Gp104),
             EngineArchMode::Pascal(ChipId::Gp106),
-            EngineArchMode::Pascal(ChipId::Gp107),
         ] {
             eng.arch_mode = mode;
             for (engine, runlist) in VIDEO.into_iter().chain(OTHER) {
                 assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "{mode:?} {engine:#x}");
             }
+        }
+        // GP107 accepts NVDEC and the single NVENC runlist only once its encoder firmware is ready.
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        for (engine, runlist) in [(0x01, 0), (0x26, 3), (0x13, 1)] {
+            assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "Gp107 {engine:#x}");
+        }
+        for engine in [0x1b, 0x1c, 0x1d] {
+            assert_eq!(eng.engine_runlist(0, engine), None, "Gp107 {engine:#x}");
         }
     }
 
@@ -22056,7 +22063,8 @@ mod tests {
             objects: &[(u32, u32, u32)],
         ) -> nv_rs_core::uvm::interface_dispatch::BridgeOwner {
             use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
-            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let pid = std::process::id() as u32;
+            let caller = Caller { owner: 1, pid, admin: false, gpu_access: 1, pinned: false };
             let mut root = Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
             assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects), status::OK);
             for &(parent, handle, class) in objects {
@@ -22064,9 +22072,9 @@ mod tests {
                 node.server.alloc_internal_resource(client, parent, &mut handle, class).unwrap();
             }
             nv_rs_core::uvm::interface_dispatch::BridgeOwner {
-                pid: 0,
-                admin: true,
-                client_pid: 0,
+                pid,
+                admin: false,
+                client_pid: pid,
                 object_id: 0,
             }
         }
@@ -22169,7 +22177,7 @@ mod tests {
             assert!(engine.record_channel(13));
         }
         let vas = fixture.create_vas(0, 0);
-        let retained = unsafe { test_iface_registry().retain_channel(vas, 1, 2).unwrap() };
+        let retained = unsafe { test_iface_registry().retain_channel(vas, 1, 2, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default()).unwrap() };
 
         mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
         assert!(!unsafe { (*pool).deactivate_gpu(gpu) });
@@ -22212,7 +22220,7 @@ mod tests {
             assert!(engine.record_channel(13));
         }
         let (vas, dev, _) = fixture.create_vas_with_parents(0, 0);
-        let old = unsafe { test_iface_registry().retain_channel(vas, 1, 2).unwrap() };
+        let old = unsafe { test_iface_registry().retain_channel(vas, 1, 2, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default()).unwrap() };
         let old_lifetime = unsafe { test_iface_registry().vas_hw_lifetime(vas) };
         assert_ne!(old_lifetime, 0);
 
@@ -22238,7 +22246,7 @@ mod tests {
             let registry = test_iface_registry();
             let (vas, _) = registry.address_space_create(dev, 0, 1 << 49, false).unwrap();
             registry.set_vas_hw_pdb(vas, 0, 0, lifetime);
-            registry.retain_channel(vas, 1, 3).unwrap()
+            registry.retain_channel(vas, 1, 3, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default()).unwrap()
         };
         assert_eq!(unsafe { nv_rs_uvm_iface_stop_channel(old, false) }, status::OK.0);
         assert!(unsafe { test_iface_registry().retained_channel_device_retired(old) });
@@ -23749,7 +23757,17 @@ mod tests {
         // A handle stored by a caller the server does not let share the object is refused first.
         let stranger = unsafe {
             test_iface_registry()
-                .retain_channel(vas, client, dev, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default())
+                .retain_channel(
+                    vas,
+                    client,
+                    dev,
+                    nv_rs_core::uvm::interface_dispatch::BridgeOwner {
+                        pid: 0,
+                        admin: false,
+                        client_pid: std::process::id() as u32,
+                        object_id: 0,
+                    },
+                )
                 .unwrap()
         };
         assert_eq!(
@@ -23891,7 +23909,7 @@ mod tests {
                 (group, ch, channel::CLASS_CHANNEL),
             ],
         );
-        let uvm_vas = fixture.create_vas(pde3, pde0);
+        let (uvm_vas, device, _) = fixture.create_vas_with_parents(pde3, pde0);
         let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, ch, owner).unwrap() };
 
         let floor = unsafe {
@@ -23954,7 +23972,7 @@ mod tests {
         }
 
         use crate::uvm_interface_ffi::{nv_rs_uvm_iface_retain_channel, nv_rs_uvm_iface_stop_channel};
-        let (duplicated, _) = unsafe { test_iface_registry().dup_address_space(device, client, vas) }.unwrap();
+        let (duplicated, _) = unsafe { test_iface_registry().dup_address_space(device, client, vas, owner) }.unwrap();
         assert_eq!(unsafe { test_iface_registry().vas_hw_lifetime(duplicated) }, 0);
         let mut native_retained = 0;
         let mut native_instance = 0;
