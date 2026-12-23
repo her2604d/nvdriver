@@ -41,12 +41,17 @@ fn pci_is_removed(_: *mut Pci) -> bool {
 pub(crate) enum PfifoPollOutcome {
     Complete,
     Deferred,
+    BudgetExhausted,
     RetryableIoError,
 }
 
 impl PfifoPollOutcome {
     const fn is_complete(self) -> bool {
         matches!(self, Self::Complete)
+    }
+
+    pub(crate) const fn needs_retry(self) -> bool {
+        matches!(self, Self::BudgetExhausted | Self::RetryableIoError)
     }
 }
 
@@ -248,6 +253,45 @@ fn failed_fifo_restore_retries_on_zero_status_poll() {
     let writes: Vec<_> = unsafe { &*eng.pci }.accesses.iter().copied()
         .filter(|&(op, _, _)| op == 'w').collect();
     assert_eq!(writes, vec![('w', 0x40_0500, 1)]);
+}
+
+#[test]
+fn pgraph_budget_exhaustion_reports_unfinished_work_only_when_still_pending() {
+    for (tail, expected) in [
+        (Some(0x200), PfifoPollOutcome::BudgetExhausted),
+        (Some(0), PfifoPollOutcome::Complete),
+        (Some(0xbad0_0001), PfifoPollOutcome::RetryableIoError),
+        (None, PfifoPollOutcome::RetryableIoError),
+    ] {
+        let mut status: VecDeque<Option<u32>> = vec![Some(0x200); 64].into();
+        status.push_back(tail);
+        let mut pci = Pci {
+            status,
+            trap_addr: Some(0),
+            trap_data: Some(0),
+            rmw_val: Some(0),
+            fail_write_reg: None,
+            accesses: Vec::new(),
+        };
+        let mut batch = FatalFaultBatch;
+        let outcome = LiveEngine {
+            active: true,
+            pci: &mut pci,
+            gpu_id: 0,
+            runtime_gen: 1,
+            pgraph_fifo_restore_pending: false,
+        }
+        .service_interrupts_outcome(&mut batch);
+        assert_eq!(outcome, expected, "tail={tail:?}");
+        assert_eq!(outcome.is_complete(), expected == PfifoPollOutcome::Complete);
+        assert_eq!(
+            outcome.needs_retry(),
+            matches!(
+                expected,
+                PfifoPollOutcome::BudgetExhausted | PfifoPollOutcome::RetryableIoError
+            )
+        );
+    }
 }
 """
 
