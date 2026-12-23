@@ -391,3 +391,20 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuClasses::rebind_copied_context_dma`), `src/nvidia/src/rmapi/node.rs`
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
+
+## UVM
+
+### SD-67: pageable memory and its GPU faults are opt-in behind `uvm_r620_faults=3`, with one whole-mm notifier per mm
+- **Stock:** with an mm association and kernel HMM support (`uvm_disable_hmm=0`, `uvm_enable_va_space_mm=1`)
+  pageable memory is enabled, replayable faults on pageable addresses are populated with `hmm_range_fault()`
+  (`uvm_hmm.c:2477-2540`) and invalidated through a per-`va_block` `mmu_interval_notifier` (`uvm_hmm.c:663`).
+- **nvdriver:** H3 is a trial: `pageable_memory` is reported only when `nvidia_rs` is loaded with
+  `uvm_r620_faults=3` (the r620 mode-3 fault service); a single whole-mm `mmu_interval_notifier` per mm
+  (registered at `UVM_INITIALIZE` under the mmap write lock) invalidates only pageable mappings in the range.
+- **Why:** first H3 step, gated until validated on silicon; the per-block tracking and migration come with the
+  later HMM steps (H4).
+- **Stock's likely reason:** not applicable - ours is the narrower step.
+- **Suspect it when:** `UVM_PAGEABLE_MEM_ACCESS` reports 0 on a 6xx profile with kernel HMM support (trial not
+  enabled), or a fault on `malloc()` memory is not serviced (r620 mode 3 not active).
+- **Code:** `kernel-open/nvidia/hmm_adapter.c`, `src/nvidia/kernel/uvm_node.rs`, `src/nvidia/src/uvm/pageable.rs`.
+- **Status:** open (trial).

@@ -251,3 +251,37 @@ Code on `pr/uvm-hmm-h2` (stacked on `pr/uvm-hmm-h1`). Evidence [OGKM 615] (`kern
   `UVM_REGISTER_GPU_VASPACE` before it answers `NV_ERR_PAGE_TABLE_NOT_AVAIL`, as stock. `UVM_PAGEABLE_MEM_ACCESS`
   stays 0 until H3.
 - Tests (core): `kernel_mm_initialize_needs_a_live_mm`, `mm_shutdown_stops_and_detaches_the_channels_and_closes_registration`.
+
+## 11. H3: fault service for pageable addresses (trial, offline)
+
+Branch `feat/cmp50hx-hmm-h3` on `master` (`d0864570`, H2 #2364). Evidence [OGKM 615] (`uvm_hmm.c`,
+`uvm_gpu_replayable_faults.c`, `uvm_va_space_mm.c`); the REA pass against the closed 615.71.09 `nvidia-uvm.ko` is
+still owed. Offline gates only; not run on silicon. Selected only when `nvidia_rs` is loaded with
+`uvm_r620_faults=3` (`HmmSupport::PAGEABLE_FAULTS`); otherwise pageable access stays off.
+
+- **Core** (`uvm/pageable.rs`): pageable mapping table (owner, gpu, va, dma, cpu, notifier, tree, writable) and
+  fault decisions (a read-only mapping hit by a write fault is dropped and re-faulted with write).
+  `va_space`: `Backend::mm_current` / `mm_register_notifiers` / `mm_unregister_notifiers`; a `VaSpace` keeps the
+  opaque mm handle of its process from `UVM_INITIALIZE` when pageable access is enabled (no extra reference - the
+  kernel file handle owns the mm references as in H2); a failed registration fails `UVM_INITIALIZE` with
+  `NV_ERR_NO_MEMORY`; `VaSpace::destroy` unregisters the notifier.
+- **Kernel adapter** (`kernel-open/nvidia/hmm_adapter.c`): one whole-mm `mmu_interval_notifier` per mm
+  (`mmu_interval_notifier_insert_locked` under the `mmap_write_lock` around `UVM_INITIALIZE`; an unblockable
+  invalidate range returns false, as radeon/amdgpu; the sequence is recorded before PTEs are unmapped; removal is
+  deferred to a workqueue because `mmu_interval_notifier_remove()` may wait for a callback that takes the RM
+  node/UVM locks; refcounted per mm). `uvm_node.c` passes `current->mm` to the core and the fault worker holds the
+  mmap read lock of every registered pageable mm across a service pass (trylock, before the RM node/UVM locks; a
+  contended mm requeues the pass).
+- **Fault service** (`uvm_node.rs` `r620_pageable_fault`, `uvm_r620.rs` `service_fault`): `hmm_range_fault()` on
+  that notifier, DMA address from `nv_rs_uvm_cpu_to_dma`, a 4 KiB PTE in the owning GPU page tree and a mapping
+  table entry. Invalidation (`nv_rs_uvm_hmm_invalidate`) unmaps the PTE, flushes the tree TLB and drops the CPU DMA
+  mapping before the CPU can reuse the VA.
+- **Not done yet / open:**
+  - §10 shutdown additions (flush replayable fault buffers, wait for retainers, `nvUvmInterfaceUnsetPageDirectory`)
+    are not wired.
+  - `hmm_range_fault()` still runs with the UVM and RM node locks held; the HMM update-lock pattern takes the
+    update lock only after `hmm_range_fault()` (risk of self-deadlock through an invalidate on the same thread,
+    and the RM node lock is held across a page fault). Needs a worker restructure.
+  - One whole-mm notifier per mm vs stock's per-`va_block` notifier (`uvm_hmm.c:663`); no CDMM, no migration (H4).
+  - `environment(file)` takes open-module from the negotiated RM major >= 610 and the H3 trial opt-in, covering
+    610 userspace on Turing's 580 GSP-RM path.
