@@ -63,17 +63,26 @@ STAGE = "start"
 T0 = 0.0
 
 
+def advisory(message: str, stream=None) -> None:
+    """Write non-verdict output without letting a closed stream hide the result.
+
+    Progress, device banners and final summaries are advisory: with --json the
+    stream is stderr and a closed/broken pipe must not abort cleanup or the
+    final JSON line on stdout.
+    """
+    try:
+        print(message, file=stream or sys.stdout, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def stage(name: str, stream=None) -> None:
     global STAGE
     STAGE = name
     # Progress goes to the selected stream: stderr when --json is set, so stdout
     # stays a single JSON document for any consumer. Progress is advisory: a
     # closed/broken stream must not escape the cleanup path and skip releases.
-    try:
-        print(f"[{time.time() - T0:6.2f}s] [p106-bench] {name}",
-              file=stream or sys.stdout, flush=True)
-    except (OSError, ValueError):
-        pass
+    advisory(f"[{time.time() - T0:6.2f}s] [p106-bench] {name}", stream)
 
 
 def load_cuda():
@@ -149,11 +158,12 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             stage("self-test", BrokenStream())
+            advisory("banner", BrokenStream())
             guarded = True
         except (OSError, ValueError):
             guarded = False
         ok = ok and guarded
-        if args.release_timeout < 1:
+        if not 1 <= args.release_timeout <= 3600:
             ok = False
         print(json.dumps({"passed": ok, "ptx_target": "sm_61",
                           "progress_guard": guarded}))
@@ -174,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             stalled += 1.0
             if stalled in (12.0, 30.0, 60.0):
-                print(f"[p106-bench] WATCHDOG stalled stage={STAGE!r} for {int(stalled)}s", file=sys.stderr, flush=True)
+                advisory(f"[p106-bench] WATCHDOG stalled stage={STAGE!r} for {int(stalled)}s", sys.stderr)
     threading.Thread(target=watchdog, daemon=True).start()
 
     out = sys.stderr if args.json else sys.stdout
@@ -255,8 +265,8 @@ def main(argv: list[str] | None = None) -> int:
         ck(bind(cuda, "cuDeviceTotalMem_v2", C.c_int, [C.POINTER(C.c_size_t), C.c_int])(C.byref(total), dev),
            "cuDeviceTotalMem_v2")
         result["total_mib"] = total.value // (1024 * 1024)
-        print(f"[p106-bench] device={result['device']} cc={result.get('cc_major')}.{result.get('cc_minor')} "
-              f"sm={result.get('sm_count')} vram={result['total_mib']}MiB", file=out, flush=True)
+        advisory(f"[p106-bench] device={result['device']} cc={result.get('cc_major')}.{result.get('cc_minor')} "
+                 f"sm={result.get('sm_count')} vram={result['total_mib']}MiB", out)
 
         ck(bind(cuda, "cuCtxCreate_v2", C.c_int, [C.POINTER(C.c_void_p), C.c_uint, C.c_int])(
             C.byref(ctx), 0, dev), "cuCtxCreate_v2")
@@ -388,6 +398,15 @@ def main(argv: list[str] | None = None) -> int:
         result["fma_checked"] = checked
         result["fma_nonzero"] = fma_flags["nonzero"]
         result["fma_finite"] = fma_flags["finite"]
+        # A verification failure must stop the three-card session before the
+        # release hold: the runner checks launcher liveness, so a live failed
+        # card would otherwise allow the next card to open.
+        failed_checks = [name for name, ok in (
+            ("d2d", d2d_ok), ("memset", memset_ok),
+            ("fma_nonzero", fma_flags["nonzero"]), ("fma_finite", fma_flags["finite"]),
+        ) if not ok]
+        if failed_checks:
+            raise RuntimeError("verification failed: " + ", ".join(failed_checks))
         if args.release_file:
             # Hold the live CUDA context for the three-card overlap check: the
             # runner writes this file only after every card reported ready and
@@ -441,10 +460,9 @@ def main(argv: list[str] | None = None) -> int:
     result["size_mib"] = args.size_mib
     result["iters"] = args.iters
     result["stage"] = "done"
-    print(f"[p106-bench] device={result.get('device')} D2D={result.get('d2d_gbps')} GB/s "
-          f"memset={result.get('memset_gbps')} GB/s FMA={result.get('fma_tflops')} TFLOP/s "
-          f"passed={result['passed']}" + (f" error={failure}" if failure else ""),
-          file=out, flush=True)
+    advisory(f"[p106-bench] device={result.get('device')} D2D={result.get('d2d_gbps')} GB/s "
+             f"memset={result.get('memset_gbps')} GB/s FMA={result.get('fma_tflops')} TFLOP/s "
+             f"passed={result['passed']}" + (f" error={failure}" if failure else ""), out)
     print(json.dumps(result, sort_keys=True), flush=True)
     return 0 if result["passed"] else 1
 
