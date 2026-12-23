@@ -1610,14 +1610,13 @@ impl LockedGpuRegisters {
     ) -> bool {
         unsafe {
             let gpu = &*self.registers.gpu.raw.as_ptr();
-            let dsn = if gpu.pci_dsn != 0 {
-                gpu.pci_dsn
-            } else {
-                nv_rs_pci_dsn(gpu.pci.as_ptr())
-            };
-            // Only DSN-identified records are mirrored into the module-lifetime table;
-            // a no-DSN snapshot stays instance-local (no slot, no module pin).
-            if dsn != 0 && !store_pcie_gen2_recovery_for_owner(gpu.gv100_owner_gen, &retained) {
+            // Where the snapshot lives was decided by `reserve_pcie_gen2_recovery` before
+            // any hardware write (a table slot and module pin for a DSN-identified card,
+            // instance-local only otherwise). Read the reservation state, not the DSN,
+            // so a late live DSN read cannot require a slot that was never reserved.
+            if reserved_pcie_gen2_recovery_for_owner(gpu.gv100_owner_gen)
+                && !store_pcie_gen2_recovery_for_owner(gpu.gv100_owner_gen, &retained)
+            {
                 return false;
             }
             gpu.pcie_gen2_retained.set(Some(retained));
@@ -3978,6 +3977,13 @@ unsafe fn restore_gen2_snapshot_direct(
 /// # Safety
 /// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
 /// before `nv_rs_pci_mark_removed` tears down register access.
+///
+/// Returns 0 when nothing is pending or the restore succeeded, -5 when the restore
+/// failed and a DSN-backed record was handed off to the waiting table (module pin
+/// stays held for the same card's next probe), and -6 when the restore failed on a
+/// no-DSN card: the instance-local snapshot is dropped (a same-model replacement is
+/// indistinguishable, so no cross-removal record may exist) and `pcie_gen2_unlock=1`
+/// re-latches on the next bind.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_retry_pcie_gen2_restore(storage: *mut KernelGpu) -> i32 {
     unsafe {
@@ -4006,7 +4012,7 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_pcie_gen2_restore(storage: *mut KernelG
             // this slot is indistinguishable). Drop the instance snapshot; the opt-in
             // parameter re-latches on the next bind/open when the restore is confirmed.
             (*storage).pcie_gen2_retained.set(None);
-            -5
+            -6
         }
     }
 }
