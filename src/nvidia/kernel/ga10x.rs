@@ -91,6 +91,8 @@ unsafe extern "C" {
     fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
     /// `uvm_node.c`: waits for an HMM invalidation still using the GPU's record, after it left its slot.
     fn nv_rs_uvm_gpu_unpublished(gpu_id: u32);
+    /// `uvm_node.c`: the GPU's DMA is confirmed stopped; the HMM pages held for its lost page trees go.
+    fn nv_rs_uvm_hmm_gpu_quiesced(gpu_id: u32);
     fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_bdf(
@@ -6772,6 +6774,10 @@ fn end_with_restore(
             unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
             if stopped && !dma_leaked {
                 unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
+                // the pageable pages its lost trees still mapped may go now (HMM H3); without this confirmation they
+                // stay held
+                // SAFETY: under the RM API node lock, as the caller holds; it takes `nv_rs_uvm_lock` itself.
+                unsafe { nv_rs_uvm_hmm_gpu_quiesced(gpu_id) };
             }
             if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
                 // One final direct BAR0 retry before releasing the device; clear quarantine if verified.

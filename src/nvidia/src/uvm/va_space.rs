@@ -486,11 +486,15 @@ pub trait Backend {
     /// mapping in it may reach is not freed (`semaphore_pool_free` leaves the pool allocated)
     /// until `keep_gpu_va_space` keeps it whole. Not in stock (see `channel_stop`).
     fn hold_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
-    /// nvidia_rs (HMM H3): a VA range now holds `[start, end]` of this file's VA space. A page the pageable-fault
-    /// service mapped there gives its GPU PTE up first (retired: cleared and TLB-invalidated, or its page held), so
-    /// the range's own mappings are not undone by a later CPU invalidation of the pageable page. Nothing by default.
-    fn pageable_range_taken(&mut self, start: u64, end: u64) {
+    /// HMM (H3): a VA range is about to hold `[start, end]` of this file's VA space. A page the pageable-fault
+    /// service mapped there gives its GPU PTE up first (cleared and TLB-invalidated), as stock reclaims the HMM blocks
+    /// a new range overlaps before inserting it (`uvm_va_range_initialize_reclaim` -> `uvm_hmm_va_block_reclaim`):
+    /// the range's own mappings are then never undone by a CPU invalidation of the pageable page, and no pageable
+    /// translation outlives the range's creation. An error when that retirement is not confirmed: the range is not
+    /// created. Nothing by default.
+    fn pageable_range_taken(&mut self, start: u64, end: u64) -> Result<(), NvStatus> {
         let _ = (start, end);
+        Ok(())
     }
     /// Instead of the teardown of a GPU VA space in which a channel was not confirmed
     /// stopped ([`ChannelStop::Unconfirmed`]): no `UnsetPageDirectory`, unmap or free. The
@@ -1476,8 +1480,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         {
             return Err(status::UVM_ADDRESS_IN_USE);
         }
+        backend.pageable_range_taken(start, end)?;
         self.insert_range(index, Range { start, end, kind });
-        backend.pageable_range_taken(start, end);
         Ok(index)
     }
 

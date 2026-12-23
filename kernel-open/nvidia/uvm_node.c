@@ -1007,6 +1007,9 @@ struct nv_rs_hmm_block {
     /* the tree's GPU VA space is kept whole or held (an unconfirmed channel stop): its PTEs are not changed, so its
      * pages are held instead of unmapped (nv_rs_uvm_hmm_tree_held) */
     bool kept;
+    /* the tree lost its video memory before its GPU's DMA was confirmed stopped: its pages are held until
+     * nv_rs_uvm_hmm_gpu_quiesced */
+    bool lost;
     /* nv_rs_uvm_hmm_blocks_free: the pages it cleared, waiting for the one TLB invalidate of their GPU */
     DECLARE_BITMAP(releasing, NV_RS_HMM_BLOCK_PAGES);
 };
@@ -1106,10 +1109,11 @@ static void nv_rs_uvm_hmm_retire_finish(struct nv_rs_hmm_block *block, u64 first
  * nv_rs_hmm_lock held: the recorded PTEs cleared, one TLB invalidate of the GPU, then the pages' dma unmapped. A page
  * whose PTE could not be cleared, or whose clear the TLB invalidate did not confirm, or a page of a kept tree, is held
  * instead (nv_rs_uvm_hmm_page_hold): the caller may let the CPU side reuse the range once this returns. */
-static void nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 last)
+static bool nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 last)
 {
     DECLARE_BITMAP(cleared, NV_RS_HMM_BLOCK_PAGES);
-    bool flushed = true;
+    bool flushed = true, confirmed;
+    u64 i;
 
     bitmap_zero(cleared, NV_RS_HMM_BLOCK_PAGES);
     last = min_t(u64, last, NV_RS_HMM_BLOCK_PAGES - 1);
@@ -1120,6 +1124,12 @@ static void nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 l
                                block->gpu_id);
     }
     nv_rs_uvm_hmm_retire_finish(block, first, last, cleared, flushed);
+    /* confirmed: no page of the range is left mapped (a PTE that could not be cleared, or a kept tree's) and every
+     * clear was flushed */
+    confirmed = flushed && !block->kept;
+    for (i = first; i <= last && confirmed; i++)
+        confirmed = !test_bit(i, block->mapped);
+    return confirmed;
 }
 
 /* hmm_invalidate's GPU side (uvm_hmm.c [OGKM 615]: the block's pages in the range unmapped from every GPU, and the
@@ -1293,6 +1303,73 @@ void nv_rs_uvm_hmm_tree_gone(u32 gpu_id, u64 va_space)
     nv_rs_hmm_unlock();
 }
 
+/* The tree (gpu_id, va_space) lost its video memory (uvm_node.rs lose_vid_area, at GA10x end before the GPU's
+ * teardown): its PTE slots are not written again (the tables are gone), but the GPU has not been shown to have stopped
+ * yet, so every page a block recorded for it stays held with its DMA mapping (nv_rs_uvm_hmm_page_hold) until the GPU's
+ * DMA is confirmed stopped (nv_rs_uvm_hmm_gpu_quiesced); without that confirmation they stay held. The caller holds
+ * nv_rs_uvm_lock, which keeps the handle list. */
+static void nv_rs_uvm_hmm_block_lost(struct nv_rs_hmm_block *block)
+{
+    u64 i;
+
+    for (i = 0; i < NV_RS_HMM_BLOCK_PAGES; i++) {
+        if (block->dma[i] || test_bit(i, block->mapped))
+            nv_rs_uvm_hmm_page_hold(block, i);
+        clear_bit(i, block->mapped);
+    }
+    block->kept = false;
+    block->lost = true;
+}
+
+void nv_rs_uvm_hmm_tree_lost(u32 gpu_id, u64 va_space)
+{
+    struct nv_rs_uvm_handle *handle;
+    struct nv_rs_hmm_block *block;
+
+    nv_rs_hmm_lock();
+    list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
+        list_for_each_entry(block, &handle->hmm_blocks, link) {
+            if (block->gpu_id == gpu_id && block->va_space == va_space)
+                nv_rs_uvm_hmm_block_lost(block);
+        }
+    }
+    list_for_each_entry(block, &nv_rs_hmm_orphans, link) {
+        if (block->gpu_id == gpu_id && block->va_space == va_space)
+            nv_rs_uvm_hmm_block_lost(block);
+    }
+    nv_rs_hmm_unlock();
+}
+
+/* GA10x end confirmed the GPU's DMA stopped (ga10x.rs, next to rmapi_node::on_ga10x_dma_quiesced): the pages the
+ * blocks held for its lost trees go now, and orphans left without pages with them. Called under the RM API node lock;
+ * takes nv_rs_uvm_lock for the handle list. */
+void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)
+{
+    struct nv_rs_uvm_handle *handle;
+    struct nv_rs_hmm_block *block, *next;
+    u64 i;
+
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_hmm_lock();
+    list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
+        list_for_each_entry(block, &handle->hmm_blocks, link) {
+            if (block->gpu_id != gpu_id || !block->lost)
+                continue;
+            for (i = 0; i < NV_RS_HMM_BLOCK_PAGES; i++) {
+                if (block->dma[i] || test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])
+                    nv_rs_uvm_hmm_page_drop(block, i);
+            }
+            block->lost = false;
+        }
+    }
+    list_for_each_entry_safe(block, next, &nv_rs_hmm_orphans, link) {
+        if (block->gpu_id == gpu_id && block->lost)
+            nv_rs_uvm_hmm_orphan_free(block);
+    }
+    nv_rs_hmm_unlock();
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+
 /* The tree (gpu_id, va_space) keeps its GPU VA space whole or holds it (an unconfirmed channel stop, uvm_node.rs
  * hold_gpu_va_space / keep_gpu_va_space): its PTEs are not changed from now on, so the blocks mapped in it hold their
  * pages instead of unmapping them, until the tree goes. The caller holds nv_rs_uvm_lock. */
@@ -1311,14 +1388,19 @@ void nv_rs_uvm_hmm_tree_held(u32 gpu_id, u64 va_space)
     nv_rs_hmm_unlock();
 }
 
-/* A VA range now holds [start, end] (inclusive) of the VA space the tree (gpu_id, va_space) belongs to: pages the
- * pageable-fault service mapped there are retired (nv_rs_uvm_hmm_retire), before the range writes its own PTEs, so a
- * later CPU invalidation of those pageable pages does not clear the range's mappings. The caller holds the RM API node
- * lock and nv_rs_uvm_lock (a UVM ioctl), which keeps the handle list. */
-void nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
+/* A VA range is about to hold [start, end] (inclusive) of the VA space the tree (gpu_id, va_space) belongs to: pages
+ * the pageable-fault service mapped there are retired first (nv_rs_uvm_hmm_retire), as stock reclaims the HMM blocks
+ * a new range overlaps before inserting it (uvm_va_range_initialize_reclaim -> uvm_hmm_va_block_reclaim), so the
+ * range never shares an address with a live pageable translation. True when that is confirmed: every PTE there
+ * cleared, and a TLB invalidate that covers them answered (also for a page held from an earlier unconfirmed
+ * retirement). False leaves the blocks as they are (a held page keeps its slot, for the next retirement to retry):
+ * the range is not created. The caller holds the RM API node lock and nv_rs_uvm_lock (a UVM ioctl), which keeps the
+ * handle list. */
+bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
 {
     struct nv_rs_uvm_handle *handle;
     struct nv_rs_hmm_block *block;
+    bool confirmed = true, held = false;
 
     nv_rs_hmm_lock();
     list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
@@ -1332,15 +1414,20 @@ void nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
             hi = min(end, block->end - 1);
             first = (lo - base) >> PAGE_SHIFT;
             last = (hi - base) >> PAGE_SHIFT;
-            nv_rs_uvm_hmm_retire(block, first, last);
-            /* the range owns these PTEs from now on: a page whose PTE could not be cleared stays held (its page and
-             * DMA mapping kept), but its slot is no longer the block's, so no later CPU invalidation clears the
-             * range's PTE there */
-            for (i = first; i <= last; i++)
-                clear_bit(i, block->mapped);
+            if (!nv_rs_uvm_hmm_retire(block, first, last))
+                confirmed = false;
+            for (i = first; i <= last; i++) {
+                if (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])
+                    held = true;
+            }
         }
     }
+    /* a page held from an earlier retirement whose TLB invalidate failed may still be translated: one more
+     * invalidate must answer before the range may take the address */
+    if (confirmed && held)
+        confirmed = nv_rs_uvm_hmm_tlb_invalidate(gpu_id);
     nv_rs_hmm_unlock();
+    return confirmed;
 }
 
 /* GA10x end (ga10x.rs), right after the GPU's record left its slot: an HMM invalidation that got the record before

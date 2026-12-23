@@ -31,8 +31,12 @@ unsafe extern "C" {
     /// their pages instead of unmapping them, until [`nv_rs_uvm_hmm_tree_gone`].
     fn nv_rs_uvm_hmm_tree_held(gpu_id: u32, va_space: u64);
     /// HMM (`uvm_node.c`): pages of the tree `(gpu_id, va_space)` in `[start, end]` that the pageable-fault service
-    /// mapped are retired, under `nv_rs_hmm_lock`: a VA range takes the addresses.
-    fn nv_rs_uvm_hmm_range_taken(gpu_id: u32, va_space: u64, start: u64, end: u64);
+    /// mapped are retired, under `nv_rs_hmm_lock`, before a VA range takes the addresses; false when that retirement is
+    /// not confirmed (the range is then not created).
+    fn nv_rs_uvm_hmm_range_taken(gpu_id: u32, va_space: u64, start: u64, end: u64) -> bool;
+    /// HMM (`uvm_node.c`): the tree `(gpu_id, va_space)` lost its video memory: its PTE slots are forgotten, and the
+    /// pages they mapped stay held until the GPU's DMA is confirmed stopped (`nv_rs_uvm_hmm_gpu_quiesced`).
+    fn nv_rs_uvm_hmm_tree_lost(gpu_id: u32, va_space: u64);
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
     fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
     fn nv_rs_uvm_alloc_pt_page_for_dev(
@@ -3689,18 +3693,25 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
-    fn pageable_range_taken(&mut self, start: u64, end: u64) {
+    fn pageable_range_taken(&mut self, start: u64, end: u64) -> Result<(), NvStatus> {
         // the trees of the file whose ioctl creates the range: a page HMM mapped in one of them gives its PTE up
+        // SAFETY: `CURRENT_UVM_FILE` is set and read under `nv_rs_uvm_lock`, which the ioctl holds.
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         if owner == 0 {
-            return;
+            return Ok(());
         }
         // SAFETY: the ioctl holds `nv_rs_uvm_lock`, under which alone the trees change; the RM API node lock is held
         // too, which `nv_rs_uvm_hmm_range_taken`'s TLB invalidate needs.
         let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+        let mut confirmed = true;
         for tree in trees.iter().filter(|t| t.active && t.owner == owner && !t.vid_lost) {
-            unsafe { nv_rs_uvm_hmm_range_taken(tree.gpu_id, tree.va_space_key(), start, end) };
+            // SAFETY: as above, under both locks.
+            confirmed &= unsafe { nv_rs_uvm_hmm_range_taken(tree.gpu_id, tree.va_space_key(), start, end) };
         }
+        // a pageable translation there may still be live (its PTE clear or TLB invalidate unconfirmed): the range is
+        // not created over it. nvidia_rs only (stock's uvm_hmm_va_block_reclaim unmaps through the block's tracker and
+        // treats a failed unmap as a fatal GPU error); the invalidate's own timeout status
+        if confirmed { Ok(()) } else { Err(nv_rs_core::rmapi::status::TIMEOUT) }
     }
 
     fn hold_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
@@ -3719,7 +3730,7 @@ impl Backend for KernelUvmBackend {
         // lookup or `alloc_tree` from finding it again; `Kept` prevents changes to its mappings.
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             // its HMM pages stay as they are too: an invalidation holds them instead of clearing their PTEs. A tree
-            // that lost its video memory has no HMM slots left (`nv_rs_uvm_hmm_tree_gone` forgot them), and its root
+            // that lost its video memory has no HMM slots left (`nv_rs_uvm_hmm_tree_lost` forgot them), and its root
             // address may be a newer tree's: it marks nothing
             if !tree.vid_lost {
                 // SAFETY: the caller holds `nv_rs_uvm_lock`, as `nv_rs_uvm_hmm_tree_held` requires.
@@ -6721,12 +6732,13 @@ fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
         // the same root address once the video memory is given back, and `destroy` leaves a lost tree's key alone.
         // Its channels leave the fault handler's instance table, its deferred pageable pages go (a worker resolving
         // one finds no entry left and writes nothing, `hmm_page_tree`), and the HMM PTE slots in its video memory
-        // tables are not written again (HMM H3c).
+        // tables are not written again (HMM H3c); the pages they mapped stay held until the GPU's DMA is confirmed
+        // stopped (`nv_rs_uvm_hmm_gpu_quiesced`, at the end of GA10x teardown), as the GPU may still translate to them.
         r620_table::va_space_gone(tree.gpu_id, tree.va_space_key());
         // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the deferred pages change.
         unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(tree.gpu_id, tree.va_space_key()) };
         // SAFETY: the caller holds `nv_rs_uvm_lock`, which ranks above `nv_rs_hmm_lock`.
-        unsafe { nv_rs_uvm_hmm_tree_gone(tree.gpu_id, tree.va_space_key()) };
+        unsafe { nv_rs_uvm_hmm_tree_lost(tree.gpu_id, tree.va_space_key()) };
         tree.vid = None;
         tree.vid_lost = true;
         #[cfg(not(nv_rs_edu_guest))]
