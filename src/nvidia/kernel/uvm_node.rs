@@ -8161,6 +8161,58 @@ mod tests {
         unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(GPU, key.va_space) };
     }
 
+    /// The review's scenario end to end: a completion resolving a page of a tree pauses, the tree loses its video
+    /// memory, a successor tree gets the same root (a new allocator hands out the same pages), and the old completion
+    /// then runs. It finds no `Resolving` entry, so it writes nothing: the successor's tables are unchanged.
+    #[test]
+    fn an_old_completion_after_video_memory_loss_does_not_write_into_a_successor_with_the_same_root() {
+        use nv_rs_core::uvm::hmm_faults::{PageKey, State};
+        const GPU: u32 = 0x3e;
+        const PAGE: u64 = 0x7f00_0000_0000;
+        let mut pools = SemaphorePoolTable::new();
+        let mut old = {
+            let _vid = fake_vid_mem::install(GPU, 1, 16);
+            let mut old = tree_with_root(GPU);
+            assert!(unsafe {
+                with_rmapi_lock(|| old.map_page_4k(PAGE, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+            });
+            // the worker took the page and paused (dropped the UVM lock to resolve it)
+            // SAFETY: test only; the deferred pages of this GPU id are this test's own.
+            let deferred = unsafe { &mut *ptr::addr_of_mut!(HMM_DEFERRED) };
+            let key = PageKey { gpu: GPU, va_space: old.va_space_key(), page: PAGE };
+            let _ = deferred.on_fault(key, true);
+            while deferred.next_queued().is_some_and(|(k, _)| k != key) {}
+            assert_eq!(deferred.state(&key), Some(State::Resolving));
+            unsafe { with_rmapi_lock(|| lose_vid_area(slice::from_mut(&mut old), GPU)) };
+            old
+        };
+        // a new allocator hands the same pages to a successor tree: same root, same key
+        let _vid = fake_vid_mem::install(GPU, 2, 16);
+        let mut successor = tree_with_root(GPU);
+        let key = successor.va_space_key();
+        assert_eq!(key, old.va_space_key(), "the successor reuses the lost tree's root");
+        assert!(unsafe {
+            with_rmapi_lock(|| successor.map_page_4k(PAGE, 0x2468_a000, false, Protection::ReadWriteAtomic, false))
+        });
+        // SAFETY: test only; the trees are this test's own and the table is empty around it.
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        assert!(trees.is_empty());
+        assert_eq!(trees.push(successor), Some(0));
+        let before = fake_vid_mem::with(|fake| fake.words.clone());
+        // what stops it: the loss dropped the old page's entry, so no `Resolving` entry is left under the shared key
+        // (`hmm_page_tree`'s first check; the host fixture's tree owner would also fail the later file check)
+        let old_key = PageKey { gpu: GPU, va_space: key, page: PAGE };
+        // SAFETY: test only, as above.
+        assert_eq!(unsafe { (*ptr::addr_of!(HMM_DEFERRED)).state(&old_key) }, None);
+        // the old completion: a writable page at another address than the successor mapped
+        let res = unsafe { nv_rs_uvm_hmm_resolved(GPU, key, PAGE, true, 0x1357_9000, true, false, ptr::null_mut()) };
+        assert_eq!(res, HMM_NOT_MAPPED);
+        fake_vid_mem::with(|fake| assert!(fake.words == before, "the successor's tables must be unchanged"));
+        unsafe { with_rmapi_lock(|| trees.as_mut_slice()[0].destroy(&mut pools)) };
+        trees.clear_and_free();
+        unsafe { with_rmapi_lock(|| old.destroy(&mut pools)) };
+    }
+
     #[test]
     fn write_to_a_table_of_an_earlier_allocator_is_refused_under_the_lock() {
         const GPU: u32 = 7;
