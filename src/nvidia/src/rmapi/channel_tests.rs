@@ -66,6 +66,7 @@ pub(super) struct RecordingEngine {
     /// The engine has no serviced replayable fault buffer (the legacy Pascal runtime).
     pub no_replayable_faults: bool,
     pascal_pool: Option<u64>,
+    gp107_ramfc: bool,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     pinned_userd_block_owner: Option<(u32, u64)>,
@@ -101,6 +102,7 @@ impl Default for RecordingEngine {
             dummy: None,
             no_replayable_faults: false,
             pascal_pool: None,
+            gp107_ramfc: false,
             ce2_runlist: None,
             unavailable_userd_block: None,
             reused: Vec::new(),
@@ -144,6 +146,9 @@ impl Engine for RecordingEngine {
     }
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
         self.policy
+    }
+    fn uses_gp107_ramfc(&self, _: u32) -> bool {
+        self.gp107_ramfc
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
@@ -5481,6 +5486,100 @@ fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
 }
 
 #[test]
+fn gp107_client_ramfc_matches_nvidia() {
+    for admin in [false, true] {
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        world.who.admin = admin;
+        world.engine.gp107_ramfc = true;
+        world.engine.pascal_pool = Some(0xfee0_0000);
+        world.populate(world.client);
+        world.compute_group(TSG, SHARE);
+        let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        params.gpfifo = 0x2_0020_0000;
+        params.userd = 0;
+        params.userd_offset = 0;
+        assert_eq!(
+            world
+                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .0,
+            0
+        );
+        let channel = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap();
+        let instance = channel.instance.address;
+        let observed = [
+            (0x10, 0xface),
+            (0x30, 0x7fff_f902),
+            (0x48, 0x0020_0000),
+            (0x4c, 0x000a_0002),
+            (0x84, 0x2040_0000),
+            (0x94, 0x3000_0001),
+            (0x9c, 0x100),
+            (0xac, 0),
+            (0xe4, if admin { 0x20 } else { 0 }),
+            (0xe8, channel.id),
+            (0xf4, if admin { 0x100 } else { 0 }),
+            (0xf8, 0x1000_3080),
+        ];
+        for (offset, expected) in observed {
+            assert_eq!(
+                world.engine.word(instance, offset).unwrap_or(0),
+                expected,
+                "RAMFC word {offset:#x}, admin={admin}"
+            );
+        }
+        assert_eq!(world.engine.word(instance, 0x218), None);
+        assert_eq!(world.engine.word(instance, 0x220), None);
+        assert_eq!(world.engine.word(instance, 0x224), None);
+    }
+}
+
+#[test]
+fn gp107_allocates_both_pascal_copy_classes() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    world.compute_group(TSG, SHARE);
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, CH0 + 3, channel::CLASS_COPY_PASCAL_A, &[])
+            .0,
+        0,
+        "default copy engine"
+    );
+    let mut ce_params = [0; 8];
+    put(&mut ce_params, 4, 1);
+    for (handle, class) in [
+        (CH0 + 1, channel::CLASS_COPY_PASCAL_A),
+        (CH0 + 2, channel::CLASS_COPY_PASCAL_B),
+    ] {
+        assert_eq!(
+            world.alloc(CH0, handle, class, &ce_params).0,
+            0,
+            "{class:#x}"
+        );
+    }
+}
+
+#[test]
 fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
     let mut world = World::bare();
     let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
@@ -7381,6 +7480,76 @@ fn compare_original_channel() {
     );
 }
 
+#[test]
+fn gp102_device_parent_copy_channel_preempts_its_implicit_tsg_before_removal() {
+    use crate::rmapi::providers::class_db::DisplayFuse;
+    use crate::rmapi::providers::kernel_ce::CeMapping;
+
+    for scheduled in [false, true] {
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0x0000_10de, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        facts.swept = true;
+        facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 0 });
+        facts.ce = gpu::CeState::Loaded(CeMapping::default_for_arch([0x130, 2, 0xa1]).unwrap());
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        let client = world.client;
+        world.populate(client);
+        world.engine.ce2_runlist = Some(5);
+        let mut params = ChannelParams::workload(0, NOTIFIER, 0);
+        params.space = SPACE;
+        params.userd = 0;
+        params.userd_offset = 0;
+        assert_eq!(
+            world
+                .alloc(DEVICE, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .0,
+            0
+        );
+        assert_eq!(
+            world
+                .alloc(
+                    CH0,
+                    0x5c00_0030,
+                    channel::CLASS_COPY_PASCAL_A,
+                    &copy_params(0, 2)
+                )
+                .0,
+            0
+        );
+        let info = world
+            .node
+            .classes
+            .channels
+            .channel_info(client, CH0)
+            .unwrap();
+        let (id, group) = (info.id, info.group_id);
+        world.engine.take();
+        if scheduled {
+            assert_eq!(
+                world
+                    .control(CH0, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
+                    .0,
+                0
+            );
+            let ops = world.engine.take();
+            assert!(ops.iter().any(|op| op.starts_with("runlist-group ")));
+            assert!(ops.iter().any(|op| op.starts_with("runlist-channel ")));
+        }
+        assert_eq!(world.free(CH0), 0);
+        let ops = world.engine.take();
+        let first = |name: &str| ops.iter().position(|op| op == name);
+        let preempt = first(&format!("preempt group={group:x} wait=1 timeout=None"))
+            .expect("implicit TSG preempt");
+        assert!(first(&format!("disable ch={id:x}")).unwrap() < preempt);
+        assert!(preempt < first(&format!("unbind ch={id:x}")).unwrap());
+        if scheduled {
+            assert!(preempt < first("runlist-submit rl=5").unwrap());
+        } else {
+            assert!(first("runlist-submit rl=5").is_none());
+        }
+    }
+}
 /// The modeset scanout fallback hands video memory to user space (DRM render-node
 /// GEM mmap). Its grant goes through the same scrub as class 0x40; when the scrub fails
 /// the grant is refused and nothing is recorded.

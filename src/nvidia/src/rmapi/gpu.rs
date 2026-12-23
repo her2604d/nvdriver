@@ -2816,6 +2816,8 @@ pub struct GpuFacts {
     pub live_mem_util_pct: u32,
     /// Core voltage in uV for hwmon; 0 = no reading.
     pub live_volt_uv: u32,
+    pub live_fan_pwm: Option<u8>,
+    pub fan_pwm_inverted: Option<bool>,
     /// VBIOS Voltage Device Table 5.0 PWM regulator parameters (`BIT 'P'` slot `0x0c`),
     /// used on pre-GSP GPUs to compute live core voltage from `NV_THERM_VID0_PWM`/`VID1_PWM`.
     pub vbios_volt_pwm: Option<crate::rmapi::nvml_ctrl::VbiosVoltPwmV50>,
@@ -3167,6 +3169,8 @@ impl GpuFacts {
             live_mem_util_pct: 0,
             // 0.83 V is GV100's VBIOS boot voltage. GP100 has no voltage reading on this path, so
             // it starts at 0 = unknown and hwmon offers no `in0_input` (`with_volt_uv`).
+            live_fan_pwm: None,
+            fan_pwm_inverted: None,
             live_volt_uv: if (arch, imp) == (0x130, 0) {
                 0
             } else {
@@ -3245,6 +3249,12 @@ impl GpuFacts {
         let fuse = self
             .display_fuse
             .or_else(|| self.is_gv11b().then_some(DisplayFuse { jtag: 0, fuse: 1 }))?;
+        if let CeState::Loaded(mapping) = self.ce {
+            if self.is_quadro_p2000_mobile() {
+                // Keep the class database consistent with the four reported logical CEs.
+                return Some(Stage::Loaded(fuse, mapping.stubbed() & !0x0f));
+            }
+        }
         if let Some(topology) = self.gp104_topology {
             return Some(Stage::Loaded(fuse, !u32::from(topology.present)));
         }
@@ -3574,6 +3584,13 @@ impl GpuFacts {
         }
     }
     /// Tegra194 Xavier integrated Volta GPU (`GV11B`, `0x150:0xb` / `0x15b`).
+    /// Any Pascal GPU (`0x130`: GP100..GP108).
+    pub fn is_pascal(&self) -> bool {
+        self.arch()[0] == 0x130
+    }
+    fn is_quadro_p2000_mobile(&self) -> bool {
+        self.pci_device_id == 0x1cba_10de && matches!(self.arch(), [0x130, 7, _])
+    }
     pub fn is_gv11b(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x150, 0xb)
@@ -11785,6 +11802,50 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 }
 
+#[inline(never)]
+fn destruct_channel_bound<const N: usize, A: RmAlloc>(
+    node: &mut Bound<'_, N, A>,
+    object: &ObjectRef,
+) {
+    let channel = node.classes.channels.channel(object.client, object.handle);
+    let channel_gpu = channel.map_or(0, |c| c.gpu);
+    let os = &mut *node.os;
+    node.classes
+        .memory
+        .drop_mappings(object.client, object.handle, |mapping| {
+            if mapping.userd_cookie != 0 {
+                os.unmap_pascal_userd(mapping.userd_cookie);
+            } else if mapping.video || mapping.kernel_io || mapping.bar1_cookie != 0 {
+                memory::release_video_mapping(os, channel_gpu, mapping);
+            }
+        });
+    node.classes.channels.channel_free_with_memory(
+        &mut *node.engine,
+        &mut node.classes.memory,
+        node.os,
+        object.client,
+        object.handle,
+    );
+    // The channel held a reference on the descriptor of its USERD memory: an
+    // object that was freed meanwhile gives its frames back with the last
+    // such channel.
+    if let Some(channel) = channel {
+        if channel.userd_aperture != Aperture::Video
+            || (!channel.internal_userd && channel.userd_memory == 0)
+        {
+            channel::release_userd_orphan(
+                &node.classes.channels,
+                &mut node.classes.memory,
+                node.os,
+                channel.gpu,
+                channel.userd_aperture,
+                channel.userd_base,
+                channel.userd_pages,
+            );
+        }
+    }
+}
+
 impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     fn construct(
         &mut self,
@@ -12375,6 +12436,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     fn destruct(&mut self, object: &ObjectRef) {
         #[cfg(test)]
         self.classes.destroyed.push(object.handle);
+        if let Some(entry) = self
+            .classes
+            .find(object.client, object.handle)
+            .filter(|entry| {
+                entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id)
+            })
+        {
+            let _ = self.engine.gp107_cuda_boost(
+                entry.gpu_id,
+                object.client,
+                object.handle,
+                0,
+                0,
+                true,
+            );
+        }
         // An event's own registration, and (rmapiFreeResourcePrologue) those on a freed source.
         let mut from = 0;
         while let Some((idx, ev)) = self
@@ -12408,45 +12485,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     object.handle,
                 );
             }
-            Some(Kind::Channel) => {
-                let channel = self.classes.channels.channel(object.client, object.handle);
-                let channel_gpu = channel.map_or(0, |c| c.gpu);
-                let os = &mut *self.os;
-                self.classes
-                    .memory
-                    .drop_mappings(object.client, object.handle, |mapping| {
-                        if mapping.userd_cookie != 0 {
-                            os.unmap_pascal_userd(mapping.userd_cookie);
-                        } else if mapping.video || mapping.kernel_io || mapping.bar1_cookie != 0 {
-                            memory::release_video_mapping(os, channel_gpu, mapping);
-                        }
-                    });
-                self.classes.channels.channel_free_with_memory(
-                    &mut *self.engine,
-                    &mut self.classes.memory,
-                    self.os,
-                    object.client,
-                    object.handle,
-                );
-                // The channel held a reference on the descriptor of its USERD memory: an
-                // object that was freed meanwhile gives its frames back with the last
-                // such channel.
-                if let Some(channel) = channel {
-                    if channel.userd_aperture != Aperture::Video
-                        || (!channel.internal_userd && channel.userd_memory == 0)
-                    {
-                        channel::release_userd_orphan(
-                            &self.classes.channels,
-                            &mut self.classes.memory,
-                            self.os,
-                            channel.gpu,
-                            channel.userd_aperture,
-                            channel.userd_base,
-                            channel.userd_pages,
-                        );
-                    }
-                }
-            }
+            Some(Kind::Channel) => destruct_channel_bound(self, object),
             Some(Kind::ContextShare) => self
                 .classes
                 .channels
@@ -13656,6 +13695,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            CMD_PERF_BOOST
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                if params.len() != 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                self.engine.gp107_cuda_boost(
+                    entry.gpu_id,
+                    object.client,
+                    object.handle,
+                    get(params, 0),
+                    get(params, 4),
+                    false,
+                )
+            }
             CMD_PERF_BOOST => status::OK,
             CMD_DEBUG_SET_EXCEPTION_MASK => {
                 gpu.props.hwpm.sm_debugger_attached = true;
@@ -14101,6 +14155,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
+            CMD_CE_ALL_CAPS
+                if gpu.swept
+                    && gpu.is_quadro_p2000_mobile()
+                    && !matches!(gpu.ce, CeState::NotLoaded) =>
+            {
+                clear(params);
+                // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
+                put(params, 0, 0x03e3_03e3);
+                put(params, 4, 0x03e0_03e0);
+                put(params, 0x80, 0x0f);
+                status::OK
+            }
             CMD_CE_ALL_CAPS if let Some(topology) = gpu.gp104_topology => {
                 let Some(reply) = params.get_mut(..136) else {
                     return status::INVALID_PARAM_STRUCT;
@@ -14373,6 +14439,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .unwrap_or_else(|| gr_global_sm_order_for_arch(gpu.arch(), fs, params)),
                 None => status::NOT_SUPPORTED,
             },
+            CMD_GR_SET_CTXSW_PREEMPTION_MODE
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                self.classes.channels.set_gp107_compute_preemption(
+                    &mut *self.engine,
+                    entry.gpu_id,
+                    object.client,
+                    params,
+                )
+            }
             CMD_GR_SET_CTXSW_PREEMPTION_MODE => {
                 let compute_mode = get(params, 12);
                 if compute_mode > 2 {
@@ -14613,10 +14689,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
                 let arch = gpu.arch();
+                let p2000_mobile = gpu.swept && gpu.is_quadro_p2000_mobile();
+                let gtx_1080_ti = gpu.swept
+                    && gpu.pci_device_id == 0x1b06_10de
+                    && matches!(gpu.arch(), [0x130, 2, _]);
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
+                }
+                if p2000_mobile {
+                    return kernel_ce::quadro_p2000_mobile_engines(params);
+                }
+                if gtx_1080_ti {
+                    return kernel_ce::gtx_1080_ti_engines(params);
                 }
                 match stage {
                     Some(stage) => kernel_ce::engines_for_arch(arch, stage, params),
@@ -14920,6 +15006,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // `_nv057774rm` (`0x20808163`, 4 bytes): resource lock acquire (`0=>8` or unlimited
             // when `unlock_nvenc_sessions` is enabled, `1=>2`, `2=>1`, else 0x69).
+            // 0x2080130e NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE: decode flags and execute real L2 flush.
+            ctrl_ext7::CMD_SUBDEV_130E => {
+                match crate::mmu::l2_flush::decode_fb_flush_gpu_cache(params) {
+                    Ok(0) => status::OK,
+                    Ok(op_mask) => self.os.flush_gpu_cache_op(entry.gpu_id, op_mask),
+                    Err(st) => st,
+                }
+            }
             _ => self.subdevice_control_tail(object, &entry, method.id, params),
         }
     }

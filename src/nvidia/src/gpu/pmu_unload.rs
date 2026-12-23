@@ -102,8 +102,9 @@ fn engine_reset<S: Io>(io: &mut S, hold: bool) -> Result<(), NvStatus> {
     Ok(())
 }
 
-fn detach<S: Io>(io: &mut S, transport: &mut Transport) -> Result<bool, NvStatus> {
-    io.memory_system_quiesce()?;
+/// Ask an initialized PMU to release its mappings. The caller must first
+/// quiesce its own users of GPU memory.
+pub fn detach<S: pmu_fbq::Io>(io: &mut S, transport: &mut Transport) -> Result<bool, NvStatus> {
     transport.detach_pending = true;
     let mut request = detach_request();
     let status = transport.execute_on(io, Queue::High, &mut request)?;
@@ -138,6 +139,7 @@ pub fn unload<S: Io>(
     if !inputs.pmu_9a2 {
         match inputs.kernel_state {
             STATE_INIT_DONE if transport.is_ready() => {
+                io.memory_system_quiesce()?;
                 outcome.detached = detach(io, transport)?;
                 if outcome.detached {
                     io.write32(IRQMCLR, MESSAGE_INTERRUPT)?;
@@ -162,6 +164,18 @@ pub fn unload<S: Io>(
         io.buffer_unmap()?;
     }
     Ok(outcome)
+}
+
+/// Whether stopping the PMU after a start that was refused part-way uses the
+/// host engine reset instead of the detach command.
+///
+/// A running PMU does not take the host engine reset on GP104/GP106: measured
+/// on P106-090 (2026-12-22: after a start refused by a host check, the reset
+/// timed out with 0x65 and the device was quarantined until a reboot) and on
+/// P106-100 (#2191). Reset only when the PMU no longer answers its queues;
+/// otherwise detach, which a healthy PMU acknowledges.
+pub const fn stop_by_reset_after_refused_start(transport_failed: bool) -> bool {
+    transport_failed
 }
 
 /// Returns whether PMU teardown cleanup may unmap deferred PMU surfaces and release the

@@ -19,6 +19,7 @@ mod device_software;
 mod devinit_bringup;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp104_pmu_i2c;
+mod gp102_devinit;
 #[allow(dead_code)]
 mod dma;
 #[allow(dead_code)]
@@ -66,6 +67,10 @@ mod ga10x_scrub;
 mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp102_events;
+mod gp107_firmware;
+mod gp107_gr;
 mod gr_bringup;
 mod gsp_bringup;
 #[cfg(not(nv_rs_edu_guest))]
@@ -446,6 +451,9 @@ pub extern "C" fn nv_rs_ga10x_hwmon_poll(
 ) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
     {
+        if !out.is_null() && !ga10x::is_ga10x(gpu_id) {
+            rmapi_node::poll_legacy_hwmon_locked(gpu_id);
+        }
         ga10x::hwmon_poll(gpu_id, out)
     }
     #[cfg(nv_rs_edu_guest)]

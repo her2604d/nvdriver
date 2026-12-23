@@ -993,6 +993,7 @@ pub struct GpuNiceTable {
     config: GlobalPolicyConfig,
     next_pid_seq: u64,
     drain_cursor: usize,
+    drain_remaining: usize,
 }
 
 impl Default for GpuNiceTable {
@@ -1034,6 +1035,7 @@ impl GpuNiceTable {
             config: GlobalPolicyConfig::default_enabled(),
             next_pid_seq: 1,
             drain_cursor: 0,
+            drain_remaining: 0,
         }
     }
 
@@ -1041,8 +1043,22 @@ impl GpuNiceTable {
         self.drain_cursor
     }
 
+    pub const fn drain_remaining(&self) -> usize {
+        if self.drain_remaining == 0 || self.drain_remaining > MAX_TRACKED_TSGS {
+            MAX_TRACKED_TSGS
+        } else {
+            self.drain_remaining
+        }
+    }
+
     pub fn set_drain_cursor(&mut self, cursor: usize) {
         self.drain_cursor = cursor % MAX_TRACKED_TSGS;
+        self.drain_remaining = 0;
+    }
+
+    pub fn set_drain_continuation(&mut self, cursor: usize, remaining: usize) {
+        self.drain_cursor = cursor % MAX_TRACKED_TSGS;
+        self.drain_remaining = remaining.min(MAX_TRACKED_TSGS);
     }
 
     fn alloc_pid_seq(&mut self) -> u64 {
@@ -2972,6 +2988,30 @@ impl GpuNiceTable {
             }
         }
         None
+    }
+
+    /// Returns `true` if any active TSG in the unvisited circular window
+    /// `[cursor, cursor + remaining) mod MAX_TRACKED_TSGS` still has `needs_sync` set
+    /// for a GPU satisfying `allow_gpu`.
+    ///
+    /// Restricting the check to the unvisited window avoids treating already-attempted
+    /// `UnchangedFailed` slots behind `cursor` as remaining batch work in the same pass.
+    pub fn has_pending_sync_in_window(
+        &self,
+        cursor: usize,
+        remaining: usize,
+        mut allow_gpu: impl FnMut(u32) -> bool,
+    ) -> bool {
+        let steps = remaining.min(MAX_TRACKED_TSGS);
+        let mut step = 0usize;
+        while step < steps {
+            let t = (cursor + step) % MAX_TRACKED_TSGS;
+            if self.tsgs[t].active && self.tsgs[t].needs_sync && allow_gpu(self.tsgs[t].gpu_id) {
+                return true;
+            }
+            step += 1;
+        }
+        false
     }
 
     /// Advances periodic backoff timers for TSGs whose `CMD_TSG_PREEMPT` timed out ambiguously.
@@ -6589,6 +6629,135 @@ mod tests {
             tbl.pid_summary(2).unwrap().applied_preempt,
             PreemptionHint::FINE_GRAINED
         );
+    }
+
+    #[test]
+    fn bounded_circular_drain_batches_all_dirty_tsgs_and_ignores_requeued_behind_cursor() {
+        let mut tbl = GpuNiceTable::new();
+        for i in 0..20u32 {
+            let handle = 0x100 + i;
+            let _ = tbl
+                .register_tsg(
+                    9200 + (i % 4),
+                    9200 + u64::from(i % 4),
+                    1000,
+                    b"cuda_worker",
+                    false,
+                    10,
+                    1,
+                    0xc1d0_9200 + i,
+                    handle,
+                    0x20,
+                    1,
+                )
+                .unwrap();
+        }
+
+        // Simulate bounded periodic batches of 8 actions per lock hold.
+        let mut batch_sizes = [0usize; 4];
+        let mut batch_count = 0usize;
+        let mut seen = [false; 20];
+        loop {
+            let mut cursor = tbl.drain_cursor();
+            let mut remaining = tbl.drain_remaining();
+            let mut drained = 0usize;
+            while drained < 8 {
+                let Some((_slot, action)) =
+                    tbl.pop_next_sync_circular(&mut cursor, &mut remaining, |_| true)
+                else {
+                    break;
+                };
+                drained += 1;
+                let idx = (action.handle - 0x100) as usize;
+                assert!(!seen[idx], "TSG {} popped twice in one pass", idx);
+                seen[idx] = true;
+                // Simulate slot 1 returning UnchangedFailed (requeued behind cursor); it must
+                // NOT cause a spurious continuation batch after all 20 slots are visited.
+                if idx == 1 {
+                    tbl.finish_tsg_sync_result(
+                        &action,
+                        SchedSyncOutcome::UnchangedFailed,
+                        PreemptSyncOutcome::Applied,
+                        true,
+                    );
+                } else {
+                    tbl.finish_tsg_sync_result(
+                        &action,
+                        SchedSyncOutcome::Applied,
+                        PreemptSyncOutcome::Applied,
+                        true,
+                    );
+                }
+            }
+            batch_sizes[batch_count] = drained;
+            batch_count += 1;
+            let more = drained >= 8
+                && remaining > 0
+                && tbl.has_pending_sync_in_window(cursor, remaining, |_| true);
+            if more {
+                tbl.set_drain_continuation(cursor, remaining);
+            } else {
+                tbl.set_drain_cursor(0);
+                break;
+            }
+        }
+
+        assert_eq!(batch_count, 3);
+        assert_eq!(&batch_sizes[..3], &[8, 8, 4]);
+        assert!(seen.iter().all(|&s| s));
+        assert_eq!(tbl.drain_cursor(), 0);
+        assert_eq!(tbl.drain_remaining(), MAX_TRACKED_TSGS);
+        // The UnchangedFailed slot (idx 1) remains pending for the next 250ms tick.
+        assert!(tbl.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |_| true));
+        assert!(!tbl.has_pending_sync_in_window(0, MAX_TRACKED_TSGS, |gid| gid != 1));
+    }
+
+    #[test]
+    fn has_pending_sync_in_window_respects_wraparound_and_exact_batch_boundary() {
+        let mut tbl = GpuNiceTable::new();
+        for i in 0..8u32 {
+            let _ = tbl
+                .register_tsg(
+                    9300,
+                    9300,
+                    1000,
+                    b"cuda_worker",
+                    false,
+                    5,
+                    1 + (i % 2),
+                    0xc1d0_9300 + i,
+                    0x200 + i,
+                    0x20,
+                    1,
+                )
+                .unwrap();
+        }
+        // Exactly 8 dirty TSGs at slots 0..8, budget 8, with slot 0 failing UnchangedFailed:
+        let mut cursor = 0usize;
+        let mut remaining = MAX_TRACKED_TSGS;
+        let mut drained = 0usize;
+        while drained < 8 {
+            let Some((slot, action)) =
+                tbl.pop_next_sync_circular(&mut cursor, &mut remaining, |_| true)
+            else {
+                break;
+            };
+            drained += 1;
+            let outcome = if slot == 0 {
+                SchedSyncOutcome::UnchangedFailed
+            } else {
+                SchedSyncOutcome::Applied
+            };
+            tbl.finish_tsg_sync_result(&action, outcome, PreemptSyncOutcome::Applied, true);
+        }
+        assert_eq!(drained, 8);
+        assert_eq!(cursor, 8);
+        assert_eq!(remaining, MAX_TRACKED_TSGS - 8);
+        // Unvisited window [8..256) has no dirty TSGs, even though slot 0 was requeued behind cursor.
+        assert!(!tbl.has_pending_sync_in_window(cursor, remaining, |_| true));
+        // A wrapped window starting at MAX_TRACKED_TSGS - 2 with length 4 DOES reach slot 0.
+        assert!(tbl.has_pending_sync_in_window(MAX_TRACKED_TSGS - 2, 4, |_| true));
+        assert!(!tbl.has_pending_sync_in_window(MAX_TRACKED_TSGS - 2, 4, |gid| gid != 1));
     }
 
     #[test]

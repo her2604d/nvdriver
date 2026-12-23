@@ -753,6 +753,64 @@ impl Transport {
         t.set_pascal_command_heads();
         t
     }
+
+    /// NVIDIA's GP107 framebuffer queues use the Pascal command doorbells.
+    #[inline(always)]
+    pub fn for_gp107() -> Self {
+        Self::for_pascal()
+    }
+
+    /// Reset this Transport in place to the default (GV100) command heads.
+    pub fn reset_default(&mut self) {
+        self.reset_for_heads([HPQ_HEAD, LPQ_HEAD]);
+    }
+
+    /// Reset this Transport in place to the GP107/Pascal command heads.
+    pub fn reset_for_gp107(&mut self) {
+        self.reset_for_heads([GP10X_HPQ_HEAD, GP10X_LPQ_HEAD]);
+    }
+
+    fn reset_for_heads(&mut self, command_heads: [u32; 2]) {
+        self.command_heads = command_heads;
+        self.transport_id = NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed);
+        self.memory = None;
+        self.ready = false;
+        self.failed = false;
+        self.falcon_halted = false;
+        self.falcon_value = 0;
+        self.last_sequence = 0;
+        self.next_number = 1;
+        self.irregular_messages = 0;
+        self.pending = None;
+        self.cancelled_mask = 0;
+        self.cancelled_volt_set_mask = 0;
+        self.cancelled_off_lo = [core::hint::black_box(0); 32];
+        self.fixed_surface_owners = u64::MAX;
+        self.voltage_authority_lost = false;
+        self.cancelled_off_hi = [core::hint::black_box(0); 32];
+        self.cancelled_element = [core::hint::black_box(0); SEQUENCES as usize];
+        self.elements = [
+            Elements {
+                in_use: core::hint::black_box(0),
+                tail: core::hint::black_box(0),
+            },
+            Elements {
+                in_use: core::hint::black_box(0),
+                tail: core::hint::black_box(0),
+            },
+        ];
+        self.region_sent = false;
+        self.build = [[core::hint::black_box(0); BUILD_FIELD_BYTES]; 2];
+        self.message = [core::hint::black_box(0); MESSAGE_ELEMENT as usize];
+        self.statistics = pmu_events::Statistics::default();
+        self.rejected_messages = 0;
+        self.detach_pending = false;
+        self.interrupt_entry = None;
+        self.last_execute_published = false;
+        self.execute_irregular = false;
+        self.fan_cooling = TransportFanCooling::default();
+        self.in_poll = false;
+    }
 }
 
 impl Transport {
@@ -773,6 +831,25 @@ impl Transport {
 
     pub fn region_sent(&self) -> bool {
         self.region_sent
+    }
+
+    /// Registers the ACR region once per PMU session (`_nv052433rm` tail); a
+    /// replay after an accepted region command returns OK without another post.
+    pub fn register_region<S: Io>(
+        &mut self,
+        io: &mut S,
+        region: (u32, u32),
+    ) -> Result<NvStatus, NvStatus> {
+        if self.region_sent {
+            return Ok(NvStatus::OK);
+        }
+        if !self.ready {
+            return Err(NOT_READY);
+        }
+        let mut request = region_request(region.0, region.1);
+        let status = self.execute(io, &mut request)?;
+        self.region_sent = status == NvStatus::OK;
+        Ok(status)
     }
 
     pub fn has_failed(&self) -> bool {
@@ -1006,6 +1083,7 @@ impl Transport {
         self.elements = [Elements::default(); 2];
         self.execute_irregular = false;
         self.fan_cooling.rollover_allowed = true;
+        self.region_sent = false;
         self.in_poll = false;
     }
 

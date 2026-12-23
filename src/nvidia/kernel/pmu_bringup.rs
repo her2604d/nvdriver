@@ -683,7 +683,7 @@ impl Persist {
     #[inline(never)]
     unsafe fn initialise_transport(place: *mut Self) {
         unsafe {
-            (&raw mut (*place).transport).write(pmu_fbq::Transport::default());
+            (&mut (*place).transport).reset_default();
         }
     }
     #[inline(never)]

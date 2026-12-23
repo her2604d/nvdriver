@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""GP106 MCLK host clock-latch oracle; original instructions, no GPU access.
+
+Executes the stock driver's P8->P0 clock-latch leaves in Unicorn with modeled
+BAR0 register I/O and services, and records the exact write/poll sequence. The
+witness is the stock 580.196.07 P106-090 mmiotrace (P8 405 MHz -> P0 4004 MHz),
+extracted directly by this script. Evidence class [E].
+
+Reference binary: set NV_RS_GP106_MCLK_BINARY (or NV_RS_ORIGINAL) to an
+uncompressed stock nvidia.ko / nv-kernel.o_binary. The default path is
+target/reference-580.196.07-nvidia.ko. Exit status 2 means prerequisites are
+missing (validate_all reports SKIP), 1 means a real oracle mismatch.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import warnings
+
+warnings.filterwarnings("ignore", category=UserWarning)
+try:
+    from elftools.elf.elffile import ELFFile  # noqa: E402
+    from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_64, Uc, UcError  # noqa: E402
+    from unicorn.x86_const import (  # noqa: E402
+        UC_X86_REG_RAX, UC_X86_REG_RBP, UC_X86_REG_RBX, UC_X86_REG_RCX,
+        UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RIP, UC_X86_REG_RSI,
+        UC_X86_REG_RSP, UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10,
+        UC_X86_REG_R11, UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14,
+        UC_X86_REG_R15,
+    )
+except ImportError as _import_error:  # handled as SKIP in main
+    ELFFile = None
+    Uc = None
+    _MISSING_IMPORT = str(_import_error)
+else:
+    _MISSING_IMPORT = None
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_BINARY = ROOT / "target/reference-580.196.07-nvidia.ko"
+BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
+EXT, HEAP, OBJ, STACK, STOP = 0x08000000, 0x40000000, 0x48000000, 0x4c000000, 0x4d000000
+HEAP_SIZE, OBJ_SIZE = 0x200000, 0x200000
+ARGS = (UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX, UC_X86_REG_RCX,
+        UC_X86_REG_R8, UC_X86_REG_R9)
+THUNKS = {"rax": UC_X86_REG_RAX, "rbx": UC_X86_REG_RBX, "rcx": UC_X86_REG_RCX,
+          "rdx": UC_X86_REG_RDX, "rsi": UC_X86_REG_RSI, "r8": UC_X86_REG_R8,
+          "r9": UC_X86_REG_R9, "r10": UC_X86_REG_R10, "r11": UC_X86_REG_R11,
+          "r12": UC_X86_REG_R12, "r13": UC_X86_REG_R13, "r14": UC_X86_REG_R14,
+          "r15": UC_X86_REG_R15}
+MASK64 = (1 << 64) - 1
+
+
+def find_binary():
+    explicit = (os.environ.get("NV_RS_GP106_MCLK_BINARY")
+                or os.environ.get("NV_RS_ORIGINAL")
+                or os.environ.get("NV_RS_580_BINARY"))
+    return Path(explicit) if explicit else DEFAULT_BINARY
+
+
+def load_elf(path):
+    raw = path.read_bytes()
+    with path.open("rb") as stream:
+        elf = ELFFile(stream)
+        index = {section.name: number for number, section in enumerate(elf.iter_sections())}
+        sections = {}
+        for name in BASES:
+            sec = elf.get_section_by_name(name)
+            sections[name] = (bytearray(sec.data()) if name != ".bss" else bytearray(sec["sh_size"]))
+        symbol_bytes = elf.get_section_by_name(".symtab").data()
+        strings = elf.get_section_by_name(".strtab").data()
+        relocations = {}
+        for name in (".text", ".data", ".rodata"):
+            sec = elf.get_section_by_name(".rela" + name)
+            relocations[name] = sec.data() if sec is not None else b""
+    section_base = {index[name]: base for name, base in BASES.items()}
+    symbols, by_name, externals, functions = [], {}, {}, []
+    for name_offset, info, other, section, value, size in struct.iter_unpack("<IBBHQQ", symbol_bytes):
+        name = strings[name_offset:strings.index(b"\0", name_offset)].decode()
+        address = None
+        if section == 0 and name:
+            address = externals.setdefault(name, EXT + 0x100 + 16 * len(externals))
+        elif section in section_base:
+            address = section_base[section] + value
+            if name:
+                by_name.setdefault(name, address)
+            if info & 15 == 2 and section == index[".text"]:
+                functions.append((address, size, name))
+        symbols.append(address)
+    functions.sort()
+    starts = [entry[0] for entry in functions]
+    for name, blob in relocations.items():
+        data, base = sections[name], BASES[name]
+        for offset, info, addend in struct.iter_unpack("<QQq", blob):
+            kind, target = info & 0xffffffff, symbols[info >> 32]
+            if target is None or kind == 0:
+                continue
+            if kind == 1:
+                struct.pack_into("<Q", data, offset, (target + addend) & MASK64)
+            elif kind in (2, 4):
+                struct.pack_into("<i", data, offset, target + addend - (base + offset))
+            elif kind == 10:
+                struct.pack_into("<I", data, offset, target + addend)
+            elif kind == 11:
+                struct.pack_into("<i", data, offset, target + addend)
+            elif kind == 24:  # R_X86_64_PC64
+                struct.pack_into("<q", data, offset, target + addend - (base + offset))
+            else:
+                raise SystemExit(f"unsupported relocation {kind} in {name}")
+    return raw, sections, symbols, by_name, externals, functions, starts
+
+
+class Oracle:
+    def __init__(self, path):
+        self.path = path
+        (self.raw, self.sections, self.symbols, self.by_name, self.externals,
+         self.functions, self.starts) = load_elf(path)
+        self.cpu = Uc(UC_ARCH_X86, UC_MODE_64)
+        for name, base in BASES.items():
+            self.cpu.mem_map(base, (len(self.sections[name]) + 0xfff) & ~0xfff)
+            self.cpu.mem_write(base, bytes(self.sections[name]))
+        for base, size in ((EXT, 0x10000), (HEAP, HEAP_SIZE), (OBJ, OBJ_SIZE),
+                           (STACK, 0x100000), (STOP, 0x1000)):
+            self.cpu.mem_map(base, size)
+        self.regs = {}
+        self.trace = []
+        self.poll_clear = True
+        self.timer_status = 0
+        self.logs = []
+        self.gpu = OBJ + 0x1000
+        self.system = OBJ + 0x4000
+        self.platform = OBJ + 0x5000
+        # _nv029077rm is an 8-byte global holding the global RM/system pointer.
+        self.cpu.mem_write(self.by_name["_nv029077rm"], struct.pack("<Q", self.system))
+        self.cpu.mem_write(self.system + 0x208, struct.pack("<Q", self.platform))
+        self.cpu.mem_write(self.platform + 0x65, b"\x01")
+        self.install_handlers()
+        for name, address in self.externals.items():
+            if name.startswith("__x86_indirect_thunk_"):
+                register = THUNKS[name.rsplit("_", 1)[1]]
+                self.cpu.hook_add(UC_HOOK_CODE, lambda emu, pc, size, reg: emu.reg_write(
+                    UC_X86_REG_RIP, emu.reg_read(reg)), register, begin=address, end=address)
+
+    def q(self, address):
+        return struct.unpack("<Q", self.cpu.mem_read(address, 8))[0]
+
+    def wq(self, address, value):
+        self.cpu.mem_write(address, struct.pack("<Q", value & MASK64))
+
+    def leave(self, value=0):
+        rsp = self.cpu.reg_read(UC_X86_REG_RSP)
+        self.cpu.reg_write(UC_X86_REG_RSP, rsp + 8)
+        self.cpu.reg_write(UC_X86_REG_RAX, value & MASK64)
+        self.cpu.reg_write(UC_X86_REG_RIP, self.q(rsp))
+
+    def install(self, name, handler):
+        address = self.externals.get(name) or self.by_name[name]
+        def run(emu, pc, size, unused, handler=handler):
+            value = handler([emu.reg_read(register) for register in ARGS])
+            if value is not None:
+                self.leave(value)
+        self.cpu.hook_add(UC_HOOK_CODE, run, begin=address, end=address)
+
+    def read32(self, args):
+        offset = args[3] & 0xffffffff
+        value = self.regs.get(offset, 0)
+        if offset == 0x88A20 and (value & 1) and self.poll_clear:
+            value &= ~1
+            self.regs[offset] = value
+        self.trace.append(["R", offset, value])
+        return value
+
+    def write32(self, args):
+        offset, value = args[3] & 0xffffffff, args[4] & 0xffffffff
+        self.regs[offset] = value
+        self.trace.append(["W", offset, value])
+        return 0
+
+    def write32_pll(self, args):
+        offset, value = args[1] & 0xffffffff, args[2] & 0xffffffff
+        self.regs[offset] = value
+        self.trace.append(["W", offset, value])
+        return 0
+
+    def install_handlers(self):
+        handlers = {
+            "_nv053913rm": self.read32,
+            "_nv053918rm": self.write32,
+            "_nv056278rm": self.write32_pll,
+            "_nv047875rm": lambda a: (self.logs.append([a[0] & 0xffffffff, a[1] & 0xffffffff]), 0)[1],
+            "_nv059516rm": lambda a: 0,
+            "_nv059512rm": lambda a: self.timer_status,
+            "_nv054332rm": lambda a: 0,
+        }
+        for name, handler in handlers.items():
+            self.install(name, handler)
+
+    def call(self, name, *arguments):
+        for register, argument in zip(ARGS, arguments):
+            self.cpu.reg_write(register, argument & MASK64)
+        rsp = STACK + 0xf0000
+        rsp -= 8
+        self.cpu.reg_write(UC_X86_REG_RSP, rsp)
+        self.cpu.reg_write(UC_X86_REG_RBP, STACK + 0x80000)
+        self.wq(rsp, STOP)
+        try:
+            self.cpu.emu_start(self.by_name[name], STOP)
+        except UcError as error:
+            pc = self.cpu.reg_read(UC_X86_REG_RIP)
+            raise AssertionError((str(error), hex(pc), name)) from error
+        assert self.cpu.reg_read(UC_X86_REG_RIP) == STOP
+        return self.cpu.reg_read(UC_X86_REG_RAX) & MASK64
+
+    def run_case(self, name, regs, call, *, platform=True, poll_clear=True,
+                 timer_status=0):
+        self.regs = dict(regs)
+        self.trace = []
+        self.logs = []
+        self.poll_clear = poll_clear
+        self.timer_status = timer_status
+        self.cpu.mem_write(self.platform + 0x65, bytes([1 if platform else 0]))
+        result = call()
+        return result, list(self.trace), list(self.logs)
+
+
+def witness_from_trace(path):
+    """Extract the stock P8->P0 clock-latch host accesses from mmiotrace."""
+    import re
+    pat = re.compile(r"^([RW]) 4 ([0-9.]+) \d+ (0x[0-9a-f]+) (0x[0-9a-f]+)")
+    phase = None
+    rows = []
+    offsets = {0x88150, 0x8b980, 0x8b900, 0x88a10, 0x88a20}
+    for line in path.open(errors="ignore"):
+        if line.startswith("MARK "):
+            if "workload start" in line:
+                phase = "workload"
+            elif "workload end" in line:
+                phase = "post"
+            continue
+        if phase != "workload":
+            continue
+        m = pat.match(line)
+        if not m:
+            continue
+        rw, ts, addr, value = m.groups()
+        address = int(addr, 16)
+        if 0x81000000 <= address < 0x82000000:
+            offset = address - 0x81000000
+            if offset in offsets:
+                rows.append([rw, offset, int(value, 16)])
+    # Keep only the first contiguous latch block before the first SEQ trigger.
+    end = len(rows)
+    for i, row in enumerate(rows):
+        if row[0] == "W" and row[1] == 0x137300:
+            end = i
+            break
+    return rows[:end]
+
+
+def main():
+    if _MISSING_IMPORT:
+        print(f"SKIP: {_MISSING_IMPORT}", file=sys.stderr)
+        return 2
+    binary = find_binary()
+    if not binary.is_file():
+        print(f"SKIP: reference stock nvidia.ko not found at {binary} "
+              "(set NV_RS_GP106_MCLK_BINARY)", file=sys.stderr)
+        return 2
+    try:
+        oracle = Oracle(binary)
+    except (ImportError, OSError) as error:
+        print(f"SKIP: {error}", file=sys.stderr)
+        return 2
+    cases = []
+
+    def case(name, regs, call, expected_return, expected_writes, **options):
+        result, trace, logs = oracle.run_case(name, regs, call, **options)
+        writes = [[op, off, val] for op, off, val in trace if op == "W"]
+        ok = result == expected_return and writes == expected_writes
+        cases.append({"name": name, "result": result, "writes": writes, "ok": ok,
+                      "logs": logs})
+        assert ok, (name, hex(result), [[op, hex(off), hex(val)] for op, off, val in writes])
+
+    # _nv017311rm(..., edx=0) clears bits 25-26 in 0x88150 (stock P8->P0).
+    case("88150_clear_transition_gate",
+         {0x88150: 0xE0000195},
+         lambda: oracle.call("_nv017311rm", oracle.gpu, 0, 0),
+         0, [["W", 0x88150, 0xE0000195]])
+    # _nv017076rm(..., edx!=0) clears bits 16..23 in 0x8b980 (stock writes same).
+    case("8b980_keep_enabled_gate",
+         {0x8B980: 0x0200A043},
+         lambda: oracle.call("_nv017076rm", oracle.gpu, 0, 1),
+         0, [["W", 0x8B980, 0x0200A043]])
+    # _nv017076rm(..., edx=0) clears bits 16..23 and sets bit 17.
+    case("8b980_set_link_gate",
+         {0x8B980: 0x0200A043},
+         lambda: oracle.call("_nv017076rm", oracle.gpu, 0, 0),
+         0, [["W", 0x8B980, 0x0202A043]])
+    # _nv017835rm fallback (mode byte +0xa42 clear) programs bits 26..31 of 0x8b900.
+    case("8b900_latch_mode",
+         {0x8B900: 0x53FF0000},
+         lambda: oracle.call("_nv017835rm", oracle.gpu, OBJ + 0x8000, 0xA, 2, 0),
+         0, [["W", 0x8B900, 0xABFF0000]])
+    # _nv017821rm programs substate timing 30/2/30/2 and polls bit 0 of 0x88a20.
+    case("88a10_timing_and_88a20_poll",
+         {0x88A10: 0x08640864, 0x88A20: 0x00000600},
+         lambda: oracle.call("_nv017821rm", oracle.gpu, 0, 30, 2, 30, 2),
+         0, [["W", 0x88A10, 0x081E081E], ["W", 0x88A20, 0x00000601]],
+         )
+    # Timeout of the substate poll returns the original 0x65 and logs line 0x2a3.
+    case("88a20_poll_timeout",
+         {0x88A10: 0x08640864, 0x88A20: 0x00000600},
+         lambda: oracle.call("_nv017821rm", oracle.gpu, 0, 30, 2, 30, 2),
+         0x65, [["W", 0x88A10, 0x081E081E], ["W", 0x88A20, 0x00000601]],
+         poll_clear=False, timer_status=0x65)
+
+    # Stock trace witness, when the P106-090 capture is present beside the repo.
+    trace_path = ROOT.parent / "mmiotrace-p106-p0/mmiotrace.txt"
+    witness = {"path": str(trace_path), "available": trace_path.is_file()}
+    if trace_path.is_file():
+        rows = witness_from_trace(trace_path)
+        witness["accesses"] = rows
+        expected = [
+            ["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195],
+            ["R", 0x8B980, 0x0200A043], ["W", 0x8B980, 0x0200A043],
+            ["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195],
+            ["R", 0x8B900, 0x53FF0000], ["W", 0x8B900, 0xABFF0000],
+            ["R", 0x88A10, 0x08640864], ["W", 0x88A10, 0x081E081E],
+            ["R", 0x88A20, 0x00000600], ["W", 0x88A20, 0x00000601],
+            ["R", 0x88A20, 0x00000600],
+        ]
+        witness["matches"] = rows == expected
+        assert witness["matches"], rows
+
+    output = ROOT / "target/gp106-mclk"
+    output.mkdir(parents=True, exist_ok=True)
+    report = {
+        "binary": str(binary),
+        "binary_sha256": hashlib.sha256(oracle.raw).hexdigest(),
+        "cases": cases,
+        "trace_witness": witness,
+        "passed": True,
+    }
+    (output / "original-mclk-latch.json").write_text(
+        json.dumps(report, indent=1) + "\n")
+    print(f"gp106 mclk oracle: {len(cases)} cases passed"
+          + ("; stock trace witness matched" if witness.get("matches") else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except AssertionError as error:
+        print(f"FAIL: gp106 mclk oracle: {error}", file=sys.stderr)
+        raise

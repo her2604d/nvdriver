@@ -1530,6 +1530,18 @@ pub mod pre_gsp_boot {
     pub const WPR_INFO_INDEX_WPR1_ADDR_LO: u32 = 2;
     pub const WPR_INFO_INDEX_WPR1_ADDR_HI: u32 = 3;
 
+    // PTOP devinit completion status (Nouveau gm200_devinit_post / open-gpu-doc NV_PTOP_SCRATCH0).
+    pub const NV_PTOP_SCRATCH0: u32 = 0x0002_240c;
+    pub const NV_PTOP_SCRATCH0_DEVINIT_COMPLETED: u32 = 0x0000_0002;
+
+    /// Returns true iff `NV_PTOP_SCRATCH0` (`0x2240c`) is valid and has bit 1
+    /// (`DEVINIT_COMPLETED`) set, rejecting all-ones and `0xbad.....` bus sentinels.
+    pub const fn is_pascal_devinit_completed(scratch0: u32) -> bool {
+        scratch0 != u32::MAX
+            && (scratch0 >> 20) != 0xbad
+            && (scratch0 & NV_PTOP_SCRATCH0_DEVINIT_COMPLETED) != 0
+    }
+
     // FECS / GPCCS golden context registers
     pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0: u32 = 0x0040_9040;
     pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_1: u32 = 0x0040_9044;
@@ -2168,6 +2180,31 @@ mod tests {
     }
 
     #[test]
+    fn pascal_copy_runlists_match_gp107() {
+        // PTOP device-info records from a Quadro P2000 Mobile.
+        let words = [
+            0x8006183e, 0x80000003, 0x00400005, 0x9c028c3e, 0x8000004f, 0x001040ad, 0xa0030e3e,
+            0x8000004f, 0x041040b5, 0x94a3aa3e, 0x8000004f, 0x081040dd, 0x84289e3e, 0x80000043,
+            0x00084015, 0x8c679c3e, 0x80000037, 0x00087095, 0x8848243e, 0x8000003b, 0x001c80cd,
+            0x9080a63e, 0x8000003b, 0x041cc08d, 0x98c52c3e, 0x8000004f, 0x0c1040e5,
+        ];
+        assert_eq!(
+            fifo::pascal_copy_runlists(words),
+            Some([
+                Some(0),
+                Some(0),
+                Some(5),
+                Some(6),
+                None,
+                None,
+                None,
+                None,
+                None
+            ])
+        );
+    }
+
+    #[test]
     fn gtx_850m_copy_runlists_come_from_ptop_and_preempt_in_hardware() {
         // Nonzero words of BAR0 0x22700, read on a GTX 850M (10de:1391) under the stock 580.178.04.
         let gm107 = [
@@ -2589,6 +2626,15 @@ mod tests {
             MmioOp::Write32 {
                 reg: 0x100cbc,
                 val: 0x8000_00c1
+            }
+        );
+        // The invalidate has drained once PRI_FIFO_EMPTY (bit 15) reads 1; idle hardware reads it set.
+        assert_eq!(
+            ops[2],
+            MmioOp::Poll32 {
+                reg: 0x100c80,
+                mask: 1 << 15,
+                expect: 1 << 15
             }
         );
     }
@@ -3038,6 +3084,13 @@ mod tests {
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x130), 0xc1b0);
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
         assert_eq!(VideoEngine::Nvdec0.base_for_arch(0x172), 0x0084_8000);
+
+        assert!(!pre_gsp_boot::is_pascal_devinit_completed(0));
+        assert!(!pre_gsp_boot::is_pascal_devinit_completed(1));
+        assert!(pre_gsp_boot::is_pascal_devinit_completed(2));
+        assert!(pre_gsp_boot::is_pascal_devinit_completed(0x0000_0003));
+        assert!(!pre_gsp_boot::is_pascal_devinit_completed(u32::MAX));
+        assert!(!pre_gsp_boot::is_pascal_devinit_completed(0xbadf_5602));
     }
 
     /// Stock `_nv040663rm` writes `0x100cbc` and then reads `0x100c80` until bit 15
