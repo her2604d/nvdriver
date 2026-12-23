@@ -2147,6 +2147,35 @@ fn restore_pcie_gen2_unlock(
     true
 }
 
+/// Which upstream bridge target a Gen2 restore must program. A snapshot whose port side
+/// was already restored (`upstream_tls == 0` with a nonzero bridge key) carries only the
+/// card-side obligation: it preserves the current bridge target instead of replaying an
+/// obsolete one or passing the no-bridge sentinel into the C helper (which rejects zero
+/// whenever a bridge exists).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gen2UpstreamRestorePlan {
+    NoBridge,
+    Saved(u32),
+    Current,
+}
+
+fn gen2_upstream_restore_plan(
+    retained_upstream_tls: u32,
+    retained_upstream_key: u64,
+    bridge_key: u64,
+) -> Option<Gen2UpstreamRestorePlan> {
+    if retained_upstream_tls != 0 {
+        if bridge_key != retained_upstream_key {
+            return None;
+        }
+        Some(Gen2UpstreamRestorePlan::Saved(retained_upstream_tls))
+    } else if bridge_key != 0 {
+        Some(Gen2UpstreamRestorePlan::Current)
+    } else {
+        Some(Gen2UpstreamRestorePlan::NoBridge)
+    }
+}
+
 /// Restores one retained Gen2 snapshot over an arbitrary register backend (runtime
 /// `LockedGpuRegisters`, or removal-time `DirectPciRegIo` while BAR0 is still mapped).
 /// Returns true only when BAR0 restore, both target writes and the bounded
@@ -2157,10 +2186,35 @@ pub(crate) fn restore_gen2_record_with_io<R: nv_rs_core::gpu::registers::Registe
     retained: nv_rs_core::gpu::pcie_bif::PcieGen2Retained,
 ) -> bool {
     // Replay the saved bridge target only into the bridge the snapshot was captured on.
+    // A record whose port side was already restored has `upstream_tls == 0` while still
+    // carrying the original nonzero bridge key; only the card-side obligation remains,
+    // so a changed bridge must not block restoring the card and no obsolete port target
+    // may be replayed.
     // SAFETY: `pci` is the lease's live PCI token; the helper only reads the bridge BDF.
-    if unsafe { nv_rs_pci_upstream_bridge_key(pci) } != retained.upstream_key {
-        return false;
-    }
+    let bridge_key = unsafe { nv_rs_pci_upstream_bridge_key(pci) };
+    let upstream_tls = match gen2_upstream_restore_plan(
+        retained.upstream_tls,
+        retained.upstream_key,
+        bridge_key,
+    ) {
+        Some(Gen2UpstreamRestorePlan::Saved(tls)) => tls,
+        Some(Gen2UpstreamRestorePlan::NoBridge) => 0,
+        Some(Gen2UpstreamRestorePlan::Current) => {
+            // Preserve the current bridge target when the port side was already discharged
+            // instead of passing the no-bridge sentinel (0) to the C helper, which rejects
+            // it whenever an upstream PCIe bridge exists.
+            let (mut gpu_now, mut upstream_now) = (0u32, 0u32);
+            // SAFETY: `pci` is the lease's live PCI token; both out-pointers reference live
+            // stack locals and the helper only reads the validated LnkCtl2 words.
+            if unsafe { nv_rs_pci_link_get_target_gen(pci, &mut gpu_now, &mut upstream_now) } != 0
+                || !(1..=5).contains(&upstream_now)
+            {
+                return false;
+            }
+            upstream_now
+        }
+        None => return false,
+    };
     // The saved link targets are restored even when the BAR0 readback failed: an
     // upstream port must not keep the opt-in target for a later occupant. Both steps
     // must be confirmed before the caller may clear the record.
@@ -2168,7 +2222,7 @@ pub(crate) fn restore_gen2_record_with_io<R: nv_rs_core::gpu::registers::Registe
     // SAFETY: `pci` is the lease's live PCI token; the helper only writes the PCIe capability/TLS words it validates.
     // The captured pair is restored as it was captured (no new-request bridge cap clamp).
     let tls_ok = unsafe {
-        nv_rs_pci_link_restore_target_and_retrain(pci, retained.gpu_tls, retained.upstream_tls)
+        nv_rs_pci_link_restore_target_and_retrain(pci, retained.gpu_tls, upstream_tls)
     } == 0;
     if !bar0_ok || !tls_ok {
         return false;
@@ -4222,7 +4276,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 
 #[cfg(test)]
 mod gen2_restore_tests {
-    use super::restore_gen2_record_with_io;
+    use super::{Gen2UpstreamRestorePlan, gen2_upstream_restore_plan, restore_gen2_record_with_io};
     use nv_rs_abi::NvStatus;
     use nv_rs_core::gpu::pcie_bif::{
         NV_VSEC_HIER, NV_XP3G_OVR0, NV_XP3G_OVR3, NV_XP3G_VAL0, NV_XP3G_VAL3,
@@ -4394,6 +4448,39 @@ mod gen2_restore_tests {
         assert_eq!(io.priv_misc1, 0xc0b4_0500);
 
         link_reset();
+    }
+
+    #[test]
+    fn card_only_restore_preserves_the_current_bridge_target() {
+        // No bridge at either capture or restore: the no-bridge sentinel is valid.
+        assert_eq!(
+            gen2_upstream_restore_plan(0, 0, 0),
+            Some(Gen2UpstreamRestorePlan::NoBridge)
+        );
+        // A saved bridge target may only be replayed into the captured bridge.
+        assert_eq!(
+            gen2_upstream_restore_plan(4, 0xc000_0000_0001_0000, 0xc000_0000_0001_0000),
+            Some(Gen2UpstreamRestorePlan::Saved(4))
+        );
+        assert_eq!(
+            gen2_upstream_restore_plan(4, 0xc000_0000_0001_0000, 0xc000_0000_0002_0000),
+            None
+        );
+        // Port side already restored (upstream_tls == 0 with a nonzero bridge key):
+        // keep the current bridge target, even behind a different bridge.
+        assert_eq!(
+            gen2_upstream_restore_plan(0, 0xc000_0000_0001_0000, 0xc000_0000_0001_0000),
+            Some(Gen2UpstreamRestorePlan::Current)
+        );
+        assert_eq!(
+            gen2_upstream_restore_plan(0, 0xc000_0000_0001_0000, 0xc000_0000_0002_0000),
+            Some(Gen2UpstreamRestorePlan::Current)
+        );
+        // No captured bridge but a bridge is present now: also preserve the current one.
+        assert_eq!(
+            gen2_upstream_restore_plan(0, 0, 0xc000_0000_0002_0000),
+            Some(Gen2UpstreamRestorePlan::Current)
+        );
     }
 }
 
