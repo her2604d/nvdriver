@@ -2362,7 +2362,7 @@ impl PreparedFirmware {
                 )
                 .map_err(|error| {
                     // Diagnostic: 1 = pmu baseline read failed.
-                    unsafe { nv_rs_bringup_note(pci, 0x4c47_01c2, 1) };
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_01f8, 1) };
                     Fallback(pmu::errno(error))
                 })?,
             )
@@ -2382,7 +2382,7 @@ impl PreparedFirmware {
             )
         } {
             // Diagnostic: 2 = prepare failed.
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_01c2, 2) };
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01f8, 2) };
             return aperture.close().map_err(Fatal).and(Err(error));
         }
         let cycle = unsafe { &mut *owner };
@@ -2392,7 +2392,7 @@ impl PreparedFirmware {
             Ok(()) => None,
             Err(pmu::StartError::Init(error)) => Some({
                 // Diagnostic: 3 = PMU session start failed.
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c2, 3) };
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01f8, 3) };
                 cycle
                     .restore(&mut aperture)
                     .map_err(Fatal)

@@ -85,24 +85,24 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool, gp10
             Ok(value) => value,
             Err(error) => {
                 // Diagnostic: which register read failed and with what errno.
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c0, register) };
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c1, error as u32) };
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01f3, register) };
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01f4, error as u32) };
                 return Err(IO_ERROR);
             }
         };
         if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
             // Diagnostic: which register returned the unusable value, plus the
             // chip id and both GPC FLL controller bases (3 and 4).
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_01c0, register) };
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_01c1, value) };
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01f3, register) };
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01f4, value) };
             if let Ok(boot0) = guard.read(0) {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c3, boot0) };
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01f5, boot0) };
             }
             if let Ok(other) = guard.read(if register == 0x1e0600 { 0x1e0200 } else { 0x1e0600 }) {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c4, other) };
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01f6, other) };
             }
             if let Ok(request) = guard.read(register + 0x58) {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c5, request) };
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01f7, request) };
             }
             return Err(IO_ERROR);
         }
@@ -884,8 +884,8 @@ impl BoardGroups {
             Ok(point) => point,
             Err(status) => {
                 // Diagnostic: the step that refused the operating point and its status.
-                io.note(0x4c47_01c6, stage);
-                io.note(0x4c47_01c7, status.0);
+                io.note(0x4c47_01f9, stage);
+                io.note(0x4c47_01fa, status.0);
                 return Err(status);
             }
         };
@@ -1603,9 +1603,9 @@ impl Session {
                 u32::from(request[5]) | (u32::from(request[4]) << 8),
             );
             // Diagnostic: the PMU falcon value and the Low queue head after the failure.
-            io.note(0x4c47_0277, u32::from(transport.falcon_value()));
+            io.note(0x4c47_01fb, u32::from(transport.falcon_value()));
             if let Ok(head) = io.read32(transport.command_head(Queue::Low)) {
-                io.note(0x4c47_0278, head);
+                io.note(0x4c47_01fc, head);
             }
             return Err(status);
         }
