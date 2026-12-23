@@ -7088,7 +7088,26 @@ fn a_refused_notifier_registration_turns_pageable_access_off() {
         false,
     );
     assert_eq!((returned, ioctl::get32(&block, 8)), (Ok(0), 0));
+    // the mm is bound (UVM_MM_INITIALIZE from an mm file, mm live), so the address below is a pageable fault until
+    // the refusal: the last assertion depends on the refusal alone
+    let mut caller = KernelFile::<16, 4>::new();
+    let mut mm_block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut mm_block,
+            false,
+            Some(&mut file),
+            Some(&MM_ENV),
+            true
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&mm_block, 4), 0);
     assert!(file.pageable_access(&MM_ENV));
+    assert!(file.pageable_fault(&MM_ENV, 0x7f00_0000_0000));
     file.refuse_pageable();
     assert!(!file.pageable_access(&MM_ENV));
     let mut query = [0xffu8; 8];
