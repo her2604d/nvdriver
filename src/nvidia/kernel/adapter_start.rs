@@ -2530,11 +2530,9 @@ fn boot_maxwell_pascal_pre_gsp(
         restore_prior_memory_tuning(pci, lease, &mut guard);
         return Err(-5);
     }
-    // An outstanding bridge-side Gen2 obligation handed off from an earlier moved
-    // card is discharged here: on the same DSN-verified bridge the saved target is
-    // written back if needed and confirmed by readback before the obligation and its
-    // pin are released. Independent of `pcie_gen2_unlock`.
-    let _ = guard.restore_pcie_gen2_bridge_obligation();
+    // Outstanding bridge-side Gen2 obligations are discharged in the common
+    // pre-dispatch startup path (`nv_rs_gpu_first_open`), before architecture
+    // dispatch, so they are not repeated here.
     // A waiting, module-pinned Gen2 recovery record of this card's verified DSN that
     // was captured at another PCI address can never be adopted by exact link. Retire
     // it (releasing its pin) only when the card's own BAR0 declaration readback,
@@ -3078,9 +3076,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         restore_prior_memory_tuning(pci, lease, &mut guard);
         return Err(-5);
     }
-    // An outstanding bridge-side Gen2 obligation handed off from an earlier moved
-    // card is discharged on the same DSN-verified bridge (see the inner path above).
-    let _ = guard.restore_pcie_gen2_bridge_obligation();
+    // Outstanding bridge-side Gen2 obligations are discharged in the common
+    // pre-dispatch startup path (`nv_rs_gpu_first_open`), before architecture
+    // dispatch (see the inner path above).
     // A waiting, module-pinned Gen2 recovery record of this card's verified DSN that
     // was captured at another PCI address can never be adopted by exact link; retire
     // it only once the card's own state proves the obligation is already gone (see
@@ -3868,6 +3866,21 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 // - Maxwell (GM107-GM206) / Pascal (GP100-GP108) -> pre-GSP legacy_hal bring-up & runtime.
                 // - Volta (GV100) -> existing pre-GSP faithful first-open path (100% unchanged).
                 let boot = lease.boot()?;
+                // Common pre-dispatch PCIe Gen2 recovery: discharge any outstanding
+                // bridge-side obligation handed off by a verified-restored card that
+                // moved away from this GPU's upstream bridge. Runs while the device is
+                // powered and startup is serialized, independent of architecture and
+                // of `pcie_gen2_unlock`; a failed restore keeps the obligation and
+                // its pin and fails the open closed before any arch bring-up writes.
+                {
+                    let mut guard = lease.lock_register_io()?;
+                    match guard.restore_pcie_gen2_bridge_obligation() {
+                        crate::gpu::Gen2BridgeObligationState::Failed => return Err(-5),
+                        // Note 5 is emitted by the restore helper itself on success.
+                        crate::gpu::Gen2BridgeObligationState::Restored => {}
+                        crate::gpu::Gen2BridgeObligationState::NothingPending => {}
+                    }
+                }
                 open_trace_note(lease.pci_token(), 0x04);
                 let boot_id =
                     nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot.boot0, boot.boot42);
