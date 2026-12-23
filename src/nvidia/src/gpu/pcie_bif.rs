@@ -568,6 +568,46 @@ pub fn restore_gen2_unlock<R: RegisterIo>(
     Ok(())
 }
 
+/// Readback-verification for retiring a recovery record whose card was lost and
+/// reappeared: true only when the card's own BAR0 declaration registers already
+/// equal the pre-latch `backup` (masked only for the self-clearing request strobe)
+/// and the link is settled at `orig_speed` (no training in progress, effective
+/// speed equal). A changed PCI address is never treated as proof of restoration.
+pub fn gen2_declaration_is_restored<R: RegisterIo>(
+    io: &mut R,
+    backup: &PcieGen2Backup,
+    orig_speed: u32,
+) -> bool {
+    if !(1..=5).contains(&orig_speed) {
+        return false;
+    }
+    let word = |io: &mut R, offset: u32, value: u32, mask: u32| -> bool {
+        matches!(io.read32(offset), Ok(read) if (read & mask) == (value & mask))
+    };
+    if !word(io, NV_XP3G_OVR0, backup.xp3g_ovr0, u32::MAX)
+        || !word(io, NV_XP3G_OVR3, backup.xp3g_ovr3, u32::MAX)
+        || !word(io, NV_XP3G_VAL0, backup.xp3g_val0, u32::MAX)
+        || !word(io, NV_XP3G_VAL3, backup.xp3g_val3, u32::MAX)
+        || !word(io, NV_XVE_PRIV_MISC_1, backup.priv_misc1, u32::MAX)
+        || !word(io, NV_VSEC_HIER, backup.vsec_hier, u32::MAX)
+        || !word(io, NV_XP_LTSSM_CONTROL, backup.ltssm, u32::MAX)
+        || !word(
+            io,
+            NV_XP_LINK_CONFIG_0,
+            backup.link_config0,
+            !LINK_CONFIG_REQUEST,
+        )
+    {
+        return false;
+    }
+    matches!(
+        io.read32(NV_XVE_LINK_CONTROL_STATUS),
+        Ok(status)
+            if (status & LINK_STATUS_TRAINING_BIT) == 0
+                && ((status >> 16) & 0xf) == orig_speed
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1005,6 +1045,7 @@ mod tests {
         xp3g_ovr3: u32,
         xp3g_val0: u32,
         xp3g_val3: u32,
+        link_status: u32,
         writes: u32,
         latch_sticks: bool,
         stuck_offset: Option<u32>,
@@ -1022,6 +1063,7 @@ mod tests {
                 xp3g_ovr3: 0,
                 xp3g_val0: 0,
                 xp3g_val3: 0,
+                link_status: 0,
                 writes: 0,
                 latch_sticks: true,
                 stuck_offset: None,
@@ -1041,6 +1083,7 @@ mod tests {
                 NV_XP3G_OVR3 => self.xp3g_ovr3,
                 NV_XP3G_VAL0 => self.xp3g_val0,
                 NV_XP3G_VAL3 => self.xp3g_val3,
+                NV_XVE_LINK_CONTROL_STATUS => self.link_status,
                 _ => 0,
             })
         }
@@ -1155,6 +1198,43 @@ mod tests {
         assert_eq!(io.xp3g_ovr3, 0);
         assert_eq!(io.xp3g_val0, 0);
         assert_eq!(io.xp3g_val3, 0);
+    }
+
+    #[test]
+    fn restored_gen2_declaration_reads_back_the_backup_at_the_settled_speed() {
+        let backup = PcieGen2Backup {
+            priv_misc1: 0xc0b4_0500,
+            vsec_hier: 0,
+            ltssm: 0,
+            link_config0: 0x2008_5800,
+            xp3g_ovr0: 0,
+            xp3g_ovr3: 0,
+            xp3g_val0: 0,
+            xp3g_val3: 0,
+        };
+        let mut io = Gen2Mock::new(backup.priv_misc1, backup.link_config0, 0x02);
+        io.link_status = (1 << 16) | (4 << 20);
+        assert!(gen2_declaration_is_restored(&mut io, &backup, 1));
+        // The self-clearing request strobe in bit 0 is not compared.
+        io.link_config0 = backup.link_config0 | LINK_CONFIG_REQUEST;
+        assert!(gen2_declaration_is_restored(&mut io, &backup, 1));
+        // Training in progress or a different settled speed proves nothing.
+        io.link_status |= LINK_STATUS_TRAINING_BIT;
+        assert!(!gen2_declaration_is_restored(&mut io, &backup, 1));
+        io.link_status = 2 << 16;
+        assert!(!gen2_declaration_is_restored(&mut io, &backup, 1));
+        io.link_status = 1 << 16;
+        assert!(gen2_declaration_is_restored(&mut io, &backup, 1));
+        // Any declaration register still holding the latched value is not restored.
+        io.xp3g_val3 = 0x0020_0000;
+        assert!(!gen2_declaration_is_restored(&mut io, &backup, 1));
+        io.xp3g_val3 = 0;
+        io.priv_misc1 = 0xc0b4_1500;
+        assert!(!gen2_declaration_is_restored(&mut io, &backup, 1));
+        io.priv_misc1 = backup.priv_misc1;
+        // Out-of-range original speed is never accepted as verified.
+        assert!(!gen2_declaration_is_restored(&mut io, &backup, 0));
+        assert!(gen2_declaration_is_restored(&mut io, &backup, 1));
     }
 
     #[test]

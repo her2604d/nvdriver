@@ -2526,6 +2526,13 @@ fn boot_maxwell_pascal_pre_gsp(
         restore_prior_memory_tuning(pci, lease, &mut guard);
         return Err(-5);
     }
+    // A waiting, module-pinned Gen2 recovery record of this card's verified DSN that
+    // was captured at another PCI address can never be adopted by exact link. Retire
+    // it (releasing its pin) only when the card's own BAR0 declaration readback,
+    // recorded targets and settled link prove the obligation is already gone; an
+    // address mismatch alone is never treated as restoration. Independent of
+    // `pcie_gen2_unlock`.
+    let _ = guard.retire_pcie_gen2_recovery_if_gone();
     let owner_slot = crate::gpu_registry::key_for(lease)?.index() as usize;
     PascalFlushOwnerStore::prepare(owner_slot, &mut guard)?;
     let page = match PascalFlushPage::allocate(owner_slot, &mut guard) {
@@ -3047,6 +3054,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         restore_prior_memory_tuning(pci, lease, &mut guard);
         return Err(-5);
     }
+    // A waiting, module-pinned Gen2 recovery record of this card's verified DSN that
+    // was captured at another PCI address can never be adopted by exact link; retire
+    // it only once the card's own state proves the obligation is already gone (see
+    // the inner path above; an address mismatch alone is never restoration).
+    let _ = guard.retire_pcie_gen2_recovery_if_gone();
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
