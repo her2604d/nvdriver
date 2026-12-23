@@ -1429,69 +1429,68 @@ static bool nv_rs_uvm_hmm_block_span(const struct nv_rs_hmm_block *block, u32 gp
  * retirement). False leaves the blocks as they are (a held page keeps its slot, for the next retirement to retry):
  * the range is not created. The caller holds the RM API node lock and nv_rs_uvm_lock (a UVM ioctl), which keeps the
  * handle list. */
+/* nv_rs_uvm_hmm_range_taken's first pass over one block: the block's pages of the range retired, *confirmed cleared
+ * when a retirement is not confirmed, *held set when a page of the range is still held from an earlier one. */
+static void nv_rs_uvm_hmm_span_retire(struct nv_rs_hmm_block *block, u32 gpu_id, u64 va_space, u64 start, u64 end,
+                                      bool *confirmed, bool *held)
+{
+    u64 first, last, i;
+
+    if (!nv_rs_uvm_hmm_block_span(block, gpu_id, va_space, start, end, &first, &last))
+        return;
+    if (!nv_rs_uvm_hmm_retire(block, first, last))
+        *confirmed = false;
+    for (i = first; i <= last; i++) {
+        if (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])
+            *held = true;
+    }
+}
+
+/* Once the extra invalidate answered: the block's held pages of the range go (reference, DMA mapping, stale page).
+ * A lost tree's stay held until its GPU's DMA is confirmed stopped (nv_rs_uvm_hmm_gpu_quiesced). Whether any page of
+ * the block was looked at (it covers the range and its tree is not lost). */
+static bool nv_rs_uvm_hmm_span_drop(struct nv_rs_hmm_block *block, u32 gpu_id, u64 va_space, u64 start, u64 end)
+{
+    u64 first, last, i;
+
+    if (block->lost || !nv_rs_uvm_hmm_block_span(block, gpu_id, va_space, start, end, &first, &last))
+        return false;
+    for (i = first; i <= last; i++) {
+        if (!test_bit(i, block->mapped) &&
+            (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i]))
+            nv_rs_uvm_hmm_page_drop(block, i);
+    }
+    return true;
+}
+
 bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
 {
     struct nv_rs_uvm_handle *handle;
     struct nv_rs_hmm_block *block, *next;
     bool confirmed = true, held = false;
-    u64 first, last, i;
 
     nv_rs_hmm_lock();
     list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
-        list_for_each_entry(block, &handle->hmm_blocks, link) {
-            if (!nv_rs_uvm_hmm_block_span(block, gpu_id, va_space, start, end, &first, &last))
-                continue;
-            if (!nv_rs_uvm_hmm_retire(block, first, last))
-                confirmed = false;
-            for (i = first; i <= last; i++) {
-                if (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])
-                    held = true;
-            }
-        }
+        list_for_each_entry(block, &handle->hmm_blocks, link)
+            nv_rs_uvm_hmm_span_retire(block, gpu_id, va_space, start, end, &confirmed, &held);
     }
     /* blocks of closed files that still hold pages of this tree are held just the same */
-    list_for_each_entry(block, &nv_rs_hmm_orphans, link) {
-        if (!nv_rs_uvm_hmm_block_span(block, gpu_id, va_space, start, end, &first, &last))
-            continue;
-        if (!nv_rs_uvm_hmm_retire(block, first, last))
-            confirmed = false;
-        for (i = first; i <= last; i++) {
-            if (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])
-                held = true;
-        }
-    }
+    list_for_each_entry(block, &nv_rs_hmm_orphans, link)
+        nv_rs_uvm_hmm_span_retire(block, gpu_id, va_space, start, end, &confirmed, &held);
     /* a page held from an earlier retirement whose TLB invalidate failed may still be translated: one more
      * invalidate, after every retirement above, must answer before the range may take the address */
-    if (confirmed && held) {
+    if (confirmed && held)
         confirmed = nv_rs_uvm_hmm_tlb_invalidate(gpu_id);
-        /* answered: no translation to those pages is left, so the pages the span held go (reference, DMA mapping,
-         * stale page). A lost tree's stay held until its GPU's DMA is confirmed stopped (nv_rs_uvm_hmm_gpu_quiesced). */
+    if (confirmed && held) {
         list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
-            list_for_each_entry(block, &handle->hmm_blocks, link) {
-                if (!confirmed || block->lost ||
-                    !nv_rs_uvm_hmm_block_span(block, gpu_id, va_space, start, end, &first, &last))
-                    continue;
-                for (i = first; i <= last; i++) {
-                    if (!test_bit(i, block->mapped) &&
-                        (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i]))
-                        nv_rs_uvm_hmm_page_drop(block, i);
-                }
-            }
+            list_for_each_entry(block, &handle->hmm_blocks, link)
+                nv_rs_uvm_hmm_span_drop(block, gpu_id, va_space, start, end);
         }
-        /* and the closed files' blocks: their pages the range covered go once confirmed, and an orphan
-         * left without any page is freed (a retiring block is freed by its release) */
+        /* and the closed files' blocks: an orphan of the range left without any page is freed (a retiring block is
+         * freed by its release) */
         list_for_each_entry_safe(block, next, &nv_rs_hmm_orphans, link) {
-            if (!confirmed)
-                break;
-            if (block->lost ||
-                !nv_rs_uvm_hmm_block_span(block, gpu_id, va_space, start, end, &first, &last))
-                continue;
-            for (i = first; i <= last; i++) {
-                if (!test_bit(i, block->mapped) &&
-                    (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i]))
-                    nv_rs_uvm_hmm_page_drop(block, i);
-            }
-            if (!block->retiring && !nv_rs_uvm_hmm_block_keeps(block)) {
+            if (nv_rs_uvm_hmm_span_drop(block, gpu_id, va_space, start, end) && !block->retiring &&
+                !nv_rs_uvm_hmm_block_keeps(block)) {
                 list_del(&block->link);
                 kvfree(block);
             }
