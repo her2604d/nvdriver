@@ -58,6 +58,7 @@ extern void nv_rs_uvm_file_release(void *file);
 extern u64 nv_rs_uvm_file_mm_ptr(const void *file);
 extern void nv_rs_uvm_file_mm_release(void *file);
 extern int nv_rs_hmm_mm_register_notifiers(u64 mm);
+extern void nv_rs_hmm_notifiers_shutdown(void);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
@@ -123,6 +124,27 @@ bool nv_rs_uvm_drain_deferred_work(void)
     nv_rs_rmapi_node_unlock();
     return pending;
 }
+
+/* H3 trial: mmu_interval_notifier invalidate callback (hmm_adapter.c), called with
+ * mmap_lock held and allowed to sleep. Lock order mmap_lock -> RM node -> UVM, as
+ * UVM_INITIALIZE. Rust unmaps the pageable GPU PTEs in the range. */
+extern void nv_rs_uvm_hmm_invalidate(u64 token, u64 start, u64 end, u64 seq);
+
+void nv_rs_uvm_hmm_invalidate_with_locks(u64 token, u64 start, u64 end, u64 seq)
+{
+    nv_rs_rmapi_node_lock();
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_hmm_invalidate(token, start, end, seq);
+    mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_unlock();
+}
+
+/* H3 trial: the pageable mms whose mmap read lock the fault worker holds for a
+ * service pass (hmm_adapter.c). Locked before the RM node and UVM locks, so the
+ * pass runs with mmap_lock -> RM node -> UVM; trylock only, so a contended mm just
+ * skips the pass. */
+extern int nv_rs_hmm_pageable_mm_locks(void);
+extern void nv_rs_hmm_pageable_mm_unlocks(int count);
 
 static void nv_rs_uvm_drain_work_fn(struct work_struct *work)
 {
@@ -198,9 +220,19 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
     int active = atomic_read(&nv_rs_uvm_fault_poll_active);
     u32 pass;
+    int pageable_mms;
     (void)work;
     if (!active)
         return;
+    /* H3 trial: hold the mmap read lock of every mm with pageable mappings across
+     * the pass (mmap_lock -> RM node -> UVM order the service takes next). Trylock
+     * only: a contended mm requeues the pass instead of waiting. */
+    pageable_mms = nv_rs_hmm_pageable_mm_locks();
+    if (pageable_mms < 0) {
+        if (atomic_read(&nv_rs_uvm_fault_poll_active))
+            queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
+        return;
+    }
     /* Drain queued cancelled-fault recoveries across channels/GPUs within the same
      * worker tick (bounded to 16 passes, dropping locks between passes so teardown
      * and concurrent RM ioctls are never starved). */
@@ -270,6 +302,7 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
         if (!has_cancelled)
             break;
     }
+    nv_rs_hmm_pageable_mm_unlocks(pageable_mms);
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
         queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
 }
@@ -579,6 +612,13 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
         put_page(rec.page);
         put_device(rec.dev);
     }
+}
+
+/* H3 trial: drop the DMA mapping and page reference nv_rs_uvm_cpu_to_dma() took for
+ * a pageable (user) page, which the module does not free. */
+void nv_rs_uvm_unmap_cpu_dma_ptr(void *cpu_ptr)
+{
+    nv_rs_uvm_unmap_cpu_dma(cpu_ptr);
 }
 
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
@@ -1348,6 +1388,7 @@ void nv_rs_uvm_node_exit(void)
     nv_rs_uvm_fault_poll_shutdown();
     misc_deregister(&nv_rs_uvm_device);
     cancel_work_sync(&nv_rs_uvm_drain_work);
+    nv_rs_hmm_notifiers_shutdown();
     nv_rs_rm_api_lock();
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_lock);

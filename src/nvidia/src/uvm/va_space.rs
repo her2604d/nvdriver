@@ -483,9 +483,10 @@ pub trait Backend {
     /// `uvm_va_space_mm_unregister`: `mmdrop(mm)`, dropping the mm_count reference of
     /// `mm_grab_current`.
     fn mm_drop(&mut self, _mm: u64) {}
-    /// `uvm_va_space_mm_register`: `__mmu_notifier_register(NULL, mm)` when pageable access is
-    /// enabled (H3). The kernel adapter holds the mm's `mmap_write_lock` around
-    /// `UVM_INITIALIZE`, as stock's `uvm_va_space_create` does. False on failure.
+    /// `uvm_va_space_mm_register`: register the VA space's whole-mm
+    /// `mmu_interval_notifier` when pageable access is enabled (H3). The kernel
+    /// adapter holds the mm's `mmap_write_lock` around `UVM_INITIALIZE`, as stock's
+    /// `uvm_va_space_create` does. False on failure.
     fn mm_register_notifiers(&mut self, _mm: u64) -> bool {
         true
     }

@@ -19,11 +19,15 @@ pub struct PageableMapping {
     pub owner: u64,
     pub gpu_id: u32,
     pub va: u64,
-    /// `nv_rs_uvm_cpu_to_dma(file.gpu_id, page_address(page))` at fault time.
+    /// `nv_rs_uvm_cpu_to_dma(file.gpu_id, cpu)` at fault time (0 when unknown).
     pub dma: u64,
-    /// Opaque kernel `struct page *` with the reference taken for this mapping.
-    pub page: u64,
-    /// Opaque `nv_rs_hmm_notifier_create` handle whose VMA contains `va`.
+    /// CPU address of the page (`page_address(hmm_pfn_to_page(pfn))`). It keys the
+    /// `nv_rs_uvm_cpu_to_dma` mapping whose page reference and DMA mapping stay until
+    /// the mapping is invalidated or its VA space is destroyed.
+    pub cpu: u64,
+    /// Token of the `mmu_interval_notifier` whose range contains `va`: the registered
+    /// `mm` handle of the VA space. A CPU unmap/mprotect of the range invalidates
+    /// the mapping through it.
     pub notifier: u64,
     /// Opaque `SysmemPageTree::token` the PTE is mapped in.
     pub tree: u64,

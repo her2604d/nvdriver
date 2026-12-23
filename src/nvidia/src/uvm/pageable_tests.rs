@@ -14,7 +14,7 @@ fn mapping(owner: u64, va: u64, dma: u64, notifier: u64, writable: bool) -> Page
         gpu_id: 0,
         va,
         dma,
-        page: PAGE,
+        cpu: PAGE,
         notifier,
         tree: 0,
         writable,

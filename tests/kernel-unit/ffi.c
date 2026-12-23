@@ -401,8 +401,8 @@ bool nv_rs_hmm_mm_get_not_zero(u64 mm) { (void)mm; return false; }
 void nv_rs_hmm_mm_put(u64 mm) { (void)mm; }
 void nv_rs_hmm_mm_drop(u64 mm) { (void)mm; }
 int nv_rs_hmm_mm_register_notifiers(u64 mm) { (void)mm; return 0; }
-int nv_rs_hmm_pin_mm_page(u64 mm, u64 va, bool write, u64 *page, u64 *cpu) { (void)mm; (void)va; (void)write; (void)page; (void)cpu; return -1; }
-void nv_rs_hmm_unpin_page(u64 page) { (void)page; }
+int nv_rs_hmm_mm_range_fault(u64 mm, u64 va, bool write, u64 *cpu) { (void)va; (void)write; (void)cpu; (void)mm; return -1; }
+void nv_rs_uvm_unmap_cpu_dma_ptr(void *cpu) { (void)cpu; }
 
 void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
 void nv_rs_uvm_schedule_deferred_drain(void) {}
