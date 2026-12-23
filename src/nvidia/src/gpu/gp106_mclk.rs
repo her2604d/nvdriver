@@ -1,9 +1,15 @@
 //! GP106 (P106-090, GDDR5) P8 (405 MHz) <-> P0 (4004 MHz) MCLK switch.
 //!
-//! Evidence class: open source (`linux-nvgpu` `gp106/mclk_gp106.c` and
+//! Evidence: [A] open source (`linux-nvgpu` `gp106/mclk_gp106.c` and
 //! `common/vbios/bios.c`), matched against the P106-090 board VBIOS
-//! (`10de:1c09`, `GP106_MEM_CONFIG_GDDR5_PG418`). No NVIDIA binary or firmware
-//! was disassembled. The PMU SEQ RPC and super-surface offset are shared with
+//! (`10de:1c09`, `GP106_MEM_CONFIG_GDDR5_PG418`); [O] stock 580.196.07
+//! P106-090 BAR0 snapshots and mmiotrace (`snapshots/barregs-snapshot-stock-p8.txt`,
+//! `…-p0.txt`, `traces/mmiotrace-p106-p0/mmiotrace.txt`); [E] the stock RM host
+//! clock-latch leaves (`_nv017311rm`, `_nv017076rm`, `_nv017821rm`,
+//! `_nv017835rm`) executed in Unicorn by `tools/gp106/mclk.py` against the
+//! mmiotrace witness. No NVIDIA GPU firmware image (PMU, SEC2, ACR) was
+//! disassembled: the [E] execution is of stock RM host code, not device
+//! firmware. The PMU SEQ RPC and super-surface offset are shared with
 //! [`super::gp10x_mclk_p0`].
 //!
 //! The GP106 memory controller is fully driven by PMU SEQ scripts:
@@ -33,14 +39,28 @@ pub const DELAY_PRIV_MAX: usize = 2;
 pub const CMD_PRIV_MAX: usize = 1;
 /// `gc6_sci_strap_r` (`hw_gc6_gp106.h:58-61`).
 pub const GC6_SCI_STRAP: u32 = 0x0010_ebb0;
+/// Memory PLL control word `0x13_2000` (`MEMORY_PLL_CONTROL` in
+/// [`super::gm107_clock`]) and the P0 value the raise script writes as its
+/// first PLL word ([A] `SEQ_STEP28_PG418` word 104: `0x00132000 <- 0x98010000`,
+/// word 108 `<- 0x98010001`; [O] the P0 readback is `0x9803_0001`, see
+/// [`mclk_at_p8`]).
 pub const PLL_CTRL_REG: u32 = 0x0013_2000;
 pub const PLL_CTRL_P0: u32 = 0x9801_0000;
+/// SEQ trigger register `0x13_7300`: [O] stock 580.196.07 mmiotrace writes
+/// `0x20000103` before each P106-090 PMU SEQ script (the oracle's first SEQ
+/// trigger, `tools/gp106/mclk.py`), and the same word re-arms the next script.
 pub const SEQ_CTRL_REG: u32 = 0x0013_7300;
 pub const SEQ_CTRL_P8: u32 = 0x2000_0103;
+/// FBPA `0x90_0050 + fbp * 0x4000` rank word written for the training pattern
+/// (`FBPA_050_SAFE`/`FBPA_050_P0` below).
 pub const FBPA_050_BASE: u32 = 0x0090_0050;
+/// `0x13_7270` clock control word: [O] stock mmiotrace writes `0x87100003`
+/// around the P0 switch and `0x87100006` around the P8 restore.
 pub const CLOCK_CTRL_137270: u32 = 0x0013_7270;
 pub const CLOCK_CTRL_P0: u32 = 0x8710_0003;
 pub const CLOCK_CTRL_P8: u32 = 0x8710_0006;
+/// [O] P106-090 stock 580.196.07 memory clock at idle P8 (405 MHz) and after a
+/// context holds P0 (4004 MHz); see [`super::gm107_clock`] `P106_090_STOCK_P8`.
 pub const MCLK_P8_KHZ: u32 = 405_000;
 pub const MCLK_P0_KHZ: u32 = 4_004_000;
 
@@ -88,7 +108,12 @@ pub const fn substate_timing_value(old: u32, a: u32, b: u32, c: u32, d: u32) -> 
 }
 
 /// Stock 580.196.07 P106-090 FBIO delay trim registers read back identical in
-/// P8 and P0 snapshots (`barregs-snapshot-stock-p8/p0.txt`).
+/// the P8 and P0 snapshots (`barregs-snapshot-stock-p8.txt` /
+/// `barregs-snapshot-stock-p0.txt`) [O]. `init_memory_clock_hardware` writes
+/// them after the VBIOS shadow scripts; the trims are `0x98_4d74..`, outside
+/// the `0x9a06xx`/`0x9a08xx` shadow-script selector registers, so a shadow
+/// script does not write them on the supported P106-090 VBIOS
+/// (`86.06.5B.00.0A`, the only strap this module is validated for).
 pub const FBIO_DELAY_TRIMS: [(u32, u32); 6] = [
     (0x0098_4d74, 0x1f37_2f21),
     (0x0098_4d78, 0x2d00_2907),
@@ -120,8 +145,9 @@ pub const P0_CONFIG_FIXUPS: [(u32, u32); 4] = [
 /// `snapshots/barregs-snapshot-stock-p8.txt` agrees). Without these writes the
 /// next P8_RETRAIN runs from retrain leftovers and the PMU rejects it with a
 /// non-zero firmware status. PMU DRAM trim outputs (`9a0b04/08/14/18`) are
-/// deliberately not forced here (see skill notes), nor is `9a0210`, which
-/// varies between snapshots.
+/// deliberately not forced here: they are PMU-written outputs (readback words
+/// the PMU sets during the sequence, not configuration), nor is `9a0210`,
+/// which varies between snapshots.
 pub const P8_CONFIG_FIXUPS: [(u32, u32); 21] = [
     (0x009a_0248, 0xc414_5547),
     (0x009a_024c, 0x0405_21f3),
@@ -147,11 +173,14 @@ pub const P8_CONFIG_FIXUPS: [(u32, u32); 21] = [
 ];
 
 /// `0x900050 + fbp*0x4000` values written by the stock driver on P106-090:
-/// P8/safe `0xff0004e3/e7/f1`, P0 `0xff0010e3/e7/f1`.
+/// P8/safe `0xff0004e3/e7/f1`, P0 `0xff0010e3/e7/f1` ([O] stock mmiotrace,
+/// [A] `gp106/mclk_gp106.c` rank writes).
 pub const FBPA_050_SAFE: [u32; 3] = [0xff00_04e3, 0xff00_04e7, 0xff00_04f1];
 pub const FBPA_050_P0: [u32; 3] = [0xff00_10e3, 0xff00_10e7, 0xff00_10f1];
 
-/// Safe `0x9a04xx` set written before every GP106 SEQ script.
+/// Safe `0x9a04xx` set written before every GP106 SEQ script ([O] the stock
+/// P106-090 mmiotrace writes these six words before the first STEP28 trigger;
+/// [A] the nvgpu `gp106` MCLK fixup tables `FBPA_04XX_SAFE`).
 pub const FBPA_04XX_SAFE: [(u32, u32); 6] = [
     (0x009a_0468, 0x39c0_1005),
     (0x009a_0420, 0x0000_0142),
@@ -161,7 +190,8 @@ pub const FBPA_04XX_SAFE: [(u32, u32); 6] = [
     (0x009a_0444, 0x0466_001f),
 ];
 
-/// P0 `0x9a04xx` set written after the P8 -> P0 sequence.
+/// P0 `0x9a04xx` set written after the P8 -> P0 sequence ([O] stock P106-090
+/// P0 snapshot; same six registers as [`FBPA_04XX_SAFE`] with the P0 values).
 pub const FBPA_04XX_P0: [(u32, u32); 6] = [
     (0x009a_0468, 0x39c4_0040),
     (0x009a_0420, 0x0000_0143),
@@ -172,6 +202,12 @@ pub const FBPA_04XX_P0: [(u32, u32); 6] = [
 ];
 
 /// PMU SEQ script `seq_script_step33_pg418`: P8 retrain before the P8 -> P0 switch.
+///
+/// This is the unmodified nvgpu GP106 script. Its training poll covers two FBPs
+/// only (`0x900974` and `0x904974`, no `0x908974`); the P106-090 has three
+/// (see the const `FBP_COUNT` and `step28_and_step32_cover_three_fbp`). The
+/// P106-090 path therefore retrains with [`SEQ_P8_RETRAIN_PG418`], which polls
+/// all three; this array is kept as the nvgpu reference data.
 pub const SEQ_STEP33_PG418: [u32; 220] = [
     0x00030020, 0x00000001, 0x00000000, 0x000d0021, 0x009a0200, 0x028f9000, 0x00900910, 0x000c0000,
     0x00900914, 0x000c0000, 0x00904910, 0x000c0000, 0x00904914, 0x000c0000, 0x009a0210, 0x00000000,
@@ -208,7 +244,9 @@ pub const SEQ_STEP33_PG418: [u32; 220] = [
 /// Derived from the stock 580.196.07 mmiotrace: the first script leaves
 /// `0x9a0914 = 0x080a0000` (read at lines 2222755; GP104's script writes
 /// `0x880a0000`) and the P106-090 has three FBP, so the GP104 fourth-FBP
-/// poll (`0x90c974`) is omitted. Parsed and executed like `SEQ_STEP28_PG418`.
+/// poll (`0x90c974`) is omitted and all three of `0x900974`/`0x904974`/
+/// `0x908974` are polled (unlike `SEQ_STEP33_PG418`). Parsed and executed
+/// like `SEQ_STEP28_PG418`.
 pub const SEQ_P8_RETRAIN_PG418: [u32; 160] = [
     0x00030020, 0x00000001, 0x00000000, 0x00090021, 0x009a0200, 0x028f9000, 0x009a0910, 0x080c0000,
     0x009a0914, 0x080c0000, 0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021, 0x009a0310,
@@ -1876,17 +1914,19 @@ fn rd_u8(rom: &[u8], offset: usize) -> Result<u8, NvStatus> {
 }
 
 fn rd_u16(rom: &[u8], offset: usize) -> Result<u16, NvStatus> {
-    let s = rom
-        .get(offset..offset.checked_add(2).ok_or_else(invalid)?)
-        .ok_or_else(invalid)?;
-    Ok(u16::from_le_bytes([s[0], s[1]]))
+    crate::le::get::u16(rom, offset).ok_or_else(invalid)
 }
 
 fn rd_u32(rom: &[u8], offset: usize) -> Result<u32, NvStatus> {
-    let s = rom
-        .get(offset..offset.checked_add(4).ok_or_else(invalid)?)
-        .ok_or_else(invalid)?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    crate::le::get::u32(rom, offset).ok_or_else(invalid)
+}
+
+/// `base + delta`, refusing usize overflow instead of wrapping.
+///
+/// The `NvStatus` counterpart of `rom_acpi::checked` (private there and
+/// returning that module's own `Error`), kept local as a thin adapter.
+fn off(base: usize, delta: usize) -> Result<usize, NvStatus> {
+    base.checked_add(delta).ok_or_else(invalid)
 }
 
 fn parse_mem_strap(rom: &[u8]) -> Result<MemStrap, NvStatus> {
@@ -1903,8 +1943,8 @@ fn parse_mem_strap(rom: &[u8]) -> Result<MemStrap, NvStatus> {
             if size < 5 {
                 return Err(invalid());
             }
-            let data_count = rd_u8(rom, ptr + 2)?;
-            let xlat_ptr = rd_u16(rom, ptr + 3)?;
+            let data_count = rd_u8(rom, off(ptr, 2)?)?;
+            let xlat_ptr = rd_u16(rom, off(ptr, 3)?)?;
             Ok(MemStrap {
                 data_count,
                 xlat_ptr,
@@ -1915,7 +1955,7 @@ fn parse_mem_strap(rom: &[u8]) -> Result<MemStrap, NvStatus> {
                 return Err(invalid());
             }
             let data_count = rd_u8(rom, ptr)?;
-            let xlat_ptr = rd_u16(rom, ptr + 1)?;
+            let xlat_ptr = rd_u16(rom, off(ptr, 1)?)?;
             Ok(MemStrap {
                 data_count,
                 xlat_ptr,
@@ -1936,7 +1976,7 @@ fn parse_condition_table_ptr(rom: &[u8]) -> Result<u32, NvStatus> {
     if tok.data_size < 8 {
         return Err(invalid());
     }
-    let condition_ptr = rd_u16(rom, ptr + 6)? as u32;
+    let condition_ptr = rd_u16(rom, off(ptr, 6)?)? as u32;
     if condition_ptr == 0 {
         return Err(not_supported());
     }
@@ -1974,18 +2014,18 @@ pub fn parse_clock_table_plan(rom: &[u8], out: &mut ClockTablePlan) -> Result<()
         return Err(not_supported());
     }
     let version = rd_u8(rom, table)?;
-    let header_size = rd_u8(rom, table + 1)? as usize;
-    let base_entry_size = rd_u8(rom, table + 2)? as usize;
-    let strap_entry_size = rd_u8(rom, table + 3)? as usize;
-    let strap_entry_count = rd_u8(rom, table + 4)? as usize;
-    let entry_count = rd_u8(rom, table + 5)? as usize;
+    let header_size = rd_u8(rom, off(table, 1)?)? as usize;
+    let base_entry_size = rd_u8(rom, off(table, 2)?)? as usize;
+    let strap_entry_size = rd_u8(rom, off(table, 3)?)? as usize;
+    let strap_entry_count = rd_u8(rom, off(table, 4)?)? as usize;
+    let entry_count = rd_u8(rom, off(table, 5)?)? as usize;
     if version < 0x11 || header_size < 26 || base_entry_size < 20 {
         return Err(not_supported());
     }
-    let script_list_ptr = rd_u32(rom, table + 16)? as usize;
-    let script_list_count = rd_u8(rom, table + 20)? as usize;
-    let cmd_script_list_ptr = rd_u32(rom, table + 21)? as usize;
-    let cmd_script_list_count = rd_u8(rom, table + 25)? as usize;
+    let script_list_ptr = rd_u32(rom, off(table, 16)?)? as usize;
+    let script_list_count = rd_u8(rom, off(table, 20)?)? as usize;
+    let cmd_script_list_ptr = rd_u32(rom, off(table, 21)?)? as usize;
+    let cmd_script_list_count = rd_u8(rom, off(table, 25)?)? as usize;
     let mem = parse_mem_strap(rom)?;
     let condition_table_ptr = parse_condition_table_ptr(rom)?;
 
@@ -2009,9 +2049,9 @@ pub fn parse_clock_table_plan(rom: &[u8], out: &mut ClockTablePlan) -> Result<()
         .ok_or_else(invalid)?;
     let mut entry_ptr = table.checked_add(header_size).ok_or_else(invalid)?;
     for _ in 0..entry_count {
-        let maximum = rd_u16(rom, entry_ptr + 2)?;
-        let flags1 = rd_u8(rom, entry_ptr + 17)?;
-        let flags2 = rd_u8(rom, entry_ptr + 19)?;
+        let maximum = rd_u16(rom, off(entry_ptr, 2)?)?;
+        let flags1 = rd_u8(rom, off(entry_ptr, 17)?)?;
+        let flags2 = rd_u8(rom, off(entry_ptr, 19)?)?;
         let next_entry = entry_ptr.checked_add(entry_stride).ok_or_else(invalid)?;
         if maximum != 0 {
             let script_index = usize::from((flags1 & 0x0c) >> 2);
@@ -2021,7 +2061,7 @@ pub fn parse_clock_table_plan(rom: &[u8], out: &mut ClockTablePlan) -> Result<()
             let script_ptr = rd_u32(
                 rom,
                 script_list_ptr
-                    .checked_add(script_index * 4)
+                    .checked_add(script_index.checked_mul(4).ok_or_else(invalid)?)
                     .ok_or_else(invalid)?,
             )? as usize;
             if script_ptr != 0 {
@@ -2053,7 +2093,7 @@ pub fn parse_clock_table_plan(rom: &[u8], out: &mut ClockTablePlan) -> Result<()
                 let cmd_ptr = rd_u32(
                     rom,
                     cmd_script_list_ptr
-                        .checked_add(cmd_index * 4)
+                        .checked_add(cmd_index.checked_mul(4).ok_or_else(invalid)?)
                         .ok_or_else(invalid)?,
                 )? as usize;
                 if cmd_ptr != 0 {
@@ -2116,9 +2156,9 @@ fn execute_bios_script<I: RegisterIo>(
         match opcode {
             0x8f => {
                 let reg = rd_u32(rom, ip)?;
-                let stride = rd_u8(rom, ip + 4)? as u32;
-                let count = rd_u8(rom, ip + 5)?;
-                ip = ip.checked_add(6).ok_or_else(invalid)?;
+                let stride = rd_u8(rom, off(ip, 4)?)? as u32;
+                let count = rd_u8(rom, off(ip, 5)?)?;
+                ip = off(ip, 6)?;
                 let data_offset = ip;
                 let data_words = usize::from(count)
                     .checked_mul(usize::from(plan.mem.data_count))
@@ -2132,7 +2172,7 @@ fn execute_bios_script<I: RegisterIo>(
                 if condition {
                     let strap = io.read_reg(GC6_SCI_STRAP)? & 0x0f;
                     let index = if plan.mem.xlat_ptr != 0 {
-                        rd_u8(rom, plan.mem.xlat_ptr as usize + strap as usize)?
+                        rd_u8(rom, off(plan.mem.xlat_ptr as usize, strap as usize)?)?
                     } else {
                         strap as u8
                     };
@@ -2146,7 +2186,10 @@ fn execute_bios_script<I: RegisterIo>(
                             .checked_mul(usize::from(plan.mem.data_count))
                             .and_then(|v| v.checked_add(usize::from(index)))
                             .ok_or_else(invalid)?;
-                        let data = rd_u32(rom, data_offset + word * 4)?;
+                        let data = rd_u32(
+                            rom,
+                            off(data_offset, word.checked_mul(4).ok_or_else(invalid)?)?,
+                        )?;
                         let target = reg.wrapping_add((i as u32).wrapping_mul(stride));
                         io.write_reg(target, data)?;
                     }
@@ -2155,13 +2198,13 @@ fn execute_bios_script<I: RegisterIo>(
             }
             0x75 => {
                 let condition_id = rd_u8(rom, ip)? as usize;
-                ip = ip.checked_add(1).ok_or_else(invalid)?;
+                ip = off(ip, 1)?;
                 let base = (plan.condition_table_ptr as usize)
                     .checked_add(condition_id.checked_mul(12).ok_or_else(invalid)?)
                     .ok_or_else(invalid)?;
                 let cond_addr = rd_u32(rom, base)?;
-                let cond_mask = rd_u32(rom, base + 4)?;
-                let cond_compare = rd_u32(rom, base + 8)?;
+                let cond_mask = rd_u32(rom, off(base, 4)?)?;
+                let cond_compare = rd_u32(rom, off(base, 8)?)?;
                 if (io.read_reg(cond_addr)? & cond_mask) != cond_compare {
                     condition = false;
                 }
@@ -2221,9 +2264,22 @@ pub fn init_memory_clock_hardware<I: RegisterIo>(
     Ok(())
 }
 
-/// True when the DPLL control registers read back as the P8 (405 MHz) state.
-/// P8 uses REFMPLL (mux 1) with the same 405 MHz REFMPLL coefficient the GP107
-/// boot point has (`0x00043b01`).
+/// True when the DPLL control and reference-coefficient registers read back as
+/// the P8 (405 MHz) state.
+///
+/// Both compared words are hardware readbacks, not the last script writes:
+/// - `0x13_2000` (`MEMORY_PLL_CONTROL`, [`PLL_CTRL_REG`]): the stock 580.196.07
+///   P106-090 idle-P8 readback is `0x9801_0002` (and the P40 renders the same
+///   word) while the raise script writes `0x9801_0001` there and its P0
+///   readback is `0x9803_0001`; the downclock script [`SEQ_STEP32_LS_PG418`]
+///   writes `0x9803_0002` and the idle P8 readback is again `0x9801_0002`.
+///   Bit 17 (`0x0002_0000`) therefore reads back inverted from the last script
+///   write (hardware-maintained), so the predicate compares the readback word,
+///   not the script value. Evidence: [O] `P106_090_STOCK_P8`/`_P0` in
+///   [`super::gm107_clock`]; [A] the script words here.
+/// - `0x13_2024` (`REFERENCE_PLL_COEFF`): `0x0004_3b01` is the P8 readback and
+///   the value [`SEQ_STEP32_LS_PG418`] writes back; P0 reads `0x0005_3401`, the
+///   value the raise script writes.
 pub const fn mclk_at_p8(pll_ctrl: u32, refmpll_coeff: u32) -> bool {
     pll_ctrl == 0x9801_0002 && refmpll_coeff == 0x0004_3b01
 }
@@ -2477,5 +2533,512 @@ mod tests {
             Err(super::NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(io.writes, 0);
+    }
+
+    /// Minimal BIT ROM fixture: 6-byte tokens (u16 `data_ptr`), directory at
+    /// `0x20 + header_size`, checksum byte set so `rom_bit::locate` accepts it.
+    fn bit_rom(tokens: &[(u8, u8, u16, u16)]) -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x800];
+        let header_size = 12 + 6 * tokens.len();
+        rom[0x20..0x26].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+        rom[0x26..0x28].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[0x28] = header_size as u8;
+        rom[0x29] = 6;
+        rom[0x2a] = tokens.len() as u8;
+        for (index, &(id, version, size, ptr)) in tokens.iter().enumerate() {
+            let token = 0x20 + header_size + index * 6;
+            rom[token] = id;
+            rom[token + 1] = version;
+            rom[token + 2..token + 4].copy_from_slice(&size.to_le_bytes());
+            rom[token + 4..token + 6].copy_from_slice(&ptr.to_le_bytes());
+        }
+        let mut sum = 0u8;
+        for &byte in &rom[0x20..0x20 + header_size] {
+            sum = sum.wrapping_add(byte);
+        }
+        rom[0x2b] = 0u8.wrapping_sub(sum);
+        rom
+    }
+
+    /// Memory clock table fixture: PERF token at `0x100` (table `0x200`),
+    /// MEMORY token at `0x140` (`data_count` 2, xlat `0x150`), INIT token at
+    /// `0x160` (condition table `0x1a0`). Table at `0x200`: header 26, base
+    /// entry 20, one 4-byte strap entry, 4 entries (stride 24). Script lists at
+    /// `0x300` (2 entries: `0x400`, `0x420`) and `0x310` (2: `0x440`, `0x460`).
+    fn clock_table_rom() -> std::vec::Vec<u8> {
+        let mut rom = bit_rom(&[
+            (0x50, 2, 48, 0x100),
+            (0x4d, 2, 3, 0x140),
+            (0x49, 1, 8, 0x160),
+        ]);
+        rom[0x104..0x108].copy_from_slice(&0x200u32.to_le_bytes());
+        rom[0x140] = 2;
+        rom[0x141..0x143].copy_from_slice(&0x150u16.to_le_bytes());
+        rom[0x150..0x152].copy_from_slice(&[0, 1]);
+        rom[0x166..0x168].copy_from_slice(&0x1a0u16.to_le_bytes());
+        rom[0x200] = 0x11;
+        rom[0x201] = 26;
+        rom[0x202] = 20;
+        rom[0x203] = 4;
+        rom[0x204] = 1;
+        rom[0x205] = 4;
+        rom[0x210..0x214].copy_from_slice(&0x300u32.to_le_bytes());
+        rom[0x214] = 2;
+        rom[0x215..0x219].copy_from_slice(&0x310u32.to_le_bytes());
+        rom[0x219] = 2;
+        rom[0x300..0x304].copy_from_slice(&0x400u32.to_le_bytes());
+        rom[0x304..0x308].copy_from_slice(&0x420u32.to_le_bytes());
+        rom[0x310..0x314].copy_from_slice(&0x440u32.to_le_bytes());
+        rom[0x314..0x318].copy_from_slice(&0x460u32.to_le_bytes());
+        // Entry 0 (0x21a): script 1 -> 0x420, cmd 0 -> 0x440.
+        rom[0x21c..0x21e].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[0x22b] = 0x04;
+        rom[0x22d] = 0x00;
+        // Entry 1 (0x232): script 0 -> 0x400, cmd 1 -> 0x460.
+        rom[0x234..0x236].copy_from_slice(&0x0200u16.to_le_bytes());
+        rom[0x243] = 0x00;
+        rom[0x245] = 0x01;
+        // Entry 2 (0x24a) has maximum 0 and is skipped.
+        // Entry 3 (0x262) repeats entry 0 and adds no operation.
+        rom[0x264..0x266].copy_from_slice(&0x0300u16.to_le_bytes());
+        rom[0x273] = 0x04;
+        rom[0x275] = 0x00;
+        rom
+    }
+
+    #[test]
+    fn clock_table_plan_parses_entries_and_dedupes_shadow_ops() {
+        let rom = clock_table_rom();
+        let mut plan = super::empty_plan();
+        assert_eq!(super::parse_clock_table_plan(&rom, &mut plan), Ok(()));
+        assert_eq!(
+            plan.mem,
+            super::MemStrap {
+                data_count: 2,
+                xlat_ptr: 0x150,
+            }
+        );
+        assert_eq!(plan.condition_table_ptr, 0x1a0);
+        assert_eq!(plan.op_count, 4);
+        let expected = [
+            (0x420u16, false, 0u8),
+            (0x440, true, 0),
+            (0x400, false, 1),
+            (0x460, true, 1),
+        ];
+        for (index, &(ptr, cmd, priv_index)) in expected.iter().enumerate() {
+            let op = plan.ops[index];
+            assert_eq!(
+                (op.ptr, op.cmd, op.priv_index),
+                (usize::from(ptr), cmd, priv_index),
+                "op {index}"
+            );
+        }
+        for op in plan.ops[4..].iter() {
+            assert_eq!((op.ptr, op.cmd, op.priv_index), (0, false, 0));
+        }
+    }
+
+    #[test]
+    fn clock_table_plan_refuses_malformed_roms() {
+        let mut plan = super::empty_plan();
+        assert_eq!(
+            super::parse_clock_table_plan(&[], &mut plan),
+            Err(super::NvStatus::INVALID_ARGUMENT)
+        );
+        // All three tokens are required.
+        let only_perf = bit_rom(&[(0x50, 2, 48, 0x100)]);
+        assert_eq!(
+            super::parse_clock_table_plan(&only_perf, &mut plan),
+            Err(super::NvStatus::NOT_SUPPORTED)
+        );
+        // A zero memory-clock-table pointer means "no table".
+        let mut rom = clock_table_rom();
+        rom[0x104..0x108].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            super::parse_clock_table_plan(&rom, &mut plan),
+            Err(super::NvStatus::NOT_SUPPORTED)
+        );
+        // Header version / base entry size gates.
+        let mut rom = clock_table_rom();
+        rom[0x200] = 0x10;
+        assert_eq!(
+            super::parse_clock_table_plan(&rom, &mut plan),
+            Err(super::NvStatus::NOT_SUPPORTED)
+        );
+        let mut rom = clock_table_rom();
+        rom[0x202] = 19;
+        assert_eq!(
+            super::parse_clock_table_plan(&rom, &mut plan),
+            Err(super::NvStatus::NOT_SUPPORTED)
+        );
+        // Script and command indices past their list counts.
+        let mut rom = clock_table_rom();
+        rom[0x22b] = 0x0c;
+        assert_eq!(
+            super::parse_clock_table_plan(&rom, &mut plan),
+            Err(super::NvStatus::INVALID_ARGUMENT)
+        );
+        let mut rom = clock_table_rom();
+        rom[0x22d] = 0x02;
+        assert_eq!(
+            super::parse_clock_table_plan(&rom, &mut plan),
+            Err(super::NvStatus::INVALID_ARGUMENT)
+        );
+        // A table header cut off by the end of the image.
+        let mut rom = clock_table_rom();
+        rom[0x104..0x108].copy_from_slice(&0x7feu32.to_le_bytes());
+        assert_eq!(
+            super::parse_clock_table_plan(&rom, &mut plan),
+            Err(super::NvStatus::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn mem_strap_and_condition_ptr_parse_both_token_versions() {
+        let expected = super::MemStrap {
+            data_count: 7,
+            xlat_ptr: 0x1b0,
+        };
+        let mut rom = bit_rom(&[(0x4d, 2, 3, 0x140)]);
+        rom[0x140] = 7;
+        rom[0x141..0x143].copy_from_slice(&0x1b0u16.to_le_bytes());
+        assert_eq!(super::parse_mem_strap(&rom), Ok(expected));
+        let mut rom = bit_rom(&[(0x4d, 1, 5, 0x140)]);
+        rom[0x142] = 7;
+        rom[0x143..0x145].copy_from_slice(&0x1b0u16.to_le_bytes());
+        assert_eq!(super::parse_mem_strap(&rom), Ok(expected));
+        let rom = bit_rom(&[(0x4d, 3, 3, 0x140)]);
+        assert_eq!(
+            super::parse_mem_strap(&rom),
+            Err(super::NvStatus::NOT_SUPPORTED)
+        );
+        let rom = bit_rom(&[(0x4d, 2, 2, 0x140)]);
+        assert_eq!(
+            super::parse_mem_strap(&rom),
+            Err(super::NvStatus::INVALID_ARGUMENT)
+        );
+        let rom = bit_rom(&[(0x49, 1, 8, 0x160)]);
+        assert_eq!(
+            super::parse_mem_strap(&rom),
+            Err(super::NvStatus::NOT_SUPPORTED)
+        );
+
+        let mut rom = bit_rom(&[(0x49, 1, 8, 0x160)]);
+        rom[0x166..0x168].copy_from_slice(&0x1a0u16.to_le_bytes());
+        assert_eq!(super::parse_condition_table_ptr(&rom), Ok(0x1a0));
+        rom[0x166..0x168].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            super::parse_condition_table_ptr(&rom),
+            Err(super::NvStatus::NOT_SUPPORTED)
+        );
+        let rom = bit_rom(&[(0x49, 1, 7, 0x160)]);
+        assert_eq!(
+            super::parse_condition_table_ptr(&rom),
+            Err(super::NvStatus::INVALID_ARGUMENT)
+        );
+        let rom = bit_rom(&[(0x4d, 2, 3, 0x140)]);
+        assert_eq!(
+            super::parse_condition_table_ptr(&rom),
+            Err(super::NvStatus::NOT_SUPPORTED)
+        );
+    }
+
+    /// Register I/O that records every access and answers from a small table.
+    struct RecordIo {
+        regs: [(u32, u32); 3],
+        reads: std::vec::Vec<u32>,
+        writes: std::vec::Vec<(u32, u32)>,
+    }
+
+    impl RecordIo {
+        fn new(condition_value: u32) -> Self {
+            RecordIo {
+                regs: [
+                    (super::GC6_SCI_STRAP, 0x1111),
+                    (0x1000, condition_value),
+                    (0, 0),
+                ],
+                reads: std::vec::Vec::new(),
+                writes: std::vec::Vec::new(),
+            }
+        }
+    }
+
+    impl super::RegisterIo for RecordIo {
+        fn read_reg(&mut self, reg: u32) -> Result<u32, super::NvStatus> {
+            self.reads.push(reg);
+            for &(address, value) in &self.regs {
+                if address == reg {
+                    return Ok(value);
+                }
+            }
+            Ok(0)
+        }
+
+        fn write_reg(&mut self, reg: u32, val: u32) -> Result<(), super::NvStatus> {
+            self.writes.push((reg, val));
+            Ok(())
+        }
+    }
+
+    /// Script at `0x100`: `0x75 0` gates on condition entry 0
+    /// (`(0x1000 & 7) == 3`), then `0x8f` writes two columns from the
+    /// `data_count = 2` table through xlat `0x180` (strap 1 -> index 1),
+    /// `0x72` re-arms, a second `0x8f` writes one column, `0x71` ends.
+    fn script_rom() -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x200];
+        rom[0x180..0x182].copy_from_slice(&[0, 1]);
+        rom[0x1a0..0x1a4].copy_from_slice(&0x1000u32.to_le_bytes());
+        rom[0x1a4..0x1a8].copy_from_slice(&0x7u32.to_le_bytes());
+        rom[0x1a8..0x1ac].copy_from_slice(&0x3u32.to_le_bytes());
+        let mut at = 0x100usize;
+        rom[at] = 0x75;
+        rom[at + 1] = 0x00;
+        at += 2;
+        rom[at] = 0x8f;
+        rom[at + 1..at + 5].copy_from_slice(&0x2000u32.to_le_bytes());
+        rom[at + 5] = 4;
+        rom[at + 6] = 2;
+        at += 7;
+        for word in [0xa0u32, 0xa1, 0xa2, 0xa3] {
+            rom[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            at += 4;
+        }
+        rom[at] = 0x72;
+        at += 1;
+        rom[at] = 0x8f;
+        rom[at + 1..at + 5].copy_from_slice(&0x3000u32.to_le_bytes());
+        rom[at + 5] = 4;
+        rom[at + 6] = 1;
+        at += 7;
+        for word in [0xb0u32, 0xb1] {
+            rom[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            at += 4;
+        }
+        rom[at] = 0x71;
+        rom
+    }
+
+    fn script_plan() -> super::ClockTablePlan {
+        let mut plan = super::empty_plan();
+        plan.mem = super::MemStrap {
+            data_count: 2,
+            xlat_ptr: 0x180,
+        };
+        plan.condition_table_ptr = 0x1a0;
+        plan
+    }
+
+    #[test]
+    fn execute_bios_script_runs_condition_and_strap_indexed_writes() {
+        let rom = script_rom();
+        let plan = script_plan();
+        // Condition fails: the first block is skipped, 0x72 re-arms the second.
+        let mut io = RecordIo::new(0);
+        assert_eq!(
+            super::execute_bios_script(&rom, &plan, 0x100, &mut io),
+            Ok(())
+        );
+        assert_eq!(io.reads, std::vec![0x1000, super::GC6_SCI_STRAP]);
+        assert_eq!(io.writes, std::vec![(0x3000, 0xb1)]);
+        // Condition passes: both blocks write, the strap picks column 1.
+        let mut io = RecordIo::new(0x3);
+        assert_eq!(
+            super::execute_bios_script(&rom, &plan, 0x100, &mut io),
+            Ok(())
+        );
+        assert_eq!(
+            io.writes,
+            std::vec![(0x2000, 0xa1), (0x2004, 0xa3), (0x3000, 0xb1)]
+        );
+    }
+
+    #[test]
+    fn execute_bios_script_refuses_unknown_opcodes_and_short_data() {
+        let mut plan = script_plan();
+        let mut io = RecordIo::new(0x3);
+        let mut rom = std::vec![0u8; 0x200];
+        rom[0x10] = 0x70;
+        assert_eq!(
+            super::execute_bios_script(&rom, &plan, 0x10, &mut io),
+            Err(super::NvStatus::NOT_SUPPORTED)
+        );
+        // 0x8f data extending past the image.
+        let mut rom = std::vec![0u8; 0x200];
+        rom[0x1f8] = 0x8f;
+        rom[0x1f9..0x1fd].copy_from_slice(&0x2000u32.to_le_bytes());
+        rom[0x1fd] = 4;
+        rom[0x1fe] = 1;
+        assert_eq!(
+            super::execute_bios_script(&rom, &plan, 0x1f8, &mut io),
+            Err(super::NvStatus::INVALID_ARGUMENT)
+        );
+        // 0x8f header cut off after the opcode.
+        let mut rom = std::vec![0u8; 0x200];
+        rom[0x1ff] = 0x8f;
+        assert_eq!(
+            super::execute_bios_script(&rom, &plan, 0x1ff, &mut io),
+            Err(super::NvStatus::INVALID_ARGUMENT)
+        );
+        // A zero data count cannot index a column.
+        let rom = script_rom();
+        plan.mem.data_count = 0;
+        let mut io = RecordIo::new(0x3);
+        assert_eq!(
+            super::execute_bios_script(&rom, &plan, 0x100, &mut io),
+            Err(super::NvStatus::INVALID_ARGUMENT)
+        );
+        // The xlat entry must stay inside the data columns (2).
+        let mut rom = script_rom();
+        rom[0x181] = 2;
+        let mut io = RecordIo::new(0x3);
+        assert_eq!(
+            super::execute_bios_script(&rom, &script_plan(), 0x100, &mut io),
+            Err(super::NvStatus::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn run_shadow_op_sets_and_restores_the_delay_selector() {
+        let mut rom = std::vec![0u8; 0x200];
+        let mut plan = super::empty_plan();
+        plan.mem = super::MemStrap {
+            data_count: 1,
+            xlat_ptr: 0,
+        };
+        rom[0x100] = 0x8f;
+        rom[0x101..0x105].copy_from_slice(&0x2100u32.to_le_bytes());
+        rom[0x105] = 4;
+        rom[0x106] = 1;
+        rom[0x107..0x10b].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        rom[0x10b] = 0x71;
+        let op = super::ShadowScript {
+            ptr: 0x100,
+            cmd: false,
+            priv_index: 2,
+        };
+        let mut io = RecordIo::new(0);
+        io.regs[0] = (super::FBPA_FBIO_DELAY, 0x0000_0042);
+        assert_eq!(super::run_shadow_op(&rom, &plan, op, &mut io), Ok(()));
+        assert_eq!(
+            io.writes,
+            std::vec![
+                (super::FBPA_FBIO_DELAY, 0x0000_0022),
+                (0x2100, 0x1234_5678),
+                (super::FBPA_FBIO_DELAY, 0x0000_0042),
+            ]
+        );
+        let op = super::ShadowScript {
+            ptr: 0x100,
+            cmd: true,
+            priv_index: 1,
+        };
+        let mut io = RecordIo::new(0);
+        io.regs[0] = (super::FBPA_FBIO_CMD_DELAY, 0x0000_00f1);
+        assert_eq!(super::run_shadow_op(&rom, &plan, op, &mut io), Ok(()));
+        assert_eq!(
+            io.writes,
+            std::vec![
+                (super::FBPA_FBIO_CMD_DELAY, 0x0000_0011),
+                (0x2100, 0x1234_5678),
+                (super::FBPA_FBIO_CMD_DELAY, 0x0000_00f1),
+            ]
+        );
+        // A failing script still restores the selector word.
+        rom[0x100] = 0x70;
+        let op = super::ShadowScript {
+            ptr: 0x100,
+            cmd: false,
+            priv_index: 2,
+        };
+        let mut io = RecordIo::new(0);
+        io.regs[0] = (super::FBPA_FBIO_DELAY, 0x0000_0042);
+        assert_eq!(
+            super::run_shadow_op(&rom, &plan, op, &mut io),
+            Err(super::NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            io.writes,
+            std::vec![
+                (super::FBPA_FBIO_DELAY, 0x0000_0022),
+                (super::FBPA_FBIO_DELAY, 0x0000_0042),
+            ]
+        );
+    }
+
+    #[test]
+    fn init_memory_clock_hardware_runs_ops_then_pattern_and_trims() {
+        let mut rom = std::vec![0u8; 0x200];
+        let mut plan = super::empty_plan();
+        plan.mem = super::MemStrap {
+            data_count: 1,
+            xlat_ptr: 0,
+        };
+        rom[0x100] = 0x8f;
+        rom[0x101..0x105].copy_from_slice(&0x2100u32.to_le_bytes());
+        rom[0x105] = 4;
+        rom[0x106] = 1;
+        rom[0x107..0x10b].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        rom[0x10b] = 0x71;
+        plan.ops[0] = super::ShadowScript {
+            ptr: 0x100,
+            cmd: false,
+            priv_index: 0,
+        };
+        plan.op_count = 1;
+        let mut io = RecordIo::new(0);
+        io.regs[0] = (super::GC6_SCI_STRAP, 0x0000);
+        assert_eq!(
+            super::init_memory_clock_hardware(&rom, &plan, &mut io),
+            Ok(())
+        );
+        assert_eq!(
+            io.writes[0],
+            (super::FBPA_FBIO_IREF_BYTE_RX_CTRL, super::FBPA_GAIN_WAR)
+        );
+        assert_eq!(io.writes[1], (super::FBPA_FBIO_DELAY, 0));
+        assert_eq!(io.writes[2], (0x2100, 0x1234_5678));
+        assert_eq!(io.writes[3], (super::FBPA_FBIO_DELAY, 0));
+        assert_eq!(
+            io.writes.len(),
+            4 + super::TRAINING_PATTERN.len() + super::FBIO_DELAY_TRIMS.len()
+        );
+        assert_eq!(io.writes[4], super::TRAINING_PATTERN[0]);
+        assert_eq!(
+            io.writes[4 + super::TRAINING_PATTERN.len()],
+            super::FBIO_DELAY_TRIMS[0]
+        );
+        assert_eq!(
+            io.writes[io.writes.len() - 1],
+            super::FBIO_DELAY_TRIMS[super::FBIO_DELAY_TRIMS.len() - 1]
+        );
+    }
+
+    #[test]
+    fn mclk_at_p8_matches_the_stock_readback_words() {
+        assert!(super::mclk_at_p8(0x9801_0002, 0x0004_3b01));
+        // P0 readback from the same stock sample.
+        assert!(!super::mclk_at_p8(0x9803_0001, 0x0005_3401));
+        assert!(!super::mclk_at_p8(0x9801_0002, 0x0005_3401));
+        // The words the scripts write are not the readbacks: bit 17 of
+        // 0x132000 comes back inverted.
+        let contains = |script: &[u32], addr: u32, val: u32| {
+            script.windows(2).any(|window| window == [addr, val])
+        };
+        assert!(contains(&super::SEQ_STEP28_PG418, 0x0013_2000, 0x9801_0001));
+        assert!(contains(&super::SEQ_STEP28_PG418, 0x0013_2024, 0x0005_3401));
+        assert!(contains(
+            &super::SEQ_STEP32_LS_PG418,
+            0x0013_2000,
+            0x9803_0002
+        ));
+        assert!(contains(
+            &super::SEQ_STEP32_LS_PG418,
+            0x0013_2024,
+            0x0004_3b01
+        ));
+        assert_eq!(0x9801_0002u32 ^ 0x9803_0002, 0x0002_0000);
+        assert_eq!(0x9803_0001u32 ^ 0x9801_0001, 0x0002_0000);
     }
 }
