@@ -67,9 +67,13 @@ def stage(name: str, stream=None) -> None:
     global STAGE
     STAGE = name
     # Progress goes to the selected stream: stderr when --json is set, so stdout
-    # stays a single JSON document for any consumer.
-    print(f"[{time.time() - T0:6.2f}s] [p106-bench] {name}",
-          file=stream or sys.stdout, flush=True)
+    # stays a single JSON document for any consumer. Progress is advisory: a
+    # closed/broken stream must not escape the cleanup path and skip releases.
+    try:
+        print(f"[{time.time() - T0:6.2f}s] [p106-bench] {name}",
+              file=stream or sys.stdout, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def load_cuda():
@@ -125,12 +129,34 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ready-file",
                     help="write this file once the device is open and the CUDA context exists "
                          "(the suite's three-card runner waits for it before opening the next card)")
+    ap.add_argument("--release-file",
+                    help="hold the live CUDA context until this file exists (the three-card runner "
+                         "writes it only after every card reported ready and is still alive)")
+    ap.add_argument("--release-timeout", type=int, default=120,
+                    help="seconds to wait for --release-file before failing the hold")
     ap.add_argument("--self-test", action="store_true", help="validate the embedded PTX targets sm_61 and exit")
     args = ap.parse_args(argv)
     if args.self_test:
         ok = b".target sm_61\n" in PTX_FMA_SM61 and b".entry fma_bench" in PTX_FMA_SM61
         ok = ok and PTX_FMA_SM61.count(b"fma.rn.f32") == 8
-        print(json.dumps({"passed": ok, "ptx_target": "sm_61"}))
+
+        class BrokenStream:
+            def write(self, _data):
+                raise BrokenPipeError("closed progress stream")
+
+            def flush(self):
+                raise ValueError("closed progress stream")
+
+        try:
+            stage("self-test", BrokenStream())
+            guarded = True
+        except (OSError, ValueError):
+            guarded = False
+        ok = ok and guarded
+        if args.release_timeout < 1:
+            ok = False
+        print(json.dumps({"passed": ok, "ptx_target": "sm_61",
+                          "progress_guard": guarded}))
         return 0 if ok else 1
 
     # The parity report and progress logs are guarded by an external `timeout`
@@ -154,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     out = sys.stderr if args.json else sys.stdout
     T0 = time.time()
     result: dict = {"passed": False, "stage": STAGE}
+    if not 1 <= args.release_timeout <= 3600:
+        raise SystemExit("--release-timeout must be in 1..=3600")
     if args.runs < 1:
         raise SystemExit("--runs must be >= 1")
     # Validate every launch/allocation parameter against the exact ctypes widths
@@ -360,6 +388,20 @@ def main(argv: list[str] | None = None) -> int:
         result["fma_checked"] = checked
         result["fma_nonzero"] = fma_flags["nonzero"]
         result["fma_finite"] = fma_flags["finite"]
+        if args.release_file:
+            # Hold the live CUDA context for the three-card overlap check: the
+            # runner writes this file only after every card reported ready and
+            # every launcher is still alive, so exit-after-cleanup cannot be
+            # mistaken for a concurrent open. Bounded; a missing release fails.
+            stage("release-wait", out)
+            release = Path(args.release_file)
+            deadline = time.time() + args.release_timeout
+            while not release.exists():
+                if time.time() >= deadline:
+                    raise RuntimeError(
+                        f"release file {release} not seen within {args.release_timeout}s")
+                time.sleep(0.05)
+            result["release_observed"] = True
     except Exception as exc:
         failure = f"{type(exc).__name__}: {exc}"
         result["error"] = failure

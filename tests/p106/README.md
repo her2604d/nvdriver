@@ -34,7 +34,7 @@ is fixed:
 | 3 VFIO guest | `run_vfio_guest.py --bdf <BDF> --driver stock` then `--driver rust`; same `--cmd`; then all 3 BDFs in one guest | `report.json` `state: passed`, serial log has the suite JSON `passed: true` and the unload marker | guest error/timeout (`report.json` `state: timed_out`/`failed`); do not retry the same command without reading the serial log |
 | 4 bare-metal bring-up | one card at a time, after udev/holders gates; insmod, `nv-rs-rmapi-probe`, bench and parity suite through `rmapi_namespace_launcher.py`, clean unload | module load, probe handshake, suite/bench `passed: true`, `rmmod` rc 0, stock reloads | any timeout, new oops/taint bit, D-state task, dmesg bring-up error |
 | 5 clocks / telemetry | `nvdriver` hwmon (P8 idle, P0 under load), bring-up notes, `tools/gp106/check.sh mclk` | P8 idle and P0 boost fields match the stock baseline within the documented spread; P0 memory clock moves to ~4007 MHz (`gm107_clock` P106-090 stock P0); power cap 75 W | missing `nvdriver` hwmon node, clocks stuck at boot values, P0 not reached under load |
-| 6 three-card | 3-card guest, then `sudo python3 tests/p106/p106_hw_suite.py three-card --expect-bdf ...` (per BDF: node resolved from its current `Device Minor`; the next launcher starts only after the previous card's bench wrote `--ready-file` = device open + CUDA context; fresh run dir; `--bdf` passed to both launcher and bench), then repeated load/unload cycles | `THREE-CARD: PASS` — each card's bench JSON `passed` with `bdf_verified`, exactly one log per expected BDF in the fresh run dir, distinct BDFs and UUIDs, all launcher exit codes 0; `verdict` over that dir prints PASS; `health` stays ok after every cycle | any launcher/bench failure or timeout, a card's open not reported within `--open-timeout` (remaining cards are not opened), a matched log without JSON, unexpected/duplicate BDF or UUID, D-state or taint after a cycle |
+| 6 three-card | 3-card guest, then `sudo python3 tests/p106/p106_hw_suite.py three-card --expect-bdf ...` (per BDF: node resolved from its current `Device Minor`; the next launcher starts only after the previous card's bench wrote `--ready-file` = device open + CUDA context; the bench holds that live CUDA context until the runner writes its `--release-file` after all cards reported ready and all launchers are still alive; fresh run dir; `--bdf` passed to both launcher and bench), then repeated load/unload cycles | `THREE-CARD: PASS` — each card's bench JSON `passed` with `bdf_verified` and `release_observed`, exactly one log per expected BDF in the fresh run dir, distinct BDFs and UUIDs, all launcher exit codes 0; `verdict` over that dir prints PASS; `health` stays ok after every cycle | any launcher/bench failure or timeout, a card's open not reported within `--open-timeout` (remaining cards are not opened), a matched log without JSON, unexpected/duplicate BDF or UUID, D-state or taint after a cycle |
 | 7 evidence | logs under `reports/p106-hw-<date>/` with `[O]`/`[A]`/`[D]`/`[E]` tags | stock and rust arms kept separate | — |
 
 Stage 6 caveats: `three-card` establishes enumeration, the current BDF-to-node
@@ -43,7 +43,13 @@ and records the UUID), each card's own data checks (D2D head+tail, memset, FMA
 over the launched output with every sampled FMA value nonzero and finite) and
 the host-wide stop rule between GPU opens (a failed or wedged open kills the
 other launcher groups and skips the remaining cards; per-job timeouts bound
-interruptible work but cannot cancel a task blocked in the kernel). The
+interruptible work but cannot cancel a task blocked in the kernel). Context
+overlap is established by the release handshake: each bench keeps its CUDA
+context alive until the runner writes its `--release-file`, and the runner
+writes those files only after the last card reported ready with every launcher
+still alive; each bench records `release_observed` after that wait (bounded by
+`--release-timeout`), so process liveness at the check is a live context, not a
+post-destroy straggler. The
 concurrent benches do **not** by themselves prove per-card memory or context
 isolation: a cross-card corruption would surface as a bench data mismatch or a
 CUDA error, and an isolation verdict needs the per-card checks plus the

@@ -460,8 +460,9 @@ def cmd_offline(args) -> int:
         build = run_cmd(["cc", "-O2", "-Wall", "-Wextra", str(PARITY_SUITE_SRC), "-ldl",
                          "-o", str(PARITY_SUITE_BIN)], timeout=120)
         suite.update({"rc": build["rc"], "stderr": build["stderr"][-2000:], "ok": build["rc"] == 0})
-        if stop_interrupted(build):
+        if build.get("interrupted"):
             report["parity_suite"] = suite
+            stop_interrupted(build)
             return 130
     else:
         suite["error"] = "missing tools/cuda_parity_suite.c"
@@ -486,8 +487,9 @@ def cmd_offline(args) -> int:
                       "ok": build["rc"] == 0 and PROBE_BIN.is_file()})
         if probe["ok"] is False:
             ok = False
-        if stop_interrupted(build):
+        if build.get("interrupted"):
             report["rmapi_probe"] = probe
+            stop_interrupted(build)
             return 130
     else:
         probe["status"] = "absent (probe crate not in this tree)"
@@ -679,7 +681,7 @@ def verdict_from_dir(log_dir: Path, count: int, pattern: str = "card-*.log",
         "matched_logs": len(files),
         "cards": [{k: entry.get(k) for k in (
             "log", "passed", "bdf", "bdf_verified", "uuid", "d2d_verified",
-            "memset_verified", "fma_nonzero", "fma_finite")} for entry in results],
+            "memset_verified", "fma_nonzero", "fma_finite", "release_observed")} for entry in results],
         "bdfs": sorted(bdfs),
         "uuids": sorted(uuids),
         "problems": problems,
@@ -718,15 +720,17 @@ def cmd_three_card(args) -> int:
 
     Nodes are resolved from each card's BDF (`Device Minor`), never positional.
     A card's launcher is started only after the previous card's bench wrote its
-    `--ready-file` (device open + CUDA context established); if a launcher fails
-    or its open does not report within `--open-timeout`, every running launcher
+    `--ready-file`; the bench then holds its live CUDA context until the runner
+    writes that card's `--release-file`, which happens only once every card
+    reported ready and every launcher is still alive. If a launcher fails or
+    its open does not report within `--open-timeout`, every running launcher
     group is killed and no further card is opened. A fresh `--out-dir` is
     required (a new timestamped directory by default), the run requires
     verified absence of `/dev/nvidia*` holders, and the verdict needs exactly
-    one passing log per expected BDF with distinct BDFs and UUIDs. All
-    launchers share one fixed post-open deadline, and the run fails if a card
-    is no longer open when the last card reports ready (the stage-6 overlap
-    claim would not be established).
+    one passing log per expected BDF with distinct BDFs and UUIDs, each
+    reporting the release handshake (`release_observed`). All launchers share
+    one fixed post-open deadline, and the run fails if a card is no longer open
+    when the last card reports ready.
     """
     health = health_report()
     if not health["ok"]:
@@ -814,11 +818,13 @@ def cmd_three_card(args) -> int:
                     kill_group(pproc)
                 continue
             ready = out_dir / f"card-{bdf}.ready"
+            release = out_dir / f"card-{bdf}.release"
             log_path = out_dir / f"card-{bdf}.log"
             cmd = [sys.executable, str(launcher),
                    "--gpu-node", f"0={nodes[bdf]}", "--bdf", f"0={bdf}", "--",
                    sys.executable, str(BENCH), "--bdf", bdf, "--runs", str(args.runs),
-                   "--ready-file", str(ready)]
+                   "--ready-file", str(ready), "--release-file", str(release),
+                   "--release-timeout", str(args.timeout + args.open_timeout * max(1, len(bdfs)) + 60)]
             log = log_path.open("w", encoding="utf-8")
             started = time.time()
             try:
@@ -871,12 +877,21 @@ def cmd_three_card(args) -> int:
         if launched_all and procs:
             # Stage 6 is a simultaneous-load test: every card must still be open
             # once the last one reports ready, otherwise success would not prove
-            # concurrent execution.
+            # concurrent execution. Each bench holds its live CUDA context until
+            # it sees its release file, so liveness here is a live context;
+            # release is written only after this check.
             overlap_established = all(proc.poll() is None for _, proc, _ in procs)
             if not overlap_established:
                 stop_reason = "not all launchers remained open concurrently after the last card opened"
                 report["overlap_error"] = stop_reason
                 launched_all = False
+            else:
+                try:
+                    for pbdf, _, _ in procs:
+                        (out_dir / f"card-{pbdf}.release").write_text("1\n", encoding="utf-8")
+                except OSError as exc:
+                    stop_reason = f"cannot write release handshake: {exc}"
+                    launched_all = False
             run_deadline = time.time() + args.timeout
         all_rc_ok = launched_all
         for bdf, proc, _ in procs:
@@ -926,13 +941,18 @@ def cmd_three_card(args) -> int:
                 pass
     verdict = verdict_from_dir(out_dir, len(bdfs), "card-*.log", bdfs)
     report["verdict"] = verdict
-    report["overlap_established"] = overlap_established
+    # A live context at the overlap check is only proven when every card's
+    # bench then acknowledges the release handshake it received afterwards.
+    release_ok = bool(verdict["cards"]) and all(
+        entry.get("release_observed") for entry in verdict["cards"])
+    report["release_observed"] = release_ok
+    report["overlap_established"] = bool(overlap_established and release_ok)
     if stop_reason:
         report["stopped_after"] = stop_reason
     if interrupted:
         report["interrupted"] = True
     report["passed"] = bool(not interrupted and launched_all and all_rc_ok
-                            and overlap_established is True and verdict["passed"])
+                            and report["overlap_established"] is True and verdict["passed"])
     report["verdict"]["launch_ok"] = bool(not interrupted and launched_all and all_rc_ok)
     report["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     (out_dir / "three-card.json").write_text(
