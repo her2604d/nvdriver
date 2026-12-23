@@ -1143,6 +1143,24 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
 }
 
 /* No lock that the notifier's invalidate takes may be held: mmu_interval_notifier_remove waits for it. */
+/* Blocks of closed files that still hold pages the GPU may translate to (nv_rs_uvm_hmm_blocks_free): kept until their
+ * tree goes (nv_rs_uvm_hmm_tree_gone) or unload. Under nv_rs_hmm_lock. */
+static LIST_HEAD(nv_rs_hmm_orphans);
+
+/* Whether block still holds a page (held, or a stale page of an unconfirmed replacement). */
+static bool nv_rs_uvm_hmm_block_keeps(const struct nv_rs_hmm_block *block)
+{
+    u64 i;
+
+    if (!bitmap_empty(block->held, NV_RS_HMM_BLOCK_PAGES))
+        return true;
+    for (i = 0; i < NV_RS_HMM_BLOCK_PAGES; i++) {
+        if (block->stale_dma[i] || block->stale_pfn[i])
+            return true;
+    }
+    return false;
+}
+
 /* GPUs whose blocks one release retires at once: their TLB invalidates (a GPU beyond these gets none, and its cleared
  * pages are held) */
 #define NV_RS_UVM_HMM_RELEASE_GPUS 32
@@ -1165,8 +1183,8 @@ static void nv_rs_uvm_hmm_blocks_free(struct nv_rs_uvm_handle *va)
      * reference and dma, leaked with the block rather than reused. Then the list is emptied under the same lock: no
      * slot of a spliced block is written again. */
     nv_rs_hmm_lock();
-    /* every block's PTEs cleared first, then one TLB invalidate per GPU (none more once one of a GPU failed), then each
-     * block's pages dropped or held as that invalidate answered */
+    /* three passes: every block's PTEs cleared, then one TLB invalidate per GPU that had any cleared (after the last of
+     * its clears, so it covers them all), then each block's pages dropped or held as its GPU's invalidate answered */
     for (g = 0; g < NV_RS_UVM_HMM_RELEASE_GPUS; g++)
         gpus[g].used = false;
     list_for_each_entry(block, &va->hmm_blocks, link) {
@@ -1178,9 +1196,11 @@ static void nv_rs_uvm_hmm_blocks_free(struct nv_rs_uvm_handle *va)
         if (g < NV_RS_UVM_HMM_RELEASE_GPUS && !gpus[g].used) {
             gpus[g].used = true;
             gpus[g].gpu_id = block->gpu_id;
-            gpus[g].flushed = nv_rs_uvm_hmm_tlb_invalidate(block->gpu_id);
+            gpus[g].flushed = false;
         }
     }
+    for (g = 0; g < NV_RS_UVM_HMM_RELEASE_GPUS && gpus[g].used; g++)
+        gpus[g].flushed = nv_rs_uvm_hmm_tlb_invalidate(gpus[g].gpu_id);
     list_for_each_entry(block, &va->hmm_blocks, link) {
         bool flushed = false;
 
@@ -1199,12 +1219,49 @@ static void nv_rs_uvm_hmm_blocks_free(struct nv_rs_uvm_handle *va)
     list_for_each_entry_safe(block, next, &blocks, link) {
         list_del(&block->link);
         nv_rs_hmm_notifier_remove(block->notifier);
+        block->notifier = NULL;
         for (i = 0; i < NV_RS_HMM_BLOCK_PAGES; i++) {
-            if (block->dma[i] && !test_bit(i, block->held) && !test_bit(i, block->mapped))
+            if (block->dma[i] && !test_bit(i, block->held) && !test_bit(i, block->mapped)) {
                 nv_rs_hmm_dma_unmap(block->dev, block->dma[i]);
+                block->dma[i] = 0;
+                block->pfn[i] = 0;
+            }
+        }
+        /* a page the GPU may still translate to stays held: the block that records it goes to the orphans, where
+         * its tree's retirement (nv_rs_uvm_hmm_tree_gone) or unload lets it go, rather than with the file */
+        if (nv_rs_uvm_hmm_block_keeps(block)) {
+            nv_rs_hmm_lock();
+            list_add_tail(&block->link, &nv_rs_hmm_orphans);
+            nv_rs_hmm_unlock();
+            continue;
         }
         kvfree(block);
     }
+}
+
+/* Every page of an orphan block goes: its tree is gone, or the module unloads. Under nv_rs_hmm_lock. */
+static void nv_rs_uvm_hmm_orphan_free(struct nv_rs_hmm_block *block)
+{
+    u64 i;
+
+    for (i = 0; i < NV_RS_HMM_BLOCK_PAGES; i++) {
+        if (block->dma[i] || test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])
+            nv_rs_uvm_hmm_page_drop(block, i);
+    }
+    list_del(&block->link);
+    kvfree(block);
+}
+
+/* Unload (nv_rs_uvm_node_exit, after every tree went): the orphans left, if any, go too, as the trees' own held
+ * memory does there. */
+static void nv_rs_uvm_hmm_orphans_free(void)
+{
+    struct nv_rs_hmm_block *block, *next;
+
+    nv_rs_hmm_lock();
+    list_for_each_entry_safe(block, next, &nv_rs_hmm_orphans, link)
+        nv_rs_uvm_hmm_orphan_free(block);
+    nv_rs_hmm_unlock();
 }
 
 /* HMM H3c: the tree (gpu_id, va_space) is destroyed or lost its video memory (uvm_node.rs): the GPU no longer walks
@@ -1213,7 +1270,7 @@ static void nv_rs_uvm_hmm_blocks_free(struct nv_rs_uvm_handle *va)
 void nv_rs_uvm_hmm_tree_gone(u32 gpu_id, u64 va_space)
 {
     struct nv_rs_uvm_handle *handle;
-    struct nv_rs_hmm_block *block;
+    struct nv_rs_hmm_block *block, *next;
     u64 i;
 
     nv_rs_hmm_lock();
@@ -1227,6 +1284,11 @@ void nv_rs_uvm_hmm_tree_gone(u32 gpu_id, u64 va_space)
             }
             block->kept = false;
         }
+    }
+    /* and the pages the closed files' blocks still held for it */
+    list_for_each_entry_safe(block, next, &nv_rs_hmm_orphans, link) {
+        if (block->gpu_id == gpu_id && block->va_space == va_space)
+            nv_rs_uvm_hmm_orphan_free(block);
     }
     nv_rs_hmm_unlock();
 }
@@ -1261,14 +1323,21 @@ void nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
     nv_rs_hmm_lock();
     list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
         list_for_each_entry(block, &handle->hmm_blocks, link) {
-            u64 base = block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1), lo, hi;
+            u64 base = block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1), lo, hi, first, last, i;
 
             if (block->gpu_id != gpu_id || block->va_space != va_space || end < block->start ||
                 start >= block->end)
                 continue;
             lo = max(start, block->start);
             hi = min(end, block->end - 1);
-            nv_rs_uvm_hmm_retire(block, (lo - base) >> PAGE_SHIFT, (hi - base) >> PAGE_SHIFT);
+            first = (lo - base) >> PAGE_SHIFT;
+            last = (hi - base) >> PAGE_SHIFT;
+            nv_rs_uvm_hmm_retire(block, first, last);
+            /* the range owns these PTEs from now on: a page whose PTE could not be cleared stays held (its page and
+             * DMA mapping kept), but its slot is no longer the block's, so no later CPU invalidation clears the
+             * range's PTE there */
+            for (i = first; i <= last; i++)
+                clear_bit(i, block->mapped);
         }
     }
     nv_rs_hmm_unlock();
@@ -2121,6 +2190,7 @@ void nv_rs_uvm_node_exit(void)
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();
+    nv_rs_uvm_hmm_orphans_free();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
     nv_rs_rm_api_unlock();

@@ -864,7 +864,9 @@ impl SysmemPageTree {
     }
 
     fn destroy(&mut self, pools: &mut SemaphorePoolTable) {
-        if self.active && self.root_phys != 0 {
+        // a tree that lost its video memory did this at the loss ([`lose_vid_area`]): its root key may be a newer
+        // tree's by now, whose channels, deferred pages and HMM pages these would drop
+        if self.active && self.root_phys != 0 && !self.vid_lost {
             // the GPU VA space's channels leave the fault handler's instance table with its tree, its deferred
             // pageable pages with it (HMM H3b)
             r620_table::va_space_gone(self.gpu_id, self.va_space_key());
@@ -6715,7 +6717,14 @@ pub unsafe extern "C" fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
 
 fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
     for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id && tree.vid.is_some()) {
-        // the HMM PTE slots in its video memory tables are not written again (HMM H3c)
+        // everything matched by its root key goes now, while the key is still only this tree's: a new tree may get
+        // the same root address once the video memory is given back, and `destroy` leaves a lost tree's key alone.
+        // Its channels leave the fault handler's instance table, its deferred pageable pages go (a worker resolving
+        // one finds no entry left and writes nothing, `hmm_page_tree`), and the HMM PTE slots in its video memory
+        // tables are not written again (HMM H3c).
+        r620_table::va_space_gone(tree.gpu_id, tree.va_space_key());
+        // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the deferred pages change.
+        unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(tree.gpu_id, tree.va_space_key()) };
         // SAFETY: the caller holds `nv_rs_uvm_lock`, which ranks above `nv_rs_hmm_lock`.
         unsafe { nv_rs_uvm_hmm_tree_gone(tree.gpu_id, tree.va_space_key()) };
         tree.vid = None;
@@ -8099,6 +8108,45 @@ mod tests {
             assert!(fake.frees.is_empty());
             assert!(fake.words.iter().all(|&word| word == SENTINEL));
         });
+    }
+
+    /// A worker resolving a pageable page of a tree that loses its video memory: the loss drops the page's deferred
+    /// entry, so the completion finds no `Resolving` entry and writes nothing (`hmm_page_tree`). A newer tree that
+    /// gets the same root key afterwards keeps its own deferred page when the lost tree is destroyed.
+    #[test]
+    fn a_tree_losing_its_video_memory_drops_its_deferred_pages_and_its_destroy_leaves_the_key_alone() {
+        use nv_rs_core::uvm::hmm_faults::{PageKey, State};
+        const GPU: u32 = 0x3d;
+        let mut pools = SemaphorePoolTable::new();
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let mut tree = tree_with_root(GPU);
+        assert!(unsafe {
+            with_rmapi_lock(|| tree.map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+        });
+        let key = PageKey { gpu: GPU, va_space: tree.va_space_key(), page: 0x7f00_0000_0000 };
+        let resolving = |key: PageKey| {
+            // SAFETY: test only; the deferred pages of this GPU id are this test's own.
+            let deferred = unsafe { &mut *ptr::addr_of_mut!(HMM_DEFERRED) };
+            let _ = deferred.on_fault(key, false);
+            while let Some((k, _)) = deferred.next_queued() {
+                if k == key {
+                    break;
+                }
+            }
+            assert_eq!(deferred.state(&key), Some(State::Resolving));
+        };
+        // SAFETY: test only, as above.
+        let state = |key: &PageKey| unsafe { (*ptr::addr_of!(HMM_DEFERRED)).state(key) };
+        resolving(key);
+        unsafe { with_rmapi_lock(|| lose_vid_area(slice::from_mut(&mut tree), GPU)) };
+        assert!(tree.vid_lost);
+        assert_eq!(state(&key), None, "the completion must find no entry to write for");
+        // a newer tree with the same root key has a page resolving
+        resolving(key);
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        assert_eq!(state(&key), Some(State::Resolving), "the lost tree's destroy must not drop the newer tree's page");
+        // SAFETY: test only, as above.
+        unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(GPU, key.va_space) };
     }
 
     #[test]
