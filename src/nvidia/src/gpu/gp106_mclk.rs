@@ -2255,16 +2255,15 @@ pub fn init_memory_clock_hardware<I: RegisterIo>(
     // write: a caller-built plan must not mask an out-of-range index (`& 0x0f`) to
     // another row's bank. Delay banks cover 0..=DELAY_PRIV_MAX, command banks
     // 0..=CMD_PRIV_MAX (inactive op slots are not inspected).
-    for index in 0..plan.op_count {
-        let op = plan.ops[index];
+    for op in plan.ops.iter().take(plan.op_count) {
         let max = if op.cmd { CMD_PRIV_MAX } else { DELAY_PRIV_MAX };
         if usize::from(op.priv_index) > max {
             return Err(invalid());
         }
     }
     io.write_reg(FBPA_FBIO_IREF_BYTE_RX_CTRL, FBPA_GAIN_WAR)?;
-    for index in 0..plan.op_count {
-        run_shadow_op(rom, plan, plan.ops[index], io)?;
+    for &op in plan.ops.iter().take(plan.op_count) {
+        run_shadow_op(rom, plan, op, io)?;
     }
     for &(reg, val) in TRAINING_PATTERN.iter() {
         io.write_reg(reg, val)?;
