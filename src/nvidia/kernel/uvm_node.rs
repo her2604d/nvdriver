@@ -5790,8 +5790,9 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let target_environment = other.as_deref().map(environment);
         let rc = with_rmapi_lock(|| {
+            let env = environment(&*file);
             match (&mut *file).ioctl(
-                &environment(&*file),
+                &env,
                 &mut backend,
                 command,
                 slice,
@@ -5997,7 +5998,8 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let rc = match (&mut *file).mmap(&environment(&*file), &mut backend, &desc) {
+        let env = environment(&*file);
+        let rc = match (&mut *file).mmap(&env, &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
