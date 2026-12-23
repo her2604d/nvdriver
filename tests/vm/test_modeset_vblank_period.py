@@ -203,3 +203,7 @@ class VblankPeriodTests(unittest.TestCase):
                         self.assertEqual(run(hz, h, v, clock, flags), max(1, expected))
                 for missing in [(0, 1125, 148500), (2200, 0, 148500), (2200, 1125, 0)]:
                     self.assertEqual(run(hz, *missing, 0), (16 * hz + 999) // 1000)
+
+
+if __name__ == "__main__":
+    unittest.main()

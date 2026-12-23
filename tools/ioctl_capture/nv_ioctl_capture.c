@@ -34,6 +34,8 @@ static int uvm_abi;
 
 enum { RM_TOP_MAX = 1024, UVM_TOP_MAX = 512 };
 
+enum { RM_ALLOC_EVENT_PARAMS = 24 }; /* NV0005_ALLOC_PARAMETERS */
+
 struct uvm_layout { size_t size, status; };
 
 /* CUDA replay subset of uvm_ioctl.h and uvm_linux_ioctl.h. */
@@ -165,6 +167,13 @@ int ioctl(int fd, unsigned long req, ...) {
             } else if (nr == 0x2b && size < 48 && top_in_n >= 28) {
                 memcpy(&pptr, top_in + 16, 8);
                 memcpy(&l, top_in + 24, 4);
+            }
+            if (nr == 0x2b && !l && pptr && top_in_n >= 16) {
+                uint32_t class;
+                memcpy(&class, top_in + 12, sizeof class);
+                /* A zero paramsSize lets RM choose the class's fixed layout. */
+                if (class == 0x05 || class == 0x79)
+                    l = RM_ALLOC_EVENT_PARAMS;
             }
             if (pptr != 0) {
                 plen = l > sizeof pin ? sizeof pin : l;

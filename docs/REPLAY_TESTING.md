@@ -422,7 +422,14 @@ export NV_CAPTURE_ALLOC_CLASS_SIZES="$raw_dir/alloc-class-sizes.json"
 
 Do not infer class sizes from `paramsSize` or from a captured prefix.  For a
 non-null allocation parameter pointer, a missing class entry or a `paramsSize`
-different from the class size fails the check.  A null pointer is accepted only
+different from the class size fails the check. Event classes 0x05 and 0x79
+allow a zero declaration when the release table specifies 24 bytes and all
+24 bytes were captured. The default masks exclude the opaque event data
+at offsets 16–23 from comparison. Keep raw snapshots private. When replacing
+the defaults, preserve both event masks or protect reports, standard output
+and collected logs. The score command can print stock address bytes even
+without a JSON report.
+A null pointer is accepted only
 when the candidate's repository-owned resource policy marks the class optional
 and the request declares `paramsSize=0`; a required class with a null pointer
 is rejected.
@@ -441,7 +448,7 @@ The following check mirrors the capture shim's control/allocation decoding and
 requests on control/GPU nodes before decoding the RM offsets, rejects an empty
 or truncated payload, applies `CMD_BUILD_VERSION`'s 40-byte effective size,
 distinguishes optional null allocation parameters from required ones, reports a
-non-null zero-`paramsSize` parameter buffer as unverified, and reports an
+non-null zero-`paramsSize` buffer outside that event exception as unverified, and reports an
 expected length above the shim's 64 KiB limit:
 
 ```sh
@@ -575,6 +582,8 @@ for line_no, line in enumerate(open(path), 1):
                 continue
             expected = 0
         else:
+            if class_id in (0x05, 0x79) and class_size == 24 and expected == 0:
+                expected = class_size
             if expected != class_size:
                 print(f"{path}:{line_no}: allocation class 0x{class_id:x} declares "
                       f"paramsSize={expected}, expected class size={class_size}; "
@@ -700,6 +709,20 @@ ioctl step: its command or class and parameter size are omitted. Such calls
 can compare equal when their node kind, request number, and errno match,
 even if their commands, classes, or parameter sizes differ.
 The comparison does not validate GPU execution or memory contents.
+
+## Recording UVM status
+
+Set `NV_CAPTURE_UVM_ABI=580` or `NV_CAPTURE_UVM_ABI=620` on each
+`capture_stock.sh run` invocation to match the client ABI for that recording.
+Leaving it unset keeps the generic capture behavior. When the stock trace
+includes `rm_status`, a missing status in an aligned successful candidate
+call counts as a divergence. An absent field does not establish RM success.
+
+The shim records at most 512 bytes per UVM parameter block. For a known
+layout such as `MAP_EXTERNAL_ALLOCATION`, it can read the trailing status
+word separately after a successful ioctl. Range-group create and destroy
+use the R580 layout only. The shim omits the status for `FREE` and
+`UNREGISTER_CHANNEL` because their layout can vary per open file.
 
 ## Files
 

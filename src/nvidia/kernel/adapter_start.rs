@@ -2957,6 +2957,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             };
             crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            if let Some(what) = profile.id.no_compute_log() {
+                nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
+            }
             let mut park_err: Option<i32> = None;
             loop {
                 match nv_rs_runtime_park_wait(pci) {

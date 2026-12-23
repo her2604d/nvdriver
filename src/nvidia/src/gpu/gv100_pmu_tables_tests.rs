@@ -709,9 +709,9 @@ fn pwr_policy_raw_type_0x2a_uses_class_0x0a() {
     rom[other + 1] = 5;
     rom[other + 16] = 9;
 
-    // Empty related tables required by the serializer's trailing group headers.
+    // Empty first subgroup input and the unrelated P+0x44 byte seen on Quadro.
     rom[0x300..0x304].copy_from_slice(&[0x20, 6, 3, 0]);
-    rom[0x320..0x324].copy_from_slice(&[0x20, 6, 3, 0]);
+    rom[0x320 + 3] = 246;
 
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     let index = GROUPS.iter().position(|g| g.class == 0x29).unwrap();
@@ -734,7 +734,11 @@ fn pwr_policy_raw_type_0x2a_uses_class_0x0a() {
     assert_eq!(u32_at(0x34), 0x2);
     assert_eq!(u32_at(0xa0 + 0x1e0), 0x03);
     assert_eq!(buf[0xa0 + 0xd2], 11);
+    assert_eq!(&buf[0xa0 + 0xe8..0xa0 + 0xec], &[1, 0, 0xff, 0xff]);
     assert_eq!(buf[0xa0 + 0x1e0 + 0xca], 9);
+    assert_eq!(u32_at(0x42b0), 0x00ff_ff01);
+    assert_eq!(u32_at(0x42b0 + 4), 0);
+    assert_eq!(u32_at(0x42b0 + 8), 0);
     assert_eq!(stock_object_flag, 1);
 }
 

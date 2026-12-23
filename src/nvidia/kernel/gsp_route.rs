@@ -138,7 +138,8 @@ fn post_os_file_data(
 /// the notifier memory busy stays at the head for a later pass, with the TSG members it finished (they are not
 /// written or notified again); any other outcome completes it (a stop is traced: the record names no channel nvidia_rs
 /// holds, or a notifier could not be written). Records stay in order:
-/// a later RC of the same channel must not be overwritten by an earlier one.
+/// a later RC of the same channel must not be overwritten by an earlier one. An `ECC_NOTIFIER_WRITE_ACK` GSP-RM asked
+/// for between records is sent once the ones before the request are handled, busy later ones or not.
 ///
 /// Whether the GPU's Xid lines may print now: stock writes the notifier before the Xid is reported, so the lines wait
 /// while the head record is busy, for a bounded time counted from the first busy pass whichever records are busy in
@@ -170,6 +171,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
                 );
             }
             g.keep_rc_notify(rc);
+            g.flush_new_ecc_acks();
             schedule_events_later();
             return !hold;
         }
@@ -193,6 +195,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         }
     }
     g.rc_not_busy();
+    g.flush_new_ecc_acks();
     true
 }
 
@@ -2419,13 +2422,19 @@ fn gsp_vf_voltage_control(cmd: u32) -> bool {
 /// controls, and the clock-lock controls. The pre-GSP answers are GV100-only defaults
 /// (300 W; `INVALID_STATE`; a local NOT_SUPPORTED for `0x2080_e0af`; a local OK for the
 /// 12-byte `0x2080_206f`) and must not replace GSP-RM's status or copyback.
+/// Also `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x2080_2a02`): its flags (`0x30349`) carry
+/// `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL`, so stock serializes it to GSP-RM on a firmware client
+/// (`rmresControlSerialization_Prologue_IMPL`, `resource.c:220`) and returns GSP-RM's status as
+/// is: `NOT_SUPPORTED` for a copy engine GSP-RM does not expose (COPY4..7 on AD102). The pre-GSP
+/// answer is the GV100 table in `ctrl_ext3`, which would report Volta PCE masks for them.
 #[inline]
 fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
     ((0x2080_a610..=0x2080_a61f).contains(&cmd) && cmd != 0x2080_a613)
         || (class == 0x2080
             && (gsp_clock_offset_control(cmd)
                 || gsp_clock_lock_control(cmd)
-                || gsp_vf_voltage_control(cmd)))
+                || gsp_vf_voltage_control(cmd)
+                || cmd == nv_rs_core::rmapi::ctrl_ext3::CMD_CE_2A02))
 }
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
@@ -18721,6 +18730,88 @@ mod tests {
         });
     }
 
+    /// Each `ECC_NOTIFIER_WRITE_ACK` request is acked once, after the RCs before it and whatever comes after it.
+    #[test]
+    fn ecc_acks_wait_for_the_rcs_before_their_request_only() {
+        use crate::ga10x_gsp::RcNotify;
+        unsafe extern "C" {
+            fn nv_rs_test_kernel_write_status(status: u32);
+        }
+        let gpu = 1u32;
+        let node = Node::new();
+        let rc = RcNotify {
+            engine: 1,
+            chid: 7,
+            handler_615: true,
+            tsg_limit: u64::MAX,
+            ..RcNotify::default()
+        };
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let pass = |gsp: &mut crate::ga10x_gsp::Ga10xGsp, write_status: u32| {
+                let before = gsp.test_cmdq_writes();
+                unsafe { nv_rs_test_kernel_write_status(write_status) };
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.test_report_engine(1);
+                    g.objs.test_add_backed_chan(0, 0xc1d0_0001, 7);
+                    let _ = write_rc_notifiers(g, gpu, &node.classes);
+                });
+                unsafe { nv_rs_test_kernel_write_status(0) };
+                gsp.test_cmdq_writes() - before
+            };
+            // no RC before them: sent without an event pass
+            let before = gsp.test_cmdq_writes();
+            gsp.test_owe_ecc_ack();
+            gsp.test_owe_ecc_ack();
+            gsp.flush_async();
+            assert_eq!(gsp.test_cmdq_writes() - before, 2);
+
+            // a VF record (done at once), a request, the channel's record, two requests
+            gsp.test_push_rc_notify(RcNotify { gfid: 1, ..rc });
+            gsp.test_owe_ecc_ack();
+            gsp.test_push_rc_notify(rc);
+            gsp.test_owe_ecc_ack();
+            gsp.test_owe_ecc_ack();
+            let before = gsp.test_cmdq_writes();
+            gsp.flush_async();
+            assert_eq!(gsp.test_cmdq_writes(), before);
+            // the channel's notifier memory is busy: only the request before that record is acked
+            assert_eq!(pass(gsp, ST_BUSY_RETRY), 1);
+            assert_eq!(pass(gsp, 0), 2);
+            assert!(!gsp.has_rc_notify() && !gsp.ecc_ack_owed());
+
+            // a new channel takes the ChID: its records go, the acks wait for the ones before them or are owed
+            gsp.test_push_rc_notify(rc);
+            gsp.test_owe_ecc_ack();
+            assert!(!gsp.ecc_ack_owed());
+            gsp.purge_rc_notify(7, 0);
+            assert!(!gsp.has_rc_notify() && gsp.ecc_ack_owed());
+            gsp.test_push_rc_notify(RcNotify { chid: 8, ..rc });
+            gsp.test_push_rc_notify(rc);
+            gsp.test_owe_ecc_ack();
+            gsp.purge_rc_notify(7, 0);
+            assert_eq!(gsp.peek_rc_notify().map(|rc| (rc.chid, rc.acks_after)), Some((8, 1)));
+        });
+    }
+
+    /// After a failed send, handling more RCs in the same pass does not try again; the deferred pass does.
+    #[test]
+    fn a_failed_ecc_ack_is_tried_once_per_pass() {
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let before = gsp.test_cmdq_writes();
+            gsp.test_owe_ecc_ack();
+            gsp.test_ecc_ack_failed();
+            gsp.flush_new_ecc_acks();
+            assert!(gsp.ecc_ack_owed());
+            assert_eq!(gsp.test_cmdq_writes(), before);
+            gsp.flush_async();
+            assert!(!gsp.ecc_ack_owed());
+            gsp.test_owe_ecc_ack();
+            gsp.flush_new_ecc_acks();
+            assert_eq!(gsp.test_cmdq_writes() - before, 2);
+        });
+    }
+
     #[test]
     fn set_error_notifier_notifies_ctxdma_index0_listeners_only_on_success() {
         use nv_rs_core::rmapi::channel::NoEngine;
@@ -20095,6 +20186,16 @@ mod tests {
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_a610));
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_a61f));
         assert!(!gsp_not_supported_is_final(0x2080, 0x2080_a613));
+    }
+
+    #[test]
+    fn gsp_not_supported_for_a_ce_pce_mask_is_final() {
+        // stock returns GSP-RM's NOT_SUPPORTED for an unexposed copy engine; no GV100 table answer
+        assert!(gsp_not_supported_is_final(0x2080, 0x2080_2a02));
+        assert!(!gsp_not_supported_is_final(0x0080, 0x2080_2a02));
+        // the neighbouring CE controls keep their fallback
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_2a03));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_2a0a));
     }
 
     #[test]

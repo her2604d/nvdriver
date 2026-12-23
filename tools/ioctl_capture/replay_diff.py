@@ -134,6 +134,9 @@ def cmd_golden(a):
     workloads = {}
     for p in a.raw:
         name = p.rsplit("/", 1)[-1].removesuffix(".jsonl")
+        if name in workloads:
+            print(f"error: duplicate workload {name!r} from {p}", file=sys.stderr)
+            return 2
         workloads[name] = load_raw(p, keep_payload=a.keep_payload)
     with open(a.output, "w") as fh:
         json.dump({"driver": a.driver, "workloads": workloads}, fh, indent=0)

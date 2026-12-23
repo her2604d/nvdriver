@@ -2900,10 +2900,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     args.bdf = bdfs
     if args.acpi_pr3 and len(bdfs) > 1:
         ap.error("--acpi-pr3 supports a single --bdf (the SSDT powers only the first root port)")
-    taint = int(taint_file.read_text().strip())
-    if taint & 128:
-        print(f"ABORT: host kernel has oops taint bit set ({taint})")
-        return 1
+    try:  # the same check, and the same wording, as before each later step
+        check_oops_taint(taint_file, "the run directory is created")
+    except RuntimeError as exc:
+        ap.error(str(exc))
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
     # Phase A: every input is validated here, before any lock, build or unbind.

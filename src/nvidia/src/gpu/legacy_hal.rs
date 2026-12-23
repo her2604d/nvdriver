@@ -186,6 +186,20 @@ pub mod chip {
             }
         }
 
+        /// NUL-terminated `dev_err` text when this chip's runtime comes up without compute.
+        ///
+        /// The GP100 path starts neither FECS nor GPCCS, so nothing on the graphics runlist
+        /// ever runs: `nvidia-smi` works, but a CUDA program waits forever in
+        /// `cuDevicePrimaryCtxRetain` with no other sign of the reason (#1649).
+        pub const fn no_compute_log(self) -> Option<&'static [u8]> {
+            match self {
+                Self::Gp100 => Some(
+                    b"CUDA does not run on GP100 yet: nvidia-smi works, but creating a CUDA context hangs or fails because FECS and GPCCS are not started\0",
+                ),
+                _ => None,
+            }
+        }
+
         /// REA-verified 580.178.04 `(acr_hs_bundle, acr_sig_bundle)` pair for Maxwell/Pascal
         /// (`_nv016827rm`/`_nv016823rm` GM20x, `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
@@ -2992,6 +3006,30 @@ mod tests {
             chip::ChipId::Gm107.missing_firmware_log(),
             chip::ChipId::Gm204.missing_firmware_log()
         );
+    }
+
+    #[test]
+    fn only_gp100_logs_that_cuda_does_not_run() {
+        fn has(hay: &[u8], needle: &[u8]) -> bool {
+            hay.windows(needle.len()).any(|window| window == needle)
+        }
+        let msg = chip::ChipId::Gp100
+            .no_compute_log()
+            .expect("GP100 has no compute runtime");
+        assert_eq!(msg.last().copied(), Some(0));
+        assert_eq!(msg.iter().filter(|&&byte| byte == 0).count(), 1);
+        for needle in [&b"CUDA"[..], b"GP100", b"nvidia-smi works", b"hangs"] {
+            assert!(has(msg, needle), "log does not say {needle:?}");
+        }
+        for id in [
+            chip::ChipId::Gm107,
+            chip::ChipId::Gm200,
+            chip::ChipId::Gp102,
+            chip::ChipId::Gp104,
+            chip::ChipId::Gp107,
+        ] {
+            assert_eq!(id.no_compute_log(), None, "{id:?}");
+        }
     }
 
     struct MockBar0 {

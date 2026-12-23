@@ -43,7 +43,7 @@ struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
 struct drm_plane { int type; };
 struct drm_crtc_state { int unused; };
-struct drm_plane_state { void *crtc; struct drm_framebuffer *fb; unsigned int crtc_w, crtc_h; };
+struct drm_plane_state { void *crtc; struct drm_framebuffer *fb; unsigned int crtc_w, crtc_h; u32 src_x, src_y, src_w, src_h; };
 typedef struct { struct drm_plane_state plane; struct drm_crtc_state crtc; } nv_rs_drm_atomic_state_t;
 static int mock_prepare_scanout_rc = 0;
 static int mock_prepare_scanout_calls = 0;
@@ -164,3 +164,7 @@ class ImportedFramebufferTest(unittest.TestCase):
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join([MOCK, *callbacks, CASES]), text=True, check=True)
             subprocess.run([probe], cwd=directory, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

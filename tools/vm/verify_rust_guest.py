@@ -88,6 +88,16 @@ def main(argv=None):
             checks["target_kernel_ibt_flags"] = (
                 "-Z cf-protection=branch" in flags and "-C jump-tables=no" in flags
             )
+        if options & {"CONFIG_SLS=y", "CONFIG_MITIGATION_SLS=y"}:
+            # Later target-feature entries can disable an earlier hardening flag.
+            features = {}
+            for group in re.findall(r"(?:^|\s)-C\s*target-feature=([^\s]+)", args.build_flags or ""):
+                for flag in group.split(","):
+                    if flag.startswith(("+", "-")):
+                        features[flag[1:]] = flag[0] == "+"
+            checks["target_kernel_sls_flags"] = all(
+                features.get(name) for name in ("harden-sls-ret", "harden-sls-ijmp")
+            )
         if options & {"CONFIG_RETHUNK=y", "CONFIG_MITIGATION_RETHUNK=y"}:
             checks["no_naked_ret_under_rethunk"] = not re.search(mnemonic + r"retq?\b", assembly)
         if options & {"CONFIG_RETPOLINE=y", "CONFIG_MITIGATION_RETPOLINE=y"}:

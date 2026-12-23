@@ -1386,7 +1386,7 @@ fn s5_mode_validation_and_failsafe_downgrades() {
 }
 
 #[test]
-fn s5_vram_pool_ring_watermarks_cap_and_quarantine() {
+fn s5_vram_pool_watermarks_cap_and_quarantine() {
     // 1024 MiB cap -> 512 chunks of 2 MiB; HIGH_WATER = 256, LOW_WATER = 128.
     let mut pool = UvmPmmPool::new(1024);
     assert_eq!(pool.cap_chunks(), 512);
@@ -1416,7 +1416,7 @@ fn s5_vram_pool_ring_watermarks_cap_and_quarantine() {
     let mut popped = Vec::new();
     for i in 0..128u32 {
         let c = pool.pop_chunk().unwrap();
-        assert_eq!(c.slab_id, i + 1, "FIFO order");
+        assert_eq!(c.slab_id, i + 1, "lowest address first");
         popped.push(c);
     }
     assert_eq!(pool.free_count(), 128);
@@ -1428,7 +1428,7 @@ fn s5_vram_pool_ring_watermarks_cap_and_quarantine() {
     assert!(pool.needs_refill());
     assert_eq!(pool.refill_budget(), 256 - 127);
 
-    // Push 129 more chunks -> tests ring wrap-around past slot 256.
+    // Push 129 more chunks -> back to HIGH_WATER.
     for i in 0..129u32 {
         let id = 300 + i;
         assert_eq!(
@@ -5399,5 +5399,45 @@ fn s5_merge_2m_requires_pre_install_invalidate_in_fake_tree() {
     assert_eq!(
         map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k),
         Ok(MapResult::Mapped2M)
+    );
+}
+
+/// The pool hands out the lowest free chunk first, like stock's PMA: once a freed buffer's chunks are back in the
+/// pool, allocating it again yields the same chunks in the same order, whatever order they were freed in, as long as
+/// no lower chunk entered the pool in between (that one would go out first).
+#[test]
+fn uvm_pmm_pool_reallocation_gets_the_same_chunks_back() {
+    // Slab ids run against the addresses, so a pool ordered by `slab_id` fails here.
+    let chunk = |n: usize| {
+        VramChunk::new(
+            0,
+            (VRAM_POOL_HIGH_WATER - n) as u32,
+            (n as u64 + 1) * VA_BLOCK_SIZE,
+        )
+    };
+    let mut pool = UvmPmmPool::new(4096);
+    for i in 0..VRAM_POOL_HIGH_WATER {
+        assert_eq!(pool.push_refilled(chunk(i)), Ok(()));
+    }
+    let buffer = VRAM_POOL_HIGH_WATER / 2;
+    for stride in [1usize, 5, 77, 127] {
+        let held: Vec<VramChunk> = (0..buffer).map(|_| pool.pop_chunk().unwrap()).collect();
+        let want: Vec<VramChunk> = (0..buffer).map(chunk).collect();
+        assert_eq!(held, want, "before freeing with stride {stride}");
+        for i in 0..buffer {
+            let c = held[i * stride % buffer];
+            assert_eq!(
+                pool.release_in_use_chunk(c, FlushOutcome::Done),
+                ChunkReleaseAction::ReleaseToRm(c)
+            );
+            assert_eq!(pool.push_refilled(c), Ok(()));
+        }
+        assert_eq!(pool.free_count(), VRAM_POOL_HIGH_WATER);
+    }
+    let mut drained = Vec::new();
+    pool.drain_for_session_stop(|c| drained.push(c));
+    assert_eq!(
+        drained,
+        (0..VRAM_POOL_HIGH_WATER).map(chunk).collect::<Vec<_>>()
     );
 }

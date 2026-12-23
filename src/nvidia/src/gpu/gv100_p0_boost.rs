@@ -980,6 +980,32 @@ fn live_rail_supports_ndiv<R: RegisterIo>(regs: &mut R, target_ndiv: u16) -> boo
     }
 }
 
+#[inline]
+const fn vid_pwm_matches(v0: u32, v1: u32, period: u32, duty: u32) -> bool {
+    (v0 & 0x0fff) == (period & 0x0fff) && (v1 & 0x0fff) == (duty & 0x0fff)
+}
+
+#[inline]
+fn ldiv_matches<R: RegisterIo>(regs: &mut R, offset: u32, expected: u32) -> bool {
+    !is_bus_error(expected) && rd(regs, offset) == expected
+}
+
+fn ldivs_match_saved<R: RegisterIo>(regs: &mut R, saved: SavedP0State) -> bool {
+    ldiv_matches(regs, LDIV_0, saved.ldiv0) && ldiv_matches(regs, LDIV_1, saved.ldiv1)
+}
+
+fn vid_pwm_settled_at<R: RegisterIo>(regs: &mut R, period: u32, duty: u32) -> bool {
+    if is_bus_error(period) || is_bus_error(duty) {
+        return false;
+    }
+    let v1 = rd(regs, VID0_PWM_1);
+    if is_bus_error(v1) || (v1 & VID_PWM_TRIGGER) != 0 {
+        return false;
+    }
+    let v0 = rd(regs, VID0_PWM_0);
+    !is_bus_error(v0) && vid_pwm_matches(v0, v1, period, duty)
+}
+
 fn write_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     period: u32,
@@ -1009,7 +1035,7 @@ fn write_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
             if is_bus_error(v0) {
                 return VidWriteResult::PostWriteAmbiguous;
             }
-            if (v0 & 0x0fff) == target0 && (v1 & 0x0fff) == target1 {
+            if vid_pwm_matches(v0, v1, period, duty) {
                 return VidWriteResult::Applied;
             }
             return VidWriteResult::Unchanged;
@@ -1579,10 +1605,10 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     let ldiv_restored = if !failed[2] {
         let ok0 = !is_bus_error(saved.ldiv0)
             && regs.write32(LDIV_0, saved.ldiv0).is_ok()
-            && rd(regs, LDIV_0) == saved.ldiv0;
+            && ldiv_matches(regs, LDIV_0, saved.ldiv0);
         let ok1 = !is_bus_error(saved.ldiv1)
             && regs.write32(LDIV_1, saved.ldiv1).is_ok()
-            && rd(regs, LDIV_1) == saved.ldiv1;
+            && ldiv_matches(regs, LDIV_1, saved.ldiv1);
         ok0 && ok1
     } else {
         false
@@ -1642,7 +1668,15 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         }
     }
 
-    if vid_restored && ldiv_restored && naflls_confirmed {
+    // stock divergence SD-43: re-confirm both derived LDIVs and settled saved
+    // `VID0_PWM_0/1` after Phase 3 (including no-ramp restores) so post-Phase-2 or
+    // post-ramp drift, faults, or pending trigger bits cannot report `Restored`.
+    if vid_restored
+        && ldiv_restored
+        && naflls_confirmed
+        && ldivs_match_saved(regs, saved)
+        && vid_pwm_settled_at(regs, saved.vid_pwm0, saved.vid_pwm1)
+    {
         P0RestoreOutcome::Restored
     } else {
         P0RestoreOutcome::Incomplete
@@ -4395,5 +4429,289 @@ mod tests {
         assert_eq!(resolve_auto_open_loop_gpc_ndiv(None), 172);
         // A lower VBIOS boost clock is preserved unchanged.
         assert_eq!(resolve_auto_open_loop_gpc_ndiv(Some(160)), 160);
+    }
+
+    #[test]
+    fn restore_gv100_p0_reconfirms_ldivs_and_settled_vid_after_phase3_and_no_ramp() {
+        #[derive(Clone, Copy, Debug)]
+        enum FinalFault {
+            None,
+            ReadVal(u32, u32),
+            ReadErr(u32),
+        }
+
+        impl FinalFault {
+            fn intercept(self, offset: u32) -> Option<Result<u32, NvStatus>> {
+                match self {
+                    Self::None => None,
+                    Self::ReadVal(target, val) if offset == target => Some(Ok(val)),
+                    Self::ReadErr(target) if offset == target => Some(Err(NvStatus(0x56))),
+                    _ => None,
+                }
+            }
+        }
+
+        fn set_nafll_ndivs(gpu: &mut MockGv100, ndivs: [u16; 4]) {
+            for (i, &base) in NAFLLS.iter().enumerate() {
+                gpu.regs.insert(
+                    base + NAFLL_OFF_SW_FREQ_REQ,
+                    (u32::from(ndivs[i]) << 4) | NAFLL_SW_OVERRIDE_NDIV,
+                );
+            }
+        }
+
+        struct PostPhaseInjectIo {
+            inner: MockGv100,
+            arm_on_write_offset: u32,
+            arm_after_writes: usize,
+            seen_writes: usize,
+            armed: bool,
+            fault: FinalFault,
+        }
+
+        impl PostPhaseInjectIo {
+            fn new(
+                boot_ndiv: [u16; 4],
+                start_ndiv: [u16; 4],
+                start_ldiv: u32,
+                boot_duty: u32,
+            ) -> (Self, SavedP0State) {
+                let mut inner = MockGv100::new(BOOT0_GV100);
+                inner.regs.insert(VID0_PWM_0, P0_VID_PERIOD);
+                inner.regs.insert(VID0_PWM_1, boot_duty);
+                inner.regs.insert(LDIV_0, 0x8710_0001);
+                inner.regs.insert(LDIV_1, 0x8710_0002);
+                set_nafll_ndivs(&mut inner, boot_ndiv);
+                let saved = snapshot_gv100_p0_baseline(&mut inner).expect("baseline");
+                inner.regs.insert(LDIV_0, start_ldiv);
+                inner.regs.insert(LDIV_1, start_ldiv);
+                set_nafll_ndivs(&mut inner, start_ndiv);
+                (
+                    Self {
+                        inner,
+                        arm_on_write_offset: u32::MAX,
+                        arm_after_writes: 0,
+                        seen_writes: 0,
+                        armed: false,
+                        fault: FinalFault::None,
+                    },
+                    saved,
+                )
+            }
+
+            fn arm(&mut self, offset: u32, after_writes: usize, fault: FinalFault) {
+                self.arm_on_write_offset = offset;
+                self.arm_after_writes = after_writes;
+                self.seen_writes = 0;
+                self.armed = false;
+                self.fault = fault;
+            }
+
+            fn clear_fault(&mut self) {
+                self.arm_on_write_offset = u32::MAX;
+                self.seen_writes = 0;
+                self.armed = false;
+                self.fault = FinalFault::None;
+            }
+        }
+
+        impl RegisterIo for PostPhaseInjectIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.armed {
+                    if let Some(res) = self.fault.intercept(offset) {
+                        return res;
+                    }
+                }
+                self.inner.read32(offset)
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)?;
+                if offset == self.arm_on_write_offset {
+                    self.seen_writes += 1;
+                    if self.seen_writes >= self.arm_after_writes {
+                        self.armed = true;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let cases: [(&str, FinalFault); 12] = [
+            ("ldiv0 drift", FinalFault::ReadVal(LDIV_0, P0_LDIV_VAL)),
+            ("ldiv0 pri fault", FinalFault::ReadVal(LDIV_0, 0xbad0_0001)),
+            ("ldiv0 read err", FinalFault::ReadErr(LDIV_0)),
+            ("ldiv1 drift", FinalFault::ReadVal(LDIV_1, P0_LDIV_VAL)),
+            ("ldiv1 pri fault", FinalFault::ReadVal(LDIV_1, u32::MAX)),
+            ("ldiv1 read err", FinalFault::ReadErr(LDIV_1)),
+            (
+                "vid1 pending trigger",
+                FinalFault::ReadVal(VID0_PWM_1, 0x43 | VID_PWM_TRIGGER),
+            ),
+            ("vid1 duty drift", FinalFault::ReadVal(VID0_PWM_1, 0x3e)),
+            (
+                "vid1 pri fault",
+                FinalFault::ReadVal(VID0_PWM_1, 0xbadf_0043),
+            ),
+            ("vid0 period drift", FinalFault::ReadVal(VID0_PWM_0, 0x50)),
+            (
+                "vid0 pri fault with matching period",
+                FinalFault::ReadVal(VID0_PWM_0, 0xbad0_0000 | P0_VID_PERIOD),
+            ),
+            ("vid0 read err", FinalFault::ReadErr(VID0_PWM_0)),
+        ];
+
+        // 1) Phase 3 up-ramp from P8 idle `[74, 74, 74, 40]` -> `[74; 4]` (3 GPC writes: 56, 72, 74):
+        //    inject each fault/drift strictly AFTER the last Phase 3 NAFLL write!
+        for (label, fault) in cases {
+            let (mut io, saved) =
+                PostPhaseInjectIo::new([74; 4], [74, 74, 74, 40], P0_LDIV_VAL, 0x43);
+            io.arm(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, 3, fault);
+            assert_eq!(
+                restore_gv100_p0(&mut io, saved, |_| {}),
+                P0RestoreOutcome::Incomplete,
+                "post-Phase-3 {label} must return Incomplete"
+            );
+            assert!(
+                io.armed,
+                "post-Phase-3 {label} must arm after last ramp write"
+            );
+            // Clean retry after fault clears must succeed with unchanged `saved`.
+            io.clear_fault();
+            assert_eq!(
+                restore_gv100_p0(&mut io, saved, |_| {}),
+                P0RestoreOutcome::Restored,
+                "post-Phase-3 {label} clean retry must restore"
+            );
+        }
+
+        // 2) Unchanged no-ramp path (already at `[74; 4]`, 0 Phase 1/3 NAFLL writes):
+        //    Phase 1 reads 4 initial + 4 confirm = 8 NAFLL reads; Phase 3 writes 0; final confirm
+        //    performs 4 NAFLL reads (total = 12) before final LDIV and VID re-reads.
+        struct NoRampPostPhase2Io {
+            inner: MockGv100,
+            nafll_reads: usize,
+            arm_at_nafll_reads: usize,
+            fault: FinalFault,
+        }
+        impl RegisterIo for NoRampPostPhase2Io {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if NAFLLS.iter().any(|&b| offset == b + NAFLL_OFF_SW_FREQ_REQ) {
+                    self.nafll_reads += 1;
+                }
+                if self.nafll_reads >= self.arm_at_nafll_reads {
+                    if let Some(res) = self.fault.intercept(offset) {
+                        return res;
+                    }
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+        for (label, fault) in cases {
+            let (base_io, saved) = PostPhaseInjectIo::new([74; 4], [74; 4], 0x8710_0001, 0x43);
+            let mut io = NoRampPostPhase2Io {
+                inner: base_io.inner,
+                nafll_reads: 0,
+                arm_at_nafll_reads: 12,
+                fault,
+            };
+            io.inner.regs.insert(LDIV_1, saved.ldiv1);
+            assert_eq!(
+                restore_gv100_p0(&mut io, saved, |_| {}),
+                P0RestoreOutcome::Incomplete,
+                "no-ramp {label} must return Incomplete"
+            );
+            assert_eq!(
+                io.nafll_reads, 12,
+                "no-ramp {label} armed after final NAFLL reads"
+            );
+            io.fault = FinalFault::None;
+            assert_eq!(
+                restore_gv100_p0(&mut io, saved, |_| {}),
+                P0RestoreOutcome::Restored,
+                "no-ramp {label} clean retry must restore"
+            );
+        }
+
+        // 3) Transient saved trigger capture (`160 / 0x8000_0043` at `[74; 4]`) -> live clear to
+        //    `0x43` before `boost_gv100_p0(172)` -> `with_baseline` retains `0x8000_0043`:
+        //    unchanged `retained` must restore cleanly once live `VID0_PWM_1` is settled, while
+        //    a live-only pending trigger at final read still returns `Incomplete` and recovers
+        //    on retry with the same unchanged `retained` baseline.
+        let mut trigger_gpu = MockGv100::new(BOOT0_GV100);
+        trigger_gpu.regs.insert(VID0_PWM_0, P0_VID_PERIOD);
+        trigger_gpu.regs.insert(VID0_PWM_1, 0x43 | VID_PWM_TRIGGER);
+        trigger_gpu.regs.insert(LDIV_0, 0x8710_0001);
+        trigger_gpu.regs.insert(LDIV_1, 0x8710_0002);
+        set_nafll_ndivs(&mut trigger_gpu, [74; 4]);
+        let snapshot = snapshot_gv100_p0_baseline(&mut trigger_gpu).expect("snapshot");
+        assert_eq!(snapshot.vid_pwm1, 0x8000_0043);
+        trigger_gpu.regs.insert(VID0_PWM_1, 0x43);
+        let boosted = match boost_gv100_p0(&mut trigger_gpu, 172, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => saved,
+            other => panic!("expected boost success, got {other:?}"),
+        };
+        assert_eq!(boosted.vid_pwm1, 0x43);
+        let retained = boosted.with_baseline(snapshot);
+        assert_eq!(retained.vid_pwm1, 0x8000_0043);
+        // Immediate restore with unchanged `retained` (live settled at `0x43`) must succeed.
+        assert_eq!(
+            restore_gv100_p0(&mut trigger_gpu, retained, |_| {}),
+            P0RestoreOutcome::Restored
+        );
+        // Live-only final pending trigger returns `Incomplete`, then clears on retry with unchanged `retained`.
+        let mut live_pending_io = NoRampPostPhase2Io {
+            inner: trigger_gpu,
+            nafll_reads: 0,
+            arm_at_nafll_reads: 12,
+            fault: FinalFault::ReadVal(VID0_PWM_1, 0x43 | VID_PWM_TRIGGER),
+        };
+        assert_eq!(
+            restore_gv100_p0(&mut live_pending_io, retained, |_| {}),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!(live_pending_io.nafll_reads, 12);
+        live_pending_io.fault = FinalFault::None;
+        assert_eq!(
+            restore_gv100_p0(&mut live_pending_io, retained, |_| {}),
+            P0RestoreOutcome::Restored
+        );
+
+        // 4) Clean no-ramp positive control & bus-error saved baseline rejection (no field replacement):
+        let (mut clean_io, saved) = PostPhaseInjectIo::new([74; 4], [74; 4], 0x8710_0001, 0x43);
+        clean_io.inner.regs.insert(LDIV_1, saved.ldiv1);
+        assert_eq!(
+            restore_gv100_p0(&mut clean_io, saved, |_| {}),
+            P0RestoreOutcome::Restored
+        );
+        for bad_saved in [
+            SavedP0State {
+                vid_pwm0: 0xbad0_00a0,
+                ..saved
+            },
+            SavedP0State {
+                vid_pwm1: 0xbad0_0043,
+                ..saved
+            },
+            SavedP0State {
+                ldiv0: 0xbad0_0001,
+                ..saved
+            },
+            SavedP0State {
+                ldiv1: 0xbad0_0001,
+                ..saved
+            },
+        ] {
+            let (mut bad_io, _) = PostPhaseInjectIo::new([74; 4], [74; 4], 0x8710_0001, 0x43);
+            bad_io.inner.regs.insert(LDIV_1, saved.ldiv1);
+            assert_eq!(
+                restore_gv100_p0(&mut bad_io, bad_saved, |_| {}),
+                P0RestoreOutcome::Incomplete,
+                "bus-error saved baseline must return Incomplete"
+            );
+        }
     }
 }

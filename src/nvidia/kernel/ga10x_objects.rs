@@ -475,6 +475,16 @@ impl Objects {
             .map(|c| c.process)
     }
 
+    /// A live channel with a system-memory error notifier in `slot`, for host tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn test_add_backed_chan(&mut self, slot: usize, client: u32, chid: u32) {
+        let c = &mut self.chan[slot];
+        (c.client, c.handle, c.chid) = (client, 0xc36f_0000 + chid, chid);
+        (c.err, c.err_mem, c.err_size) = (1, 0x3000 + chid, 64);
+        c.alloc_seq = 1 + slot as u64;
+        self.note_chan_used(slot);
+    }
+
     pub(crate) fn chid_used(&self, i: usize) -> bool {
         i < CHIDS && self.chids[i / 64] >> (i % 64) & 1 != 0
     }

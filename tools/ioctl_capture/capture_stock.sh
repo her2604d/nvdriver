@@ -103,6 +103,10 @@ run)
         echo "invalid capture name: $name"; exit 2 ;;
     esac
     [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
+    case "${NV_CAPTURE_UVM_ABI:-}" in
+        ""|580|620) ;;
+        *) echo "NV_CAPTURE_UVM_ABI must be 580 or 620 when supplied" >&2; exit 2 ;;
+    esac
     mkdir -p "$CAPTURE_ROOT" "$BUILD_ROOT"
     SHIM_DIR=$(mktemp -d "$BUILD_ROOT/run.XXXXXX") || {
         echo "could not create a private preload build directory" >&2

@@ -1427,8 +1427,8 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     o.u8(0x4c, 0xff)?;
     o.u8(0x58, 1)?;
     o.u8(0x88, 0xff)?;
-    // Sub-group 1 after the 32 slots: BIT 'P' slot 0x4c (5-byte entries: type, u16
-    // weight FXP8.8 -> FXP4.12). Sub-group 2: slot 0x44 (count only; empty here). [O]
+    // The current subset builds subgroup 1 from BIT 'P' slot 0x4c (5-byte entries:
+    // type, u16 weight FXP8.8 -> FXP4.12).
     let sub = 0xa0 + 32 * 0x1e0;
     let rel = vb.table(0x4c)?;
     let (rhs, res, rn) = (
@@ -1450,9 +1450,11 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     o.u16(sub + 4, rn as u16)?;
     o.u32(sub + 8, if rn == 32 { u32::MAX } else { (1u32 << rn) - 1 })?;
     let sub2 = sub + 0x10 + 32 * 0x30;
-    let empty = vb.table(0x44)?;
+    // Stock _nv013040rm takes subgroup 2 records from the tail of PWR_POLICY.
+    // Falcon 0x17a0f reads the E32 slot count at subgroup +4. This encoder
+    // emits an empty subgroup 2, so its slot count is zero.
     o.u32(sub2, 0x01 | 0xff << 8 | 0xff << 16)?;
-    o.u16(sub2 + 4, u16::from(vb.b(empty + 3)?)) // [O] count only
+    o.u16(sub2 + 4, 0)
 }
 
 /// Power Policy 3.x uses this entry type's low nibble as the class. Stock builds the class

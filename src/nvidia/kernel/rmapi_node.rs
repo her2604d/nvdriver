@@ -3954,6 +3954,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             // A record from an earlier activation must not survive a failed read below.
             facts.perf_test_spec = None;
             facts.vbios_fan_cooler_built = None;
+            facts.volt_legacy_block = None;
             let mut vbios_pwr_limits = None;
             // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
@@ -4108,12 +4109,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd)
                         });
                         decoded_thermal_device = decode_vbios_thermal_device(|addr| {
-                            let v = acpi_cache.read32(addr, acpi_fetch);
-                            if acpi_cache.take_read_failure() {
-                                None
-                            } else {
-                                Some(v)
-                            }
+                            acpi_cache.try_read32(addr, acpi_fetch)
                         })
                         .or_else(|| decode_vbios_thermal_device(try_rd));
                         let acpi_fan_coolers =
@@ -4128,6 +4124,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         facts.vbios_fan_cooler_built = acpi_fan_coolers.or_else(|| {
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd)
                         });
+                        if facts.vbios_volt3x_built == Some(false) {
+                            facts.volt_legacy_block =
+                                nv_rs_core::rmapi::nvml_ctrl::read_prom_volt_legacy_block(
+                                    |addr| acpi_cache.try_read32(addr, acpi_fetch),
+                                    try_rd,
+                                );
+                        }
                     }
                 }
                 if bios.is_none() {
@@ -4149,6 +4152,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.vbios_ina3221 =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
                 }
+            }
+            if facts.vbios_volt3x_built == Some(false) && facts.volt_legacy_block.is_none() {
+                facts.volt_legacy_block =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_volt_legacy_block(try_rd, try_rd);
             }
             if let Some(limits) = vbios_pwr_limits {
                 facts.set_vbios_pwr_limits(limits);
@@ -4470,18 +4477,20 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_create_vas(gpu_id: u32) -> Option<(u64, u64, u64)> {
+pub(crate) unsafe fn uvm_hw_create_vas(
+    gpu_id: u32,
+) -> Result<Option<(u64, u64, u64)>, nv_rs_abi::NvStatus> {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let (lifetime, engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine(gpu_id)?;
-        let (pde3, pde0) = engine.uvm_create_vas()?;
-        Some((pde3, pde0, lifetime))
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_create_vas(gpu_id)
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64, u64)> {
-    None
+pub(crate) unsafe fn uvm_hw_create_vas(
+    _gpu_id: u32,
+) -> Result<Option<(u64, u64, u64)>, nv_rs_abi::NvStatus> {
+    Ok(None)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

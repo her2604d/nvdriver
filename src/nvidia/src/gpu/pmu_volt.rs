@@ -1185,10 +1185,10 @@ pub fn write_volt_rail_logic_entry(buf: &mut [u8; VOLT_RAIL_ENTRY_BYTES], boot_u
     le::set::u16(buf, 0x0a, 0xffff); // ovLimitVfeEquIdx
     le::set::u16(buf, 0x0c, 0xffff); // vminLimitVfeEquIdx
     le::set::u16(buf, 0x0e, 0xffff); // voltMarginLimitVfeEquIdx
-    buf[0x10] = 0x00; // voltDevIdxDefault = 0 ([obj + 0x09])
-    buf[0x11] = 0x00; // voltDevIdxBoot = 0 ([obj + 0x0b], looked up by VOLT_LOAD 0x24d34)
+    buf[0x10] = 0x00; // leakagePwrEquIdx = 0 ([obj + 0x09])
+    buf[0x11] = 0x00; // voltDevIdxDefault = 0 ([obj + 0x0b], looked up by VOLT_LOAD 0x24d34)
     buf[0x12] = 0xff; // voltDevIdxIpcVmin = INVALID ([obj + 0x0c])
-    buf[0x13] = 0xff; // leakagePwrEquIdx = INVALID ([obj + 0x0a])
+    buf[0x13] = 0xff; // dynamicPwrEquIdx = 0xff sentinel ([obj + 0x0a])
                       // _nv060754rm (`0x9cebf4..0x9cec40`) + PMU `voltRailConstruct_0x25b92` (`0x25c1d`):
                       // +0x14 clkDomainsProgMask = 0, +0x18 voltDevMask = bit 0 (imported into [pRail+0x10]),
                       // +0x1c clkDomainsMask = 0, +0x20..+0x38 voltDeltauV[6] = 0.

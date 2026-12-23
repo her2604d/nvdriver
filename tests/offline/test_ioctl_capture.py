@@ -102,6 +102,71 @@ def _make_rm_alloc_48_record(dev: str, cls: int, size: int, status: int) -> dict
 
 
 class IoctlCaptureTests(unittest.TestCase):
+    def test_event_payload_masks_only_opaque_data(self) -> None:
+        masks = replay_diff.load_field_masks()
+        for cls in (0x05, 0x79):
+            stock = dict(kind="alloc", status=0, pout="00" * 24, **{"class": cls})
+            ours = dict(stock, pout="00" * 16 + "ff" * 8)
+            self.assertEqual(replay_diff.compare_step_payload(stock, ours, masks), (16, 16, [], []))
+            ours["pout"] = "00" * 15 + "ff" * 9
+            compared, matched, diffs, volatile = replay_diff.compare_step_payload(stock, ours, masks)
+            self.assertEqual((compared, matched, volatile), (16, 15, []))
+            self.assertEqual([diff["offset"] for diff in diffs], [15])
+
+    def test_capture_implicit_event_params(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "events.c"
+            source.write_text("""
+#include "nv_ioctl_capture.c"
+
+ssize_t readlink(const char *path, char *buf, size_t n) {
+    (void)path;
+    return snprintf(buf, n, "/dev/nvidiactl");
+}
+static int reply(int fd, unsigned long req, ...) {
+    (void)fd;
+    (void)req;
+    va_list ap;
+    va_start(ap, req);
+    unsigned char *top = va_arg(ap, void *);
+    va_end(ap);
+    uint64_t ptr;
+    memcpy(&ptr, top + 16, 8);
+    if (ptr) *(unsigned char *)(uintptr_t)ptr = 0xa5;
+    return 0;
+}
+static void alloc(unsigned size, uint32_t cls, uint32_t len, uint64_t ptr) {
+    unsigned char top[48] = {0};
+    if (ptr) *(unsigned char *)(uintptr_t)ptr = 0x5a;
+    memcpy(top + 12, &cls, 4);
+    memcpy(top + 16, &ptr, 8);
+    memcpy(top + (size == 48 ? 32 : 24), &len, 4);
+    ioctl(7, (size << 16) | ('F' << 8) | 0x2b, (void *)top);
+}
+int main(void) {
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = reply;
+    unsigned char params[32];
+    memset(params, 0x5a, sizeof params);
+    uint64_t ptr = (uintptr_t)params;
+    alloc(32, 0x05, 0, ptr);
+    alloc(48, 0x79, 0, ptr);
+    alloc(48, 0x79, 4, ptr);
+    alloc(48, 0x80, 0, ptr);
+    alloc(48, 0x05, 0, 0);
+}
+""")
+            probe = root / "events"
+            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools/ioctl_capture"),
+                            "-o", str(probe), str(source), "-ldl", "-pthread"], check=True)
+            trace = root / "events.jsonl"
+            subprocess.run([str(probe)], env=dict(os.environ, NV_CAPTURE_OUT=str(trace)), check=True)
+            rows = [json.loads(line) for line in trace.read_text().splitlines()]
+            for field, first in (("pin", "5a"), ("pout", "a5")):
+                block = first + "5a" * 23
+                self.assertEqual([row.get(field) for row in rows], [block, block, block[:8], None, None])
+
     def test_multi_gpu_node_kind_and_step_decoding(self) -> None:
         self.assertEqual(replay_diff.node_kind("/dev/nvidiactl"), "ctl")
         self.assertEqual(replay_diff.node_kind("/dev/nvidia0"), "gpu")
@@ -450,6 +515,23 @@ int main(void) {
             )
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
+
+    def test_golden_rejects_duplicate_workload_names_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            output = root / "golden.json"
+            output.write_text("previous golden")
+            args = ["golden"]
+            for index in range(2):
+                raw = root / str(index) / "sample.jsonl"
+                raw.parent.mkdir()
+                raw.write_text(json.dumps(_make_rm_control_record("/dev/nvidiactl", 0x20800101, 16, index)))
+                args.append(str(raw))
+            error = io.StringIO()
+            with redirect_stderr(error):
+                self.assertEqual(replay_diff.main([*args, "-o", str(output)]), 2)
+            self.assertIn("duplicate workload 'sample'", error.getvalue())
+            self.assertEqual(output.read_text(), "previous golden")
 
     def test_controls_cli_reproduces_stock_table(self) -> None:
         capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"

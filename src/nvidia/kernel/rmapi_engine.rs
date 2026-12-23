@@ -4927,10 +4927,10 @@ impl LiveEngine {
             self.flush_bus();
             return Some((pde, pde));
         }
-        let pde3 = self.alloc_vram(0x1000, 0x1000)?;
-        let pde2 = self.alloc_vram(0x1000, 0x1000)?;
-        let pde1 = self.alloc_vram(0x1000, 0x1000)?;
-        let pde0 = self.alloc_vram(0x2000, 0x1000)?;
+        // One block for the four levels: a full arena then takes nothing, where separate pages
+        // would leave the ones it still had allocated with no owner.
+        let pde0 = self.alloc_vram(0x5000, 0x1000)?;
+        let (pde1, pde2, pde3) = (pde0 + 0x2000, pde0 + 0x3000, pde0 + 0x4000);
         self.pramin_zero(pde3, 0x1000);
         self.pramin_zero(pde2, 0x1000);
         self.pramin_zero(pde1, 0x1000);
@@ -12361,6 +12361,13 @@ impl Engine for LiveEngine {
         // - Runlist 5: NVENC2 (0x1d)
         // - Runlists 6..=12: CE2..CE8 (0x0b..=0x11)
         match engine {
+            // GP100 starts no video falcon (only the GV100 path loads NVDEC and NVENC firmware),
+            // so a channel bound to one of these runlists would never run. Refuse the bind.
+            0x13 | 0x1b..=0x1d
+                if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100)) =>
+            {
+                None
+            }
             // Maxwell: CE2 (engine 11) is GRCE and shares runlist 0 with GR0.
             11 if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) => Some(0),
             9..=17
@@ -13503,6 +13510,24 @@ impl LiveEnginePool {
                 .ok()?;
         }
         Some((engine.uvm_lifetime, engine))
+    }
+
+    /// Page directory of a new UVM address space, as `(pde3, pde0, lifetime)`. `Ok(None)`: the GPU
+    /// has no live engine, so there is no hardware directory. `NO_MEMORY`: the engine's internal
+    /// VRAM arena is full, and nothing was taken from it.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn uvm_create_vas(
+        &mut self,
+        gpu_id: u32,
+    ) -> Result<Option<(u64, u64, u64)>, NvStatus> {
+        let Some((lifetime, engine)) = self.uvm_engine(gpu_id) else {
+            return Ok(None);
+        };
+        if engine.pci.is_null() {
+            return Ok(None);
+        }
+        let (pde3, pde0) = engine.uvm_create_vas().ok_or(status::NO_MEMORY)?;
+        Ok(Some((pde3, pde0, lifetime)))
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -18129,6 +18154,37 @@ mod tests {
         eng.gpu_id = 0x100;
         eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
         eng
+    }
+
+    /// GP100 loads no NVDEC or NVENC firmware: a bind to one of them is refused, not mapped to the
+    /// GV100 runlist numbers. GR0 and SEC2 keep their runlists, and so do other chips.
+    #[test]
+    fn gp100_refuses_video_engine_runlists() {
+        let mut eng = LiveEngine::new();
+        const VIDEO: [(u32, u32); 4] = [(0x13, 1), (0x1b, 2), (0x1c, 4), (0x1d, 5)];
+        const OTHER: [(u32, u32); 2] = [(0x01, 0), (0x26, 3)];
+
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        for (engine, _) in VIDEO {
+            assert_eq!(eng.engine_runlist(0, engine), None, "engine {engine:#x}");
+        }
+        for (engine, runlist) in OTHER {
+            assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "engine {engine:#x}");
+        }
+
+        for mode in [
+            EngineArchMode::VoltaGv100,
+            EngineArchMode::Maxwell(ChipId::Gm200),
+            EngineArchMode::Pascal(ChipId::Gp102),
+            EngineArchMode::Pascal(ChipId::Gp104),
+            EngineArchMode::Pascal(ChipId::Gp106),
+            EngineArchMode::Pascal(ChipId::Gp107),
+        ] {
+            eng.arch_mode = mode;
+            for (engine, runlist) in VIDEO.into_iter().chain(OTHER) {
+                assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "{mode:?} {engine:#x}");
+            }
+        }
     }
 
     fn mock_writes_to(reg: u64) -> Vec<u32> {
@@ -25626,6 +25682,7 @@ mod tests {
                 engine.vram_cursor = 0x1200_0000;
                 engine.runlist_bufs[0] = [0x4_0000, 0x6_0000];
                 crate::rmapi_node::uvm_hw_create_vas(GPU)
+                    .unwrap()
                     .map(|(pde3, pde0, _)| (pde3, pde0))
                     .unwrap()
             };
@@ -25798,6 +25855,60 @@ mod tests {
         }
     }
 
+    /// With a full internal arena the interface creates no address space, instead of one without a
+    /// page directory, and the arena keeps the pages it still had. With one page more it works, and
+    /// so does a GPU without a live engine, which has no hardware directory.
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_address_space_create_fails_when_the_internal_arena_is_full() {
+        use crate::uvm_interface_ffi::{nv_rs_uvm_iface_address_space_create, test_iface_registry};
+        use nv_rs_core::uvm::interface_abi::UvmGpuAddressSpaceInfo;
+
+        const GPU: u32 = UvmFfiFixture::GPU_ID;
+        const FLOOR: u64 = 0x1000_0000;
+        for arch_mode in [EngineArchMode::VoltaGv100, EngineArchMode::Pascal(ChipId::Gp100)] {
+            let mock = MockPraminGuard::install();
+            let fixture = UvmFfiFixture::new();
+            let (_, device, _) = fixture.create_vas_with_parents(0x2000_0000, 0x2000_1000);
+            let create = || {
+                let mut vas = 0u64;
+                let mut info: UvmGpuAddressSpaceInfo = unsafe { core::mem::zeroed() };
+                let rc = unsafe {
+                    nv_rs_uvm_iface_address_space_create(device, 0, 1 << 49, false, &mut vas, &mut info)
+                };
+                (rc, vas)
+            };
+            let (rc, vas) = create();
+            assert_eq!(rc, status::OK.0);
+            let roots = |vas| {
+                let (_, _, pde3, pde0) = unsafe { test_iface_registry() }.vas_hw_info(vas).unwrap();
+                (pde3, pde0)
+            };
+            assert_eq!(roots(vas), (0, 0));
+
+            let set_cursor = |cursor: u64| unsafe {
+                let engine = &mut (*fixture.pool).engines[0];
+                engine.active = true;
+                engine.gpu_id = GPU;
+                engine.pci = mock.pci();
+                engine.arch_mode = arch_mode;
+                engine.vram_floor = FLOOR;
+                engine.vram_cursor = cursor;
+            };
+            let cursor = || unsafe { (*fixture.pool).engines[0].vram_cursor };
+            // Four of the five pages a directory needs.
+            set_cursor(FLOOR + 0x4000);
+            assert_eq!(create(), (status::NO_MEMORY.0, 0));
+            assert_eq!(cursor(), FLOOR + 0x4000);
+
+            set_cursor(FLOOR + 0x5000);
+            let (rc, vas) = create();
+            assert_eq!(rc, status::OK.0);
+            assert_eq!(cursor(), FLOOR);
+            assert_eq!(roots(vas), (FLOOR + 0x4000, FLOOR));
+        }
+    }
+
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
     fn uvm_native_va_space_rejects_operations_after_engine_restart() {
@@ -25821,7 +25932,7 @@ mod tests {
             engine.arch_mode = EngineArchMode::VoltaGv100;
             engine.vram_floor = 0x1000_0000;
             engine.vram_cursor = 0x1200_0000;
-            crate::rmapi_node::uvm_hw_create_vas(GPU).unwrap()
+            crate::rmapi_node::uvm_hw_create_vas(GPU).unwrap().unwrap()
         };
         let (pde3, pde0, first_lifetime) = start();
         let vas = fixture.create_vas(pde3, pde0);
