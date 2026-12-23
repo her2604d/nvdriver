@@ -16976,6 +16976,11 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu)?.engine_runlist(gpu, engine)
     }
 
+    fn supports_gp107_cuda_boost(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|engine| engine.supports_gp107_cuda_boost(gpu))
+    }
+
     fn uses_gp107_ramfc(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some_and(|engine| engine.uses_gp107_ramfc(gpu))
     }
