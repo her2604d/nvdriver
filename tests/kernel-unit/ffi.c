@@ -1153,3 +1153,13 @@ int nv_rs_pci_link_restore_target_and_retrain(void *pci, u32 gpu_tls, u32 upstre
         return -EINVAL;
     return 0;
 }
+
+void nv_rs_pci_pramin_lock(void *pci) { (void)pci; }
+void nv_rs_pci_pramin_unlock(void *pci) { (void)pci; }
+u32 nv_rs_runtime_request_clock(void *pci, u32 client, u32 handle, u32 flags,
+                                u32 duration, bool destroy, bool wait_sync)
+{
+    (void)pci; (void)client; (void)handle; (void)flags; (void)duration;
+    (void)destroy; (void)wait_sync;
+    return 0x56;
+}
