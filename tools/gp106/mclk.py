@@ -165,7 +165,11 @@ def load_elf(path):
             data, base = sections[name], BASES[name]
             for offset, info, addend in struct.iter_unpack("<QQq", blob):
                 kind, target = info & 0xffffffff, symbols[info >> 32]
-                if target is None or kind == 0:
+                if kind == 0:
+                    continue
+                if kind not in (1, 2, 4, 10, 11, 24):
+                    raise SystemExit(f"unsupported relocation {kind} in {name}")
+                if target is None:
                     continue
                 if kind == 1:
                     struct.pack_into("<Q", data, offset, (target + addend) & MASK64)
@@ -175,10 +179,8 @@ def load_elf(path):
                     struct.pack_into("<I", data, offset, target + addend)
                 elif kind == 11:
                     struct.pack_into("<i", data, offset, target + addend)
-                elif kind == 24:  # R_X86_64_PC64
+                else:  # 24: R_X86_64_PC64
                     struct.pack_into("<q", data, offset, target + addend - (base + offset))
-                else:
-                    raise SystemExit(f"unsupported relocation {kind} in {name}")
     except ELFError as error:
         raise MissingPrerequisite(f"{path}: {error}") from error
     except (IndexError, struct.error, UnicodeDecodeError, ValueError) as error:
@@ -209,7 +211,17 @@ class Oracle:
         self.system = OBJ + 0x4000
         self.platform = OBJ + 0x5000
         # _nv029077rm is an 8-byte global holding the global RM/system pointer.
-        self.cpu.mem_write(self.by_name["_nv029077rm"], struct.pack("<Q", self.system))
+        # Reject a reference whose symbol points outside every mapped section
+        # before the first mem_write: that is an unusable reference (SKIP/2),
+        # not an Unicorn failure escaping the prerequisite handler.
+        global_address = self.by_name.get("_nv029077rm")
+        if global_address is None:
+            raise MissingPrerequisite(f"{self.path}: missing _nv029077rm symbol")
+        if not any(base <= global_address and global_address + 8 <= base + len(self.sections[name])
+                   for name, base in BASES.items()):
+            raise MissingPrerequisite(
+                f"{self.path}: _nv029077rm at {global_address:#x} is outside the mapped sections")
+        self.cpu.mem_write(global_address, struct.pack("<Q", self.system))
         self.cpu.mem_write(self.system + 0x208, struct.pack("<Q", self.platform))
         self.cpu.mem_write(self.platform + 0x65, b"\x01")
         self.install_handlers()
@@ -315,18 +327,22 @@ def witness_from_trace(path):
     """
     import re
     pat = re.compile(r"^([RW]) 4 ([0-9.]+) \d+ (0x[0-9a-fA-F]+) (0x[0-9a-fA-F]+)(?=\s|$)")
-    access = re.compile(r"^[RW] 4\s")
-    # Address-only parse for an access line whose strict value or map-ID token
-    # is malformed: the window check must run before deciding the line makes the
-    # witness bad. The map-ID field is accepted as any token so a bad map ID
-    # cannot hide an in-window address from this check.
-    address_only = re.compile(r"^[RW] 4\s+\S+\s+\S+\s+(0x[0-9a-fA-F]+)\b")
+    # Any numeric width is recognized by the filters so an in-window access of
+    # another width cannot slip through the width-4 strict parser unnoticed.
+    access = re.compile(r"^[RW] \d+\s")
+    # Address-only parse for an access line whose strict width, value or map-ID
+    # token is malformed: the window check must run before deciding the line
+    # makes the witness bad. The map-ID field is accepted as any token so a bad
+    # map ID cannot hide an in-window address from this check.
+    address_only = re.compile(r"^[RW] \d+\s+\S+\s+\S+\s+(0x[0-9a-fA-F]+)\b")
     phase = None
     rows = []
     complete = False
     well_formed = True
     offsets = {0x88150, 0x8b980, 0x8b900, 0x88a10, 0x88a20}
-    with path.open(errors="ignore") as stream:
+    # Decode errors must not be dropped: "ignore" could glue bytes into a valid
+    # looking value; "replace" leaves a marker that fails the strict parser.
+    with path.open(errors="replace") as stream:
         for line in stream:
             if line.startswith("MARK "):
                 if "workload start" in line:

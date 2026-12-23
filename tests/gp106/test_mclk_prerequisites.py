@@ -168,6 +168,34 @@ class MclkPrerequisiteTests(unittest.TestCase):
             valid.write_bytes(minimal_elf())
             oracle.load_elf(valid)
 
+            # An unsupported relocation kind is an error even when its symbol is
+            # undefined: validate the kind before skipping an unresolved target.
+            symtab = b"\x00" * 24 + struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)
+            unknown = Path(work) / "unknown-reloc.o"
+            unknown.write_bytes(minimal_elf(
+                symtab=symtab, rela_text=struct.pack("<QQq", 0, (1 << 32) | 999, 0)))
+            with self.assertRaises(SystemExit):
+                oracle.load_elf(unknown)
+            # Kind zero stays a no-op even with an unresolved target.
+            none = Path(work) / "none-reloc.o"
+            none.write_bytes(minimal_elf(
+                symtab=symtab, rela_text=struct.pack("<QQq", 0, (1 << 32) | 0, 0)))
+            oracle.load_elf(none)
+
+    def test_global_symbol_outside_mapped_sections_is_a_prerequisite_gap(self):
+        oracle = load_oracle()
+        if oracle.ELFFile is None or oracle.Uc is None:
+            self.skipTest("pyelftools/unicorn not available")
+        with tempfile.TemporaryDirectory() as work:
+            # .data is 8 bytes but _nv029077rm has st_value 0x1000, so writing
+            # the 8-byte global would target unmapped memory.
+            symtab = b"\x00" * 24 + struct.pack("<IBBHQQ", 1, 0x10, 0, 2, 0x1000, 8)
+            bad = Path(work) / "global-outside.o"
+            bad.write_bytes(minimal_elf(data=b"\x00" * 8,
+                                        strtab=b"\x00_nv029077rm\x00", symtab=symtab))
+            with self.assertRaises(oracle.MissingPrerequisite):
+                oracle.Oracle(bad)
+
 
     def test_witness_requires_the_closing_seq_trigger(self):
         oracle = load_oracle()
@@ -250,6 +278,37 @@ class MclkPrerequisiteTests(unittest.TestCase):
                 "R 4 1.25 bad 0x%x 0xZZZZ" % (base + 0x88150),
                 "W 4 1.3 1 0x%x 0x00000000" % (base + 0x137300),
             ]) + "\n")
+            rows, complete, well_formed = oracle.witness_from_trace(path)
+        self.assertTrue(complete)
+        self.assertFalse(well_formed)
+        self.assertEqual(rows, [["R", 0x88150, 0xE0000195],
+                                ["W", 0x88150, 0xE0000195]])
+
+        # An in-window access of another width must also invalidate the witness.
+        for width_line in ("R 8 1.25 1 0x%x 0x0000000000000000" % (base + 0x88150),
+                           "W 1 1.25 1 0x%x 0x00" % (base + 0x88150)):
+            with tempfile.TemporaryDirectory() as work:
+                path = Path(work) / "mmiotrace.txt"
+                path.write_text("\n".join(head + [
+                    width_line,
+                    "W 4 1.3 1 0x%x 0x00000000" % (base + 0x137300),
+                ]) + "\n")
+                rows, complete, well_formed = oracle.witness_from_trace(path)
+            self.assertTrue(complete)
+            self.assertFalse(well_formed, width_line)
+            self.assertEqual(rows, [["R", 0x88150, 0xE0000195],
+                                    ["W", 0x88150, 0xE0000195]])
+
+        # A UTF-8 decode error inside a value must not be dropped (which could
+        # glue the bytes into a valid-looking value): "replace" keeps a marker
+        # that the strict parser rejects and the in-window check flags.
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "mmiotrace.txt"
+            with path.open("wb") as stream:
+                stream.write(("\n".join(head) + "\n").encode())
+                stream.write(("R 4 1.3 1 0x%x " % (base + 0x88150)).encode())
+                stream.write(b"0xe0000\xff195\n")
+                stream.write(("W 4 1.4 1 0x%x 0x00000000\n" % (base + 0x137300)).encode())
             rows, complete, well_formed = oracle.witness_from_trace(path)
         self.assertTrue(complete)
         self.assertFalse(well_formed)
