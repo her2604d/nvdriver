@@ -14,6 +14,19 @@ struct nv_rs_irq_ops;
 struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t live_fan_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void nv_rs_live_fan_lock_acquire(void)
+{
+    if (pthread_mutex_lock(&live_fan_lock))
+        abort();
+}
+
+void nv_rs_live_fan_lock_release(void)
+{
+    if (pthread_mutex_unlock(&live_fan_lock))
+        abort();
+}
 
 size_t nv_rs_gpu_registry_lock(void)
 {
@@ -673,6 +686,12 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32, u64 token, u64 start, u64 count, u64 *out
     for (u64 i = 0; i < count; i++)
         out[i] = token + (start + i) * 0x1000;
     return 0;
+}
+/* The same contiguous addresses as the batch above, in one answer. */
+u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu, u64 token, u64 start, u64 count, u64 *base)
+{
+    (void)count;
+    return nv_rs_rmapi_os_page_dma_batch(gpu, token, start, 1, base);
 }
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_peek_batch, u32, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_match_offset, u64, u64, u64 *)

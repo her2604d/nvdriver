@@ -5,11 +5,12 @@ Compiles the exact production functions extracted from `kernel-open/nvidia/rmapi
 `nv_rs_dev_translating_domain`, `nv_rs_dev_iommu_is_amd_vi`,
 `nv_rs_dev_has_amdv1_8k_iommu`, `nv_rs_sg_amdv1_nl7_bytes`, `nv_rs_rmapi_dma_sg_table_pages`,
 `nv_rs_rmapi_dma_try_pad_amdv1_sgt`, `nv_rs_rmapi_dma_drop_sgt_locked`,
-`nv_rs_rmapi_dma_load_segments`, `nv_rs_rmapi_dma_map_whole`,
+`nv_rs_rmapi_dma_span_base`, `nv_rs_rmapi_dma_load_segments`, `nv_rs_rmapi_dma_map_whole`,
 `nv_rs_rmapi_dma_single_sg_base`, `nv_rs_rmapi_dma_unmap_whole_discard`,
 `nv_rs_dma_sg_walk_start`, `nv_rs_dma_sg_walk_next`, `nv_rs_dma_sync_range`,
-`nv_rs_dma_check_needs_sync`, `nv_rs_rmapi_os_page_dma`,
-`nv_rs_rmapi_os_page_dma_batch` and their cleanup) against minimal host stubs, under both
+`nv_rs_dev_dma_skip_sync_safe`, `nv_rs_dma_check_needs_sync`,
+`nv_rs_dma_check_whole_sg_sync`, `nv_rs_rmapi_os_page_dma`,
+`nv_rs_rmapi_os_page_dma_batch`, `nv_rs_rmapi_os_dma_single_seg` and their cleanup) against minimal host stubs, under both
 `CONFIG_IOMMU_API` and non-IOMMU builds. The scatterlist stub chains its tables
 as Linux does, so code that steps from entry to entry without `sg_next()` fails.
 """
@@ -154,12 +155,16 @@ struct device {
     struct iommu_domain *domain;
     int refs; /* taken by nv_rs_rmapi_gpu_device_get() */
     struct pci_dev *pci;
+    bool skip_sync; /* the kernel's skip-sync flag */
 };
 struct pci_dev {
     unsigned int untrusted : 1;
 };
 #define dev_is_pci(d) ((d)->pci != NULL)
 #define to_pci_dev(d) ((d)->pci)
+#define NV_RS_HAVE_DMA_DEV_NEED_SYNC 1
+static inline bool dma_dev_need_sync(const struct device *dev) { return !dev->skip_sync; }
+static inline bool is_swiotlb_force_bounce(struct device *dev) { (void)dev; return false; }
 
 #ifdef CONFIG_IOMMU_API
 static inline const char *dev_name(const struct device *dev) { return dev->name; }
@@ -261,7 +266,10 @@ static bool g_dma_offset_map; /* every CPU segment is a DMA segment at its physi
 #define DMA_OFFSET 0x800000000ULL
 static u64 g_multi_dma_seg0_len;
 static bool g_multi_dma_seg0_empty;
-static dma_addr_t g_dma_iova_base = 0x100000000ULL;
+#define USUAL_IOVA 0x100000000ULL
+static dma_addr_t g_dma_iova_base = USUAL_IOVA;
+/* Not 0: after this many mappings the segments are the usual ones again, one from USUAL_IOVA on. */
+static unsigned int g_layout_maps;
 
 static u64 nv_rs_rmapi_total_pool_pages(void) { return 0; }
 static u64 nv_rs_rmapi_total_max_pages(void) { return g_budget_limit; }
@@ -470,6 +478,11 @@ static int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
         sgt->sgl[1].dma_address = g_dma_iova_base + 0x40000000ULL;
         sgt->sgl[1].dma_length = (unsigned int)(total - first_len);
     }
+    if (g_layout_maps && --g_layout_maps == 0) {
+        g_multi_dma_seg = g_multi_dma_seg0_empty = false;
+        g_multi_dma_seg0_len = 0;
+        g_dma_iova_base = USUAL_IOVA;
+    }
     return 0;
 }
 
@@ -581,6 +594,7 @@ static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t addr,
 
 /* What the two lookups need besides the functions above. The registry holds one map. */
 #define NV_RS_STATUS_BUSY_RETRY       0x00000003u
+#define NV_RS_STATUS_INVALID_ADDRESS  0x0000001eu
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x0000001fu
 #define NV_RS_STATUS_NO_MEMORY        0x00000051u
 #define NV_RS_STATUS_NOT_SUPPORTED    0x00000056u
@@ -607,7 +621,7 @@ static struct device *g_gpu;
 static struct nv_rs_rmapi_dma_map *g_registered;
 static u64 g_record_reserved; /* map pages the record was admitted with and has not handed to a map */
 static bool g_fail_map_alloc, g_fail_insert;
-static bool g_refuse_whole_sync; /* another map conflicts with a synced one of the whole allocation */
+static u32 g_whole_sync_rc; /* why a synced map of the whole allocation is refused; 0: it is not */
 
 static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
 static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
@@ -720,7 +734,7 @@ static u32 nv_rs_rmapi_dma_can_admit_range_locked(const struct nv_rs_rmapi_alloc
                                                   bool needs_sync)
 {
     (void)exclude; (void)start;
-    return g_refuse_whole_sync && needs_sync && count == alloc->count ? NV_RS_STATUS_NOT_SUPPORTED : 0;
+    return needs_sync && count == alloc->count ? g_whole_sync_rc : 0;
 }
 static u32 nv_rs_rmapi_dma_can_admit_range_budget_locked(const struct nv_rs_rmapi_alloc *alloc,
                                                          struct nv_rs_rmapi_dma_map *exclude, u64 start, u64 count,
@@ -967,7 +981,7 @@ static void check_refused_sync(struct device *dev, struct page **pages, u64 coun
 
     use_alloc(&alloc, dev, pages, count);
     g_bounced_addr = g_dma_iova_base + (pads ? PAGE_SIZE : 0) + ((count - 1) << PAGE_SHIFT); /* the last page */
-    g_refuse_whole_sync = true;
+    g_whole_sync_rc = NV_RS_STATUS_NOT_SUPPORTED;
     for (int variant = 0; variant < 4; variant++) {
         const bool batch = variant & 1;
 
@@ -999,9 +1013,158 @@ static void check_refused_sync(struct device *dev, struct page **pages, u64 coun
         }
     }
     g_bounced_addr = 0;
-    g_refuse_whole_sync = false;
+    g_whole_sync_rc = 0;
     g_budget_limit = 100000;
 }
+
+#ifdef CONFIG_IOMMU_API
+/* One single-segment lookup of the pages from `start` on with an empty registry, `budget` pages of headroom and nothing
+ * reserved by the record. */
+static u32 look_up_single(u64 start, u64 budget, u64 *base)
+{
+    g_record_reserved = 0;
+    g_returned_reserved = 0;
+    g_budget_limit = budget;
+    g_check_calls = 0;
+    g_alloc_page_calls = 0;
+    g_dma_map_calls = 0;
+    *base = 0;
+    return nv_rs_rmapi_os_dma_single_seg(7, g_alloc->token, start, g_alloc->count - start, base);
+}
+
+/* The single-segment lookup of a buffer that gets a guard page. */
+static void check_single_seg(struct device *dev, struct page **pages, u64 count)
+{
+    static struct nv_rs_rmapi_alloc alloc;
+    const u64 array = nv_rs_rmapi_dma_array_pages(count);
+    const u64 peak = array + 4, keep = 2; /* two candidates and two tables; the guard page and its table */
+    u64 base, dmas[4];
+
+    use_alloc(&alloc, dev, pages, count);
+
+    /* The answer is the address behind the guard page, and the batched lookup reads the same record. With one page of
+     * headroom less there is no guard page, and that is no reason to decline. The skip-sync flag leaves one page to ask
+     * about: page 0 of the allocation, at its own address. */
+    for (int fits = 0; fits < 2; fits++) {
+        for (int skip_sync = 0; skip_sync < 2; skip_sync++) {
+            const u64 page0 = USUAL_IOVA + (fits ? PAGE_SIZE : 0);
+
+            dev->skip_sync = skip_sync;
+            assert(look_up_single(3, peak - 1 + (u64)fits, &base) == 0 && base == page0 + 3 * PAGE_SIZE);
+            assert(g_registered && (g_registered->sg_pad_page != NULL) == fits && g_registered->sg_sync_verified);
+            assert(g_check_calls == (skip_sync ? 1 : count));
+            assert(g_check_log[0].addr == page0 && g_check_log[0].pfn == pages[0]->pfn && !g_check_log[0].in_page_off);
+            assert(g_extra_charged == array + (fits ? keep : 0));
+            check_ledger(0);
+            assert(nv_rs_rmapi_os_page_dma_batch(7, alloc.token, count - 4, 4, dmas) == 0);
+            for (u64 i = 0; i < 4; i++)
+                assert(dmas[i] == page0 + ((count - 4 + i) << PAGE_SHIFT));
+            /* the segment is one page longer than the allocation, but that is the guard page */
+            assert(nv_rs_rmapi_os_dma_single_seg(7, alloc.token, 0, count + 1, &base) == NV_RS_STATUS_INVALID_ARGUMENT);
+            assert(g_dma_map_calls == 1);
+            drop_registered(0);
+        }
+    }
+    dev->skip_sync = false;
+
+    /* No memory for the registry slot: the guard page and what it cost go with the table. */
+    g_fail_insert = true;
+    assert(look_up_single(3, 100000, &base) == NV_RS_STATUS_NO_MEMORY && base == 0 && g_alloc_page_calls == 1);
+    check_ledger(0);
+    g_fail_insert = false;
+
+    /* The last page needs a sync, and that is refused for the whole range: the lookup declines, also when the refusal
+     * was no memory, and leaves nothing behind. A request for a part of the pages drops the table on another path.
+     * A guard page in a bounce buffer needs no sync. */
+    for (int refusal = 0; refusal < 4; refusal++) {
+        g_whole_sync_rc = refusal & 1 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_NOT_SUPPORTED;
+        g_bounced_addr = USUAL_IOVA + (count << PAGE_SHIFT);
+        assert(look_up_single(refusal & 2 ? 3 : 0, 100000, &base) == NV_RS_STATUS_NOT_SUPPORTED && base == 0);
+        assert(g_registered == NULL && g_alloc_page_calls == 1);
+        check_ledger(0);
+    }
+    g_bounced_addr = USUAL_IOVA;
+    assert(look_up_single(3, 100000, &base) == 0 && g_registered->sg_pad_page && g_registered->sg_sync_verified);
+    drop_registered(0);
+    g_whole_sync_rc = 0;
+    g_bounced_addr = 0;
+
+    /* Several segments, the first of them the guard page alone or with three pages: declined, and the record with its
+     * guard page stays for the batched lookup. */
+    for (u64 beside = 0; beside <= 3; beside += 3) {
+        g_multi_dma_seg = true;
+        g_multi_dma_seg0_len = (1 + beside) * PAGE_SIZE;
+        assert(look_up_single(3, 100000, &base) == NV_RS_STATUS_NOT_SUPPORTED && base == 0);
+        assert(g_registered && g_registered->sg_pad_page && g_registered->sgt.nents == 2);
+        assert(g_registered->sg_sync_verified && g_check_calls == count);
+        check_ledger(0);
+        assert(nv_rs_rmapi_os_page_dma_batch(7, alloc.token, 0, 4, dmas) == 0 && g_dma_map_calls == 1);
+        for (u64 i = 0; i < 4; i++)
+            assert(dmas[i] == (i < beside ? USUAL_IOVA + ((1 + i) << PAGE_SHIFT) :
+                                            USUAL_IOVA + 0x40000000ULL + ((i - beside) << PAGE_SHIFT)));
+        drop_registered(0);
+    }
+    g_multi_dma_seg = false;
+    g_multi_dma_seg0_len = 0;
+
+    /* The padded table is one page short: the segment is as long as the allocation, but the guard page is part of it.
+     * The unpadded one is mapped and asked about on its own: the address found clean or bounced is its, and the price is
+     * that of a map without a guard page. */
+    for (int bounced = 0; bounced < 2; bounced++) {
+        g_short_dma_bytes = PAGE_SIZE;
+        g_short_dma_maps = 1;
+        g_bounced_addr = bounced ? USUAL_IOVA + ((count - 1) << PAGE_SHIFT) : 0;
+        assert(look_up_single(3, 100000, &base) == 0 && base == USUAL_IOVA + 3 * PAGE_SIZE);
+        assert(g_alloc_page_calls == 1 && g_dma_map_calls == 2 && g_registered->sg_pad_page == NULL);
+        assert(g_registered->needs_sync == bounced && g_registered->sg_sync_verified == !bounced);
+        assert(g_check_calls == count && g_check_log[0].addr == USUAL_IOVA && g_extra_charged == array);
+        check_ledger(0);
+        drop_registered(0);
+    }
+    g_bounced_addr = 0;
+    g_budget_limit = 100000;
+}
+
+/* What was found out about one table is not carried over to the next one of the same record. */
+static void check_verdict_goes_with_table(struct device *dev, struct page **pages, u64 count)
+{
+    struct nv_rs_rmapi_alloc alloc = { .count = count, .pages = pages };
+    struct nv_rs_rmapi_dma_map *dm = alloc_dm(dev, count);
+
+    assert(nv_rs_rmapi_dma_map_whole(dm, pages) && dm->sg_pad_page);
+    assert(!nv_rs_dma_check_whole_sg_sync(&alloc, dm) && dm->sg_sync_verified);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    assert(!dm->sg_sync_verified);
+
+    /* also inside nv_rs_rmapi_dma_map_whole(), from the refused padded table to the unpadded one */
+    dm->sg_sync_verified = true;
+    g_short_dma_bytes = PAGE_SIZE;
+    g_short_dma_maps = 1;
+    assert(nv_rs_rmapi_dma_map_whole(dm, pages) && !dm->sg_pad_page && !dm->sg_sync_verified);
+    g_bounced_addr = USUAL_IOVA + PAGE_SIZE; /* page 0 of the padded table, page 1 of this one */
+    assert(nv_rs_dma_check_whole_sg_sync(&alloc, dm) && !dm->sg_sync_verified);
+    g_bounced_addr = 0;
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+}
+
+/* The length test of the skip-sync shortcut: a segment as long as the allocation is one page short behind a guard page. */
+static void check_shortcut_length(struct device *dev, struct page **pages, u64 count)
+{
+    struct nv_rs_rmapi_alloc alloc = { .count = count, .pages = pages };
+    struct nv_rs_rmapi_dma_map *dm = alloc_dm(dev, count);
+
+    dev->skip_sync = true;
+    assert(nv_rs_rmapi_dma_map_whole(dm, pages) && dm->sg_pad_page && dm->sgt.nents == 1);
+    for (int whole = 0; whole < 2; whole++) {
+        dm->sgt.sgl->dma_length = (unsigned int)((count + (u64)whole) << PAGE_SHIFT);
+        assert(nv_rs_dma_check_whole_sg_sync(&alloc, dm) == !whole && dm->sg_sync_verified == whole);
+    }
+    dev->skip_sync = false;
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+}
+#endif
 
 int main(void)
 {
@@ -1471,11 +1634,12 @@ int main(void)
         free(dm);
     }
 
-    /* 8e. An unusable DMA segment refuses a table with a guard page, and the unpadded one is mapped instead. */
+    /* 8e. An unusable DMA segment refuses a table with a guard page, and the unpadded one is mapped instead. One
+     *     without a guard page is held to the same rule: when its segments are no better, nothing stays mapped. */
     build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
     build_contig_pages(backing + N_32M / 2, ptrs + N_32M / 2, N_32M / 2, 0x300002ULL);
     {
-        const dma_addr_t usual = g_dma_iova_base, last_page = 0 - (dma_addr_t)PAGE_SIZE;
+        const dma_addr_t usual = USUAL_IOVA, last_page = 0 - (dma_addr_t)PAGE_SIZE;
         const struct { bool multi, empty; u64 seg0_len; dma_addr_t base; } unusable[] = {
             { true, false, 4 * PAGE_SIZE + 0x800ULL, usual }, /* two that meet inside a page */
             /* two that meet inside the guard page: the first real page would start at an unaligned address */
@@ -1487,26 +1651,30 @@ int main(void)
         };
 
         for (size_t c = 0; c < ARRAY_SIZE(unusable); c++) {
-            g_multi_dma_seg = unusable[c].multi;
-            g_multi_dma_seg0_len = unusable[c].seg0_len;
-            g_multi_dma_seg0_empty = unusable[c].empty;
-            g_dma_iova_base = unusable[c].base;
-            g_dma_map_calls = 0;
-            g_dma_unmap_calls = 0;
-            g_alloc_page_calls = 0;
-            dm = alloc_dm(&dev_amd, N_32M);
-            assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
-            assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 1 && g_alloc_page_calls == 1);
-            assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 && g_live_pad_pages == 0);
-            assert(g_extra_charged == 0 && g_live_sg_tables == 1);
-            nv_rs_rmapi_dma_unmap_whole_discard(dm);
-            free(dm);
+            for (unsigned int refused = 1; refused <= 2; refused++) {
+                const bool used = refused == 1; /* the unpadded table */
+                u64 base = 0;
+
+                g_multi_dma_seg = unusable[c].multi;
+                g_multi_dma_seg0_len = unusable[c].seg0_len;
+                g_multi_dma_seg0_empty = unusable[c].empty;
+                g_dma_iova_base = unusable[c].base;
+                g_layout_maps = refused;
+                g_dma_map_calls = 0;
+                g_dma_unmap_calls = 0;
+                g_alloc_page_calls = 0;
+                dm = alloc_dm(&dev_amd, N_32M);
+                assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == used && dm->sg_mapped == used);
+                assert(g_dma_map_calls == 2 && g_dma_unmap_calls == refused && g_alloc_page_calls == 1);
+                assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 && g_live_pad_pages == 0);
+                assert(g_extra_charged == 0 && g_live_sg_tables == used && g_live_dma_maps == used);
+                assert(all_encoded_clear(dm));
+                assert(nv_rs_rmapi_dma_single_sg_base(dm, &base) == used && base == (used ? USUAL_IOVA : 0));
+                nv_rs_rmapi_dma_unmap_whole_discard(dm);
+                free(dm);
+            }
         }
-        g_dma_iova_base = usual;
-        g_multi_dma_seg0_empty = false;
     }
-    g_multi_dma_seg = false;
-    g_multi_dma_seg0_len = 0;
     assert(g_live_dma_maps == 0 && g_live_sg_tables == 0 && g_live_pad_pages == 0 && g_extra_charged == 0);
     build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
 
@@ -1718,6 +1886,11 @@ int main(void)
     check_refused_sync(&dev_vtd, ptrs, N_32M, false);
 #ifdef CONFIG_IOMMU_API
     check_refused_sync(&dev_amd, ptrs, N_32M, true);
+
+    /* 14. The single-segment lookup and the remembered sync verdict with a guard page. */
+    check_single_seg(&dev_amd, ptrs, N_32M);
+    check_verdict_goes_with_table(&dev_amd, ptrs, N_32M);
+    check_shortcut_length(&dev_amd, ptrs, N_32M);
 #endif
 
     free(ptrs);
@@ -1753,21 +1926,28 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
         fns.extend([
             "nv_rs_rmapi_dma_try_pad_amdv1_sgt",
             "nv_rs_rmapi_dma_drop_sgt_locked",
+            "nv_rs_rmapi_dma_span_base",
             "nv_rs_rmapi_dma_load_segments",
             "nv_rs_rmapi_dma_map_whole",
             "nv_rs_rmapi_dma_single_sg_base",
             "nv_rs_rmapi_dma_unmap_whole_discard",
             "nv_rs_dma_sync_range",
+            "nv_rs_dev_dma_skip_sync_safe",
             "nv_rs_dma_check_needs_sync",
+            "nv_rs_dma_check_whole_sg_sync",
             "nv_rs_rmapi_dma_map_free_locked",
             "nv_rs_rmapi_dma_map_has_mappings",
             "nv_rs_rmapi_dma_map_unmap_hw",
             "nv_rs_rmapi_dma_map_unmap_pending_unlock",
             "nv_rs_rmapi_dma_copy_encoded",
             "nv_rs_rmapi_dma_fill_contiguous",
+            "nv_rs_rmapi_dma_try_single_span",
             "nv_rs_rmapi_dma_read_mapped",
             "nv_rs_rmapi_os_page_dma",
+            "nv_rs_rmapi_dma_admit_refusal",
+            "nv_rs_rmapi_os_page_dma_batch_impl",
             "nv_rs_rmapi_os_page_dma_batch",
+            "nv_rs_rmapi_os_dma_single_seg",
         ])
         def struct(name: str) -> str:
             match = re.search(rf"(?ms)^struct {name} \{{.*?^\}};", source)

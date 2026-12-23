@@ -826,23 +826,11 @@ impl Events {
         self.win_sem_pending.swap(0, Ordering::AcqRel)
     }
 
-    pub(crate) fn requeue_win_sem(&self, bits: u32) {
-        if bits != 0 {
-            self.win_sem_pending.fetch_or(bits, Ordering::AcqRel);
-        }
-    }
-
     pub(crate) fn take_rg_sem(&self, head: usize) -> u32 {
         if head < self.rg_sem_pending.len() {
             self.rg_sem_pending[head].swap(0, Ordering::AcqRel)
         } else {
             0
-        }
-    }
-
-    pub(crate) fn requeue_rg_sem(&self, head: usize, bits: u32) {
-        if head < self.rg_sem_pending.len() && bits != 0 {
-            self.rg_sem_pending[head].fetch_or(bits, Ordering::AcqRel);
         }
     }
 
@@ -1151,7 +1139,11 @@ impl<const N: usize> KcbQueue<N> {
                     } else if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX {
                         let f: extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32) =
                             core::mem::transmute(cb.callback_fn as usize);
-                        let mut ev_buf = cb.ev_data;
+                        // NULL only where stock passes none (`osNotifyEvent`, a list notification without event
+                        // data); a GSP-RM list post always has words (see `deliver_gsp_post`). The words past
+                        // `ev_data_words` are zero, and the buffer holds an `NvNotification` (16 bytes, read by
+                        // `FrameLockEvent`) so no callback read leaves it.
+                        let mut ev_buf = [cb.ev_data[0], cb.ev_data[1], 0, 0];
                         let ev_ptr = if cb.ev_data_words != 0 {
                             ev_buf.as_mut_ptr().cast::<c_void>()
                         } else {

@@ -1671,6 +1671,19 @@ class FinalRoundTests(unittest.TestCase):
 
 
 class LastRoundTests(unittest.TestCase):
+    def test_a_live_run_without_root_is_told_to_rerun_this_tool_not_the_runner(self) -> None:
+        err = io.StringIO()
+        with mock.patch.object(vdiff._rvg().os, "geteuid", return_value=1000), mock.patch.object(vdiff, "run_vfio_arm") as arm, \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            vdiff.main(["--bdf", "0000:26:00.0"])
+        self.assertEqual(stop.exception.code, 2)
+        arm.assert_not_called()
+        msg = err.getvalue().strip().splitlines()[-1]
+        self.assertTrue(msg.endswith("error: the live run must be root: sudo python3 tools/vm/vfio_parity_diff.py ... "
+                                     "(--compare-only works without root)"), msg)
+        for other in ("run_vfio_guest.py", "--self-check"):  # the runner's script and an option this tool does not have
+            self.assertNotIn(other, msg)
+
     """Review fixes before the final push: each case fails without its fix."""
     OK = {"state": "passed", "passed": True}
 

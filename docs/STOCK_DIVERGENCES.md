@@ -77,6 +77,16 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`IDLE_MASK_FB`).
 - **Status:** open.
 
+### SD-74 — GV100 class 0x28 polling membership comes from the ROM
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv051697rm` builds the mask by calling each installed channel's polling callback. For physical channels, `_nv015452rm` delegates to the installed device.
+- **nvdriver**: Derives the mask from the ROM channel, sensor and DCB I²C tables, including physical INA3221 channels and the admitted aggregate channels. Without a sensor table, it retains the low-eight-slot topology fallback.
+- **Why**: Initial SET encoding runs before live RM device state exists.
+- **Stock's likely reason**: Guess: callbacks let each installed device declare how it is sampled.
+- **Suspect it when**: Class 0x28's sampling mask differs on a board with different sensor routing.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
+- **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
+
 ## GSP-RM events and RC
 
 ### SD-32 — A busy error notifier holds the GPU's later RC records
@@ -110,7 +120,7 @@ a new entry starts at SD-26.
 ### SD-26: Prepend a 4 KiB guard page to large AMD-Vi translating scatterlists to avoid `NextLevel=7` IOTLB cliffs
 
 - **Stock**: `nv_dma_map_scatterlist()` (`kernel-open/nvidia/nv-dma.c:326-369` in `580.178.04`, `:356-399` in `620.73.04`) builds a scatterlist over `pages[0..count)` directly without a leading guard page and maps it with one `dma_map_sg()` call.
-- **nvdriver**: On a device translated by an AMD-Vi v1 page table (`nv_rs_dev_has_amdv1_8k_iommu`: a non-identity `iommu_domain` with 8 KiB in `pgsize_bitmap`, on an IOMMU instance the AMD-Vi driver registered as `ivhd<n>`; another IOMMU advertising 8 KiB pages, such as virtio-iommu, does not qualify, and neither does an untrusted PCI device, whose scatterlist entries the kernel maps one by one), `nv_rs_rmapi_dma_try_pad_amdv1_sgt()` prepends a private zeroed 4 KiB guard page (`SG[0]`, non-adjacent PFN to `pages[0]`) for allocations from 32 MiB up to the DMA segment boundary (4 GiB with the guard page; `iommu_dma_map_sg()` re-aligns the segment that would cross it, which undoes the shift behind it) when unpadded `NextLevel=7` coverage reaches `min(total_bytes / 8, 32 MiB)`, the buffer is not predominantly `>= 512 KiB` / 2 MiB THP-covered (`fast_large <= total_bytes / 2`), and shifting by `+4 KiB` strictly reduces `8 KiB .. 256 KiB` `NextLevel=7` IOMMU PTE coverage. The DMA base (`nv_rs_rmapi_dma_single_sg_base`), the page addresses (`nv_rs_rmapi_dma_load_segments`) and the walk behind the range syncs and the needs-sync check (`struct nv_rs_dma_sg_walk`) offset past `nv_rs_rmapi_dma_sg_lead_bytes(dm)`. Behind a guard page, `nv_rs_rmapi_dma_load_segments()` refuses a table with a DMA segment that is empty, not whole pages or does not end below 2^64, which stock's `nv_load_dma_map_scatterlist()` (`nv-dma.c:297-324`) does not check; the kernel's DMA API is not expected to return one. A padded table that does not map or is refused is retried once without the guard page. The guard page is charged to the memory budget with the part of its scatterlist that the map did not already pay for; its temporary peak (two candidate pages and both tables) is admitted first, and when that fails the buffer keeps the unpadded table. Without a guard page (every other IOMMU or domain, and smaller or THP-backed buffers) the scatterlist, the read-back and the per-page fallback are unchanged. So are the charges and status codes, with one exception that applies on every platform: `sg_pad_page` and `sg_pad_charge` grow the header of `struct nv_rs_rmapi_dma_map` by 16 bytes (216 to 232 on 64-bit), the size of two page addresses, and `nv_rs_rmapi_dma_array_pages()` charges the header with the addresses behind it. A map of `512 * k + 484` or `512 * k + 485` pages (`k >= 0`, 4 KiB pages) therefore costs one budget page more than without the two fields, and with exactly the old price left it is refused with `NO_MEMORY`; every other page count costs the same. The extra page is charged because the larger record does spill into it.
+- **nvdriver**: On a device translated by an AMD-Vi v1 page table (`nv_rs_dev_has_amdv1_8k_iommu`: a non-identity `iommu_domain` with 8 KiB in `pgsize_bitmap`, on an IOMMU instance the AMD-Vi driver registered as `ivhd<n>`; another IOMMU advertising 8 KiB pages, such as virtio-iommu, does not qualify, and neither does an untrusted PCI device, whose scatterlist entries the kernel maps one by one), `nv_rs_rmapi_dma_try_pad_amdv1_sgt()` prepends a private zeroed 4 KiB guard page (`SG[0]`, non-adjacent PFN to `pages[0]`) for allocations from 32 MiB up to the DMA segment boundary (4 GiB with the guard page; `iommu_dma_map_sg()` re-aligns the segment that would cross it, which undoes the shift behind it) when unpadded `NextLevel=7` coverage reaches `min(total_bytes / 8, 32 MiB)`, the buffer is not predominantly `>= 512 KiB` / 2 MiB THP-covered (`fast_large <= total_bytes / 2`), and shifting by `+4 KiB` strictly reduces `8 KiB .. 256 KiB` `NextLevel=7` IOMMU PTE coverage. The DMA base (`nv_rs_rmapi_dma_single_sg_base`), the page addresses (`nv_rs_rmapi_dma_load_segments`) and the walk behind the range syncs and the needs-sync check (`struct nv_rs_dma_sg_walk`) offset past `nv_rs_rmapi_dma_sg_lead_bytes(dm)`. `nv_rs_rmapi_dma_load_segments()` judges the DMA segments by the rule of SD-79 with and without a guard page, and does not count the guard page as one of the allocation's pages. A padded table that does not map or is refused is retried once without the guard page. The single-segment lookup (`nv_rs_rmapi_os_dma_single_seg`) returns the address behind the guard page; UVM takes the PTE size from that address, so a buffer whose segment starts on 2 MiB gets 4 KiB PTEs unless its GPU address is offset by the same 4 KiB. A guard page that comes back as a DMA segment of its own makes that lookup decline, and UVM uses the batched one. The guard page is charged to the memory budget with the part of its scatterlist that the map did not already pay for; its temporary peak (two candidate pages and both tables) is admitted first, and when that fails the buffer keeps the unpadded table. Without a guard page (every other IOMMU or domain, and smaller or THP-backed buffers) the scatterlist and the per-page fallback are unchanged. So are the charges and status codes, with one exception that applies on every platform: `sg_pad_page` and `sg_pad_charge` grow the header of `struct nv_rs_rmapi_dma_map` by 16 bytes (216 to 232 on 64-bit), the size of two page addresses, and `nv_rs_rmapi_dma_array_pages()` charges the header with the addresses behind it. A map of `512 * k + 484` or `512 * k + 485` pages (`k >= 0`, 4 KiB pages) therefore costs one budget page more than without the two fields, and with exactly the old price left it is refused with `NO_MEMORY`; every other page count costs the same. The extra page is charged because the larger record does spill into it.
 - **Why**: Linux's AMD-Vi `iommu_map_nosync()` emits `NextLevel=7` (`8 KiB .. 256 KiB`) PTEs whenever a contiguous physical run matches IOVA bit 12 without reaching 512 KiB alignment; buffers exceeding Zen 3 / AMD-Vi IOTLB capacity (~32–64 MiB) suffer a -18% to -29% DMA / SM zero-copy throughput cliff. Flipping bit 12 of `(iova ^ phys)` via a 4 KiB leading guard page turns those runs into native 4 KiB IOMMU PTEs without changing any backing physical page. Runs that had the other parity can become `NextLevel=7` in turn, so padding lowers the estimated coverage but does not always remove it. The cliff was measured on one Zen 3 host; other AMD-Vi generations take the same path unmeasured.
 - **Stock's likely reason** *(guess)*: Stock leaves scatterlist construction uniform across all IOMMU drivers and relies on host IOMMU policy / passthrough mode (`iommu=pt`) rather than working around AMD-Vi `NextLevel=7` IOTLB thrashing in the driver.
 - **Suspect it when**: DMA addresses, single-segment IOVA bases, or non-coherent DMA sync ranges on AMD-Vi translating domains appear shifted by 4 KiB (`PAGE_SIZE`); when a large buffer mapped there holds more pages of the `memory_max` budget than an unpadded one, so that its sync index or a later allocation or map near the limit is refused; when, on any platform, an allocation or lookup of `512 * k + 484` or `512 * k + 485` pages is refused near the `memory_max` limit although what it cost without the two guard-page fields would still fit; or when the GPU maps a large system-memory buffer on an AMD host with 4 KiB PTEs although its pages are 64 KiB or 2 MiB contiguous: the shift takes the alignment those PTE sizes need.
@@ -151,6 +161,22 @@ a new entry starts at SD-26.
   `stock divergence SD-50`), `src/nvidia/kernel/ga10x_scrub.rs` (`encode_scrub_push`).
 - **Status:** open. A readback right after the payload was observed found no uncleared word on TU106 (GSP-RM 580.178.04)
   and AD102 (GSP-RM 620.85.02), 2026-12-22, PR #2165. It sampled `submit_range` pushes; other chips were not tested.
+
+### SD-79: a DMA segment that is not made of whole pages below 2^64 is refused
+- **Stock:** `nv_load_dma_map_scatterlist` (580.178.04 `nv-dma.c:298-324`) reads one address per page from every DMA
+  segment and checks neither its alignment nor its end.
+- **nvdriver:** `nv_rs_rmapi_dma_span_base` accepts a segment only if it starts on a page and its end fits in 64 bits.
+  `nv_rs_rmapi_dma_load_segments` also refuses one that is empty or ends inside a page. A scatterlist with a refused
+  segment is unmapped and the pages are mapped one by one; if it had the guard page of SD-26, it is first mapped again
+  without that page. A lookup that meets a refused address returns `INVALID_ADDRESS`.
+- **Why:** a PTE cannot hold an unaligned address, and a sum that wraps would point the GPU at the wrong memory.
+- **Stock's likely reason:** guess: the kernel's DMA API returns page-aligned segments for page-aligned memory, so the
+  case does not occur.
+- **Suspect it when:** mapping system memory fails with `INVALID_ADDRESS` (0x1e), or an allocation that should have one
+  DMA segment is mapped page by page.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_dma_span_base`, `nv_rs_rmapi_dma_load_segments`, comment
+  `stock divergence SD-79`).
+- **Status:** open.
 
 ### SD-52: some UVM page table entries do not have stock's PTE kind
 - **Stock**: From Turing on UVM writes GENERIC_MEMORY (6) in every entry of its own, for system, video and peer memory
@@ -545,3 +571,15 @@ a new entry starts at SD-26.
   `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_flr_unbound`), `kernel-open/nvidia/pci_driver.c`
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
+
+## PMGR power policy
+
+### SD-75 — GV100 class 0x29 SET uses initial host policy state
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv053486rm` and `_nv053533rm` serialize live policy state and client counts. `_nv051580rm` and `_nv029968rm` resolve the logical GPIO function to its lowest registered pin. `_nv053694rm` and `_nv015719rm` account for violation clients.
+- **nvdriver**: Encodes initial client counts and the PMGR PWM clock from the matched boot profile and computes violation references from ROM tails. Extended type-0 SETs require the host's nonzero ordered TGP envelope capped at 1,000,000 mW. Unsupported type-0 parameters, duplicate physical pins (SD-54), and conflicting PWM modes are refused. Other layouts use the existing V100 encoder.
+- **Why**: Initial SET encoding has ROM data and no live RM policy graph.
+- **Stock's likely reason**: Guess: serializing live objects supports policy updates and board-specific GPIO routing.
+- **Suspect it when**: Policy counts differ after reconfiguration or an extended envelope or GPIO route refuses replay.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy`, `pwr_policy_gpio`, `visit_pmgr_gpio`).
+- **Status**: Open. The full class 0x29 payload matches all three ROM-matched stock captures.

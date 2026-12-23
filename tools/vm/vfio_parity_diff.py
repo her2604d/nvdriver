@@ -1117,7 +1117,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
             ap.error(f"--stock-kmods-dir not a directory: {args.stock_kmods_dir}")
         if args.cmd is None and len(bdfs) > 1:
             ap.error("the default workload exercises only the first GPU; pass --cmd for several --bdf")
-        why = _rvg().root_refusal()
+        why = _rvg().root_refusal("tools/vm/vfio_parity_diff.py", "--compare-only")
         if why:
             ap.error(why)
         workload_cmd = resolve_default_workload_cmd() if args.cmd is None else args.cmd

@@ -107,6 +107,13 @@ unsafe extern "C" {
         count: u64,
         dmas_out: *mut u64,
     ) -> u32;
+    fn nv_rs_rmapi_os_dma_single_seg(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dma_base_out: *mut u64,
+    ) -> u32;
     fn nv_rs_uvm_pt_location_vid() -> bool;
     fn nv_rs_uvm_eager_budget_bytes() -> u64;
     fn nv_rs_rmapi_os_page_dma_peek_batch(
@@ -2753,9 +2760,34 @@ fn fetch_window_dmas(
     Ok(())
 }
 
+enum SysmemDmaSource<F> {
+    Contiguous(u64),
+    Batched(F),
+}
+
+/// The DMA address of page `page` of a window: an offset into the single segment `contig_dma`, the window's base in it,
+/// or else the entry the batched lookup stored in `dma_buf`.
+#[inline]
+fn window_page_dma(contig_dma: Option<u64>, dma_buf: &[u64], page: usize) -> u64 {
+    match contig_dma {
+        Some(base) => base + (page as u64) * PAGE_4K,
+        None => dma_buf[page],
+    }
+}
+
+/// Whether the 16 pages from `page` of a window are one 64 KiB-aligned run. The caller makes sure they lie in the
+/// window: inside a single segment only the alignment is left to check.
+#[inline]
+fn window_is_64k_run(contig_dma: Option<u64>, dma_buf: &[u64], page: usize) -> bool {
+    match contig_dma {
+        Some(_) => window_page_dma(contig_dma, dma_buf, page).is_multiple_of(PAGE_64K),
+        None => mmu_v2::is_64k_contiguous_sysmem(dma_buf, page),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn map_external_sysmem_runs_into(
+fn map_external_sysmem_runs_source<F>(
     tree: &mut SysmemPageTree,
     dma_buf: &mut [u64; 512],
     base: u64,
@@ -2764,15 +2796,12 @@ fn map_external_sysmem_runs_into(
     prot: Protection,
     cached: bool,
     kind: u64,
-    mut fetch_dma_batch: impl FnMut(u64, &mut [u64]) -> u32,
-) -> Result<(), ExternalHostMapFailure> {
-    if !length.is_multiple_of(PAGE_4K) {
-        return Err(ExternalHostMapFailure {
-            status: status::INVALID_ARGUMENT,
-            stage: c"host-align",
-            mapped_bytes: 0,
-        });
-    }
+    mut source: SysmemDmaSource<F>,
+) -> Result<(), ExternalHostMapFailure>
+where
+    F: FnMut(u64, &mut [u64]) -> u32,
+{
+    debug_assert!(length.is_multiple_of(PAGE_4K));
     let tpl = tree.sysmem_pte_template(prot, cached, kind);
     let tree_v3 = tree.v3;
     let no_mem = |mapped_bytes| ExternalHostMapFailure {
@@ -2786,25 +2815,35 @@ fn map_external_sysmem_runs_into(
         let remain_pages = (length - cur) / PAGE_4K;
         let page_in_pt = (va & (PAGE_2M - 1)) / PAGE_4K;
         let n = (512 - page_in_pt).min(remain_pages) as usize;
-        let page = start_page + cur / PAGE_4K;
-        if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], &mut fetch_dma_batch) {
-            return Err(ExternalHostMapFailure {
-                status: st,
-                stage: c"host-dma",
-                mapped_bytes: cur,
-            });
-        }
+        let win_contig_dma = match source {
+            SysmemDmaSource::Contiguous(dma_base) => Some(dma_base + cur),
+            SysmemDmaSource::Batched(ref mut fetch_dma_batch) => {
+                let page = start_page + cur / PAGE_4K;
+                if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], fetch_dma_batch) {
+                    return Err(ExternalHostMapFailure {
+                        status: st,
+                        stage: c"host-dma",
+                        mapped_bytes: cur,
+                    });
+                }
+                None
+            }
+        };
         let Some((p0, i0)) = tree.pde0_alloc(va) else {
             return Err(no_mem(cur));
         };
         let mut small_pt = tree.find_child(p0, i0);
         let mut big_pt = tree.find_big_child(p0, i0);
-        if n == 512
+        let can_2m = n == 512
             && small_pt.is_none()
             && big_pt.is_none()
-            && mmu_v2::is_2m_contiguous_sysmem(dma_buf)
-        {
-            let pte_2m = mmu_v2::sysmem_pte_from_template(tpl, dma_buf[0], tree_v3);
+            && match win_contig_dma {
+                Some(d0) => d0.is_multiple_of(PAGE_2M),
+                None => mmu_v2::is_2m_contiguous_sysmem(dma_buf),
+            };
+        if can_2m {
+            let d0 = window_page_dma(win_contig_dma, dma_buf, 0);
+            let pte_2m = mmu_v2::sysmem_pte_from_template(tpl, d0, tree_v3);
             // the new 2 MiB PTE maps every page, so a record of unmapped pages goes ([`pde0_split::write_2m`])
             let mut entry = Pde0Slot::new(tree, p0, i0, SplitTlb::Unavailable);
             if pde0_split::write_2m(&mut entry, pte_2m) == Write2m::Written {
@@ -2833,7 +2872,7 @@ fn map_external_sysmem_runs_into(
             && (n & 0xf) == 0
             && (0..n)
                 .step_by(16)
-                .all(|off| mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..n], off));
+                .all(|off| window_is_64k_run(win_contig_dma, &dma_buf[..n], off));
         let mut k = 0usize;
         let mut batch_start: Option<usize> = None;
         while k < n {
@@ -2841,11 +2880,12 @@ fn map_external_sysmem_runs_into(
             let chunk_va = va + (k as u64) * PAGE_4K;
             let can_64k = (cur_ip & 0xf) == 0
                 && k + 16 <= n
-                && mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..n], k)
+                && window_is_64k_run(win_contig_dma, &dma_buf[..n], k)
                 && small_pt.is_none_or(|sp| tree.small_chunk_empty(sp, cur_ip as u32));
             if can_64k {
                 let big_idx = (cur_ip >> 4) as u32;
-                let pte_64k = mmu_v2::sysmem_pte_from_template(tpl, dma_buf[k], tree_v3);
+                let dma_k = window_page_dma(win_contig_dma, dma_buf, k);
+                let pte_64k = mmu_v2::sysmem_pte_from_template(tpl, dma_k, tree_v3);
                 let promoted = if let Some(bp) = big_pt {
                     if !tree.write64(bp, big_idx * 8, pte_64k) {
                         return Err(no_mem(cur + (k as u64) * PAGE_4K));
@@ -2915,7 +2955,8 @@ fn map_external_sysmem_runs_into(
             }
             let count = (16 - (cur_ip & 0xf)).min(n - k);
             for j in 0..count {
-                dma_buf[k + j] = mmu_v2::sysmem_pte_from_template(tpl, dma_buf[k + j], tree_v3);
+                let page_dma = window_page_dma(win_contig_dma, dma_buf, k + j);
+                dma_buf[k + j] = mmu_v2::sysmem_pte_from_template(tpl, page_dma, tree_v3);
             }
             if batch_start.is_none() {
                 batch_start = Some(k);
@@ -2935,6 +2976,82 @@ fn map_external_sysmem_runs_into(
         cur += (n as u64) * PAGE_4K;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn map_external_sysmem_runs_into(
+    tree: &mut SysmemPageTree,
+    dma_buf: &mut [u64; 512],
+    base: u64,
+    length: u64,
+    start_page: u64,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+    fetch_dma_batch: impl FnMut(u64, &mut [u64]) -> u32,
+) -> Result<(), ExternalHostMapFailure> {
+    map_external_sysmem_runs_with(
+        tree,
+        dma_buf,
+        base,
+        length,
+        start_page,
+        prot,
+        cached,
+        kind,
+        |_, _| Err(status::NOT_SUPPORTED),
+        fetch_dma_batch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_external_sysmem_runs_with(
+    tree: &mut SysmemPageTree,
+    dma_buf: &mut [u64; 512],
+    base: u64,
+    length: u64,
+    start_page: u64,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+    try_single_seg: impl FnOnce(u64, u64) -> Result<u64, NvStatus>,
+    fetch_dma_batch: impl FnMut(u64, &mut [u64]) -> u32,
+) -> Result<(), ExternalHostMapFailure> {
+    if !length.is_multiple_of(PAGE_4K) {
+        return Err(ExternalHostMapFailure {
+            status: status::INVALID_ARGUMENT,
+            stage: c"host-align",
+            mapped_bytes: 0,
+        });
+    }
+    if length == 0 {
+        return Ok(());
+    }
+    let refused = |status| {
+        Err(ExternalHostMapFailure {
+            status,
+            stage: c"host-dma",
+            mapped_bytes: 0,
+        })
+    };
+    let source = match try_single_seg(start_page, length / PAGE_4K) {
+        Ok(dma_base)
+            if dma_base.is_multiple_of(PAGE_4K) && dma_base.checked_add(length).is_some() =>
+        {
+            SysmemDmaSource::Contiguous(dma_base)
+        }
+        // `nv_rs_rmapi_os_dma_single_seg` (rmapi_node.c, where the contract is stated) refuses such a segment itself.
+        // Checked again because `dma_base + cur` below must not overflow in the kernel.
+        Ok(_) => return refused(status::INVALID_ADDRESS),
+        // The probe is optional. After `NO_MEMORY` the batched lookup may still succeed: `fetch_window_dmas` halves
+        // its windows.
+        Err(status::NOT_SUPPORTED | status::NO_MEMORY) => SysmemDmaSource::Batched(fetch_dma_batch),
+        Err(st) => return refused(st),
+    };
+    map_external_sysmem_runs_source(
+        tree, dma_buf, base, length, start_page, prot, cached, kind, source,
+    )
 }
 
 fn flush_small_batch(
@@ -2964,8 +3081,9 @@ fn map_external_sysmem_runs(
     cached: bool,
     kind: u64,
 ) -> Result<(), ExternalHostMapFailure> {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, serializing exclusive access to `PT_DMA_SCRATCH`.
     let dma_buf = unsafe { &mut *ptr::addr_of_mut!(PT_DMA_SCRATCH) };
-    map_external_sysmem_runs_into(
+    map_external_sysmem_runs_with(
         tree,
         dma_buf,
         base,
@@ -2974,8 +3092,29 @@ fn map_external_sysmem_runs(
         prot,
         cached,
         kind,
-        |page, out| unsafe {
-            nv_rs_rmapi_os_page_dma_batch(gpu_id, token, page, out.len() as u64, out.as_mut_ptr())
+        |page, count| {
+            let mut dma_base = 0u64;
+            // SAFETY: `&mut dma_base` is a valid, aligned out-pointer for this FFI call.
+            let rc = unsafe {
+                nv_rs_rmapi_os_dma_single_seg(gpu_id, token, page, count, &mut dma_base)
+            };
+            if rc == 0 {
+                Ok(dma_base)
+            } else {
+                Err(NvStatus(rc))
+            }
+        },
+        |page, out| {
+            // SAFETY: `out.as_mut_ptr()` points to `out.len()` writable `u64` elements.
+            unsafe {
+                nv_rs_rmapi_os_page_dma_batch(
+                    gpu_id,
+                    token,
+                    page,
+                    out.len() as u64,
+                    out.as_mut_ptr(),
+                )
+            }
         },
     )
 }
@@ -12926,6 +13065,502 @@ mod tests {
         assert_eq!(tree.deferred_external_pins.len(), 32);
         assert_eq!(tree.deferred_external_pins.cap(), cap);
         tree.deferred_external_pins.clear_and_free();
+    }
+
+    #[test]
+    fn map_external_sysmem_single_seg_fast_path_2m_64k_and_4k_offsets() {
+        const GPU: u32 = 26;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        let mut dma_buf = [0u64; 512];
+
+        // 1. 2 MiB-aligned single-seg DMA base -> 2 MiB PTEs with 0 batched fetches.
+        let va_2m = 0x2_0000_0000u64;
+        let dma_2m = 0x5_0000_0000u64;
+        let mut batch_calls = 0usize;
+        let mut single_args = None;
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    va_2m,
+                    2 * PAGE_2M,
+                    17,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |sp, cnt| {
+                        single_args = Some((sp, cnt));
+                        Ok(dma_2m)
+                    },
+                    |_page, _out| {
+                        batch_calls += 1;
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(single_args, Some((17, 1024)));
+        assert_eq!(batch_calls, 0);
+        for w in 0..2u64 {
+            let (p0, i0) = tree.pde0_of(va_2m + w * PAGE_2M).unwrap();
+            assert!(tree.find_child(p0, i0).is_none());
+            assert!(tree.find_big_child(p0, i0).is_none());
+            assert_eq!(
+                tree.read64(p0, u32::from(i0) * 16).unwrap(),
+                expected_sysmem_pte(dma_2m + w * PAGE_2M, false)
+            );
+        }
+
+        // 2. 64 KiB-aligned (non-2M) single-seg DMA base -> 64 KiB big PTEs, 0 batched fetches.
+        let va_64k = 0x2_0040_0000u64;
+        let dma_64k = 0x6_0001_0000u64;
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    va_64k,
+                    PAGE_2M,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Ok(dma_64k),
+                    |_page, _out| {
+                        batch_calls += 1;
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(batch_calls, 0);
+        let (p0, i0) = tree.pde0_of(va_64k).unwrap();
+        let bp = tree.find_big_child(p0, i0).unwrap();
+        assert!(tree.find_child(p0, i0).is_none());
+        for chunk in 0..32u64 {
+            assert_eq!(
+                tree.read64(bp, (chunk as u32) * 8).unwrap(),
+                expected_sysmem_pte(dma_64k + chunk * PAGE_64K, false)
+            );
+        }
+
+        // 3. +4 KiB-aligned (non-64K) single-seg DMA base, as behind the guard page of stock divergence SD-26 -> 4 KiB PTEs,
+        //    0 batched fetches.
+        let va_4k = 0x2_0060_0000u64;
+        let dma_4k = 0x7_0000_1000u64;
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    va_4k,
+                    PAGE_2M,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Ok(dma_4k),
+                    |_page, _out| {
+                        batch_calls += 1;
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(batch_calls, 0);
+        let (p0, i0) = tree.pde0_of(va_4k).unwrap();
+        let sp = tree.find_child(p0, i0).unwrap();
+        assert!(tree.find_big_child(p0, i0).is_none());
+        for pg in [0u64, 1, 15, 16, 255, 511] {
+            assert_eq!(
+                tree.read64(sp, (pg as u32) * 8).unwrap(),
+                expected_sysmem_pte(dma_4k + pg * PAGE_4K, false)
+            );
+        }
+
+        // 4. Matching +4 KiB VA & +4 KiB DMA base -> 15x4K head + 2x64K big middle + 1x4K tail.
+        let va_mix = 0x2_0080_1000u64;
+        let dma_mix = 0x8_0000_1000u64;
+        let mix_pages = 15 + 32 + 1;
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    va_mix,
+                    mix_pages * PAGE_4K,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Ok(dma_mix),
+                    |_page, _out| {
+                        batch_calls += 1;
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(batch_calls, 0);
+        let (p0, i0) = tree.pde0_of(va_mix).unwrap();
+        let sp = tree.find_child(p0, i0).unwrap();
+        let bp = tree.find_big_child(p0, i0).unwrap();
+        for pg in 0..15u64 {
+            assert_eq!(
+                tree.read64(sp, ((1 + pg) as u32) * 8).unwrap(),
+                expected_sysmem_pte(dma_mix + pg * PAGE_4K, false)
+            );
+        }
+        for chunk in 1..3u64 {
+            assert_eq!(
+                tree.read64(bp, (chunk as u32) * 8).unwrap(),
+                expected_sysmem_pte(0x8_0000_0000u64 + chunk * PAGE_64K, false)
+            );
+        }
+        assert_eq!(
+            tree.read64(sp, 48 * 8).unwrap(),
+            expected_sysmem_pte(dma_mix + 47 * PAGE_4K, false)
+        );
+
+        // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    #[test]
+    fn map_external_sysmem_single_seg_fallback_and_empty_lengths() {
+        const GPU: u32 = 27;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        let mut dma_buf = [0u64; 512];
+        let base = 0x3_0000_0000u64;
+
+        // 1. NOT_SUPPORTED falls back to batched fetches seamlessly.
+        let mut batch_calls = 0usize;
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base,
+                    4 * PAGE_4K,
+                    10,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Err(status::NOT_SUPPORTED),
+                    |page, out| {
+                        batch_calls += 1;
+                        assert_eq!(page, 10);
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            *slot = 0x9_0000_0000u64 + (i as u64) * 2 * PAGE_4K;
+                        }
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(batch_calls, 1);
+        let (p0, i0) = tree.pde0_of(base).unwrap();
+        let sp = tree.find_child(p0, i0).unwrap();
+        for i in 0..4u64 {
+            assert_eq!(
+                tree.read64(sp, (i as u32) * 8).unwrap(),
+                expected_sysmem_pte(0x9_0000_0000u64 + i * 2 * PAGE_4K, false)
+            );
+        }
+
+        // 1b. Transient NO_MEMORY from the optional single-seg probe falls back to the batched
+        // path and preserves `fetch_window_dmas` batch-halving recovery.
+        let mut oom_fallback_sizes = Vec::new();
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base + PAGE_2M,
+                    4 * PAGE_4K,
+                    20,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Err(status::NO_MEMORY),
+                    |page, out| {
+                        oom_fallback_sizes.push((page, out.len()));
+                        if out.len() > 2 {
+                            return status::NO_MEMORY.0;
+                        }
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            *slot = 0x9_1000_0000u64 + ((page - 20) + i as u64) * 2 * PAGE_4K;
+                        }
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(oom_fallback_sizes, vec![(20, 4), (20, 2), (22, 2)]);
+        let (p0_oom, i0_oom) = tree.pde0_of(base + PAGE_2M).unwrap();
+        let sp_oom = tree.find_child(p0_oom, i0_oom).unwrap();
+        for i in 0..4u64 {
+            assert_eq!(
+                tree.read64(sp_oom, (i as u32) * 8).unwrap(),
+                expected_sysmem_pte(0x9_1000_0000u64 + i * 2 * PAGE_4K, false)
+            );
+        }
+
+        // 2. Zero-length and unaligned lengths never invoke either DMA closure.
+        let mut touched_single = false;
+        let mut touched_batch = false;
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base,
+                    0,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| {
+                        touched_single = true;
+                        Ok(0)
+                    },
+                    |_page, _out| {
+                        touched_batch = true;
+                        0
+                    },
+                )
+                .unwrap();
+                let align_err = map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base,
+                    123,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| {
+                        touched_single = true;
+                        Ok(0)
+                    },
+                    |_page, _out| {
+                        touched_batch = true;
+                        0
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(align_err.status, status::INVALID_ARGUMENT);
+                assert_eq!(align_err.stage, c"host-align");
+            });
+        }
+        assert!(!touched_single && !touched_batch);
+
+        // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// What the consumer makes of every answer `nv_rs_rmapi_os_dma_single_seg` can give (the contract at its C
+    /// definition; its side is checked by `tests/offline/test_rmapi_dma_o1_sync_and_single_seg.py`, case 5).
+    #[test]
+    fn map_external_sysmem_single_seg_contract_table() {
+        const GPU: u32 = 29;
+        const DMA: u64 = 0xb_0000_0000;
+        const BATCH_DMA: u64 = 0xd_0000_0000;
+        /// Where the PTEs come from, or the status nothing is mapped with.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Want {
+            Probe,
+            Batch,
+            Refused(NvStatus),
+        }
+        use Want::{Batch, Probe, Refused};
+        // the address `pages` pages below 2^64
+        let below_top = |pages: u64| u64::MAX - pages * PAGE_4K + 1;
+        let cases = [
+            (Ok(DMA), 2, Probe),
+            (Ok(0), 2, Probe),
+            // the end of the span is the last page boundary that fits
+            (Ok(below_top(3)), 2, Probe),
+            (Ok(below_top(514)), 513, Probe),
+            // it is 2^64, or behind it
+            (Ok(below_top(2)), 2, Refused(status::INVALID_ADDRESS)),
+            (Ok(below_top(513)), 513, Refused(status::INVALID_ADDRESS)),
+            (Ok(below_top(1)), 1, Refused(status::INVALID_ADDRESS)),
+            (Ok(below_top(1)), 2, Refused(status::INVALID_ADDRESS)),
+            // not page-aligned
+            (Ok(DMA + 0x800), 2, Refused(status::INVALID_ADDRESS)),
+            (Ok(1), 1, Refused(status::INVALID_ADDRESS)),
+            (Ok(u64::MAX), 1, Refused(status::INVALID_ADDRESS)),
+            // the two statuses that fall back, and all others
+            (Err(status::NOT_SUPPORTED), 2, Batch),
+            (Err(status::NO_MEMORY), 2, Batch),
+            (Err(status::INVALID_ARGUMENT), 2, Refused(status::INVALID_ARGUMENT)),
+            (Err(status::INVALID_ADDRESS), 2, Refused(status::INVALID_ADDRESS)),
+            (Err(status::BUSY_RETRY), 2, Refused(status::BUSY_RETRY)),
+            (Err(NvStatus(u32::MAX)), 2, Refused(NvStatus(u32::MAX))),
+        ];
+        let base = 0x5_0000_0000u64;
+        for (answer, pages, want) in cases {
+            let _tlb = TlbInvalidateGuard::completes();
+            let _vid = fake_vid_mem::install(GPU, 1, 16);
+            let mut pools = SemaphorePoolTable::new();
+            let mut tree = tree_with_root(GPU);
+            let mut dma_buf = [0u64; 512];
+            let mut probes = Vec::new();
+            let mut batch_calls = 0usize;
+            let before = fake_vid_mem::with(|fake| fake.words.clone());
+            // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+            let result = unsafe {
+                with_rmapi_lock(|| {
+                    map_external_sysmem_runs_with(
+                        &mut tree,
+                        &mut dma_buf,
+                        base,
+                        pages * PAGE_4K,
+                        7,
+                        Protection::ReadWriteAtomic,
+                        false,
+                        mmu_v2::PTE_KIND_GENERIC_16BX2,
+                        |start, count| {
+                            probes.push((start, count));
+                            answer
+                        },
+                        |start, out| {
+                            batch_calls += 1;
+                            for (page, slot) in (start - 7..).zip(out.iter_mut()) {
+                                *slot = BATCH_DMA + page * PAGE_4K;
+                            }
+                            0
+                        },
+                    )
+                })
+            };
+            let case = format!("{answer:x?}, {pages} pages");
+            assert_eq!(probes, [(7, pages)], "{case}");
+            assert_eq!(batch_calls, usize::from(want == Batch), "{case}");
+            let first = match want {
+                Probe => answer.unwrap(),
+                Batch => BATCH_DMA,
+                Refused(expected) => {
+                    let err = result.unwrap_err();
+                    assert_eq!(
+                        (err.status, err.stage, err.mapped_bytes),
+                        (expected, c"host-dma", 0),
+                        "{case}"
+                    );
+                    assert!(fake_vid_mem::with(|fake| fake.words == before), "{case}");
+                    // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
+                    unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+                    continue;
+                }
+            };
+            result.unwrap();
+            for page in [0, pages - 1] {
+                let (p0, i0) = tree.pde0_of(base + page * PAGE_4K).unwrap();
+                let sp = tree.find_child(p0, i0).unwrap();
+                assert_eq!(
+                    tree.read64(sp, (page % 512) as u32 * 8).unwrap(),
+                    expected_sysmem_pte(first + page * PAGE_4K, false),
+                    "{case}, page {page}"
+                );
+            }
+            // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
+            unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        }
+    }
+
+    /// The DMA lookups of a mapping whose whole range is not admitted while its parts are (no memory for the
+    /// whole-range PFN index), windows of 512 pages first. `tests/offline/test_rmapi_dma_o1_sync_and_single_seg.py`
+    /// (case 4g) sends the 1024- and 8-page requests to the production C lookup.
+    #[test]
+    fn map_external_sysmem_whole_range_admission_exhaustion_request_sequence() {
+        const GPU: u32 = 28;
+        // (start page, page count, admitted)
+        type Request = (u64, u64, bool);
+        let cases: [(u64, &[Request]); 3] = [
+            // two windows, neither covers the allocation
+            (1024, &[(0, 512, true), (512, 512, true)]),
+            // the first window covers the whole allocation: refused like the probe, then halved
+            (512, &[(0, 512, false), (0, 256, true), (256, 256, true)]),
+            (8, &[(0, 8, false), (0, 4, true), (4, 4, true)]),
+        ];
+        let base = 0x4_0000_0000u64;
+        // not contiguous, so every page has its own PTE
+        let page_dma = |page: u64| 0xc_0000_0000u64 + page * 2 * PAGE_4K;
+        for (pages, expected) in cases {
+            let _tlb = TlbInvalidateGuard::completes();
+            let _vid = fake_vid_mem::install(GPU, 1, 16);
+            let mut pools = SemaphorePoolTable::new();
+            let mut tree = tree_with_root(GPU);
+            let mut dma_buf = [0u64; 512];
+            let mut probes = Vec::new();
+            let mut requests: Vec<Request> = Vec::new();
+            // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+            unsafe {
+                with_rmapi_lock(|| {
+                    map_external_sysmem_runs_with(
+                        &mut tree,
+                        &mut dma_buf,
+                        base,
+                        pages * PAGE_4K,
+                        0,
+                        Protection::ReadWriteAtomic,
+                        false,
+                        mmu_v2::PTE_KIND_GENERIC_16BX2,
+                        |start, count| {
+                            probes.push((start, count));
+                            Err(status::NOT_SUPPORTED)
+                        },
+                        |start, out| {
+                            let count = out.len() as u64;
+                            let admitted = count < pages;
+                            requests.push((start, count, admitted));
+                            if !admitted {
+                                return status::NO_MEMORY.0;
+                            }
+                            for (page, slot) in (start..).zip(out.iter_mut()) {
+                                *slot = page_dma(page);
+                            }
+                            0
+                        },
+                    )
+                    .unwrap();
+                });
+            }
+            assert_eq!(probes, [(0, pages)]);
+            assert_eq!(requests, expected, "{pages} pages");
+            for page in 0..pages {
+                let (p0, i0) = tree.pde0_of(base + page * PAGE_4K).unwrap();
+                let sp = tree.find_child(p0, i0).unwrap();
+                assert_eq!(
+                    tree.read64(sp, (page % 512) as u32 * 8).unwrap(),
+                    expected_sysmem_pte(page_dma(page), false),
+                    "page {page} of {pages}"
+                );
+            }
+            // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
+            unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        }
     }
 
     #[test]

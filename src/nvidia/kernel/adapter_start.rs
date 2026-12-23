@@ -2802,6 +2802,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
             fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
         }
+        // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
+        // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {
             // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
             // again at stop, so the caller must own it across activate, park and
@@ -2846,7 +2848,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             };
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             if let Some(what) = profile.id.no_compute_log() {
                 nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
@@ -2866,7 +2868,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 LegacyIna3221Poll::Unavailable { .. } => None,
                             }
                         });
-                        crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None);
+                        crate::rmapi_node::update_live_telemetry(
+                            pci, 0, None, hw_power_mw, None, false,
+                        );
                     }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {
@@ -2879,7 +2883,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
             // Invalidate live power telemetry on legacy runtime retirement so a stopped
             // producer never leaves a stale reading in RMAPI GPU facts.
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {

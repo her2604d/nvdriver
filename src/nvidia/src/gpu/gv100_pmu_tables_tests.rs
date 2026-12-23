@@ -674,6 +674,43 @@ fn pwr_device_header_count_is_derived_from_the_table() {
     assert_eq!(hdr[8..12], 0x8081u32.to_le_bytes());
 }
 
+#[test]
+fn pwr_channel_poll_mask_includes_quadro_channel_ten() {
+    let mut types = [0; 16];
+    types[..=10].fill(1);
+    types[15] = 1;
+    let mut channels = rom_with_pwr_devices(&types, &[]);
+    let ch10 = 0x106 + 10 * 22;
+    channels[ch10 + 6..ch10 + 8].copy_from_slice(&0x1800u16.to_le_bytes());
+
+    // The PMGR fixture has a flagged 0x11 sensor referencing I2C device 0x4e.
+    let mut rom = pmgr_rom();
+    let table = rom.len() as u32;
+    rom.extend_from_slice(&channels[0x100..]);
+    rom[0x7c..0x80].copy_from_slice(&table.to_le_bytes());
+    let emit_channels = |rom: &[u8]| pmgr_group(rom, 0x28, None);
+    let (status, payload) = emit_channels(&rom);
+    assert_eq!(status, Some(()));
+    use crate::le::idx;
+    assert_eq!(idx::u32(&payload, 0x1c), 0x0000_87ff);
+    let entry = 0x30 + 10 * 0x150;
+    assert_eq!(idx::u32(&payload, entry + 0x0c), 0x1000);
+    assert_eq!(idx::u32(&payload, entry + 0x18), 0x1800);
+    rom[PMGR_SENSOR_ROW] = 1;
+    assert_eq!(emit_channels(&rom), (Some(()), payload));
+
+    for offset in [PMGR_DCB + 6, PMGR_I2C] {
+        let mut invalid = rom.clone();
+        invalid[offset] = 0;
+        assert_eq!(emit_channels(&invalid).0, None);
+    }
+    rom[0x68..0x6c].fill(0);
+    rom[0x36..0x38].fill(0);
+    let (status, payload) = emit_channels(&rom);
+    assert_eq!(status, Some(()));
+    assert_eq!(idx::u32(&payload, 0x1c), 0xff);
+}
+
 /// The #136 PCIe board without a trailing `PWR_CHRELATIONSHIP` table: four type-2 devices
 /// sharing inputs 1 and 2. Because the fallback sub-group is input-keyed and would collide,
 /// we build the device-keyed slots and emit an empty sub-group header (count=0, mask=0)
@@ -929,6 +966,116 @@ fn pwr_policy_raw_type_0x2a_uses_class_0x0a() {
     assert_eq!(u32_at(0x42b0 + 4), 0);
     assert_eq!(u32_at(0x42b0 + 8), 0);
     assert_eq!(stock_object_flag, 1);
+}
+
+#[test]
+fn pwr_policy_tgp_keeps_sparse_tails_and_rejects_unsupported_routes() {
+    use crate::le::idx;
+    let mut rom = rom_with_pwr_devices(&[1], &[]);
+    rom.resize(0x800, 0);
+    rom[0x36..0x38].copy_from_slice(&0x600u16.to_le_bytes());
+    rom[0x600..0x602].copy_from_slice(&[0x41, 35]);
+    rom[0x606..0x60a].copy_from_slice(&rom_dcb::DCB_SIGNATURE.to_le_bytes());
+    rom[0x60a..0x60c].copy_from_slice(&0x630u16.to_le_bytes());
+    rom[0x630..0x63b].copy_from_slice(&[0x41, 6, 1, 5, 0, 0, 9, 0x7e, 0x5c, 0, 0]);
+    let (table, first) = (0x300, 0x327);
+    let (tgp, rel) = (first + 108, first + 162);
+    let (balance, viol) = (rel + 30, rel + 40);
+    rom[0x6c..0x70].copy_from_slice(&(table as u32).to_le_bytes());
+    rom[table..table + 4].copy_from_slice(&[0x30, 39, 54, 3]);
+    rom[table + 8..table + 11].copy_from_slice(&[10, 4, 2]);
+    rom[table + 0x1f..table + 0x24].copy_from_slice(&[0xff, 0xff, 0xff, 13, 1]);
+    rom[first] = 0x0a;
+    rom[first + 21] = 0x35;
+    rom[first + 54] = 4;
+    rom[tgp] = 1;
+    rom[tgp + 14] = 1;
+    for (offset, value) in [(2, 100_000u32), (6, 230_000), (10, 260_000)] {
+        rom[tgp + offset..tgp + offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    rom[rel..rel + 4].copy_from_slice(&[1, 0, 0, 0x10]);
+    rom[rel + 10..rel + 14].copy_from_slice(&[1, 1, 0, 0x10]);
+    rom[balance..balance + 10].copy_from_slice(&[2, 0, 1, 0x7e, 40, 5, 0x50, 0xc3, 0, 0xff]);
+    rom[viol..viol + 9].copy_from_slice(&[1, 1, 3, 0x22, 4, 4, 3, 2, 1]);
+    let encode = |rom: &[u8]| {
+        let (status, payload) = pmgr_group(rom, 0x29, None);
+        status.map(|()| payload)
+    };
+    let policy = encode(&rom).unwrap();
+    let slot = PWR_POLICY_HEADER + 2 * PWR_POLICY_STRIDE;
+    let balance_row = PWR_POLICY_REL_HEADER + 0x10 + 3 * PWR_POLICY_REL_STRIDE;
+    let violation_row = PWR_POLICY_VIOL_HEADER + 0x10;
+    assert_eq!(idx::u32(&policy, 8), 7);
+    assert_eq!(idx::u32(&policy, 0x34), 6);
+    assert_eq!(policy[PWR_POLICY_HEADER + 0xc8], 0);
+    assert_eq!(policy[PWR_POLICY_HEADER + 0xd2], 0xff);
+    assert_eq!(idx::u32(&policy, slot + 0x0c), 260_000);
+    assert_eq!(idx::u32(&policy, slot + 0x10), 230_000);
+    assert_eq!(&policy[slot + 0xf1..slot + 0xf3], &[1, 0]);
+    assert_eq!(idx::u32(&policy, PWR_POLICY_REL_HEADER + 8), 0xb);
+    assert_eq!(idx::u32(&policy, balance_row + 8), 270);
+    assert_eq!(policy[balance_row + 0x18], 1);
+    assert_eq!(idx::u32(&policy, PWR_POLICY_VIOL_HEADER + 8), 1);
+    assert_eq!(idx::u16(&policy, violation_row + 8), 0x422);
+    assert_eq!(idx::u32(&policy, violation_row + 0x0c), 0x0102_0304);
+
+    // The balance selector is logical. Both raw DCB aliases resolve to 0x4a.
+    let mut gpio = rom.clone();
+    for raw in [0x41, 0x44] {
+        gpio[0x637] = raw;
+        gpio[balance + 3] = 0x4a;
+        assert_eq!(encode(&gpio).as_deref(), Some(policy.as_slice()));
+        gpio[balance + 3] = raw;
+        assert!(encode(&gpio).is_none());
+    }
+    gpio[balance + 3] = 0x4a;
+    gpio[0x632] = 2;
+    gpio[0x63b..0x640].copy_from_slice(&[9, 0x3d, 0, 0, 0]);
+    assert!(encode(&gpio).is_none());
+    gpio[0x63b..0x63e].copy_from_slice(&[16, 0x41, 0x59]);
+    assert!(encode(&gpio).is_none());
+    gpio[0x63d] = 0x5c;
+    assert_eq!(encode(&gpio).as_deref(), Some(policy.as_slice()));
+
+    for (at, value) in [(0x606, 0), (0x630, 0), (first + 34, 2), (first + 88, 4)]
+        .into_iter()
+        .chain([(tgp + 46, 1), (tgp + 50, 1), (tgp + 14, 2)])
+    {
+        let mut invalid = rom.clone();
+        invalid[at] = value;
+        assert!(encode(&invalid).is_none(), "accepted ROM offset {at:#x}");
+    }
+    for (offset, value) in [(2, 0u32), (2, 240_000), (6, 270_000), (10, 1_000_001)] {
+        let mut invalid = rom.clone();
+        invalid[tgp + offset..tgp + offset + 4].copy_from_slice(&value.to_le_bytes());
+        let vb = Vbios::new(&invalid, 0, invalid.len() as u32, 0).unwrap();
+        assert!(pwr_policy_tgp_limits(&vb).is_none());
+        assert!(encode(&invalid).is_none());
+    }
+    rom[viol + 9..viol + 11].copy_from_slice(&[1, 1]);
+    let policy = encode(&rom).unwrap();
+    assert_eq!(policy[PWR_POLICY_HEADER + 5], 5);
+    assert_eq!(policy[PWR_POLICY_HEADER + PWR_POLICY_STRIDE + 5], 2);
+
+    for (stride, rel_stride, sample) in [(0x41, 10, Some(1)), (0x42, 10, None), (54, 14, Some(3))] {
+        let mut wide = rom.clone();
+        wide[table + 2] = stride;
+        wide[table + 8] = rel_stride;
+        // Widen the rows from back to front so the original offsets still index them.
+        for i in (1..=4).rev() {
+            let end = rel + i * 10;
+            wide.splice(end..end, vec![0; usize::from(rel_stride - 10)]);
+        }
+        for i in (1..=3).rev() {
+            let end = first + i * 54;
+            wide.splice(end..end, vec![0; usize::from(stride - 54)]);
+        }
+        wide[0x600..0x640].copy_from_slice(&rom[0x600..0x640]);
+        if rel_stride == 14 {
+            wide[balance + 22] = 3;
+        }
+        assert_eq!(encode(&wide).map(|p| p[balance_row + 0x1b]), sample);
+    }
 }
 
 fn vf_profile_rom(boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32) -> Vec<u8> {

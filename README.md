@@ -211,6 +211,15 @@ flowchart LR
   - one topic per PR, signed off (`git commit -s`), reviewed by CodeRabbit before merge;
   - never run hardware experiments that can leave a GPU unusable without saying so ([AGENTS.md](AGENTS.md) §2).
 
+### Quadro RTX 4000 Mobile (TU104GLM, 8 GiB), bare-metal hybrid laptop, NixOS 27.05 kernel 7.3.9-xanmod1 (`580.196.07` GSP-RM) — [full report](docs/FIELD-REPORT-quadro-rtx4000-tu104glm-nixos.md)
+
+Bare `master` `f691271c` on a ThinkPad P53 in hybrid mode; the Intel iGPU drives the eDP desktop and
+`nvidia_rs.ko` drives the NVIDIA GPU for compute only. Cold GSP-RM `580.196.07` bring-up completes in
+`0x4ac` ms with no #1252 `mbox0 = 0xb`; `nvidia-smi`/NVML and hwmon report the GPU, and `cuInit(0)`, vector add,
+managed memory, streams, cuBLAS `512x512` SGEMM, pinned copies and `cudaMalloc` up to 6144 MiB pass.
+Only `nvidia_rs.ko` is loaded; display/PRIME, NVENC/NVDEC, suspend/resume, clean `rmmod` and the full CUDA
+parity suite were not tested.
+
 ---
 
 ## Documentation

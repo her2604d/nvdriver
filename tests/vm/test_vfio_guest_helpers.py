@@ -280,7 +280,8 @@ class TestVfioGuestHelpers(unittest.TestCase):
     def test_fuser_runs_directly_and_live_run_requires_root(self) -> None:
         with mock.patch.object(vfio.os, "geteuid", return_value=1000):
             why = vfio.root_refusal()
-        self.assertIn("sudo python3 tools/vm/run_vfio_guest.py", why)
+        self.assertEqual(why, "the live run must be root: sudo python3 tools/vm/run_vfio_guest.py ... "
+                              "(--self-check works without root)")
         with mock.patch.object(vfio.os, "geteuid", return_value=0):
             self.assertIsNone(vfio.root_refusal())
         src = Path(vfio.__file__).read_text()
@@ -1853,7 +1854,9 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(drivers, {b: "nouveau" for b in bdfs})
 
     def test_a_rust_module_rebuilt_after_staging_is_refused_before_any_lock_or_unbind(self) -> None:
-        live = {**vfio.ignored_inputs(Path(tempfile.mkdtemp())), vfio.LIVE_RUST_MODULE: "0" * 64}  # not the staged b"KO"
+        empty = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, empty, True)
+        live = {**vfio.ignored_inputs(empty), vfio.LIVE_RUST_MODULE: "0" * 64}  # not the staged b"KO"
         err = io.StringIO()
         with mock.patch.object(vfio, "ignored_inputs", lambda *a: live), contextlib.redirect_stderr(err):
             rc, report, drivers, qemu_ran, steps = self._run()

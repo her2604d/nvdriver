@@ -1453,11 +1453,12 @@ def path_stat(path: Optional[str]) -> Optional[Dict[str, int]]:
     except OSError:
         return None
 
-def root_refusal() -> Optional[str]:
+def root_refusal(tool: str = "tools/vm/run_vfio_guest.py", rootless: str = "--self-check") -> Optional[str]:
+    """Why a live run may not start, or None for root. `tool` is the script the user started and `rootless`
+    its option that needs no root, so the message names a command that exists."""
     if os.geteuid() == 0:
         return None
-    return ("the live run must be root: sudo python3 tools/vm/run_vfio_guest.py ... "
-            "(--self-check works without root)")
+    return f"the live run must be root: sudo python3 {tool} ... ({rootless} works without root)"
 
 _RETAINED_DIRS: Dict[Path, int] = {}  # run directory -> fd opened when it was created; closed at exit
 
@@ -2876,7 +2877,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         "--require-uvm",
         action="store_true",
         help="--driver stock: refuse a stock module source without nvidia-uvm.ko (always required for an "
-        "automatically selected source; set by the parity tool for its default UVM suite)",
+        "automatically selected source and for the default workload; set by the parity tool for its default "
+        "UVM suite)",
     )
     ap.add_argument(
         "--stock-kmods-dir",

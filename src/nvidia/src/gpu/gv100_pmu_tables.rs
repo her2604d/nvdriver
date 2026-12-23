@@ -259,6 +259,12 @@ impl<'a> Vbios<'a> {
         (table[0] == 0x40).then_some(rows)
     }
 
+    fn dcb_gpio_rows(&self, dcb: &[u8]) -> Option<RomRows<'a>> {
+        let table = self.dcb_table(dcb, 0x0a)?;
+        let rows = RomRows::new(table, 2, 3, 6, 5)?;
+        (table[0] == 0x41).then_some(rows)
+    }
+
     fn dcb_table(&self, dcb: &[u8], field: usize) -> Option<&'a [u8]> {
         let offset = usize::from(le::get::u16(dcb, field)?);
         if offset == 0 {
@@ -310,10 +316,20 @@ impl<S: FnMut(u32, u8)> Out<'_, S> {
         Some(())
     }
     fn e32_header(&mut self, class: u8, count: u16, mask: u32, byte6: u16) -> Option<()> {
-        self.u32(0, 0x01 | 0xff << 8 | u32::from(class) << 16)?;
-        self.u16(4, count)?;
-        self.u16(6, byte6)?;
-        self.u32(8, mask)
+        self.e32_header_at(0, class, count, mask, byte6)
+    }
+    fn e32_header_at(
+        &mut self,
+        at: usize,
+        class: u8,
+        count: u16,
+        mask: u32,
+        byte6: u16,
+    ) -> Option<()> {
+        self.u32(at, 0x01 | 0xff << 8 | u32::from(class) << 16)?;
+        self.u16(at + 4, count)?;
+        self.u16(at + 6, byte6)?;
+        self.u32(at + 8, mask)
     }
     fn mask_bits(&mut self, at: usize, n: usize) -> Option<()> {
         let mut i = 0;
@@ -973,6 +989,28 @@ fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option
     o.e32_header(0x26, mask.count_ones() as u16, mask, 0)
 }
 
+/// Refuse duplicate pins in primary ROM routes (stock divergence SD-54 and SD-75).
+fn visit_pmgr_gpio(
+    rows: &RomRows<'_>,
+    mut visit: impl FnMut(DcbGpioEntry, u64, &[u8]) -> Option<()>,
+) -> Option<()> {
+    let mut seen = 0u64;
+    for row in rows.iter() {
+        let Some(gpio) = DcbGpioEntry::decode_v41(le::idx::u32(row, 0), u16::from(row[4])) else {
+            continue;
+        };
+        let Some(pin) = 1u64.checked_shl(u32::from(gpio.pin)) else {
+            continue;
+        };
+        if seen & pin != 0 {
+            return None;
+        }
+        seen |= pin;
+        visit(gpio, pin, row)?;
+    }
+    Some(())
+}
+
 /// _nv059375rm searches effective GPIO routes in event order and checks
 /// both the unique event pin and the first pin in the function's reverse map.
 #[inline(never)]
@@ -981,27 +1019,11 @@ fn pwr_sensor_gpio_event(vb: &Vbios<'_>, dcb: &[u8], selector: u8) -> Option<u32
     if function == 0 || le::idx::u16(dcb, 0x0a) == 0 {
         return Some(0);
     }
-    let table = vb.dcb_table(dcb, 0x0a)?;
-    let rows = RomRows::new(table, 2, 3, 6, 5)?;
     // Replay the primary DCB 4.1 routes (stock divergence SD-54).
-    if table[0] != 0x41 {
-        return None;
-    }
-    let mut seen = 0u64;
+    let rows = vb.dcb_gpio_rows(dcb)?;
     let mut reverse = 0u64;
     let mut event_pins = [0u64; 4];
-    for row in rows.iter() {
-        let Some(gpio) = DcbGpioEntry::decode_v41(le::idx::u32(row, 0), u16::from(row[4])) else {
-            continue;
-        };
-        if gpio.pin == u8::MAX {
-            continue;
-        }
-        let pin = 1u64 << gpio.pin;
-        if seen & pin != 0 {
-            return None;
-        }
-        seen |= pin;
+    visit_pmgr_gpio(&rows, |gpio, pin, row| {
         if rom_dcb::primary_gpio_function(gpio.function) == function {
             reverse |= pin;
         }
@@ -1014,7 +1036,8 @@ fn pwr_sensor_gpio_event(vb: &Vbios<'_>, dcb: &[u8], selector: u8) -> Option<u32
             0x13 => event_pins[3] |= pin, // 0x80000
             _ => {}
         }
-    }
+        Some(())
+    })?;
     let first = reverse.isolate_lowest_one();
     for (pins, mask) in event_pins.into_iter().zip([2, 4, 0x8000, 0x10000]) {
         if pins != 0 && pins == first {
@@ -1022,6 +1045,10 @@ fn pwr_sensor_gpio_event(vb: &Vbios<'_>, dcb: &[u8], selector: u8) -> Option<u32
         }
     }
     Some(0)
+}
+
+fn pwr_sensor_class(raw_type: u8) -> u8 {
+    raw_type & 0x0f
 }
 
 fn pwr_sensor<S: FnMut(u32, u8)>(
@@ -1042,7 +1069,7 @@ fn pwr_sensor<S: FnMut(u32, u8)>(
     let mut mask = 0u32;
     for (i, row) in rows.iter().enumerate() {
         let e = 0x20 + i * 0x3f0;
-        match row[0] & 0x0f {
+        match pwr_sensor_class(row[0]) {
             0 => continue,
             1 => {
                 let index = row[1];
@@ -1244,6 +1271,39 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     })
 }
 
+// _nv051697rm builds the polling mask through each channel's +0x60 callback.
+// The ROM-only inputs are described in stock divergence SD-74.
+fn pwr_channel_poll_mask(vb: &Vbios<'_>, channels: &PwrDevices) -> Option<u32> {
+    // Match the older topology-only inputs accepted by the existing encoder.
+    let Some(devices) = vb.table(0x28).filter(|&offset| offset != 0) else {
+        return Some(channels.mask & 0xff);
+    };
+    // The polling callback only needs the sensor type and I2C slot.
+    let devices = RomRows::new(vb.rom.get(devices..)?, 3, 2, 4, 2)?;
+    let mut i2c_devices = None;
+    let mut mask = channels.mask & !channels.phys_mask;
+    for i in 0..channels.n {
+        let bit = 1 << i;
+        if channels.phys_mask & bit == 0 {
+            continue;
+        }
+        let channel = channels.t + channels.hs + i * channels.es;
+        let index = usize::from(vb.b(channel + 14)?);
+        // _nv015452rm forwards the query to the underlying device. The
+        // INA3221 channels, including Quadro's channel 10, are polled.
+        let device = devices.at(index)?;
+        if pwr_sensor_class(device[0]) == 1 {
+            if i2c_devices.is_none() {
+                i2c_devices = Some(vb.dcb_i2c_devices(vb.pmgr_dcb()?)?);
+            }
+            if i2c_devices.as_ref()?.at(usize::from(device[1]))?[0] == 0x4e {
+                mask |= bit;
+            }
+        }
+    }
+    Some(mask)
+}
+
 fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let d = pwr_devices(vb)?;
 
@@ -1313,8 +1373,10 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             let e = 0x30 + i * 0x150;
             o.u32(e, if ty == 0x01 { 3 } else { 1 })?;
             o.u32(e + 4, u32::from(vb.b(v + 1)?))?;
-            o.u32(e + 0x0c, u32::from(vb.u16(v + 6)?))?;
-            o.u32(e + 0x18, 0x1000)?; // FXP4.12 1.0 (+0x1c is 0 in stock V100 PCIe capture)
+            // _nv053388rm exports the normalized coefficient and the VBIOS scale
+            // separately. Both are unity on most rows, masking the offset difference.
+            o.u32(e + 0x0c, 0x1000)?;
+            o.u32(e + 0x18, u32::from(vb.u16(v + 6)?))?;
             o.u8(e + 0x30, vb.b(v + 14)?)?;
             o.u8(e + 0x31, vb.b(v + 15)?)?;
             if ty == 0x02 {
@@ -1329,12 +1391,12 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     // Header extras verified against stock 580.178.04 super-surface captures (`0x203b0`):
     // +0x0c = 2 (PWR_MONITOR_TYPE_2X), +0x12 = 100 (samplingPeriodms), +0x14 = 1,
     // +0x18 = physicalChannelMask (type-1 channels: 0x03 SXM2, 0x833c PCIe),
-    // +0x1c = low-8 channel mask (`d.mask & 0xff`: 0x83 SXM2, 0xff PCIe), +0x20..+0x24 = 5x 0xff.
+    // +0x1c = channels available to the PMU poller, +0x20..+0x24 = five unused selectors.
     o.u32(0x0c, 2)?;
     o.u16(0x12, 100)?;
     o.u32(0x14, 1)?;
     o.u32(0x18, d.phys_mask)?;
-    o.u32(0x1c, d.mask & 0xff)?;
+    o.u32(0x1c, pwr_channel_poll_mask(vb, &d)?)?;
     let mut k = 0;
     while k < 5 {
         o.u8(0x20 + k, 0xff)?;
@@ -1399,13 +1461,7 @@ pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
         return None;
     }
     let v = t + hs + tgp_idx * es;
-    let min_mw = vb.u32(v + 2)?;
-    let rated_mw = vb.u32(v + 6)?;
-    let max_mw = vb.u32(v + 10)?;
-    if min_mw == 0 || min_mw > rated_mw || rated_mw > max_mw || max_mw > 1_000_000 {
-        return None;
-    }
-    Some((min_mw, rated_mw, max_mw))
+    validate_tgp_limits(pwr_policy_limits_at(vb, v)?)
 }
 
 /// SKU-specific GV100 V/F, clock, and voltage envelope parsed directly from the card's own
@@ -1548,6 +1604,214 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
     })
 }
 
+fn pwr_policy_limits_at(vb: &Vbios<'_>, row: usize) -> Option<(u32, u32, u32)> {
+    Some((vb.u32(row + 2)?, vb.u32(row + 6)?, vb.u32(row + 10)?))
+}
+
+fn validate_tgp_limits(limits: (u32, u32, u32)) -> Option<(u32, u32, u32)> {
+    let (min, rated, max) = limits;
+    (min != 0 && min <= rated && rated <= max && max <= 1_000_000).then_some(limits)
+}
+
+fn e32_contains(mask: u32, index: u8) -> bool {
+    mask.checked_shr(u32::from(index))
+        .is_some_and(|bits| bits & 1 != 0)
+}
+
+const PWR_POLICY_HEADER: usize = 0xa0;
+const PWR_POLICY_STRIDE: usize = 0x1e0;
+const PWR_POLICY_REL_HEADER: usize = PWR_POLICY_HEADER + 32 * PWR_POLICY_STRIDE;
+const PWR_POLICY_REL_STRIDE: usize = 0x30;
+const PWR_POLICY_VIOL_HEADER: usize = PWR_POLICY_REL_HEADER + 0x10 + 32 * PWR_POLICY_REL_STRIDE;
+const PWR_POLICY_VIOL_STRIDE: usize = 0x20;
+
+struct PwrPolicyTail<'a> {
+    rows: core::slice::ChunksExact<'a, u8>,
+    mask: u32,
+}
+
+impl<'a> PwrPolicyTail<'a> {
+    fn parse(
+        rom: &'a [u8],
+        offset: usize,
+        stride: u8,
+        count: u8,
+        min_stride: u8,
+        type_mask: u8,
+    ) -> Option<Self> {
+        if count > 32 || (count != 0 && stride < min_stride) {
+            return None;
+        }
+        let size = usize::from(stride) * usize::from(count);
+        let rows = rom
+            .get(offset..offset + size)?
+            .chunks_exact(usize::from(stride.max(1)));
+        let mask = rows.clone().enumerate().fold(0, |mask, (i, row)| {
+            mask | (u32::from(row[0] & type_mask != 0) << i)
+        });
+        Some(Self { rows, mask })
+    }
+}
+
+fn pwr_policy_gpio(vb: &Vbios<'_>, logical_function: u8) -> Option<u8> {
+    use crate::gpu::fan_cooler::PwmSource;
+
+    let rows = vb.dcb_gpio_rows(vb.pmgr_dcb()?)?;
+    if rows.stride != 5 {
+        return None;
+    }
+    // _nv059995rm translates DCB rows. _nv051580rm uses the policy's logical ID directly.
+    let mut mode = None;
+    visit_pmgr_gpio(&rows, |gpio, _, _| {
+        if rom_dcb::primary_gpio_function(gpio.function) == logical_function {
+            // Refuse conflicting PWM routes (stock divergence SD-75).
+            if mode.is_some_and(|previous| previous != gpio.mode) {
+                return None;
+            }
+            mode = Some(gpio.mode);
+        }
+        Some(())
+    })?;
+    // _nv051586rm accepts the two VID PWM selectors in addition to the fan sources.
+    match mode? {
+        0x5d => Some(4),
+        0x57 => Some(5),
+        selector => PwmSource::from_out_hw_enum(selector).map(|source| source as u8),
+    }
+}
+
+fn pwr_policy_balance<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    o: &mut Out<'_, S>,
+    at: usize,
+    row: &[u8],
+    policy_mask: u32,
+) -> Option<()> {
+    use crate::le::idx;
+    if !e32_contains(policy_mask, row[2]) {
+        return None;
+    }
+    let source = pwr_policy_gpio(vb, row[3])?;
+    let frequency = idx::u32(row, 6) & 0xff_ffff;
+    // _nv051643rm halves the 27 MHz crystal clock; _nv051644rm uses UTILSCLK.
+    let clock_hz = if matches!(source, 1 | 2) {
+        27_000_000 / 2
+    } else {
+        VOLT_UTILSCLK_HZ
+    };
+    let period = clock_hz.checked_div(frequency)?;
+    if period == 0 {
+        return None;
+    }
+    // _nv013040rm scales the percent duty fields to 16.16 and rounds ties down.
+    let duty = |value: u8| (u32::from(value) * 0x10000 + 49) / 100;
+    o.u8(at, 1)?;
+    o.u32(at + 0x08, period)?;
+    o.u32(at + 0x0c, duty(row[4]))?;
+    o.u32(at + 0x10, duty(row[5]))?;
+    o.u32(at + 0x14, u32::from(source))?;
+    o.u8(at + 0x18, row[2])?;
+    o.u8(at + 0x19, row[9])?;
+    // _nv013040rm decodes the sample multiplier in the 2b3d and 2b4d layouts.
+    let sample_multiplier = if row.len() >= 14 { row[10].max(1) } else { 1 };
+    o.u8(at + 0x1b, sample_multiplier)
+}
+
+fn pwr_policy_tails<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    o: &mut Out<'_, S>,
+    policy_mask: u32,
+    relationships: &PwrPolicyTail<'_>,
+    violations: &PwrPolicyTail<'_>,
+) -> Option<()> {
+    use crate::le::idx;
+    for (i, row) in relationships.rows.clone().enumerate() {
+        let ty = row[0] & 0x0f;
+        if ty == 0 {
+            continue;
+        }
+        let target = row[1];
+        if !e32_contains(policy_mask, target) {
+            return None;
+        }
+        let at = PWR_POLICY_REL_HEADER + 0x10 + i * PWR_POLICY_REL_STRIDE;
+        o.u8(at + 4, target)?;
+        match ty {
+            1 => o.u32(at + 8, u32::from(idx::u16(row, 2)))?,
+            2 => pwr_policy_balance(vb, o, at, row, policy_mask)?,
+            _ => return None,
+        }
+    }
+    for (i, row) in violations.rows.clone().enumerate() {
+        match row[0] & 7 {
+            0 => continue,
+            1 => {}
+            _ => return None,
+        }
+        let (first, last) = (row[9], row[10]);
+        let range_mask = u32::MAX.checked_shl(u32::from(first))?
+            & u32::MAX.checked_shr(u32::from(31u8.checked_sub(last)?))?;
+        if range_mask == 0 || relationships.mask & range_mask != range_mask {
+            return None;
+        }
+        let at = PWR_POLICY_VIOL_HEADER + 0x10 + i * PWR_POLICY_VIOL_STRIDE;
+        o.u8(at + 5, (row[0] >> 3) & 1)?;
+        o.u8(at + 6, row[1])?;
+        o.u8(at + 7, row[2])?;
+        o.u16(at + 8, idx::u16(row, 3))?;
+        o.u32(at + 0x0c, idx::u32(row, 5))?;
+        o.u8(at + 0x10, first)?;
+        o.u8(at + 0x11, last)?;
+    }
+    for (at, mask) in [
+        (PWR_POLICY_REL_HEADER, relationships.mask),
+        (PWR_POLICY_VIOL_HEADER, violations.mask),
+    ] {
+        o.e32_header_at(at, 0xff, pwr_device_slots(mask), mask, 0)?;
+    }
+    Some(())
+}
+
+fn pwr_policy_tgp<S: FnMut(u32, u8)>(
+    o: &mut Out<'_, S>,
+    at: usize,
+    row: &[u8],
+    relationships: &PwrPolicyTail<'_>,
+    rows: &core::slice::ChunksExact<'_, u8>,
+) -> Option<()> {
+    // _nv013040rm reads inflection at +46 and +50 even on the short stride.
+    if row[0] & 0xe0 != 0
+        || row[34] & !2 != 0
+        || row[16..34].iter().chain(&row[46..]).any(|&byte| byte != 0)
+    {
+        return None;
+    }
+    // _nv015817rm validates both relationship endpoints and their units.
+    for i in 0..2 {
+        let index = row[14 + i];
+        let rel = relationships.rows.clone().nth(usize::from(index))?;
+        if rel[0] & 0x0f != 1 {
+            return None;
+        }
+        let target = rows.clone().nth(usize::from(rel[1]))?;
+        if (row[0] ^ target[0]) & 0x10 != 0 {
+            return None;
+        }
+        o.u8(at + 0xf1 + i, index)?;
+    }
+    // _nv053558rm exports unity-derived coefficients for disabled dynamic modes.
+    if row[34] & 2 != 0 {
+        for (i, &byte) in row[35..41].iter().enumerate() {
+            o.u8(at + 0xb4 + i, byte)?;
+        }
+    }
+    o.u32(at + 0x110, u32::MAX)?;
+    for offset in [0x116, 0x118, 0x138, 0x13c, 0x184, 0x188] {
+        o.u16(at + offset, 0x1000)?;
+    }
+    Some(())
+}
+
 fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let t = vb.table(0x2c)?;
     let (hs, es, n) = (
@@ -1558,103 +1822,209 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     if es < 42 || n > 32 {
         return None;
     }
+    let first = t + hs;
+    let tail = first + es * n;
+    let rows = vb.rom.get(first..tail)?.chunks_exact(es);
+    let tgp_selector = vb.b(t + 0x0a)?;
+    let extended = vb.b(t)? == 0x30
+        && hs >= 0x27
+        && es >= 54
+        && rows
+            .clone()
+            .nth(usize::from(tgp_selector))
+            .is_some_and(|row| pwr_policy_class(row[0]) == 1);
+    let (relationships, violations, channel_mask, limit_selector, alternate_selector) = if extended
+    {
+        if es > 0x41 {
+            return None;
+        }
+        let (rel_stride, rel_count) = (vb.b(t + 8)?, vb.b(t + 9)?);
+        let rel = PwrPolicyTail::parse(vb.rom, tail, rel_stride, rel_count, 10, 0x0f)?;
+        let viol = PwrPolicyTail::parse(
+            vb.rom,
+            tail + usize::from(rel_stride) * usize::from(rel_count),
+            vb.b(t + 0x22)?,
+            if rel_count == 0 { 0 } else { vb.b(t + 0x23)? },
+            13,
+            7,
+        )?;
+        (
+            Some(rel),
+            Some(viol),
+            pwr_devices(vb)?.mask,
+            vb.b(t + 0x1f)?,
+            vb.b(t + 0x20)?,
+        )
+    } else {
+        (None, None, u32::MAX, vb.b(t + 9)?, 0xff)
+    };
     let mut mask = 0u32;
-    let mut i = 0;
-    while i < n {
-        let v = t + hs + i * es;
+    let mut workload = 0u32;
+    let mut secondary = 0u32;
+    let mut limit = 0u32;
+    let mut violation_policy = 0u32;
+    for i in 0..n {
+        let v = first + i * es;
         let ty = vb.b(v)?;
         let class = pwr_policy_class(ty);
-        let (pmu_type, b5) = match class {
-            0x0a => (0x0b, 3),
-            0x04 => (0x03, 1),
-            _ => {
-                i += 1;
-                continue;
-            }
+        let bit = 1 << i;
+        let wire_type = match class {
+            1 if extended => 0,
+            4 => 3,
+            5 if extended => 4,
+            8 if extended => 9,
+            0x0a => 0x0b,
+            0 | 7 => continue,
+            _ if !extended => continue,
+            _ => return None,
         };
-        mask |= 1 << i;
-        let e = 0xa0 + i * 0x1e0;
-        o.u32(e, pmu_type)?;
-        o.u8(e + 4, vb.b(v + 1)?)?;
-        o.u8(e + 5, b5)?;
-        o.u8(e + 7, vb.b(v + 41)?)?;
-        o.copy(e + 8, vb, v + 2, 12)?; // min / rated / max limit (mW)
-        o.u32(e + 0x14, 0xffff_ffff)?;
-        o.u32(e + 0x18, 0xffff_ffff)?;
-        o.u32(e + 0x1c, 0x100)?;
-        o.u32(e + 0x20, vb.u32(v + 6)?)?;
-        o.u32(e + 0x24, vb.u32(v + 10)?)?;
-        o.u32(e + 0x28, 0xfe)?;
-        o.u32(e + 0x2c, vb.u32(v + 10)?)?;
-        o.u32(e + 0x68, 0x100)?;
-        o.u32(e + 0x6c, 0xffff_ffff)?;
-        o.u32(e + 0x74, 0xfe)?;
-        o.u32(e + 0x78, 0xffff_ffff)?;
-        if class == 0x0a {
-            // Stock _nv053528rm exports object +0x348 to this payload at +0xc8.
-            o.u8(e + 0xc8, u8::from(ty & 0x20 != 0))?;
-            o.u8(e + 0xd2, vb.b(v + 21)?)?;
-            o.u8(e + 0xd5, vb.b(v + 18)?)?;
-            o.u8(e + 0xd7, vb.b(v + 15)?)?;
-            o.copy(e + 0xd8, vb, v + 16, 2)?;
-            o.u32(e + 0xe4, 0x94)?; // [O]
-            o.u16(e + 0xe8, 1)?;
-            o.u16(e + 0xea, 0xffff)?;
-        } else {
-            o.u8(e + 0xc9, 1)?;
-            o.u8(e + 0xca, vb.b(v + 16)?)?;
+        if extended && wire_type != 0 && vb.b(v + 34)? & 0x3e != 0 {
+            return None;
         }
-        i += 1;
-    }
-    o.e32_header(0x29, 16, mask, 0)?;
-    // Header extras. Derived: +0x24/+0x26 = VBIOS header u16s at 4/6; +0x28 mask of
-    // type-0x0a policies, split by entry byte 34 into +0x2c (0) / +0x30 (1); +0x34 mask
-    // of type-0x04 policies. [O] AMBIGUOUS on one card: +0x0c (= hdr[0]), +0x0d/+0x0e
-    // = 1, +0x10 (= hdr[0x1e]), the 0xff array +0x11..+0x23 with +0x12 = hdr[0x0a] and
-    // +0x15 = hdr[9] (0x0f is also hdr[0x1f]), +0x4c / +0x88 = 0xff, +0x58 = 1.
-    if hs < 0x1f {
-        return None;
-    }
-    let (mut m0a, mut m0a0, mut m0a1, mut m04) = (0u32, 0u32, 0u32, 0u32);
-    let mut i = 0;
-    while i < n {
-        let v = t + hs + i * es;
-        match pwr_policy_class(vb.b(v)?) {
-            0x0a => {
-                m0a |= 1 << i;
-                if vb.b(v + 34)? != 0 {
-                    m0a1 |= 1 << i;
+        let channel = vb.b(v + 1)?;
+        if extended && !e32_contains(channel_mask, channel) {
+            return None;
+        }
+        mask |= bit;
+        match wire_type {
+            0 | 3 | 4 => limit |= bit,
+            9 => violation_policy |= bit,
+            0x0b => {
+                workload |= bit;
+                let is_secondary = if extended {
+                    i == usize::from(limit_selector) || i == usize::from(alternate_selector)
                 } else {
-                    m0a0 |= 1 << i;
+                    vb.b(v + 34)? != 0
+                };
+                if is_secondary {
+                    secondary |= bit;
                 }
             }
-            0x04 => m04 |= 1 << i,
             _ => {}
         }
-        i += 1;
+        let e = PWR_POLICY_HEADER + i * PWR_POLICY_STRIDE;
+        o.u8(e, wire_type)?;
+        o.u8(e + 4, channel)?;
+        let initial_clients: u8 = if wire_type == 0x0b {
+            if !extended || i == usize::from(limit_selector) {
+                3
+            } else if i == usize::from(alternate_selector) {
+                2
+            } else {
+                // [O] Initial primary workload clients (stock divergence SD-75).
+                5
+            }
+        } else {
+            1
+        };
+        let violation_clients = match (&relationships, &violations) {
+            (Some(rel), Some(viol)) => pwr_policy_violation_refs(rel, viol, i)?,
+            _ => 0,
+        };
+        o.u8(e + 5, initial_clients.checked_add(violation_clients)?)?;
+        if extended {
+            o.u8(e + 6, (ty >> 4) & 1)?;
+        }
+        let sample = vb.b(v + 41)?;
+        o.u8(e + 7, if extended { sample.max(1) } else { sample })?;
+        let limits = pwr_policy_limits_at(vb, v)?;
+        let (min, rated, max) = if wire_type == 0 {
+            validate_tgp_limits(limits)?
+        } else {
+            limits
+        };
+        o.u32(e + 8, min)?;
+        o.u32(e + 0x0c, if extended { max } else { rated })?;
+        o.u32(e + 0x10, if extended { rated } else { max })?;
+        o.u32(e + 0x14, u32::MAX)?;
+        o.u32(e + 0x18, u32::MAX)?;
+        o.u32(e + 0x1c, 0x100)?;
+        o.u32(e + 0x20, rated)?;
+        o.u32(e + 0x24, if extended { rated } else { max })?;
+        o.u32(e + 0x28, 0xfe)?;
+        o.u32(e + 0x2c, if extended { rated } else { max })?;
+        o.u32(e + 0x68, 0x100)?;
+        o.u32(e + 0x6c, u32::MAX)?;
+        o.u32(e + 0x74, 0xfe)?;
+        o.u32(e + 0x78, u32::MAX)?;
+        match wire_type {
+            0 => pwr_policy_tgp(o, e, rows.clone().nth(i)?, relationships.as_ref()?, &rows)?,
+            3 => {
+                o.u8(e + 0xc9, 1)?;
+                o.u8(e + 0xca, vb.b(v + 16)?)?;
+            }
+            4 => {
+                // _nv013040rm class 5 with both optional limit sources disabled.
+                if vb.b(v + 16)? & 3 != 0 {
+                    return None;
+                }
+                o.u8(e + 0xc8, vb.b(v + 14)?)?;
+                o.u8(e + 0xcc, 0xff)?;
+                o.u8(e + 0xcf, 0xff)?;
+            }
+            9 => o.copy(e + 0xc8, vb, v + 14, 2)?,
+            0x0b => {
+                // _nv053528rm exports object +0x348 at +0xc8.
+                let enabled = ty & 0x20 != 0;
+                o.u8(e + 0xc8, u8::from(enabled))?;
+                // _nv013074rm sets object +0x352 to 0xff00 for strides up to
+                // 0x41. _nv053528rm copies that word to SET +0xd1.
+                o.u8(e + 0xd2, if extended { 0xff } else { vb.b(v + 21)? })?;
+                o.u8(e + 0xd5, vb.b(v + 18)?)?;
+                o.u8(e + 0xd7, vb.b(v + 15)?)?;
+                o.copy(e + 0xd8, vb, v + 16, 2)?;
+                o.u32(e + 0xe4, 0x94)?; // [O]
+                o.u16(e + 0xe8, 1)?;
+                o.u16(e + 0xea, u16::MAX)?;
+            }
+            _ => return None,
+        }
+    }
+    // _nv053493rm exports the E32 objects, then the masks assembled by
+    // _nv053486rm. This subset has no host-only policy exclusions.
+    o.e32_header(
+        0x29,
+        if extended { pwr_device_slots(mask) } else { 16 },
+        mask,
+        0,
+    )?;
+    if hs < 0x1f {
+        return None;
     }
     o.u8(0x0c, vb.b(t)?)?;
     o.u8(0x0d, 1)?;
     o.u8(0x0e, 1)?;
     o.u8(0x10, vb.b(t + 0x1e)?)?;
-    let mut k = 0x11;
-    while k < 0x24 {
+    for k in 0x11..0x24 {
         o.u8(k, 0xff)?;
-        k += 1;
     }
-    o.u8(0x12, vb.b(t + 0x0a)?)?;
-    o.u8(0x15, vb.b(t + 9)?)?;
+    o.u8(0x12, tgp_selector)?;
+    o.u8(0x15, limit_selector)?;
+    o.u8(0x16, alternate_selector)?;
     o.copy(0x24, vb, t + 4, 4)?;
-    o.u32(0x28, m0a)?;
-    o.u32(0x2c, m0a0)?;
-    o.u32(0x30, m0a1)?;
-    o.u32(0x34, m04)?;
+    let masks = [
+        workload,
+        workload & !secondary,
+        secondary,
+        limit,
+        violation_policy,
+        0,
+        0,
+        0,
+        0,
+    ];
+    for (i, mask) in masks.into_iter().enumerate() {
+        o.u32(0x28 + i * 4, mask)?;
+    }
     o.u8(0x4c, 0xff)?;
     o.u8(0x58, 1)?;
     o.u8(0x88, 0xff)?;
-    // The current subset builds subgroup 1 from BIT 'P' slot 0x4c (5-byte entries:
-    // type, u16 weight FXP8.8 -> FXP4.12).
-    let sub = 0xa0 + 32 * 0x1e0;
+    if let (Some(rel), Some(viol)) = (relationships, violations) {
+        return pwr_policy_tails(vb, o, mask, &rel, &viol);
+    }
+
+    // Compatibility for the short policy headers handled by the original
+    // V100 encoder. Their first auxiliary group uses the P+0x4c input.
     let rel = vb.table(0x4c)?;
     let (rhs, res, rn) = (
         usize::from(vb.b(rel + 1)?),
@@ -1664,22 +2034,39 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     if res < 3 || rn > 32 {
         return None;
     }
-    let mut i = 0;
-    while i < rn {
+    for i in 0..rn {
         let r = rel + rhs + i * res;
-        o.u32(sub + 0x10 + i * 0x30 + 4, u32::from(vb.b(r)?))?;
-        o.u32(sub + 0x10 + i * 0x30 + 8, u32::from(vb.u16(r + 1)?) << 4)?;
-        i += 1;
+        let at = PWR_POLICY_REL_HEADER + 0x10 + i * PWR_POLICY_REL_STRIDE;
+        o.u8(at + 4, vb.b(r)?)?;
+        o.u32(at + 8, u32::from(vb.u16(r + 1)?) << 4)?;
     }
-    o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;
-    o.u16(sub + 4, rn as u16)?;
-    o.u32(sub + 8, if rn == 32 { u32::MAX } else { (1u32 << rn) - 1 })?;
-    let sub2 = sub + 0x10 + 32 * 0x30;
-    // Stock _nv013040rm takes subgroup 2 records from the tail of PWR_POLICY.
-    // Falcon 0x17a0f reads the E32 slot count at subgroup +4. This encoder
-    // emits an empty subgroup 2, so its slot count is zero.
-    o.u32(sub2, 0x01 | 0xff << 8 | 0xff << 16)?;
-    o.u16(sub2 + 4, 0)
+    o.e32_header_at(
+        PWR_POLICY_REL_HEADER,
+        0xff,
+        rn as u16,
+        u32::MAX.checked_shr((32 - rn) as u32).unwrap_or(0),
+        0,
+    )?;
+    o.e32_header_at(PWR_POLICY_VIOL_HEADER, 0xff, 0, 0, 0)
+}
+
+// _nv053694rm visits each violation's original relationship range. The
+// relationship's _nv015719rm callback increments its primary policy.
+fn pwr_policy_violation_refs(
+    relationships: &PwrPolicyTail<'_>,
+    violations: &PwrPolicyTail<'_>,
+    target: usize,
+) -> Option<u8> {
+    let mut references = 0u8;
+    for row in violations.rows.clone().filter(|row| row[0] & 7 == 1) {
+        for relation in row[9]..=row[10] {
+            let rel = relationships.rows.clone().nth(usize::from(relation))?;
+            if rel[0] & 0x0f != 0 && usize::from(rel[1]) == target {
+                references = references.checked_add(1)?;
+            }
+        }
+    }
+    Some(references)
 }
 
 /// Power Policy 3.x uses this entry type's low nibble as the class. Stock builds the class

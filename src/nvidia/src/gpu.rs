@@ -51,6 +51,7 @@ pub mod component_manifest;
 pub mod cpu_rm_info;
 pub mod crashcat;
 pub mod ctxsw_dump;
+pub mod dcb_gpio;
 pub mod display;
 pub mod display_kms;
 pub mod display_maps;

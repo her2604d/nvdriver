@@ -210,6 +210,11 @@ ccflags-y += -DNV_RS_HAVE_PAT_WC_POOL
 endif
 endif
 
+# dma_dev_need_sync() was added to <linux/dma-mapping.h> in 6.10 (dev->dma_skip_sync, later DEV_FLAG_DMA_SKIP_SYNC).
+ifeq ($(shell grep -qsw 'dma_dev_need_sync' $(srctree)/include/linux/dma-mapping.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_DEV_NEED_SYNC
+endif
+
 # Reclaimable non-slab kernel page accounting (`NR_KERNEL_MISC_RECLAIMABLE` +
 # `mod_node_page_state`) so shrinker-backed high-order sysmem pools count toward
 # `MemAvailable` (matching Stock 620.73.04/620.85.02 `nv-vm.c:410-418`).

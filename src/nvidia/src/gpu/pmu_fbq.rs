@@ -162,6 +162,25 @@ impl Queue {
 pub enum FixedSurface {
     /// `VOLT_RAIL` `CMD_GET_STATUS` (`0x1e6da0`, `0xc10` bytes).
     VoltRailStatus,
+    /// `FAN_COOLER` `CMD_GET_STATUS` (`0x12280`, `0x610` bytes).
+    FanCoolerStatus,
+    /// `THERM_DEVICE` `CMD_SET` (`0x3c4b0`, `0x410` bytes).
+    ThermDeviceSet,
+    /// `THERM_CHANNEL` `CMD_SET` (`0x394b0`, `0x3000` bytes).
+    ThermChannelSet,
+}
+
+impl FixedSurface {
+    const COUNT: usize = 4;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::VoltRailStatus => 0,
+            Self::FanCoolerStatus => 1,
+            Self::ThermDeviceSet => 2,
+            Self::ThermChannelSet => 3,
+        }
+    }
 }
 
 /// How [`Transport::receive`] copied a matched PMU reply.
@@ -588,12 +607,11 @@ pub struct Transport {
     /// The queue element of the same sequence (`Slot::element_byte`). Not a
     /// `[Slot; 64]`: initialising that in place becomes a memcpy call.
     cancelled_element: [u8; SEQUENCES as usize],
-    /// Cancelled sequence that still owns the fixed `VOLT_RAIL` `GET_STATUS`
-    /// super-surface region (`0x1e6da0`), if any. Set only in
-    /// `cancel_published` for a command explicitly scoped to that region, and
-    /// cleared only when that exact sequence retires in `take_cancelled` or in
-    /// `shut_down`.
-    volt_rail_status_owner: Option<u8>,
+    /// Cancelled sequence that still owns each [`FixedSurface`] super-surface
+    /// region: one byte per [`FixedSurface::index`] (`0..SEQUENCES` = owner,
+    /// `0xff` = unowned). Packed into a scalar `u32` so `Transport::default()`
+    /// stays free of aggregate `memcpy`/`memset` lowering in the kernel object.
+    fixed_surface_owners: u32,
     /// The elements of each command queue, indexed by `Queue`.
     elements: [Elements; 2],
     /// The region command was accepted (OBJACR+37d).
@@ -641,7 +659,7 @@ impl Default for Transport {
             // a memset call, which check_kernel_module.py refuses.
             cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
             cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
-            volt_rail_status_owner: None,
+            fixed_surface_owners: u32::MAX,
             elements: [Elements::default(); 2],
             region_sent: false,
             build: [[0; BUILD_FIELD_BYTES]; 2],
@@ -688,15 +706,14 @@ impl Transport {
     }
 
     fn fixed_surface_owner(&self, surface: FixedSurface) -> Option<u8> {
-        match surface {
-            FixedSurface::VoltRailStatus => self.volt_rail_status_owner,
-        }
+        let owner = (self.fixed_surface_owners >> (surface.index() * 8)) as u8;
+        (owner < SEQUENCES).then_some(owner)
     }
 
-    fn fixed_surface_owner_mut(&mut self, surface: FixedSurface) -> &mut Option<u8> {
-        match surface {
-            FixedSurface::VoltRailStatus => &mut self.volt_rail_status_owner,
-        }
+    fn set_fixed_surface_owner(&mut self, surface: FixedSurface, sequence: u8) {
+        let shift = surface.index() * 8;
+        self.fixed_surface_owners =
+            (self.fixed_surface_owners & !(0xff << shift)) | (u32::from(sequence) << shift);
     }
 
     /// Returns whether `surface` is still held by an unretired cancelled
@@ -763,7 +780,7 @@ impl Transport {
         self.ready = false;
         self.pending = None;
         self.cancelled_mask = 0;
-        self.volt_rail_status_owner = None;
+        self.fixed_surface_owners = u32::MAX;
         self.memory = None;
         self.elements = [Elements::default(); 2];
         self.execute_irregular = false;
@@ -1070,6 +1087,22 @@ impl Transport {
             .status
     }
 
+    /// Like [`Self::execute_with_scratch`], returning the full [`ExecuteOutcome`]
+    /// (`status`, `published`, `reply_copy`, `irregular`) and optionally scoping
+    /// cancellation ownership to a [`FixedSurface`], so fail-closed callers can
+    /// require a full caller-buffer reply copy and clean MSGQ framing (`SD-28`)
+    /// and track publication before a timeout or transport error.
+    pub fn execute_with_scratch_outcome<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+        fixed_surface: Option<FixedSurface>,
+    ) -> ExecuteOutcome {
+        self.execute_with_scratch_scoped(io, queue, request, scratch_bytes, fixed_surface)
+    }
+
     /// Like [`Self::execute_with_scratch`], scoped to a shared fixed
     /// super-surface region.
     ///
@@ -1329,6 +1362,16 @@ impl Transport {
         None
     }
 
+    /// Clears any fixed-surface ownership held by `sequence` once its late reply retires.
+    fn clear_fixed_surface_owner(&mut self, sequence: u8) {
+        for slot in 0..FixedSurface::COUNT {
+            let shift = slot * 8;
+            if ((self.fixed_surface_owners >> shift) as u8) == sequence {
+                self.fixed_surface_owners |= 0xff << shift;
+            }
+        }
+    }
+
     /// What a cancelled sequence still occupies, which the caller retires;
     /// `None` when the sequence was not cancelled. The entry is free for the
     /// id's next use afterwards.
@@ -1340,9 +1383,7 @@ impl Transport {
         let offset = self.cancelled_off.get(usize::from(sequence)).copied()?;
         let element = self.cancelled_element.get(usize::from(sequence)).copied()?;
         self.cancelled_mask &= !bit;
-        if self.volt_rail_status_owner == Some(sequence) {
-            self.volt_rail_status_owner = None;
-        }
+        self.clear_fixed_surface_owner(sequence);
         Some(Slot::from_element_byte(element, offset))
     }
 
@@ -1362,7 +1403,7 @@ impl Transport {
         *element = pending.slot.element_byte();
         self.cancelled_mask |= bit;
         if let Some(surface) = pending.fixed_surface {
-            *self.fixed_surface_owner_mut(surface) = Some(pending.sequence);
+            self.set_fixed_surface_owner(surface, pending.sequence);
         }
     }
 
