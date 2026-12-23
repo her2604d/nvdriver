@@ -355,7 +355,7 @@ mod tests {
         let header = &mut rom[bit..bit + 12];
         header.copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
         header[11] = 0u8.wrapping_sub(header.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)));
-        rom[bit + 12..bit + 18].copy_from_slice(&[b'C', 2, 16, 0, 0x50, 0]);
+        rom[bit + 12..bit + 18].copy_from_slice(&[b'C', 2, 24, 0, 0x50, 0]);
         rom[0x58..0x5c].copy_from_slice(&0x80u32.to_le_bytes());
         rom[0x80..0x87].copy_from_slice(&[0x10, 7, 9, 9, 2, 0, 0]);
         for (record, (usage, program)) in rom[0x87..0xd8].as_chunks_mut::<9>().0.iter_mut().zip([
@@ -452,7 +452,7 @@ mod tests {
         let header = &mut rom[bit..bit + 12];
         header.copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
         header[11] = 0u8.wrapping_sub(header.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)));
-        rom[bit + 12..bit + 18].copy_from_slice(&[b'C', 2, 16, 0, 0x50, 0]);
+        rom[bit + 12..bit + 18].copy_from_slice(&[b'C', 2, 24, 0, 0x50, 0]);
         rom[0x5c..0x60].copy_from_slice(&0x80u32.to_le_bytes());
 
         rom[0x80..0x88].copy_from_slice(&[0x10, 8, 5, 3, 3, 4, 2, 1]);

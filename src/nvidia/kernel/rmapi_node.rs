@@ -5076,8 +5076,8 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 return Err(-5);
             }
             crate::uvm_interface_ffi::reclaim_retired_engine_backings();
+            return Ok(());
         }
-        Ok(())
     }
     Err(-19)
 }
