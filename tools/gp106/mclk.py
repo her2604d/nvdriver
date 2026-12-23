@@ -327,11 +327,13 @@ def main():
         print(f"SKIP: reference stock nvidia.ko not found at {binary} "
               "(set NV_RS_GP106_MCLK_BINARY)", file=sys.stderr)
         return 2
-    if shared_override and not has_version_string(binary):
-        print(f"SKIP: {binary} is not the 580.196.07 reference "
-              "(set NV_RS_GP106_MCLK_BINARY to run)", file=sys.stderr)
-        return 2
     try:
+        # The version scan opens the file; keep it inside the prerequisite
+        # handler so an unreadable override is a SKIP, not a traceback.
+        if shared_override and not has_version_string(binary):
+            print(f"SKIP: {binary} is not the 580.196.07 reference "
+                  "(set NV_RS_GP106_MCLK_BINARY to run)", file=sys.stderr)
+            return 2
         oracle = Oracle(binary)
     except (ImportError, OSError, KeyError, MissingPrerequisite) as error:
         print(f"SKIP: {error}", file=sys.stderr)

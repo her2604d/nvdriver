@@ -7,6 +7,7 @@ also uses for the 580.178.04 object, and a malformed reference ELF.
 """
 
 import importlib.util
+import io
 import os
 from pathlib import Path
 import struct
@@ -108,6 +109,38 @@ class MclkPrerequisiteTests(unittest.TestCase):
             reference.write_bytes(b"\x00" * 10 + b"580.196.07" + b"\x00" * 10)
             self.assertTrue(oracle.has_version_string(reference, chunk=8))
             self.assertFalse(oracle.has_version_string(reference, chunk=8, version=b"580.196.08"))
+
+    def test_shared_override_without_the_version_reports_skip(self):
+        oracle = load_oracle()
+        if oracle._MISSING_IMPORT:
+            self.skipTest(f"reference imports unavailable: {oracle._MISSING_IMPORT}")
+        with tempfile.TemporaryDirectory() as work:
+            other = Path(work) / "nv-kernel.o_binary"
+            other.write_bytes(b"580.178.04 object")
+            with mock.patch.dict(os.environ, {"NV_RS_ORIGINAL": str(other)}, clear=True):
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(oracle.main(), 2)
+            self.assertIn("SKIP:", err.getvalue())
+            self.assertIn("580.196.07", err.getvalue())
+
+    def test_unreadable_shared_override_reports_skip(self):
+        oracle = load_oracle()
+        if oracle._MISSING_IMPORT:
+            self.skipTest(f"reference imports unavailable: {oracle._MISSING_IMPORT}")
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root can read a mode-000 file")
+        with tempfile.TemporaryDirectory() as work:
+            blocked = Path(work) / "unreadable.o"
+            blocked.write_bytes(b"580.196.07")
+            blocked.chmod(0)
+            try:
+                for variable in ("NV_RS_ORIGINAL", "NV_RS_580_BINARY"):
+                    with mock.patch.dict(os.environ, {variable: str(blocked)}, clear=True):
+                        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                            self.assertEqual(oracle.main(), 2)
+                    self.assertIn("SKIP:", err.getvalue())
+            finally:
+                blocked.chmod(0o600)
 
     def test_malformed_reference_is_a_prerequisite_gap(self):
         oracle = load_oracle()
