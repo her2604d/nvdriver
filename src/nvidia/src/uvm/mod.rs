@@ -33,6 +33,7 @@ pub mod mmu_v1;
 pub mod mmu_v2;
 pub mod mmu_v3;
 pub mod objects;
+pub mod pageable;
 pub mod pde0_split;
 pub mod perf_heuristics;
 pub mod pushbuffer;
@@ -56,6 +57,8 @@ mod gpu_ops_tests;
 mod lock_order_tests;
 #[cfg(test)]
 mod managed_tests;
+#[cfg(test)]
+mod pageable_tests;
 #[cfg(test)]
 mod pde0_split_tests;
 #[cfg(test)]

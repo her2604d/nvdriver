@@ -46,6 +46,10 @@ struct Mock {
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
     /// Optional `NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` override (0 = Volta default).
     arch: u32,
+    /// H3: make the pageable mmu_interval_notifier registration fail.
+    mm_register_fails: bool,
+    /// H3: mms whose notifier was unregistered by VaSpace destroy.
+    mm_unregistered: Vec<u64>,
     /// `PMC_BOOT_0` implementation for `GpuProperties::for_arch_impl`. `0` matches `for_arch`.
     implementation: u32,
     /// Fault injection for `stop_channel`: the answers GSP-RM gives STOP_CHANNEL and the
@@ -170,6 +174,16 @@ impl Backend for Mock {
     // This crate forbids unsafe code, so a test table stays leaked.
     fn free_table<T: 'static>(&mut self, _table: &'static mut [T]) {
         self.tables -= 1;
+    }
+    fn mm_current(&mut self) -> u64 {
+        // An opaque stand-in for current->mm: the host model always has an mm.
+        0x1000_0000
+    }
+    fn mm_register_notifiers(&mut self, _mm: u64) -> bool {
+        !self.mm_register_fails
+    }
+    fn mm_unregister_notifiers(&mut self, mm: u64) {
+        self.mm_unregistered.push(mm);
     }
     fn retain_gpu(
         &mut self,
@@ -7144,6 +7158,12 @@ mod policy_tests {
             Some((0..len).map(|_| fill()).collect::<Vec<_>>().leak())
         }
         fn free_table<T: 'static>(&mut self, _table: &'static mut [T]) {}
+        fn mm_current(&mut self) -> u64 {
+            0x1000_0000
+        }
+        fn mm_register_notifiers(&mut self, _mm: u64) -> bool {
+            true
+        }
         fn retain_gpu(
             &mut self,
             _uuid: &[u8; 16],
@@ -9361,4 +9381,45 @@ fn environment_is_limited_to_the_implemented_hmm_steps() {
         );
         assert_eq!((result, block[0]), (0, expected));
     }
+}
+
+#[test]
+fn h3_mm_notifier_registration_rolls_back_initialize_and_destroy_unregisters() {
+    fn init(file: &mut KernelFile<16, 4>, mock: &mut Mock) -> (u32, u32) {
+        let mut block = [0u8; 0x10];
+        put64(&mut block, 0, 0);
+        assert_eq!(
+            file.ioctl(
+                &MM_ENV,
+                mock,
+                ioctl::UVM_INITIALIZE,
+                &mut block,
+                false,
+                None,
+                false,
+            ),
+            Ok(0)
+        );
+        (ioctl::get32(&block, 8), 0)
+    }
+    let mut mock = Mock {
+        mm_register_fails: true,
+        ..Mock::default()
+    };
+    let mut failed = KernelFile::<16, 4>::new();
+    assert_eq!(
+        init(&mut failed, &mut mock).0,
+        status::NO_MEMORY.0,
+        "a failed notifier registration fails UVM_INITIALIZE"
+    );
+    assert!(!failed.is_va_space());
+    assert_eq!(failed.mm(), 0);
+
+    let mut ok = KernelFile::<16, 4>::new();
+    let mut ok_mock = Mock::default();
+    assert_eq!(init(&mut ok, &mut ok_mock).0, status::OK.0);
+    assert!(ok.is_va_space());
+    assert_eq!(ok.mm(), 0x1000_0000);
+    ok.release(&mut ok_mock).unwrap();
+    assert_eq!(ok_mock.mm_unregistered, vec![0x1000_0000]);
 }
