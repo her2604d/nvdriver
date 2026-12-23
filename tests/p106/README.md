@@ -30,21 +30,24 @@ is fixed:
 |---|---|---|---|
 | 0 offline | `sh tools/validate_all.sh --offline`; `p106_hw_suite.py offline --no-gate` | gate rc 0, `offline.json` `passed: true` | any FAIL step, missing `native_hello.sm61.ptx`, suite build failure |
 | 1 arrival | `health`; `p106_inventory.py --with-smi` | `health ok`, inventory lists the 3 P106 cards with serial/UUID/VBIOS/link, IOMMU groups recorded | `health` exit 3 (taint MCE/BAD_PAGE/DIE/SOFTLOCKUP or D-state NVIDIA task); D-state task => do not open `/dev/nvidia*` again |
-| 2 stock baseline | `baseline --runs 3` (nvidia-smi `-q -x` + `p106_cuda_bench.py` per card, `CUDA_VISIBLE_DEVICES` not needed because the bench selects the card by BDF; requires verified absence of `/dev/nvidia*` holders) | holders verified absent, both XML and bench `passed: true` with `bdf_verified` for every card | holders not verified absent; any XML/bench failure or timeout — the run stops issuing GPU commands and keeps the partial report; record it and re-check on stock before touching a driver |
+| 2 stock baseline | `sudo python3 tests/p106/p106_hw_suite.py baseline --runs 3` (root is required: the holder scan is fail-closed; nvidia-smi `-q -x` + `p106_cuda_bench.py` per card, `CUDA_VISIBLE_DEVICES` not needed because the bench selects the card by BDF; requires verified absence of `/dev/nvidia*` holders — `fuser` must exit 1 with empty stderr) | holders verified absent, both XML and bench `passed: true` with `bdf_verified` for every card | holders not verified absent (any `fuser` diagnostic on stderr counts as unverified); any XML/bench failure, timeout or Ctrl-C — the run kills the child group, stops issuing GPU commands and keeps the partial report (Ctrl-C exits 130); record it and re-check on stock before touching a driver |
 | 3 VFIO guest | `run_vfio_guest.py --bdf <BDF> --driver stock` then `--driver rust`; same `--cmd`; then all 3 BDFs in one guest | `report.json` `state: passed`, serial log has the suite JSON `passed: true` and the unload marker | guest error/timeout (`report.json` `state: timed_out`/`failed`); do not retry the same command without reading the serial log |
 | 4 bare-metal bring-up | one card at a time, after udev/holders gates; insmod, `nv-rs-rmapi-probe`, bench and parity suite through `rmapi_namespace_launcher.py`, clean unload | module load, probe handshake, suite/bench `passed: true`, `rmmod` rc 0, stock reloads | any timeout, new oops/taint bit, D-state task, dmesg bring-up error |
 | 5 clocks / telemetry | `nvdriver` hwmon (P8 idle, P0 under load), bring-up notes, `tools/gp106/check.sh mclk` | P8 idle and P0 boost fields match the stock baseline within the documented spread; P0 memory clock moves to ~4007 MHz (`gm107_clock` P106-090 stock P0); power cap 75 W | missing `nvdriver` hwmon node, clocks stuck at boot values, P0 not reached under load |
-| 6 three-card | 3-card guest, then three concurrent namespace-launcher benches with each node resolved from its BDF's current `Device Minor`, then repeated load/unload cycles | `p106_hw_suite.py verdict --dir target/p106-hw --count 3` prints PASS (every card's bench JSON `passed` with `bdf_verified`, three distinct BDFs and UUIDs); each launch runs under `timeout` and every exit code is collected; `health` stays ok after every cycle | any card fails or times out, a bench JSON lacks `bdf_verified`/UUID, duplicate BDF or UUID, a node resolved from a different card's BDF, D-state or taint after a cycle |
+| 6 three-card | 3-card guest, then `sudo python3 tests/p106/p106_hw_suite.py three-card --expect-bdf ...` (per BDF: node resolved from its current `Device Minor`; the next launcher starts only after the previous card's bench wrote `--ready-file` = device open + CUDA context; fresh run dir; `--bdf` passed to both launcher and bench), then repeated load/unload cycles | `THREE-CARD: PASS` — each card's bench JSON `passed` with `bdf_verified`, exactly one log per expected BDF in the fresh run dir, distinct BDFs and UUIDs, all launcher exit codes 0; `verdict` over that dir prints PASS; `health` stays ok after every cycle | any launcher/bench failure or timeout, a card's open not reported within `--open-timeout` (remaining cards are not opened), a matched log without JSON, unexpected/duplicate BDF or UUID, D-state or taint after a cycle |
 | 7 evidence | logs under `reports/p106-hw-<date>/` with `[O]`/`[A]`/`[D]`/`[E]` tags | stock and rust arms kept separate | — |
 
-Stage 6 caveats: the three concurrent benches establish enumeration, the
-current BDF-to-node mapping (each bench reads its own PCI bus id back with
-`cuDeviceGetPCIBusId` and records the UUID) and each card's own data checks
-(D2D head+tail, memset, FMA over the launched output). They do **not** by
-themselves prove per-card memory or context isolation: a cross-card
-corruption would surface as a bench data mismatch or a CUDA error, and an
-isolation verdict needs the per-card checks plus the `verdict` PASS above —
-anything stronger is a separate experiment.
+Stage 6 caveats: `three-card` establishes enumeration, the current BDF-to-node
+mapping (each bench reads its own PCI bus id back with `cuDeviceGetPCIBusId`
+and records the UUID), each card's own data checks (D2D head+tail, memset, FMA
+over the launched output with every sampled FMA value nonzero and finite) and
+the host-wide stop rule between GPU opens (a failed or wedged open kills the
+other launcher groups and skips the remaining cards; per-job timeouts bound
+interruptible work but cannot cancel a task blocked in the kernel). The
+concurrent benches do **not** by themselves prove per-card memory or context
+isolation: a cross-card corruption would surface as a bench data mismatch or a
+CUDA error, and an isolation verdict needs the per-card checks plus the
+`THREE-CARD: PASS` above — anything stronger is a separate experiment.
 
 ### Expected P106-090 reference points (from the 2026-12-17 parity report)
 
@@ -121,7 +124,9 @@ python3 tests/p106/p106_hw_suite.py plan
 python3 tests/p106/p106_hw_suite.py offline --no-gate     # build workloads only
 python3 tests/p106/p106_hw_suite.py offline               # full offline gate
 python3 tests/p106/p106_hw_suite.py health
-python3 tests/p106/p106_hw_suite.py baseline --runs 3
+sudo python3 tests/p106/p106_hw_suite.py baseline --runs 3
+sudo python3 tests/p106/p106_hw_suite.py three-card --runs 3 --expect-bdf 0000:01:00.0 --expect-bdf 0000:02:00.0 --expect-bdf 0000:04:00.0
+python3 tests/p106/p106_hw_suite.py verdict --dir target/p106-hw/<RUN> --count 3
 ```
 
 Results land under `target/p106-hw/<UTC stamp>/` (`health.json`,

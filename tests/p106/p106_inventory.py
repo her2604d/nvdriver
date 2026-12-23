@@ -284,9 +284,29 @@ def collect(sys_root: Path = Path("/sys"), proc_root: Path = Path("/proc"),
     return report
 
 
+def smi_failure(report: dict) -> str | None:
+    """Describe a failed --with-smi query (nonzero returncode or exception text).
+
+    Returns None when --with-smi was not requested or the query succeeded.
+    """
+    smi = report.get("smi")
+    if not smi:
+        return None
+    rc = smi.get("returncode")
+    err = smi.get("stderr")
+    if rc == 0:
+        return None
+    if rc is None:
+        return f"nvidia-smi query could not run: {err or 'unknown error'}"[:2000]
+    return f"nvidia-smi query failed (returncode={rc}): {err or 'no stderr'}"[:2000]
+
+
 def format_summary(report: dict) -> str:
     lines = [f"P106 cards: {len(report['p106_cards'])}  ({', '.join(report['p106_cards']) or 'none'})"]
     lines.append(f"GP106 family: {', '.join(report['gp106_cards']) or 'none'}")
+    smi_error = smi_failure(report)
+    if smi_error:
+        lines.append(f"SMI query: FAILED — {smi_error}")
     for g in report["gpus"]:
         tag = "P106" if g["is_p106"] else ("GP106" if g["family"] == "gp106" else "other")
         lines.append(
@@ -417,6 +437,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(format_summary(report))
         print(f"inventory written: {out}")
+    smi_error = smi_failure(report)
+    if smi_error:
+        print(f"STOP: {smi_error}", file=sys.stderr)
+        return 1
     return 0
 
 

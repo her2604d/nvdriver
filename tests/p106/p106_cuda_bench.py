@@ -24,9 +24,11 @@ from __future__ import annotations
 import argparse
 import ctypes as C
 import json
+import os
 import statistics
 import sys
 import time
+from pathlib import Path
 
 PTX_FMA_SM61 = b""".version 7.0
 .target sm_61
@@ -120,6 +122,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=256)
     ap.add_argument("--iters", type=int, default=500_000)
     ap.add_argument("--json", action="store_true", help="print the final JSON line only (plus progress on stderr)")
+    ap.add_argument("--ready-file",
+                    help="write this file once the device is open and the CUDA context exists "
+                         "(the suite's three-card runner waits for it before opening the next card)")
     ap.add_argument("--self-test", action="store_true", help="validate the embedded PTX targets sm_61 and exit")
     args = ap.parse_args(argv)
     if args.self_test:
@@ -151,14 +156,23 @@ def main(argv: list[str] | None = None) -> int:
     result: dict = {"passed": False, "stage": STAGE}
     if args.runs < 1:
         raise SystemExit("--runs must be >= 1")
-    # Validate the launch geometry before any CUDA call: an out-of-range --iters
-    # would be truncated by c_uint32 while the Python-side operation count kept
-    # the original value (inflating throughput), and 0 would claim zero ops.
+    # Validate every launch/allocation parameter against the exact ctypes widths
+    # before any CUDA call: --iters/--blocks/--threads/--size-mib otherwise
+    # silently narrow on the way into c_uint/c_size_t while the Python-side
+    # operation and bandwidth numerators keep the oversized original values.
     if not 1 <= args.iters <= 0xFFFFFFFF:
         raise SystemExit("--iters must be in 1..=0xffffffff")
-    if args.blocks < 1 or args.threads < 1:
-        raise SystemExit("--blocks and --threads must be >= 1")
+    if not 1 <= args.blocks <= 0xFFFFFFFF or not 1 <= args.threads <= 0xFFFFFFFF:
+        raise SystemExit("--blocks and --threads must be in 1..=0xffffffff")
+    size_max = (1 << (8 * C.sizeof(C.c_size_t))) - 1
+    if not 1 <= args.size_mib <= size_max // (1024 * 1024):
+        raise SystemExit("--size-mib must be >= 1 and its byte size must fit c_size_t")
     size = args.size_mib * 1024 * 1024
+    if size < 2 * 65536:
+        raise SystemExit("--size-mib must hold the 64 KiB head and tail samples")
+    launched_precheck = args.blocks * args.threads
+    if launched_precheck > size_max // 4:
+        raise SystemExit("--blocks*--threads output floats must fit c_size_t")
 
     cuda = load_cuda()
     cu_init = bind(cuda, "cuInit", C.c_int, [C.c_uint])
@@ -200,9 +214,18 @@ def main(argv: list[str] | None = None) -> int:
           f"sm={result.get('sm_count')} vram={result['total_mib']}MiB", file=out, flush=True)
 
     ctx = C.c_void_p()
-    ck(bind(cuda, "cuCtxCreate_v2", C.c_int, [C.POINTER(C.c_void_p), C.c_uint, C.c_int])(C.byref(ctx), 0, dev),
-       "cuCtxCreate_v2")
+    ck(bind(cuda, "cuCtxCreate_v2", C.c_int, [C.POINTER(C.c_void_p), C.c_uint, C.c_int])(
+        C.byref(ctx), 0, dev), "cuCtxCreate_v2")
     result["context_created"] = True
+    if args.ready_file:
+        # The device is open and its context exists: let a multi-card runner start
+        # the next card only now (stop rule enforced between GPU opens).
+        try:
+            ready = Path(args.ready_file)
+            ready.parent.mkdir(parents=True, exist_ok=True)
+            ready.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        except OSError as exc:
+            raise RuntimeError(f"cannot write --ready-file {args.ready_file}: {exc}") from exc
     alloc = bind(cuda, "cuMemAlloc_v2", C.c_int, [C.POINTER(C.c_uint64), C.c_size_t])
     free = bind(cuda, "cuMemFree_v2", C.c_int, [C.c_uint64])
     d2d = bind(cuda, "cuMemcpyDtoD_v2", C.c_int, [C.c_uint64, C.c_uint64, C.c_size_t])
@@ -218,96 +241,126 @@ def main(argv: list[str] | None = None) -> int:
 
     a = C.c_uint64()
     b = C.c_uint64()
-    stage("alloc", out)
-    ck(alloc(C.byref(a), size), "alloc a")
-    ck(alloc(C.byref(b), size), "alloc b")
+    held = {"a": False, "b": False}
+    ctx_destroy = bind(cuda, "cuCtxDestroy_v2", C.c_int, [C.c_void_p])
+    failure = None
+    try:
+        stage("alloc", out)
+        ck(alloc(C.byref(a), size), "alloc a")
+        held["a"] = True
+        ck(alloc(C.byref(b), size), "alloc b")
+        held["b"] = True
 
-    def timed(fn):
-        samples = []
-        for _ in range(args.runs):
-            t = time.perf_counter()
-            fn()
-            ck(sync(), "sync")
-            samples.append(time.perf_counter() - t)
-        return samples
+        def timed(fn):
+            samples = []
+            for _ in range(args.runs):
+                t = time.perf_counter()
+                fn()
+                ck(sync(), "sync")
+                samples.append(time.perf_counter() - t)
+            return samples
 
-    # D2D copy + correctness: dst is poisoned first; a 64 KiB head sample and a
-    # 64 KiB tail sample of the copied bytes must both equal the source byte 0x5A.
-    stage("d2d", out)
-    ck(mset(a, 0x5A, size), "memset a")
-    ck(mset(b, 0x00, size), "memset b")
-    d2d_samples = timed(lambda: ck(d2d(b, a, size), "d2d copy"))
-    # Verify the head before reading the tail into a separate buffer: reading the
-    # tail into the same `sample` would overwrite the head before it is checked.
-    sample_head = (C.c_ubyte * 65536)()
-    ck(d2h(sample_head, b, len(sample_head)), "d2h check head")
-    d2d_head_ok = all(v == 0x5A for v in sample_head)
-    sample_tail = (C.c_ubyte * 65536)()
-    ck(d2h(sample_tail, b.value + size - len(sample_tail), len(sample_tail)), "d2h check tail")
-    d2d_tail_ok = all(v == 0x5A for v in sample_tail)
-    d2d_ok = d2d_head_ok and d2d_tail_ok
-    result["d2d_samples_gbps"] = [round(size / s / 1e9, 3) for s in d2d_samples]
-    result["d2d_gbps"] = round(statistics.median(size / s for s in d2d_samples) / 1e9, 3)
-    result["d2d_verified"] = d2d_ok
+        # D2D copy + correctness: dst is poisoned first; a 64 KiB head sample and a
+        # 64 KiB tail sample of the copied bytes must both equal the source byte 0x5A.
+        stage("d2d", out)
+        ck(mset(a, 0x5A, size), "memset a")
+        ck(mset(b, 0x00, size), "memset b")
+        d2d_samples = timed(lambda: ck(d2d(b, a, size), "d2d copy"))
+        # Verify the head before reading the tail into a separate buffer: reading the
+        # tail into the same buffer would overwrite the head before it is checked.
+        sample_head = (C.c_ubyte * 65536)()
+        ck(d2h(sample_head, b, len(sample_head)), "d2h check head")
+        d2d_head_ok = all(v == 0x5A for v in sample_head)
+        sample_tail = (C.c_ubyte * 65536)()
+        ck(d2h(sample_tail, b.value + size - len(sample_tail), len(sample_tail)), "d2h check tail")
+        d2d_tail_ok = all(v == 0x5A for v in sample_tail)
+        d2d_ok = d2d_head_ok and d2d_tail_ok
+        result["d2d_samples_gbps"] = [round(size / s / 1e9, 3) for s in d2d_samples]
+        result["d2d_gbps"] = round(statistics.median(size / s for s in d2d_samples) / 1e9, 3)
+        result["d2d_verified"] = d2d_ok
 
-    stage("memset", out)
-    memset_samples = timed(lambda: ck(mset(a, 0x22, size), "memset"))
-    sample2 = (C.c_ubyte * 4096)()
-    ck(d2h(sample2, a, len(sample2)), "d2h memset check")
-    memset_ok = all(v == 0x22 for v in sample2)
-    result["memset_samples_gbps"] = [round(size / s / 1e9, 3) for s in memset_samples]
-    result["memset_gbps"] = round(statistics.median(size / s for s in memset_samples) / 1e9, 3)
-    result["memset_verified"] = memset_ok
+        stage("memset", out)
+        memset_samples = timed(lambda: ck(mset(a, 0x22, size), "memset"))
+        sample2 = (C.c_ubyte * 4096)()
+        ck(d2h(sample2, a, len(sample2)), "d2h memset check")
+        memset_ok = all(v == 0x22 for v in sample2)
+        result["memset_samples_gbps"] = [round(size / s / 1e9, 3) for s in memset_samples]
+        result["memset_gbps"] = round(statistics.median(size / s for s in memset_samples) / 1e9, 3)
+        result["memset_verified"] = memset_ok
 
-    stage("fma", out)
-    mod = C.c_void_p()
-    fn = C.c_void_p()
-    ck(mod_load(C.byref(mod), PTX_FMA_SM61), "cuModuleLoadData fma_bench")
-    ck(get_fn(C.byref(fn), mod, b"fma_bench"), "cuModuleGetFunction fma_bench")
-    aref = C.c_uint64(a.value)
-    iref = C.c_uint32(args.iters)
-    kargs = (C.c_void_p * 2)(C.cast(C.pointer(aref), C.c_void_p), C.cast(C.pointer(iref), C.c_void_p))
+        stage("fma", out)
+        mod = C.c_void_p()
+        fn = C.c_void_p()
+        ck(mod_load(C.byref(mod), PTX_FMA_SM61), "cuModuleLoadData fma_bench")
+        ck(get_fn(C.byref(fn), mod, b"fma_bench"), "cuModuleGetFunction fma_bench")
+        aref = C.c_uint64(a.value)
+        iref = C.c_uint32(args.iters)
+        kargs = (C.c_void_p * 2)(C.cast(C.pointer(aref), C.c_void_p), C.cast(C.pointer(iref), C.c_void_p))
 
-    def run_fma():
-        ck(launch(fn.value, args.blocks, 1, 1, args.threads, 1, 1, 0, None, kargs, None), "launch fma_bench")
+        def run_fma():
+            ck(launch(fn.value, args.blocks, 1, 1, args.threads, 1, 1, 0, None, kargs, None), "launch fma_bench")
 
-    # The kernel writes one float per launched thread: clear exactly that many
-    # and verify only the launched output (up to the 4096-float read limit), so
-    # an untouched 0x22 memset pattern can never satisfy the FMA checks.
-    launched = args.blocks * args.threads
-    checked = min(4096, launched)
-    ck(mset(a, 0, 4 * launched), "clear fma output")
-    run_fma()
-    ck(sync(), "sync warmup fma")
-    fma_samples = timed(run_fma)
-    flops = launched * args.iters * 8 * 2
-    host_out = (C.c_float * checked)()
-    ck(d2h(host_out, a, C.sizeof(host_out)), "d2h fma output")
-    result["fma_samples_tflops"] = [round(flops / s / 1e12, 3) for s in fma_samples]
-    result["fma_tflops"] = round(statistics.median(flops / s for s in fma_samples) / 1e12, 3)
-    result["fma_checked"] = checked
-    result["fma_nonzero"] = any(v != 0.0 for v in host_out)
-    result["fma_finite"] = all(v == v and abs(v) != float("inf") for v in host_out)
-
-    stage("cleanup", out)
-    for ptr in (a, b):
-        ck(free(ptr), "cuMemFree")
-    ck(bind(cuda, "cuCtxDestroy_v2", C.c_int, [C.c_void_p])(ctx), "cuCtxDestroy_v2")
-    result["context_destroyed"] = True
+        # The kernel writes one float per launched thread: clear exactly that many
+        # and verify only the launched output (up to the 4096-float read limit), so
+        # an untouched 0x22 memset pattern can never satisfy the FMA checks.
+        launched = args.blocks * args.threads
+        checked = min(4096, launched)
+        ck(mset(a, 0, 4 * launched), "clear fma output")
+        run_fma()
+        ck(sync(), "sync warmup fma")
+        fma_samples = timed(run_fma)
+        flops = launched * args.iters * 8 * 2
+        host_out = (C.c_float * checked)()
+        ck(d2h(host_out, a, C.sizeof(host_out)), "d2h fma output")
+        result["fma_samples_tflops"] = [round(flops / s / 1e12, 3) for s in fma_samples]
+        result["fma_tflops"] = round(statistics.median(flops / s for s in fma_samples) / 1e12, 3)
+        # Every launched thread writes a positive FP32 value; any zero in the
+        # sampled output means a thread did not run (a partial launch must fail).
+        result["fma_checked"] = checked
+        result["fma_nonzero"] = all(v != 0.0 for v in host_out)
+        result["fma_finite"] = all(v == v and abs(v) != float("inf") for v in host_out)
+    except Exception as exc:
+        failure = f"{type(exc).__name__}: {exc}"
+        result["error"] = failure
+        result["stage"] = STAGE
+    finally:
+        # Release every acquired resource even when an earlier step failed; a
+        # failing free never prevents the remaining cleanup.
+        stage("cleanup", out)
+        cleanup_errors = []
+        for name, ptr in (("a", a), ("b", b)):
+            if not held[name]:
+                continue
+            try:
+                rc = free(ptr)
+                if rc != 0:
+                    cleanup_errors.append(f"cuMemFree({name}) rc={rc}")
+            except Exception as exc:
+                cleanup_errors.append(f"cuMemFree({name}) raised {exc}")
+        try:
+            rc = ctx_destroy(ctx)
+            if rc != 0:
+                cleanup_errors.append(f"cuCtxDestroy_v2 rc={rc}")
+        except Exception as exc:
+            cleanup_errors.append(f"cuCtxDestroy_v2 raised {exc}")
+        result["cleanup_errors"] = cleanup_errors
+        result["context_destroyed"] = not cleanup_errors
+        stop_dump.set()
     result["passed"] = bool(
-        result["d2d_verified"] and result["memset_verified"] and result["fma_nonzero"]
-        and result["fma_finite"] and result["context_destroyed"]
+        failure is None and result.get("d2d_verified") and result.get("memset_verified")
+        and result.get("fma_nonzero") and result.get("fma_finite")
+        and result.get("context_destroyed")
     )
     result["runs"] = args.runs
     result["size_mib"] = args.size_mib
     result["iters"] = args.iters
     result["stage"] = "done"
-    stop_dump.set()
-    print(f"[p106-bench] D2D={result['d2d_gbps']} GB/s memset={result['memset_gbps']} GB/s "
-          f"FMA={result['fma_tflops']} TFLOP/s passed={result['passed']}", file=out, flush=True)
+    print(f"[p106-bench] device={result.get('device')} D2D={result.get('d2d_gbps')} GB/s "
+          f"memset={result.get('memset_gbps')} GB/s FMA={result.get('fma_tflops')} TFLOP/s "
+          f"passed={result['passed']}" + (f" error={failure}" if failure else ""),
+          file=out, flush=True)
     print(json.dumps(result, sort_keys=True), flush=True)
     return 0 if result["passed"] else 1
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

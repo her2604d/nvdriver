@@ -82,7 +82,8 @@ STAGES = (
         "title": "Stock 580 baseline per card (nvidia-smi XML + 3-run CUDA micro-bench)",
         "when": "stock nvidia bound, all P106 idle, no /dev/nvidia* holders",
         "commands": [
-            "python3 tests/p106/p106_hw_suite.py baseline --out-dir target/p106-hw/arrival/stock --runs 3",
+            "# baseline needs root (holder scan is fail-closed): sudo",
+            "sudo python3 tests/p106/p106_hw_suite.py baseline --out-dir target/p106-hw/arrival/stock --runs 3",
         ],
     },
     {
@@ -144,22 +145,15 @@ STAGES = (
         "when": "all three cards individually pass stages 3-5",
         "commands": [
             "# guest: all three BDFs passed at once (see stage 3 last command)",
-            "# bare metal: resolve each card's CURRENT node from its BDF's 'Device Minor'",
-            "# (never positional: the driver owns the BDF->minor mapping):",
-            "for b in " + " ".join(P106_BDFS) + "; do m=$(awk -F: '/Device Minor/{gsub(/ /,\"\",$2);print $2}' "
-            "/proc/driver/nvidia/gpus/$b/information); echo \"$b node=/dev/nvidia-rs-rmapi-gpu$m\"; done",
-            "# launch one bench per resolved BDF/node pair concurrently, collect every exit code",
-            "# (a bare `wait` does not propagate individual failures):",
-            "for b in " + " ".join(P106_BDFS) + "; do m=$(awk -F: '/Device Minor/{gsub(/ /,\"\",$2);print $2}' "
-            "/proc/driver/nvidia/gpus/$b/information); timeout 90 python3 tools/rmapi_namespace_launcher.py "
-            "--gpu-node 0=/dev/nvidia-rs-rmapi-gpu$m --bdf 0=$b -- "
-            "python3 tests/p106/p106_cuda_bench.py --runs 3 > target/p106-hw/card-$b.log 2>&1 & "
-            "echo $! >> target/p106-hw/card.pids; done; "
-            "rc=0; while read -r p; do wait \"$p\" || rc=1; done < target/p106-hw/card.pids; "
-            "rm -f target/p106-hw/card.pids; echo \"three-card bench rc=$rc\"; [ $rc -eq 0 ]",
-            "# verdict: every card's JSON passed with a verified BDF readback, three distinct",
-            "# BDFs and UUIDs (per-card data checks; see README for what this does/does not prove):",
-            "python3 tests/p106/p106_hw_suite.py verdict --dir target/p106-hw --count 3",
+            "# bare metal: fresh run directory, node per card resolved from its BDF's",
+            "# current 'Device Minor'; opens are sequenced (each card must report its",
+            "# open/context via --ready-file before the next launcher starts) and any",
+            "# failure/timeout kills every running launcher group and skips remaining",
+            "# cards; the verdict needs exactly one passing log per expected BDF:",
+            "sudo python3 tests/p106/p106_hw_suite.py three-card --runs 3 "
+            "--expect-bdf " + " --expect-bdf ".join(P106_BDFS) + " --open-timeout 30 --timeout 120",
+            "# standalone verdict over an explicit directory (default target/p106-hw):",
+            "python3 tests/p106/p106_hw_suite.py verdict --dir target/p106-hw/<RUN> --count 3",
             "# per-card boot/teardown cycles and host health after each cycle:",
             "python3 tests/p106/p106_hw_suite.py health",
         ],
@@ -238,8 +232,16 @@ def holders_check(dev_root: Path = Path("/dev"), euid: int | None = None) -> dic
         return {"verified": False, "has_holders": None, "paths": paths, "rc": None,
                 "detail": f"{type(exc).__name__}: {exc}"}
     detail = (result.stdout + result.stderr).strip()[:2000]
-    if result.returncode in (0, 1):
-        return {"verified": True, "has_holders": result.returncode == 0, "paths": paths,
+    stderr_note = result.stderr.strip()
+    if result.returncode == 0:
+        return {"verified": True, "has_holders": True, "paths": paths,
+                "rc": result.returncode, "detail": detail}
+    if result.returncode == 1 and not stderr_note:
+        # psmisc fuser also exits 1 with "Cannot stat ..." on stderr when a path
+        # cannot be examined (e.g. a node removed between globbing and the probe,
+        # or a dangling symlink held open through a stale fd). Only a silent exit 1
+        # is verified absence; any diagnostic leaves the scan incomplete.
+        return {"verified": True, "has_holders": False, "paths": paths,
                 "rc": result.returncode, "detail": detail}
     return {"verified": False, "has_holders": None, "paths": paths, "rc": result.returncode,
             "detail": detail or f"fuser exit {result.returncode}"}
@@ -330,6 +332,35 @@ def run_cmd(cmd: list[str], timeout: int, cwd: Path = ROOT, env: dict | None = N
                 "stdout": _decode_output(stdout if stdout is not None else exc.stdout),
                 "stderr": _decode_output(stderr if stderr is not None else exc.stderr),
                 "timed_out": True, "seconds": round(time.time() - started, 1)}
+    except KeyboardInterrupt:
+        # Terminal interrupt: the child runs in its own session (outside the
+        # terminal's foreground group), so the runner must kill the whole group
+        # and reap it here; report the command as interrupted (rc=130) so the
+        # caller stops the hardware session and still writes its partial report.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            stdout, stderr = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = None, None
+        return {"command": cmd, "rc": 130, "stdout": _decode_output(stdout),
+                "stderr": _decode_output(stderr), "timed_out": False, "interrupted": True,
+                "seconds": round(time.time() - started, 1)}
+    except BaseException:
+        # Any other abort (SystemExit): never leave the session-isolated child
+        # group running unsupervised.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=10)
+        except Exception:
+            proc.kill()
+        raise
 
 
 def cmd_plan(args) -> int:
@@ -370,11 +401,15 @@ def cmd_inventory(args) -> int:
     out = Path(args.out) if args.out else REPORT_ROOT / now_stamp() / "inventory.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    smi_error = inv.smi_failure(report)
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
         print(inv.format_summary(report))
         print(f"inventory written: {out}")
+    if smi_error:
+        print(f"STOP: {smi_error}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -506,6 +541,8 @@ def cmd_baseline(args) -> int:
         (out_dir / f"{bdf}-smi.xml").write_text(xml["stdout"] or xml["stderr"], encoding="utf-8")
         entry["smi_xml"] = {"rc": xml["rc"], "timed_out": xml["timed_out"],
                             "bytes": len(xml["stdout"] or ""), "ok": xml["rc"] == 0 and not xml["timed_out"]}
+        if xml.get("interrupted"):
+            report["interrupted"] = True
         if not entry["smi_xml"]["ok"]:
             passed = False
             stopped_after = (f"{bdf}: nvidia-smi -q -x failed "
@@ -523,6 +560,8 @@ def cmd_baseline(args) -> int:
             entry["bench"] = {"rc": bench["rc"], "timed_out": bench["timed_out"],
                               "seconds": bench["seconds"], "passed": bool(parsed and parsed.get("passed")),
                               "result": parsed}
+            if bench.get("interrupted"):
+                report["interrupted"] = True
             bench_passed = entry["bench"]["passed"]
             if not (bench["rc"] == 0 and not bench["timed_out"] and parsed
                     and parsed.get("passed") and parsed.get("bdf_verified")):
@@ -539,28 +578,54 @@ def cmd_baseline(args) -> int:
     report["passed"] = passed
     (out_dir / "baseline.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"BASELINE: {'PASS' if passed else 'FAIL'} ({out_dir / 'baseline.json'})")
+    if report.get("interrupted"):
+        print("INTERRUPTED: partial report written", file=sys.stderr)
+        return 130
     return 0 if passed else 1
 
 
-def cmd_verdict(args) -> int:
-    """Aggregate per-card bench JSON logs into a three-card verdict.
+def positive_int(text: str) -> int:
+    """argparse type: an integer >= 1 (--count 0 would pass vacuously)."""
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not an integer: {text!r}") from exc
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1 (got {value})")
+    return value
 
-    Requires at least `--count` logs with JSON, every one `passed: true` with a
-    verified BDF readback (`bdf_verified`), and `--count` distinct BDFs and
-    UUIDs. This establishes enumeration, concurrent workloads and each card's
-    own data checks; it does not by itself prove per-card memory/context
-    isolation between cards (a cross-card leak would surface as a bench data
-    mismatch, see tests/p106/README.md).
+
+def verdict_from_dir(log_dir: Path, count: int, pattern: str = "card-*.log",
+                     expect_bdf: list[str] | None = None) -> dict:
+    """Aggregate per-card bench JSON logs into a verdict report.
+
+    Every matched log must carry a benchmark JSON result: a matched log without
+    one (a failed or timed-out attempt) is a problem, never silently dropped, so
+    three older passing logs cannot hide a failed current card. The directory
+    must match exactly `count` logs, each `passed: true` with a verified BDF
+    readback (`bdf_verified`), `count` distinct BDFs and UUIDs and - when
+    `expect_bdf` is given - exactly that BDF set. A fresh output directory per run
+    (see `three-card`) keeps an interrupted run from mixing old and new logs.
+
+    This establishes enumeration, per-card launches and each card's own data
+    checks; it does not by itself prove per-card memory/context isolation between
+    cards (a cross-card leak would surface as a bench data mismatch, see
+    tests/p106/README.md).
     """
-    log_dir = Path(args.dir)
-    results = []
-    for path in sorted(log_dir.glob(args.pattern)):
+    files = sorted(log_dir.glob(pattern)) if log_dir.is_dir() else []
+    results: list[dict] = []
+    problems: list[str] = []
+    if count < 1:
+        problems.append(f"--count must be >= 1 (got {count})")
+    expected = sorted(b.lower() for b in (expect_bdf or []))
+    for path in files:
         parsed = parse_last_json(path.read_text(encoding="utf-8", errors="replace"))
-        if parsed is not None:
+        if parsed is None:
+            problems.append(f"{path}: matched log has no benchmark JSON result")
+        else:
             results.append({"log": str(path), **parsed})
-    problems = []
-    if len(results) < args.count:
-        problems.append(f"{len(results)}/{args.count} bench logs with JSON in {log_dir}")
+    if len(files) != count:
+        problems.append(f"{len(files)} matched logs in {log_dir}, expected exactly {count}")
     bdfs, uuids = set(), set()
     for entry in results:
         if not entry.get("passed"):
@@ -575,11 +640,17 @@ def cmd_verdict(args) -> int:
                 problems.append(f"{entry['log']}: duplicate {key} {value}")
             if value:
                 bucket.add(value)
-    ok = not problems and len(bdfs) == args.count and len(uuids) == args.count
-    report = {
+    if expected and bdfs != set(expected):
+        problems.append(f"BDF set {sorted(bdfs)} does not match expected {expected}")
+    ok = (count >= 1 and not problems and len(files) == count
+          and len(bdfs) == count and len(uuids) == count
+          and (not expected or bdfs == set(expected)))
+    return {
         "schema": "p106-hw-three-card-verdict-v1",
         "dir": str(log_dir),
-        "expected": args.count,
+        "expected": count,
+        "expected_bdfs": expected,
+        "matched_logs": len(files),
         "cards": [{k: entry.get(k) for k in (
             "log", "passed", "bdf", "bdf_verified", "uuid", "d2d_verified",
             "memset_verified", "fma_nonzero", "fma_finite")} for entry in results],
@@ -588,10 +659,169 @@ def cmd_verdict(args) -> int:
         "problems": problems,
         "passed": ok,
     }
-    print(json.dumps(report, indent=2, sort_keys=True))
-    print(f"VERDICT: {'PASS' if ok else 'FAIL'}")
-    return 0 if ok else 1
 
+
+def cmd_verdict(args) -> int:
+    report = verdict_from_dir(Path(args.dir), args.count, args.pattern,
+                              getattr(args, "expect_bdf", None))
+    print(json.dumps(report, indent=2, sort_keys=True))
+    print(f"VERDICT: {'PASS' if report['passed'] else 'FAIL'}")
+    return 0 if report["passed"] else 1
+
+
+def device_minor_for_bdf(bdf: str, proc_root: Path = Path("/proc")) -> int | None:
+    """The card's current nvidia_rs character-device minor from the driver's
+    /proc/driver/nvidia/gpus/<BDF>/information ('Device Minor: <n>'). The minor
+    line may be tab/space padded, so it is parsed, never treated as shell text."""
+    try:
+        text = (proc_root / "driver/nvidia/gpus" / bdf / "information").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if "Device Minor" in line:
+            _, _, value = line.partition(":")
+            value = value.strip()
+            if value.isdigit():
+                return int(value)
+    return None
+
+
+def cmd_three_card(args) -> int:
+    """Run the per-card benchmarks concurrently behind one namespace launcher
+    each while enforcing the host-wide stop rule between GPU opens.
+
+    Nodes are resolved from each card's BDF (`Device Minor`), never positional.
+    A card's launcher is started only after the previous card's bench wrote its
+    `--ready-file` (device open + CUDA context established); if a launcher fails
+    or its open does not report within `--open-timeout`, every running launcher
+    group is killed and no further card is opened. Each log goes into a fresh
+    `--out-dir` (a new timestamped directory by default), and the verdict needs
+    exactly one passing log per expected BDF with distinct BDFs and UUIDs.
+    """
+    health = health_report()
+    if not health["ok"]:
+        print("STOP: health gate failed (run `p106_hw_suite.py health`)", file=sys.stderr)
+        return 3
+    if args.expect_bdf:
+        bdfs = [b.lower() for b in args.expect_bdf]
+    else:
+        inventory = inv.collect(with_smi=False, lspci=False)
+        bdfs = list(inventory["p106_cards"])
+    if len(bdfs) < 2:
+        print("STOP: need at least two P106 cards for the three-card matrix", file=sys.stderr)
+        return 2
+    out_dir = Path(args.out_dir) if args.out_dir else REPORT_ROOT / now_stamp() / "three-card"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    nodes: dict[str, str] = {}
+    for bdf in bdfs:
+        minor = device_minor_for_bdf(bdf)
+        if minor is None:
+            print(f"STOP: no 'Device Minor' for {bdf} under /proc/driver/nvidia/gpus "
+                  "(is the nvidia_rs driver bound?)", file=sys.stderr)
+            return 3
+        nodes[bdf] = f"/dev/nvidia-rs-rmapi-gpu{minor}"
+    report: dict = {
+        "schema": "p106-hw-three-card-v1",
+        "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "bdfs": bdfs,
+        "nodes": nodes,
+        "health": health,
+        "cards": {},
+        "passed": False,
+    }
+    procs: list[tuple[str, subprocess.Popen, object]] = []
+    launcher = ROOT / "tools/rmapi_namespace_launcher.py"
+    launched_all = True
+    try:
+        for bdf in bdfs:
+            entry: dict = {"bdf": bdf, "node": nodes[bdf]}
+            report["cards"][bdf] = entry
+            if not launched_all:
+                entry["skipped"] = "hardware session stopped before this card's open"
+                continue
+            ready = out_dir / f"card-{bdf}.ready"
+            log_path = out_dir / f"card-{bdf}.log"
+            cmd = [sys.executable, str(launcher),
+                   "--gpu-node", f"0={nodes[bdf]}", "--bdf", f"0={bdf}", "--",
+                   sys.executable, str(BENCH), "--bdf", bdf, "--runs", str(args.runs),
+                   "--ready-file", str(ready)]
+            log = log_path.open("w", encoding="utf-8")
+            try:
+                proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                        start_new_session=True)
+            except OSError as exc:
+                log.close()
+                entry["error"] = f"cannot start launcher: {type(exc).__name__}: {exc}"
+                launched_all = False
+                continue
+            procs.append((bdf, proc, log))
+            entry["pid"] = proc.pid
+            deadline = time.time() + args.open_timeout
+            while not ready.exists() and proc.poll() is None and time.time() < deadline:
+                time.sleep(0.2)
+            if not ready.exists():
+                rc = proc.poll()
+                if rc is None:
+                    # Open did not report within the bound (possibly wedged in the
+                    # kernel): kill the group and open no further card.
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    entry["error"] = f"no open reported within {args.open_timeout}s"
+                else:
+                    entry["error"] = f"launcher exited rc={rc} before the card reported open"
+                for _, other, _ in procs:
+                    if other.poll() is None:
+                        try:
+                            os.killpg(other.pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                launched_all = False
+        all_rc_ok = launched_all
+        for bdf, proc, log in procs:
+            entry = report["cards"][bdf]
+            entry.setdefault("timed_out", False)
+            try:
+                rc = proc.wait(timeout=args.timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    rc = proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    rc = None
+                entry["timed_out"] = True
+            entry["rc"] = rc
+            if rc != 0 or entry["timed_out"]:
+                all_rc_ok = False
+    finally:
+        for _, proc, log in procs:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    pass
+            try:
+                log.close()
+            except Exception:
+                pass
+    verdict = verdict_from_dir(out_dir, len(bdfs), "card-*.log", bdfs)
+    report["verdict"] = verdict
+    report["passed"] = bool(launched_all and all_rc_ok and verdict["passed"])
+    report["verdict"]["launch_ok"] = bool(launched_all and all_rc_ok)
+    report["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    (out_dir / "three-card.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2, sort_keys=True))
+    print(f"THREE-CARD: {'PASS' if report['passed'] else 'FAIL'} ({out_dir / 'three-card.json'})")
+    return 0 if report["passed"] else 1
 
 def self_test() -> int:
     checks = 0
@@ -645,29 +875,83 @@ def self_test() -> int:
         check(_decode_output(b"raw") == "raw" and _decode_output(None) == ""
               and _decode_output("text") == "text", "decode output")
 
-        # Three-card verdict: three passing logs with distinct BDF/UUID pass;
-        # a duplicate UUID or a missing bdf_verified fails.
-        def write_log(name: str, payload: dict) -> None:
-            path = Path(tmp) / name
-            path.write_text("progress\n" + json.dumps(payload) + "\n", encoding="utf-8")
+        from unittest import mock
+        # holders_check fixture: an explicit fuser exit 1 with stderr ("Cannot
+        # stat ...") is NOT verified absence; a silent exit 1 is.
+        one_dev = Path(tmp) / "dev1"
+        one_dev.mkdir()
+        (one_dev / "nvidia0").write_text("")
+        with mock.patch("subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess(
+                ["fuser"], 1, stdout="", stderr="Cannot stat /dev/nvidia0: No such file")
+            hh = holders_check(dev_root=one_dev, euid=0)
+            check(hh["verified"] is False and hh["has_holders"] is None, hh)
+            run.return_value = subprocess.CompletedProcess(["fuser"], 1, stdout="", stderr="")
+            hh = holders_check(dev_root=one_dev, euid=0)
+            check(hh["verified"] is True and hh["has_holders"] is False, hh)
 
-        for i, (bdf, uuid) in enumerate((
-                ("0000:01:00.0", "aaaa"), ("0000:02:00.0", "bbbb"),
-                ("0000:04:00.0", "cccc"))):
+        # Device Minor parsing tolerates tabs/spaces and rejects non-numbers.
+        proc_root = Path(tmp) / "proc"
+        info = proc_root / "driver/nvidia/gpus/0000:02:00.0/information"
+        info.parent.mkdir(parents=True)
+        info.write_text("Model: NVIDIA P106-090\nDevice Minor:\t3\n")
+        check(device_minor_for_bdf("0000:02:00.0", proc_root) == 3, "minor parse")
+        check(device_minor_for_bdf("0000:03:00.0", proc_root) is None, "missing minor")
+
+        # --with-smi failure reporting.
+        check(inv.smi_failure({"smi": {"returncode": 0, "stderr": "warn"}}) is None, "smi ok")
+        check(bool(inv.smi_failure({"smi": {"returncode": 1, "stderr": "boom"}})), "smi rc")
+        check(bool(inv.smi_failure({"smi": {"returncode": None, "stderr": "OSError: x"}})),
+              "smi exception")
+        check(inv.smi_failure({}) is None, "smi absent")
+
+        # Three-card verdict: exactly count matched logs, each with JSON; three
+        # passing logs with distinct BDF/UUID pass; a duplicate UUID, a matched
+        # log without JSON, a zero count or an unexpected BDF set fails.
+        verdict_dir = Path(tmp) / "verdict"
+        verdict_dir.mkdir()
+
+        def write_log(name: str, payload: dict | None, directory: Path | None = None) -> None:
+            path = (directory or verdict_dir) / name
+            body = "progress\n" + (json.dumps(payload) + "\n" if payload is not None else "")
+            path.write_text(body, encoding="utf-8")
+
+        bdf_rows = (("0000:01:00.0", "aaaa"), ("0000:02:00.0", "bbbb"),
+                    ("0000:04:00.0", "cccc"))
+        for bdf, uuid in bdf_rows:
             write_log(f"card-{bdf}.log", {
                 "passed": True, "bdf": bdf, "bdf_verified": True, "uuid": uuid,
                 "d2d_verified": True, "memset_verified": True,
                 "fma_nonzero": True, "fma_finite": True})
-        verdict = argparse.Namespace(dir=str(tmp), count=3, pattern="card-*.log")
+        verdict = argparse.Namespace(dir=str(verdict_dir), count=3, pattern="card-*.log",
+                                     expect_bdf=[])
         import contextlib
         import io
         with contextlib.redirect_stdout(io.StringIO()):
             check(cmd_verdict(verdict) == 0, "three distinct card logs must pass verdict")
+            mismatched = argparse.Namespace(
+                dir=str(verdict_dir), count=3, pattern="card-*.log",
+                expect_bdf=[bdf_rows[0][0]])
+            check(cmd_verdict(mismatched) == 1, "unexpected BDF set must fail verdict")
+            zero = argparse.Namespace(dir=str(verdict_dir), count=0, pattern="card-*.log",
+                                      expect_bdf=[])
+            check(cmd_verdict(zero) == 1, "zero count must fail verdict")
         write_log("card-0000:04:00.0.log", {
             "passed": True, "bdf": "0000:04:00.0", "bdf_verified": True,
             "uuid": "aaaa"})
         with contextlib.redirect_stdout(io.StringIO()):
             check(cmd_verdict(verdict) == 1, "duplicate uuid must fail verdict")
+        bad_dir = Path(tmp) / "verdict-bad"
+        bad_dir.mkdir()
+        for bdf, uuid in bdf_rows[:2]:
+            write_log(f"card-{bdf}.log", {
+                "passed": True, "bdf": bdf, "bdf_verified": True, "uuid": uuid},
+                directory=bad_dir)
+        write_log(f"card-{bdf_rows[2][0]}.log", None, directory=bad_dir)
+        bad_report = verdict_from_dir(bad_dir, 3, "card-*.log", [b for b, _ in bdf_rows])
+        check(bad_report["passed"] is False
+              and any("no benchmark JSON result" in p for p in bad_report["problems"]),
+              bad_report["problems"])
     print(f"PASS p106_hw_suite self-test ({checks} checks)")
     return 0
 
@@ -709,11 +993,25 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_baseline)
 
     p = sub.add_parser("verdict", help="aggregate per-card bench logs into a verdict")
-    p.add_argument("--dir", default=str(REPORT_ROOT / "latest"),
-                   help="directory holding the card-*.log bench logs")
-    p.add_argument("--count", type=int, default=3)
+    p.add_argument("--dir", default=str(REPORT_ROOT),
+                   help="directory holding the card-*.log bench logs (a fresh run dir)")
+    p.add_argument("--count", type=positive_int, default=3)
     p.add_argument("--pattern", default="card-*.log")
+    p.add_argument("--expect-bdf", action="append", default=[],
+                   help="required BDF set (repeatable); default: accept any distinct BDFs")
     p.set_defaults(func=cmd_verdict)
+
+    p = sub.add_parser("three-card",
+                       help="concurrent per-card benches with the stop rule between GPU opens")
+    p.add_argument("--expect-bdf", action="append", default=[],
+                   help="card BDFs to include (repeatable; default: P106 cards from inventory)")
+    p.add_argument("--out-dir", help="fresh directory for card-*.log (default: timestamped under target/p106-hw)")
+    p.add_argument("--runs", type=int, default=3)
+    p.add_argument("--open-timeout", type=int, default=30,
+                   help="seconds a card may take to report its open before the session stops")
+    p.add_argument("--timeout", type=int, default=120,
+                   help="seconds each launcher may run after all opens were reported")
+    p.set_defaults(func=cmd_three_card)
 
     p = sub.add_parser("self-test", help="fixture checks; no hardware")
     p.set_defaults(func=lambda args: self_test())
