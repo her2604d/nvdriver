@@ -5,7 +5,7 @@ use core::{
     ffi::c_void,
     mem,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
@@ -21,6 +21,11 @@ unsafe extern "C" {
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
+    fn nv_rs_pci_upstream_bridge_key(pci: *mut c_void) -> u64;
+    fn nv_rs_pci_link_get_target_gen(pci: *mut c_void, gpu_tls: *mut u32, upstream_tls: *mut u32) -> i32;
+    fn nv_rs_pci_link_set_target_and_retrain(pci: *mut c_void, gpu_tls: u32, upstream_tls: u32) -> i32;
+    fn nv_rs_pci_link_restore_target_and_retrain(pci: *mut c_void, gpu_tls: u32, upstream_tls: u32) -> i32;
+    fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar0_info(
         pci: *mut c_void,
@@ -311,6 +316,14 @@ pub struct KernelGpu {
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
     retained_gv100_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
+    // Per-instance Gen2 declaration-latch recovery record (BAR0 backup, original target
+    // speeds, pre-latch effective speed). Dropped with this GPU instance, so a rebind at
+    // the same PCI address after removal cannot reuse a stale snapshot.
+    pcie_gen2_retained: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieGen2Retained>>,
+    // Set at probe when a waiting Gen2 recovery record exists at this PCI address but
+    // the card identity cannot be verified yet (stored DSN present, incoming DSN
+    // unreadable). The next open re-verifies and fails closed while still unresolved.
+    pcie_gen2_unresolved: Cell<bool>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -867,6 +880,10 @@ impl GpuLease {
     }
     pub(crate) fn pci_token(&self) -> *mut c_void {
         unsafe { (*self.raw.as_ptr()).pci.as_ptr() }
+    }
+    /// Whether this GPU instance still holds a Gen2 declaration-latch recovery record.
+    pub(crate) fn pcie_gen2_backup_pending(&self) -> bool {
+        unsafe { (*self.raw.as_ptr()).pcie_gen2_retained.get().is_some() }
     }
     pub(crate) fn matches_storage(&self, storage: *mut KernelGpu) -> bool {
         self.raw.as_ptr() == storage
@@ -1493,6 +1510,354 @@ impl LockedGpuRegisters {
             sync_durable_gv100_recovery(gpu);
         }
     }
+    pub(crate) fn pcie_gen2_retained(
+        &self,
+    ) -> Option<nv_rs_core::gpu::pcie_bif::PcieGen2Retained> {
+        unsafe { (*self.registers.gpu.raw.as_ptr()).pcie_gen2_retained.get() }
+    }
+    /// Reserves the cross-removal recovery slot and one `THIS_MODULE` reference for
+    /// DSN-identified cards before the first Gen2 latch write. A card without a PCIe DSN
+    /// (P106-090, `pci_get_dsn` returns 0) takes no slot and no pin: its snapshot stays on
+    /// this live instance (`pcie_gen2_retained`) and is restored only within the current
+    /// bind, then dropped at removal; `pcie_gen2_unlock=1` re-latches on every open.
+    /// Returns false when the card has no PCI identity, or (DSN records) the table is
+    /// full or the module cannot be pinned; the caller must then leave the link untouched.
+    pub(crate) fn reserve_pcie_gen2_recovery(&mut self, upstream_key: u64) -> bool {
+        // SAFETY: the locked register guard pins this instance's live `KernelGpu` storage;
+        // the PCI helpers only read the DSN and bridge identity.
+        unsafe {
+            let gpu = &*self.registers.gpu.raw.as_ptr();
+            let Some(id) = gpu.pci_identity else {
+                return false;
+            };
+            let dsn = if gpu.pci_dsn != 0 {
+                gpu.pci_dsn
+            } else {
+                nv_rs_pci_dsn(gpu.pci.as_ptr())
+            };
+            if dsn == 0 {
+                // No verified per-card identifier: a same-model replacement in this slot
+                // is indistinguishable, so no cross-removal record may be created.
+                return true;
+            }
+            reserve_pcie_gen2_recovery_for_owner(
+                gpu.gv100_owner_gen,
+                gp100_bdf_key(id),
+                dsn,
+                gpu.boot.boot0,
+                gpu.device,
+                upstream_key,
+                real_gv100_module_get,
+                real_gv100_module_put,
+            )
+        }
+    }
+    /// Whether probe left a waiting Gen2 recovery record at this PCI address whose card
+    /// identity could not be verified (stored DSN present, incoming DSN unreadable).
+    pub(crate) fn pcie_gen2_unresolved(&self) -> bool {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .pcie_gen2_unresolved
+                .get()
+        }
+    }
+    /// Re-verifies the identity of a waiting Gen2 recovery record that could not be
+    /// matched at probe (stored DSN present, incoming DSN unreadable). Reads the DSN and
+    /// the upstream bridge key again; returns true when the instance may continue (the
+    /// record was adopted, or no longer waits for this card) and false while the record
+    /// stays unresolved, in which case the caller must fail the open closed. The snapshot
+    /// is never applied to an unverified device.
+    pub(crate) fn retry_pcie_gen2_identity(&mut self) -> bool {
+        // SAFETY: the locked register guard pins this instance's live `KernelGpu` storage;
+        // the PCI helpers only read the DSN and bridge identity.
+        unsafe {
+            let raw = self.registers.gpu.raw.as_ptr();
+            if !(*raw).pcie_gen2_unresolved.get() {
+                return true;
+            }
+            let Some(id) = (*raw).pci_identity else {
+                return false;
+            };
+            let pci = (*raw).pci.as_ptr();
+            let dsn = nv_rs_pci_dsn(pci);
+            if dsn != 0 {
+                (*raw).pci_dsn = dsn;
+            }
+            let upstream_key = nv_rs_pci_upstream_bridge_key(pci);
+            match adopt_retained_pcie_gen2_verified(
+                (*raw).gv100_owner_gen,
+                gp100_bdf_key(id),
+                dsn,
+                (*raw).boot.boot0,
+                (*raw).device,
+                upstream_key,
+            ) {
+                Gen2Adopt::Adopted(retained) => {
+                    (*raw).pcie_gen2_retained.set(Some(retained));
+                    (*raw).pcie_gen2_unresolved.set(false);
+                    true
+                }
+                Gen2Adopt::None => {
+                    (*raw).pcie_gen2_unresolved.set(false);
+                    true
+                }
+                Gen2Adopt::Unresolved => false,
+            }
+        }
+    }
+    pub(crate) fn store_pcie_gen2_recovery(
+        &mut self,
+        retained: nv_rs_core::gpu::pcie_bif::PcieGen2Retained,
+    ) -> bool {
+        unsafe {
+            let gpu = &*self.registers.gpu.raw.as_ptr();
+            // Where the snapshot lives was decided by `reserve_pcie_gen2_recovery` before
+            // any hardware write (a table slot and module pin for a DSN-identified card,
+            // instance-local only otherwise). Read the reservation state, not the DSN,
+            // so a late live DSN read cannot require a slot that was never reserved.
+            if reserved_pcie_gen2_recovery_for_owner(gpu.gv100_owner_gen)
+                && !store_pcie_gen2_recovery_for_owner(gpu.gv100_owner_gen, &retained)
+            {
+                return false;
+            }
+            gpu.pcie_gen2_retained.set(Some(retained));
+            true
+        }
+    }
+    /// Releases an unused reservation (no snapshot stored yet) and its module pin.
+    pub(crate) fn cancel_pcie_gen2_recovery(&mut self) {
+        unsafe {
+            let gpu = &*self.registers.gpu.raw.as_ptr();
+            let _ = release_pcie_gen2_recovery_for_owner(
+                gpu.gv100_owner_gen,
+                real_gv100_module_put,
+            );
+        }
+    }
+    pub(crate) fn clear_pcie_gen2_retained(&mut self) {
+        unsafe {
+            let gpu = &*self.registers.gpu.raw.as_ptr();
+            gpu.pcie_gen2_retained.set(None);
+            let _ = release_pcie_gen2_recovery_for_owner(
+                gpu.gv100_owner_gen,
+                real_gv100_module_put,
+            );
+        }
+    }
+    /// Retires a waiting, module-pinned Gen2 recovery record of this card's verified
+    /// DSN captured at another PCI address once the card's own state proves the
+    /// recovery obligation is already gone: the BAR0 declaration registers read back
+    /// exactly as the pre-latch backup, the endpoint target equals the recorded one,
+    /// the bridge (for a record that captured one) is the same DSN-verified bridge
+    /// still reading its recorded target, and the link is settled at the original
+    /// speed. A changed PCI address alone is never treated as restoration.
+    ///
+    /// Returns a [`Gen2RetireVerdict`]:
+    /// - `CardUnrestored`: a record of this card exists but the card still reads back
+    ///   as latched (or its targets could not be read) — the caller must fail bring-up
+    ///   closed and the record keeps its pin;
+    /// - `Retire`: the record was retired and its pin released (card-side readback
+    ///   plus bridge target verified, possibly after the saved port target was written
+    ///   back through the restore helper and confirmed by readback when the current
+    ///   bridge is the captured one);
+    /// - `BridgeUnverifiable`: the card side verified restored but the captured port
+    ///   target is not confirmed — the port obligation and its pin are kept (on the
+    ///   same bridge the record stays waiting; on a different bridge it is handed off
+    ///   to the bridge-obligation table so the card record may be released). Bring-up
+    ///   may continue (the card's own state is verified) while note 9 reports it.
+    ///
+    /// Independent of `pcie_gen2_unlock`.
+    pub(crate) fn retire_pcie_gen2_recovery_if_gone(&mut self) -> Gen2RetireVerdict {
+        use nv_rs_core::gpu::pcie_bif::gen2_declaration_is_restored;
+        // SAFETY: the locked register guard pins this instance's live `KernelGpu`
+        // storage; the PCI helpers only read the DSN, bridge identity and targets.
+        unsafe {
+            let raw = self.registers.gpu.raw.as_ptr();
+            let Some(id) = (*raw).pci_identity else {
+                return Gen2RetireVerdict::NotOurs;
+            };
+            let pci = self.pci_token();
+            let dsn = if (*raw).pci_dsn != 0 {
+                (*raw).pci_dsn
+            } else {
+                nv_rs_pci_dsn(pci)
+            };
+            let Some(candidate) = waiting_gen2_at_other_address(
+                gp100_bdf_key(id),
+                dsn,
+                (*raw).boot.boot0,
+                (*raw).device,
+            ) else {
+                return Gen2RetireVerdict::NotOurs;
+            };
+            let (mut gpu_tls, mut upstream_tls) = (0u32, 0u32);
+            if nv_rs_pci_link_get_target_gen(pci, &mut gpu_tls, &mut upstream_tls) != 0 {
+                // A record of this card exists and the targets could not be read:
+                // do not let bring-up continue on an unverified state.
+                return Gen2RetireVerdict::CardUnrestored;
+            }
+            let same_bridge = nv_rs_pci_upstream_bridge_key(pci) == candidate.upstream_key;
+            let readback_restored =
+                gen2_declaration_is_restored(self, &candidate.backup, candidate.orig_speed);
+            let verdict = verify_gen2_retirement(
+                &candidate,
+                gpu_tls,
+                upstream_tls,
+                same_bridge,
+                readback_restored,
+            );
+            match verdict {
+                Gen2RetireVerdict::Retire => {
+                    if retire_waiting_gen2_slot(&candidate, real_gv100_module_put) {
+                        Gen2RetireVerdict::Retire
+                    } else {
+                        Gen2RetireVerdict::NotOurs
+                    }
+                }
+                Gen2RetireVerdict::BridgeUnverifiable => {
+                    // The card side is verified restored; the captured port target is
+                    // not. Keep the record (and its pin) until the port target is
+                    // confirmed restored — never drop the obligation silently.
+                    if same_bridge {
+                        // The captured bridge is reachable: write the saved target back
+                        // (endpoint target passes as its already-verified value), retrain
+                        // and confirm both targets by readback.
+                        if gpu_tls == candidate.gpu_tls
+                            && candidate.upstream_tls != 0
+                            && nv_rs_pci_link_restore_target_and_retrain(
+                                pci,
+                                candidate.gpu_tls,
+                                candidate.upstream_tls,
+                            ) == 0
+                        {
+                            let (mut gpu_now, mut upstream_now) = (0u32, 0u32);
+                            if nv_rs_pci_link_get_target_gen(
+                                pci,
+                                &mut gpu_now,
+                                &mut upstream_now,
+                            ) == 0
+                                && gpu_now == candidate.gpu_tls
+                                && upstream_now == candidate.upstream_tls
+                            {
+                                // Bounded settlement check after the retrain: the record
+                                // and its pin are only released once training clears at a
+                                // speed the endpoint/bridge target pair can negotiate.
+                                if !wait_gen2_link_settled_at_most_io(
+                                    self,
+                                    candidate.gpu_tls.min(candidate.upstream_tls),
+                                ) {
+                                    return Gen2RetireVerdict::BridgeUnverifiable;
+                                }
+                                // SAFETY: `pci` is the lease's live PCI token; the note
+                                // helper only logs a dword.
+                                nv_rs_bringup_note(pci, 0x4c47_0025, 5);
+                                return if retire_waiting_gen2_slot(
+                                    &candidate,
+                                    real_gv100_module_put,
+                                ) {
+                                    Gen2RetireVerdict::Retire
+                                } else {
+                                    Gen2RetireVerdict::NotOurs
+                                };
+                            }
+                        }
+                        Gen2RetireVerdict::BridgeUnverifiable
+                    } else {
+                        // The captured bridge is not reachable from this card: hand the
+                        // port obligation off to the bridge table (it keeps the pin),
+                        // and only then release the card record. If the table is full or
+                        // the bridge key unverified, the whole record stays waiting.
+                        match retain_gen2_bridge_obligation(
+                            candidate.upstream_key,
+                            candidate.upstream_tls,
+                            candidate.orig_speed,
+                        ) {
+                            Gen2BridgeObligationHandoff::RecordedOwnPin => {
+                                // Pin ownership moved with the obligation.
+                                let _ = retire_waiting_gen2_slot(&candidate, || {});
+                                Gen2RetireVerdict::BridgeUnverifiable
+                            }
+                            Gen2BridgeObligationHandoff::AlreadyRecorded => {
+                                // The obligation already owns its own pin; this record's
+                                // pin is released together with it.
+                                let _ =
+                                    retire_waiting_gen2_slot(&candidate, real_gv100_module_put);
+                                Gen2RetireVerdict::BridgeUnverifiable
+                            }
+                            Gen2BridgeObligationHandoff::NotRecorded => {
+                                Gen2RetireVerdict::BridgeUnverifiable
+                            }
+                        }
+                    }
+                }
+                other => other,
+            }
+        }
+    }
+    /// Discharges an outstanding bridge-side Gen2 recovery obligation for this GPU's
+    /// upstream bridge: the saved port target is written back through the restore
+    /// helper with the endpoint target passed as its current value, confirmed by
+    /// `LnkCtl2` readback AND a bounded post-retrain settlement check at the captured
+    /// speed; only then is the obligation and its module pin released.
+    ///
+    /// Returns [`Gen2BridgeObligationState`]: `NothingPending` lets startup continue
+    /// untouched; `Restored` means an obligation was completed (note 5); `Failed`
+    /// means an obligation exists for this bridge but could not be confirmed — the
+    /// obligation and its pin stay and the caller must fail startup closed.
+    pub(crate) fn restore_pcie_gen2_bridge_obligation(&mut self) -> Gen2BridgeObligationState {
+        // SAFETY: the locked register guard pins this instance's live `KernelGpu`
+        // storage; the PCI helpers only read/write the validated LnkCtl2 words.
+        unsafe {
+            let pci = self.pci_token();
+            let bridge_key = nv_rs_pci_upstream_bridge_key(pci);
+            let Some((saved_tls, _orig_speed)) = pending_gen2_bridge_obligation(bridge_key) else {
+                return Gen2BridgeObligationState::NothingPending;
+            };
+            let (mut gpu_tls, mut upstream_tls) = (0u32, 0u32);
+            if nv_rs_pci_link_get_target_gen(pci, &mut gpu_tls, &mut upstream_tls) != 0
+                || !(1..=5).contains(&gpu_tls)
+            {
+                return Gen2BridgeObligationState::Failed;
+            }
+            if upstream_tls != saved_tls {
+                // Endpoint target passes as its current value; only the port target
+                // changes, then both links retrain and the readback confirms.
+                if nv_rs_pci_link_restore_target_and_retrain(pci, gpu_tls, saved_tls) != 0 {
+                    return Gen2BridgeObligationState::Failed;
+                }
+                let (mut gpu_now, mut upstream_now) = (0u32, 0u32);
+                if nv_rs_pci_link_get_target_gen(pci, &mut gpu_now, &mut upstream_now) != 0
+                    || gpu_now != gpu_tls
+                    || upstream_now != saved_tls
+                {
+                    return Gen2BridgeObligationState::Failed;
+                }
+                // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+                nv_rs_bringup_note(pci, 0x4c47_0025, 5);
+            }
+            // The targets read as saved; the retrain still needs a bounded settlement
+            // check before the obligation (and its pin) may be released. A replacement
+            // endpoint keeps its own `gpu_tls`, so the link can legitimately settle at
+            // any speed up to min(gpu_tls, saved_tls) rather than the predecessor's
+            // effective speed. If the link is not yet settled, one restore-helper
+            // retrain is attempted first.
+            let settle_max = gpu_tls.min(saved_tls);
+            if !wait_gen2_link_settled_at_most_io(self, settle_max) {
+                if nv_rs_pci_link_restore_target_and_retrain(pci, gpu_tls, saved_tls) != 0
+                    || !wait_gen2_link_settled_at_most_io(self, settle_max)
+                {
+                    return Gen2BridgeObligationState::Failed;
+                }
+                // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+                nv_rs_bringup_note(pci, 0x4c47_0025, 5);
+            }
+            if complete_gen2_bridge_obligation(bridge_key, real_gv100_module_put) {
+                Gen2BridgeObligationState::Restored
+            } else {
+                Gen2BridgeObligationState::NothingPending
+            }
+        }
+    }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
         Ok((
             self.registers.gpu.pci_identity()?,
@@ -1696,6 +2061,8 @@ impl KernelGpu {
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
                 retained_gv100_idle_pcie_gen: Cell::new(None),
+                pcie_gen2_retained: Cell::new(None),
+                pcie_gen2_unresolved: Cell::new(false),
             })
         }
     }
@@ -1730,6 +2097,25 @@ impl KernelGpu {
                 // Never free the only copy of an unrestored stock coefficient if retention failed.
                 return Err(-5);
             }
+        }
+        if let Some(retained) = self.pcie_gen2_retained.get() {
+            let owner = self.gv100_owner_gen;
+            if reserved_pcie_gen2_recovery_for_owner(owner) {
+                // DSN-identified record: hand the reserved slot off to the waiting state
+                // (module pin stays held) so a later probe of the same card can adopt it;
+                // never drop the only copy silently.
+                let handed = store_pcie_gen2_recovery_for_owner(owner, &retained)
+                    && handoff_pcie_gen2_recovery_for_owner(owner, real_gv100_module_put);
+                if !handed {
+                    return Err(-5);
+                }
+            } else {
+                // No-DSN record: never retained across removal (any same-model card could
+                // adopt it). Teardown paths already attempted restore within this bind;
+                // dropping the instance copy here leaves no waiting record, and
+                // `pcie_gen2_unlock=1` re-latches on the next open.
+            }
+            self.pcie_gen2_retained.set(None);
         }
         // Hand off any still-owned GV100 recovery slot once if removal did not already
         // consume it (e.g. direct close without `nv_rs_gpu_retry_gv100_p0_restore`).
@@ -1893,6 +2279,14 @@ impl KernelGpu {
                 ptr::addr_of_mut!((*storage).retained_gv100_idle_pcie_gen),
                 self.retained_gv100_idle_pcie_gen,
             );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).pcie_gen2_retained),
+                self.pcie_gen2_retained,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).pcie_gen2_unresolved),
+                self.pcie_gen2_unresolved,
+            );
         }
     }
 }
@@ -1931,6 +2325,27 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
         let dsn = nv_rs_pci_dsn((*storage).pci.as_ptr());
         (*storage).pci_dsn = dsn;
         let boot0 = (*storage).boot.boot0;
+        let device = (*storage).device;
+        // SAFETY: `storage` holds the live PCI token; the helper only reads the bridge BDF.
+        let upstream_key = nv_rs_pci_upstream_bridge_key((*storage).pci.as_ptr());
+        match adopt_retained_pcie_gen2_verified(
+            (*storage).gv100_owner_gen,
+            gp100_bdf_key(id),
+            dsn,
+            boot0,
+            device,
+            upstream_key,
+        ) {
+            Gen2Adopt::Adopted(retained) => {
+                (*storage).pcie_gen2_retained.set(Some(retained));
+            }
+            Gen2Adopt::Unresolved => {
+                // A waiting record exists at this PCI address but its identity cannot be
+                // verified yet; the next open re-verifies and fails closed meanwhile.
+                (*storage).pcie_gen2_unresolved.set(true);
+            }
+            Gen2Adopt::None => {}
+        }
         let retained = load_retained_gp100_baseline_verified(id, dsn, boot0);
         if retained != 0 {
             let _ = (&*ptr::addr_of!((*storage).gp100_hbm_baseline)).compare_exchange(
@@ -2341,6 +2756,751 @@ fn clear_retained_gp100_baseline(id: PciIdentity) {
             return;
         }
     }
+}
+
+/// Module-lifetime PCIe Gen2 declaration-latch snapshot retained across PCI removal and
+/// module lifetime transitions, mirroring the GV100 recovery reservation pattern.
+///
+/// Only records carrying a non-zero PCIe DSN live here. A no-DSN card (P106-090,
+/// `pci_get_dsn` returns 0) cannot be distinguished from a same-model replacement at the
+/// same PCI address, so its snapshot stays on the live `KernelGpu` instance only
+/// (`pcie_gen2_retained`, restored within the current bind and dropped at removal) and
+/// `pcie_gen2_unlock=1` re-latches on every open.
+struct RetainedGen2Slot {
+    occupied: bool,
+    reserved: bool,
+    module_pinned: bool,
+    owner_gen: u64,
+    bdf_key: u64,
+    dsn: u64,
+    boot0: u32,
+    device: u16,
+    upstream_key: u64,
+    gpu_tls: u32,
+    upstream_tls: u32,
+    orig_speed: u32,
+    priv_misc1: u32,
+    vsec_hier: u32,
+    ltssm: u32,
+    link_config0: u32,
+    xp3g_ovr0: u32,
+    xp3g_ovr3: u32,
+    xp3g_val0: u32,
+    xp3g_val3: u32,
+}
+
+const EMPTY_RETAINED_GEN2_SLOT: RetainedGen2Slot = RetainedGen2Slot {
+    occupied: false,
+    reserved: false,
+    module_pinned: false,
+    owner_gen: 0,
+    bdf_key: 0,
+    dsn: 0,
+    boot0: 0,
+    device: 0,
+    upstream_key: 0,
+    gpu_tls: 0,
+    upstream_tls: 0,
+    orig_speed: 0,
+    priv_misc1: 0,
+    vsec_hier: 0,
+    ltssm: 0,
+    link_config0: 0,
+    xp3g_ovr0: 0,
+    xp3g_ovr3: 0,
+    xp3g_val0: 0,
+    xp3g_val3: 0,
+};
+
+struct RetainedGen2Table(UnsafeCell<[RetainedGen2Slot; 32]>);
+unsafe impl Sync for RetainedGen2Table {}
+
+/// Capacity (32 slots, matching the GPU registry owner table) and one `THIS_MODULE`
+/// reference are reserved BEFORE the first Gen2 latch write for records carrying a
+/// non-zero PCIe DSN, so every occupied slot holds exactly one module pin and `rmmod`
+/// cannot discard the only copy of a DSN-identified snapshot until the same card adopts
+/// it and a confirmed restore (or verified reset) releases the pin. Cards without a DSN
+/// capability (P106-090) never take a slot or pin: their snapshot lives on the live GPU
+/// instance and is restored within the same bind only.
+static RETAINED_GEN2_SNAPSHOTS: RetainedGen2Table =
+    RetainedGen2Table(UnsafeCell::new([EMPTY_RETAINED_GEN2_SLOT; 32]));
+
+fn gen2_slot_to_retained(slot: &RetainedGen2Slot) -> nv_rs_core::gpu::pcie_bif::PcieGen2Retained {
+    nv_rs_core::gpu::pcie_bif::PcieGen2Retained {
+        backup: nv_rs_core::gpu::pcie_bif::PcieGen2Backup {
+            priv_misc1: slot.priv_misc1,
+            vsec_hier: slot.vsec_hier,
+            ltssm: slot.ltssm,
+            link_config0: slot.link_config0,
+            xp3g_ovr0: slot.xp3g_ovr0,
+            xp3g_ovr3: slot.xp3g_ovr3,
+            xp3g_val0: slot.xp3g_val0,
+            xp3g_val3: slot.xp3g_val3,
+        },
+        gpu_tls: slot.gpu_tls,
+        upstream_tls: slot.upstream_tls,
+        orig_speed: slot.orig_speed,
+        upstream_key: slot.upstream_key,
+    }
+}
+
+fn write_gen2_payload(slot: &mut RetainedGen2Slot, retained: &nv_rs_core::gpu::pcie_bif::PcieGen2Retained) {
+    slot.gpu_tls = retained.gpu_tls;
+    slot.upstream_tls = retained.upstream_tls;
+    slot.orig_speed = retained.orig_speed;
+    slot.priv_misc1 = retained.backup.priv_misc1;
+    slot.vsec_hier = retained.backup.vsec_hier;
+    slot.ltssm = retained.backup.ltssm;
+    slot.link_config0 = retained.backup.link_config0;
+    slot.xp3g_ovr0 = retained.backup.xp3g_ovr0;
+    slot.xp3g_ovr3 = retained.backup.xp3g_ovr3;
+    slot.xp3g_val0 = retained.backup.xp3g_val0;
+    slot.xp3g_val3 = retained.backup.xp3g_val3;
+}
+
+/// Outcome of matching a waiting Gen2 recovery record at probe or identity retry.
+enum Gen2Adopt {
+    /// No waiting record belongs to this PCI address.
+    None,
+    /// The waiting record matched this card's identity (including a non-zero DSN) and is
+    /// now owned by `owner_gen`.
+    Adopted(nv_rs_core::gpu::pcie_bif::PcieGen2Retained),
+    /// A waiting record carries a DSN, matches every known identity field and the
+    /// incoming DSN is unreadable; the caller fails closed.
+    Unresolved,
+}
+
+/// Bit 62 of `nv_rs_pci_upstream_bridge_key`: the bridge key carries the bridge's own
+/// PCIe DSN (bit 63 marks a present bridge). Cross-removal adoption replays a bridge
+/// target only for such a key.
+const GEN2_BRIDGE_KEY_DSN_VERIFIED: u64 = 1 << 62;
+
+/// Reserves a slot (capacity) and one `THIS_MODULE` reference for `owner_gen` before the
+/// first Gen2 latch write. Only cards with a non-zero PCIe DSN can hold a cross-removal
+/// record: a no-DSN card cannot be told apart from a same-model replacement at the same
+/// PCI address, so it is refused here (its snapshot stays instance-local and is never
+/// adopted across removal). An upstream bridge without its own PCIe DSN is refused for
+/// the same reason: its target could not be replayed across removal, so the record would
+/// be an obligation that can never be adopted. Refuses without state change when the card
+/// has no DSN (zero owner, zero PCI address, zero `PMC_BOOT_0`, zero device ID, zero
+/// DSN), when an existing bridge key carries no bridge DSN, when the table is full, or
+/// when the module cannot be pinned. An idempotent call for an owner that
+/// already holds a reserved slot releases the extra reference and returns true.
+fn reserve_pcie_gen2_recovery_for_owner(
+    owner_gen: u64,
+    id_key: u64,
+    dsn: u64,
+    boot0: u32,
+    device: u16,
+    upstream_key: u64,
+    module_get: fn() -> bool,
+    module_put: fn(),
+) -> bool {
+    if owner_gen == 0 || id_key == 0 || boot0 == 0 || device == 0 {
+        return false;
+    }
+    // Verified per-card identity is required for a record that survives PCI removal:
+    // a non-zero PCIe DSN, plus the known fields stored alongside it. The fallback
+    // composite (BDF + PMC_BOOT_0 + device ID + bridge key) identifies a location/model,
+    // not a physical card, so no-DSN cards never reserve a slot.
+    if dsn == 0 {
+        return false;
+    }
+    // A bridge target can be replayed across removal only into a bridge whose key carries
+    // its own DSN. Reserving behind a bridge without one would leave an obligation that
+    // can never be adopted (and no normal release path), so refuse before any write.
+    if upstream_key != 0 && (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0 {
+        return false;
+    }
+    // A port that still owes a Gen2 recovery (a waiting record or a handed-off bridge
+    // obligation on this bridge) must be restored first: a successor card must not
+    // snapshot an already-altered port as its own rollback baseline.
+    if upstream_key != 0 && bridge_has_pending_gen2_recovery(upstream_key) {
+        return false;
+    }
+    if !module_get() {
+        return false;
+    }
+    let outcome: u8 = {
+        let _guard = Gv100RetentionGuard::lock();
+        let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+        let mut duplicate = false;
+        for slot in slots.iter() {
+            if slot.occupied && slot.reserved && slot.owner_gen == owner_gen {
+                duplicate = true;
+                break;
+            }
+        }
+        if duplicate {
+            1
+        } else if let Some(slot) = slots.iter_mut().find(|slot| !slot.occupied) {
+            *slot = RetainedGen2Slot {
+                occupied: true,
+                reserved: true,
+                module_pinned: true,
+                owner_gen,
+                bdf_key: id_key,
+                dsn,
+                boot0,
+                device,
+                upstream_key,
+                ..EMPTY_RETAINED_GEN2_SLOT
+            };
+            2
+        } else {
+            0
+        }
+    };
+    match outcome {
+        2 => true,
+        1 => {
+            module_put();
+            true
+        }
+        _ => {
+            module_put();
+            false
+        }
+    }
+}
+
+fn store_pcie_gen2_recovery_for_owner(
+    owner_gen: u64,
+    retained: &nv_rs_core::gpu::pcie_bif::PcieGen2Retained,
+) -> bool {
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+    for slot in slots.iter_mut() {
+        if slot.occupied && slot.reserved && slot.owner_gen == owner_gen {
+            // The payload's bridge target belongs to the identity reserved with the slot.
+            if slot.upstream_key != retained.upstream_key {
+                return false;
+            }
+            write_gen2_payload(slot, retained);
+            return true;
+        }
+    }
+    false
+}
+
+/// Claims a handed-off (waiting) snapshot during probe or identity retry ONLY for the
+/// same physical card. A record is eligible only when it carries a non-zero PCIe DSN
+/// (records without one never survive removal; see `reserve_pcie_gen2_recovery_for_owner`).
+/// The known fields are compared first: a different BDF, `PMC_BOOT_0`, device ID or
+/// upstream bridge key rules the record out for this device (the waiting record and its
+/// module pin stay untouched, not unresolved). Only when every known field matches and
+/// the incoming DSN is unreadable (0) does the outcome become [`Gen2Adopt::Unresolved`],
+/// failing the caller closed; a different non-zero DSN also rules the record out. A
+/// claimed slot keeps its module pin and reservation owned by `owner_gen` until a
+/// confirmed restore.
+fn adopt_retained_pcie_gen2_verified(
+    owner_gen: u64,
+    id_key: u64,
+    dsn: u64,
+    boot0: u32,
+    device: u16,
+    upstream_key: u64,
+) -> Gen2Adopt {
+    if owner_gen == 0 || id_key == 0 {
+        return Gen2Adopt::None;
+    }
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+    let mut unresolved = false;
+    for slot in slots.iter_mut() {
+        if !(slot.occupied && !slot.reserved && slot.module_pinned) || slot.bdf_key != id_key {
+            continue;
+        }
+        // Known-field mismatches already identify a different device/bridge at this
+        // address; they must neither adopt nor block on DSN readability. One case is
+        // special: the record's bridge key carries the bridge's own DSN, but this probe
+        // could not read a bridge DSN (key unverified). A changed bridge key then cannot
+        // rule out adoption on its own; for the same card identity that is unresolved
+        // (fail closed), not "not ours".
+        let bridge_unverified = slot.upstream_key != upstream_key
+            && (slot.upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) != 0
+            && (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0;
+        if slot.boot0 != boot0
+            || slot.device != device
+            || (slot.upstream_key != upstream_key && !bridge_unverified)
+        {
+            continue;
+        }
+        // Only DSN-identified records may be replayed across removal. A slot without a
+        // stored DSN (not created by current code) stays waiting and is never adopted.
+        if slot.dsn == 0 {
+            continue;
+        }
+        // A bridge target captured on a bridge whose key carries no DSN (BDF and IDs
+        // only) is not replayed across removal: a replacement bridge at the same
+        // address would produce the same key. Instance-local recovery still restores it.
+        if slot.upstream_tls != 0 && (slot.upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0 {
+            continue;
+        }
+        if dsn == 0 {
+            unresolved = true;
+            continue;
+        }
+        if dsn != slot.dsn {
+            continue;
+        }
+        if bridge_unverified {
+            // Same card, but the bridge identity this time is unverified: the record
+            // cannot be replayed without a verified bridge, and silently continuing
+            // would run the card with the declaration still latched.
+            unresolved = true;
+            continue;
+        }
+        slot.reserved = true;
+        slot.owner_gen = owner_gen;
+        return Gen2Adopt::Adopted(gen2_slot_to_retained(slot));
+    }
+    if unresolved {
+        Gen2Adopt::Unresolved
+    } else {
+        Gen2Adopt::None
+    }
+}
+
+/// Whether `owner_gen` currently holds a reserved module-lifetime Gen2 recovery slot.
+fn reserved_pcie_gen2_recovery_for_owner(owner_gen: u64) -> bool {
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+    slots
+        .iter()
+        .any(|slot| slot.occupied && slot.reserved && slot.owner_gen == owner_gen)
+}
+
+/// Marks the owner's reserved slot as waiting for re-probe after removal/close without a
+/// confirmed restore. A DSN-identified record keeps its payload and `THIS_MODULE` pin for
+/// adoption by the same card. A slot without a stored DSN (legacy/no-DSN) is released
+/// with its pin instead: a no-DSN record must not outlive the live owner/bind.
+fn handoff_pcie_gen2_recovery_for_owner(owner_gen: u64, module_put: fn()) -> bool {
+    let mut found = false;
+    let mut put = false;
+    {
+        let _guard = Gv100RetentionGuard::lock();
+        // SAFETY: the retention spinlock is held for the whole access.
+        let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+        for slot in slots.iter_mut() {
+            if slot.occupied && slot.reserved && slot.owner_gen == owner_gen {
+                found = true;
+                if slot.dsn != 0 {
+                    slot.reserved = false;
+                } else {
+                    put = slot.module_pinned;
+                    *slot = EMPTY_RETAINED_GEN2_SLOT;
+                }
+                break;
+            }
+        }
+    }
+    if put {
+        module_put();
+    }
+    found
+}
+
+/// Frees the owner's reserved slot after a confirmed restore (or unused reservation) and
+/// releases its `THIS_MODULE` reference. Returns whether a slot was found.
+fn release_pcie_gen2_recovery_for_owner(owner_gen: u64, module_put: fn()) -> bool {
+    let mut found = false;
+    let mut put = false;
+    {
+        let _guard = Gv100RetentionGuard::lock();
+        let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+        for slot in slots.iter_mut() {
+            if slot.occupied && slot.reserved && slot.owner_gen == owner_gen {
+                put = slot.module_pinned;
+                *slot = EMPTY_RETAINED_GEN2_SLOT;
+                found = true;
+                break;
+            }
+        }
+    }
+    if put {
+        module_put();
+    }
+    found
+}
+
+/// Decision on a waiting Gen2 recovery record of this card found at another PCI address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gen2RetireVerdict {
+    /// No waiting record of this card exists at another PCI address.
+    NotOurs,
+    /// Readback of the card's own declaration registers equals the pre-latch backup
+    /// at the settled original speed, and the recorded targets read back restored:
+    /// the record was retired (slot cleared, module pin released).
+    Retire,
+    /// The record's card side verified restored, but the recorded upstream bridge
+    /// target could not be verified (different bridge); the record was retired on
+    /// the card-side proof and the caller reports the unverified bridge.
+    BridgeUnverifiable,
+    /// The record belongs to this card but its own hardware state does not prove the
+    /// obligation is gone: bring-up must fail closed with the record still waiting.
+    CardUnrestored,
+}
+
+/// Outcome of discharging a bridge-side Gen2 obligation at startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gen2BridgeObligationState {
+    /// No obligation recorded for this GPU's upstream bridge: startup continues.
+    NothingPending,
+    /// The obligation's saved target was restored, read back and settled at the
+    /// captured speed; the obligation and its module pin were released.
+    Restored,
+    /// An obligation exists for this bridge but could not be confirmed: the
+    /// obligation and pin stay and the caller must fail startup closed.
+    Failed,
+}
+
+/// Pure decision for retiring a waiting Gen2 record from the readback values.
+///
+/// - `gpu_tls`/`upstream_tls`: the endpoint and upstream bridge LnkCtl2 targets read
+///   now; `same_bridge`: whether the current upstream bridge key equals the recorded
+///   one; `readback_restored`: [`nv_rs_core::gpu::pcie_bif::gen2_declaration_is_restored`].
+///
+/// A changed PCI address is never proof by itself: the card's declaration readback
+/// and endpoint target must show the pre-latch state, otherwise `CardUnrestored`
+/// (fail closed). With the card side verified, a recorded bridge target must read
+/// back restored on the same bridge, else `BridgeUnverifiable` (the card is clean;
+/// the bridge is reported, not guessed at).
+fn verify_gen2_retirement(
+    candidate: &WaitingGen2AtOtherAddress,
+    gpu_tls: u32,
+    upstream_tls: u32,
+    same_bridge: bool,
+    readback_restored: bool,
+) -> Gen2RetireVerdict {
+    if !readback_restored || gpu_tls != candidate.gpu_tls {
+        return Gen2RetireVerdict::CardUnrestored;
+    }
+    if candidate.upstream_tls == 0 {
+        return Gen2RetireVerdict::Retire;
+    }
+    if same_bridge && upstream_tls == candidate.upstream_tls {
+        Gen2RetireVerdict::Retire
+    } else {
+        Gen2RetireVerdict::BridgeUnverifiable
+    }
+}
+
+/// A waiting (handed-off), module-pinned Gen2 recovery record of the probing card's
+/// verified DSN captured at another PCI address. The record is selected on identity
+/// alone; [`verify_gen2_retirement`] then decides from the card's own readback
+/// whether it may be retired (a recorded bridge target on a different bridge is
+/// reported as unverifiable rather than guessed at).
+#[derive(Clone, Copy)]
+struct WaitingGen2AtOtherAddress {
+    owner_gen: u64,
+    bdf_key: u64,
+    dsn: u64,
+    boot0: u32,
+    device: u16,
+    upstream_key: u64,
+    upstream_tls: u32,
+    gpu_tls: u32,
+    orig_speed: u32,
+    backup: nv_rs_core::gpu::pcie_bif::PcieGen2Backup,
+}
+
+/// Finds a waiting, module-pinned Gen2 record of this card (non-zero matching DSN,
+/// `PMC_BOOT_0` and device ID). The record may have been captured at another PCI
+/// address or behind a different bridge; either mismatch alone never qualifies it for
+/// retirement — only the card's own readback and target checks do.
+fn waiting_gen2_at_other_address(
+    id_key: u64,
+    dsn: u64,
+    boot0: u32,
+    device: u16,
+) -> Option<WaitingGen2AtOtherAddress> {
+    let _ = id_key;
+    if dsn == 0 || boot0 == 0 || device == 0 {
+        return None;
+    }
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &*RETAINED_GEN2_SNAPSHOTS.0.get() };
+    slots
+        .iter()
+        .find(|slot| {
+            slot.occupied
+                && !slot.reserved
+                && slot.module_pinned
+                && slot.dsn == dsn
+                && slot.boot0 == boot0
+                && slot.device == device
+                && (slot.upstream_key == 0
+                    || (slot.upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) != 0)
+        })
+        .map(|slot| WaitingGen2AtOtherAddress {
+            owner_gen: slot.owner_gen,
+            bdf_key: slot.bdf_key,
+            dsn: slot.dsn,
+            boot0: slot.boot0,
+            device: slot.device,
+            upstream_key: slot.upstream_key,
+            upstream_tls: slot.upstream_tls,
+            gpu_tls: slot.gpu_tls,
+            orig_speed: slot.orig_speed,
+            backup: nv_rs_core::gpu::pcie_bif::PcieGen2Backup {
+                priv_misc1: slot.priv_misc1,
+                vsec_hier: slot.vsec_hier,
+                ltssm: slot.ltssm,
+                link_config0: slot.link_config0,
+                xp3g_ovr0: slot.xp3g_ovr0,
+                xp3g_ovr3: slot.xp3g_ovr3,
+                xp3g_val0: slot.xp3g_val0,
+                xp3g_val3: slot.xp3g_val3,
+            },
+        })
+}
+
+/// Retires the waiting record copied into `candidate` after its recovery obligation
+/// was verified gone from the card's own state, and releases its module reference.
+/// The slot is cleared only if it is still exactly the same waiting record (owner
+/// generation, address, DSN, boot word, device, bridge, targets and backup payload).
+fn retire_waiting_gen2_slot(candidate: &WaitingGen2AtOtherAddress, module_put: fn()) -> bool {
+    let mut retired = false;
+    let mut put = false;
+    {
+        let _guard = Gv100RetentionGuard::lock();
+        // SAFETY: the retention spinlock is held for the whole access.
+        let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+        for slot in slots.iter_mut() {
+            if slot.occupied
+                && !slot.reserved
+                && slot.module_pinned
+                && slot.owner_gen == candidate.owner_gen
+                && slot.bdf_key == candidate.bdf_key
+                && slot.dsn == candidate.dsn
+                && slot.boot0 == candidate.boot0
+                && slot.device == candidate.device
+                && slot.upstream_key == candidate.upstream_key
+                && slot.upstream_tls == candidate.upstream_tls
+                && slot.gpu_tls == candidate.gpu_tls
+                && slot.orig_speed == candidate.orig_speed
+                && slot.priv_misc1 == candidate.backup.priv_misc1
+                && slot.vsec_hier == candidate.backup.vsec_hier
+                && slot.ltssm == candidate.backup.ltssm
+                && slot.link_config0 == candidate.backup.link_config0
+                && slot.xp3g_ovr0 == candidate.backup.xp3g_ovr0
+                && slot.xp3g_ovr3 == candidate.backup.xp3g_ovr3
+                && slot.xp3g_val0 == candidate.backup.xp3g_val0
+                && slot.xp3g_val3 == candidate.backup.xp3g_val3
+            {
+                put = slot.module_pinned;
+                *slot = EMPTY_RETAINED_GEN2_SLOT;
+                retired = true;
+                break;
+            }
+        }
+    }
+    if put {
+        module_put();
+    }
+    retired
+}
+
+/// A bridge-side Gen2 recovery obligation handed off from a card record whose card
+/// was verified restored at another PCI address: the captured port target is kept
+/// (with the record's `THIS_MODULE` pin) until a GPU behind that same DSN-verified
+/// bridge confirms the target restored.
+#[derive(Clone, Copy)]
+struct Gen2BridgeObligation {
+    occupied: bool,
+    module_pinned: bool,
+    bridge_key: u64,
+    upstream_tls: u32,
+    orig_speed: u32,
+}
+
+const EMPTY_GEN2_BRIDGE_OBLIGATION: Gen2BridgeObligation = Gen2BridgeObligation {
+    occupied: false,
+    module_pinned: false,
+    bridge_key: 0,
+    upstream_tls: 0,
+    orig_speed: 0,
+};
+
+struct Gen2BridgeObligationTable(UnsafeCell<[Gen2BridgeObligation; 4]>);
+unsafe impl Sync for Gen2BridgeObligationTable {}
+
+static GEN2_BRIDGE_OBLIGATIONS: Gen2BridgeObligationTable =
+    Gen2BridgeObligationTable(UnsafeCell::new([EMPTY_GEN2_BRIDGE_OBLIGATION; 4]));
+
+/// Outcome of handing a bridge-side obligation off from a retired card record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gen2BridgeObligationHandoff {
+    /// Recorded in a free slot: the obligation now owns the record's module pin.
+    RecordedOwnPin,
+    /// The identical obligation was already recorded (and owns its pin): the card
+    /// record's own pin may then be released together with the record.
+    AlreadyRecorded,
+    /// No free slot, or the bridge key/target is not a valid DSN-verified obligation:
+    /// the card record and its pin must be kept.
+    NotRecorded,
+}
+
+/// Handoff of a port obligation: records `bridge_key`/`upstream_tls`/`orig_speed`
+/// in a free slot. A bridge key without `GEN2_BRIDGE_KEY_DSN_VERIFIED` is refused (a
+/// replacement bridge at the same BDF would produce the same key). A second,
+/// different target for a bridge that already has an obligation is refused too: two
+/// obligations on one port cannot be replayed in a meaningful order, so the caller
+/// keeps its card record and pin instead.
+fn retain_gen2_bridge_obligation(
+    bridge_key: u64,
+    upstream_tls: u32,
+    orig_speed: u32,
+) -> Gen2BridgeObligationHandoff {
+    if bridge_key == 0
+        || (bridge_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0
+        || upstream_tls == 0
+        || upstream_tls > 5
+        || !(1..=5).contains(&orig_speed)
+    {
+        return Gen2BridgeObligationHandoff::NotRecorded;
+    }
+    let _guard = Gv100RetentionGuard::lock();
+    // SAFETY: the retention spinlock is held for the whole access.
+    let slots = unsafe { &mut *GEN2_BRIDGE_OBLIGATIONS.0.get() };
+    let mut free = None;
+    for (index, slot) in slots.iter().enumerate() {
+        if slot.occupied && slot.bridge_key == bridge_key {
+            return if slot.upstream_tls == upstream_tls && slot.orig_speed == orig_speed {
+                Gen2BridgeObligationHandoff::AlreadyRecorded
+            } else {
+                // A different saved target for the same port: never queue a second,
+                // conflicting obligation.
+                Gen2BridgeObligationHandoff::NotRecorded
+            };
+        }
+        if !slot.occupied && free.is_none() {
+            free = Some(index);
+        }
+    }
+    match free {
+        Some(index) => {
+            slots[index] = Gen2BridgeObligation {
+                occupied: true,
+                module_pinned: true,
+                bridge_key,
+                upstream_tls,
+                orig_speed,
+            };
+            Gen2BridgeObligationHandoff::RecordedOwnPin
+        }
+        None => Gen2BridgeObligationHandoff::NotRecorded,
+    }
+}
+
+/// The saved port target and settle speed of the outstanding bridge obligation for
+/// `bridge_key`.
+fn pending_gen2_bridge_obligation(bridge_key: u64) -> Option<(u32, u32)> {
+    if bridge_key == 0 {
+        return None;
+    }
+    let _guard = Gv100RetentionGuard::lock();
+    // SAFETY: the retention spinlock is held for the whole access.
+    let slots = unsafe { &*GEN2_BRIDGE_OBLIGATIONS.0.get() };
+    slots
+        .iter()
+        .find(|slot| slot.occupied && slot.bridge_key == bridge_key)
+        .map(|slot| (slot.upstream_tls, slot.orig_speed))
+}
+
+/// True when `bridge_key` still has an owed Gen2 port state: a waiting card record
+/// with a captured bridge target, or a bridge-obligation entry, on that bridge. A new
+/// reservation behind such a port is refused so a successor card cannot snapshot a
+/// port state a predecessor recovery has not finished restoring.
+fn bridge_has_pending_gen2_recovery(bridge_key: u64) -> bool {
+    if bridge_key == 0 {
+        return false;
+    }
+    let _guard = Gv100RetentionGuard::lock();
+    // SAFETY: the retention spinlock is held for the whole access.
+    let waiting = unsafe { &*RETAINED_GEN2_SNAPSHOTS.0.get() };
+    let obligations = unsafe { &*GEN2_BRIDGE_OBLIGATIONS.0.get() };
+    waiting.iter().any(|slot| {
+        slot.occupied
+            && !slot.reserved
+            && slot.upstream_tls != 0
+            && slot.upstream_key == bridge_key
+    }) || obligations
+        .iter()
+        .any(|slot| slot.occupied && slot.bridge_key == bridge_key)
+}
+
+/// Bounded wait for the link to settle at `want_speed` (training bit clear, effective
+/// speed equal) after a retrain issued by a Gen2 recovery path.
+fn wait_gen2_link_settled_io<R: nv_rs_core::gpu::registers::RegisterIo>(
+    io: &mut R,
+    want_speed: u32,
+) -> bool {
+    use nv_rs_core::gpu::pcie_bif::{LINK_STATUS_TRAINING_BIT, NV_XVE_LINK_CONTROL_STATUS};
+    if !(1..=5).contains(&want_speed) {
+        return false;
+    }
+    for _ in 0..100 {
+        if let Ok(status) = io.read32(NV_XVE_LINK_CONTROL_STATUS) {
+            if (status & LINK_STATUS_TRAINING_BIT) == 0 && ((status >> 16) & 0xf) == want_speed {
+                return true;
+            }
+        }
+        // SAFETY: `nv_rs_os_busy_us` takes only a scalar microsecond count.
+        unsafe { nv_rs_os_busy_us(1000) };
+    }
+    false
+}
+
+/// Bounded wait for the link to settle with training clear at a speed no higher than
+/// `max_speed` after a retrain issued by a bridge-obligation recovery path. The
+/// endpoint and bridge may negotiate any legitimate speed up to the lower of their
+/// targets; requiring the predecessor's exact effective speed strands a replacement
+/// endpoint whose own target is lower.
+fn wait_gen2_link_settled_at_most_io<R: nv_rs_core::gpu::registers::RegisterIo>(
+    io: &mut R,
+    max_speed: u32,
+) -> bool {
+    use nv_rs_core::gpu::pcie_bif::{LINK_STATUS_TRAINING_BIT, NV_XVE_LINK_CONTROL_STATUS};
+    if !(1..=5).contains(&max_speed) {
+        return false;
+    }
+    for _ in 0..100 {
+        if let Ok(status) = io.read32(NV_XVE_LINK_CONTROL_STATUS) {
+            let speed = (status >> 16) & 0xf;
+            if (status & LINK_STATUS_TRAINING_BIT) == 0 && (1..=max_speed).contains(&speed) {
+                return true;
+            }
+        }
+        // SAFETY: `nv_rs_os_busy_us` takes only a scalar microsecond count.
+        unsafe { nv_rs_os_busy_us(1000) };
+    }
+    false
+}
+
+/// Clears the bridge obligation for `bridge_key` after its target was confirmed
+/// restored, releasing the module pin it owns. Returns whether a slot was cleared.
+fn complete_gen2_bridge_obligation(bridge_key: u64, module_put: fn()) -> bool {
+    let mut put = false;
+    let mut found = false;
+    {
+        let _guard = Gv100RetentionGuard::lock();
+        // SAFETY: the retention spinlock is held for the whole access.
+        let slots = unsafe { &mut *GEN2_BRIDGE_OBLIGATIONS.0.get() };
+        for slot in slots.iter_mut() {
+            if slot.occupied && slot.bridge_key == bridge_key {
+                put = slot.module_pinned;
+                *slot = EMPTY_GEN2_BRIDGE_OBLIGATION;
+                found = true;
+                break;
+            }
+        }
+    }
+    if put {
+        module_put();
+    }
+    found
 }
 
 #[derive(Clone, Copy)]
@@ -3373,6 +4533,115 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
                 );
             }
             -5
+        }
+    }
+}
+
+fn wait_gen2_link_settled_direct<R: nv_rs_core::gpu::registers::RegisterIo>(
+    io: &mut R,
+    want_speed: u32,
+) -> bool {
+    use nv_rs_core::gpu::pcie_bif::{LINK_STATUS_TRAINING_BIT, NV_XVE_LINK_CONTROL_STATUS};
+    if !(1..=5).contains(&want_speed) {
+        return false;
+    }
+    for _ in 0..100 {
+        if let Ok(st) = io.read32(NV_XVE_LINK_CONTROL_STATUS) {
+            if (st & LINK_STATUS_TRAINING_BIT) == 0 && ((st >> 16) & 0xf) == want_speed {
+                return true;
+            }
+        }
+        // SAFETY: `nv_rs_os_busy_us` is the C busy-wait shim and takes only a scalar microsecond count.
+        unsafe { nv_rs_os_busy_us(1000) };
+    }
+    false
+}
+
+unsafe fn restore_gen2_snapshot_direct(
+    pci: *mut c_void,
+    retained: nv_rs_core::gpu::pcie_bif::PcieGen2Retained,
+) -> (bool, bool, bool) {
+    unsafe {
+        // Never replay the saved bridge target into a different bridge (or restore under
+        // an identity the record was not reserved with): keep the record pending.
+        // SAFETY: `pci` is the live removal-time PCI token; the helper only reads the BDF.
+        if nv_rs_pci_upstream_bridge_key(pci) != retained.upstream_key {
+            return (false, false, false);
+        }
+        let mut io = DirectPciRegIo(pci);
+        // Restore the saved link targets even when the BAR0 readback fails: the
+        // upstream port must not keep the opt-in target for a later occupant. The
+        // three results are reported separately so a completed port restore is not
+        // handed off again as an outstanding bridge obligation.
+        let bar0_ok =
+            nv_rs_core::gpu::pcie_bif::restore_gen2_unlock(&mut io, &retained.backup).is_ok();
+        let tls_ok = nv_rs_pci_link_restore_target_and_retrain(
+            pci,
+            retained.gpu_tls,
+            retained.upstream_tls,
+        ) == 0;
+        let settled_ok = wait_gen2_link_settled_direct(&mut io, retained.orig_speed);
+        if bar0_ok && tls_ok && settled_ok {
+            // SAFETY: `pci` is the live removal-time PCI token; the note helper only logs a dword.
+            nv_rs_bringup_note(pci, 0x4c47_0025, 5);
+        }
+        (bar0_ok, tls_ok, settled_ok)
+    }
+}
+
+/// Retries restoring the instance's retained PCIe Gen2 declaration-latch snapshot during
+/// device teardown while BAR0 is still mapped and the operation lock is held.
+/// Returns `0` when nothing is pending or the restore was confirmed (slot and module pin
+/// released), or `-5` (`-EIO`) when restore failed; the reserved slot then becomes a
+/// waiting record (module pin kept) adoptable only by the same physical card (matching
+/// identity: PCI address + `PMC_BOOT_0` + device ID + upstream bridge identity, plus the
+/// stored DSN when the record carries one), never by a replacement card.
+/// # Safety
+/// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
+/// before `nv_rs_pci_mark_removed` tears down register access.
+///
+/// Returns 0 when nothing is pending or the restore succeeded, -5 when the restore
+/// failed and a DSN-backed record was handed off to the waiting table (module pin
+/// stays held for the same card's next probe), and -6 when the restore failed on a
+/// no-DSN card: the instance-local snapshot is dropped (a same-model replacement is
+/// indistinguishable, so no cross-removal record may exist) and `pcie_gen2_unlock=1`
+/// re-latches on the next bind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_retry_pcie_gen2_restore(storage: *mut KernelGpu) -> i32 {
+    unsafe {
+        if !valid(storage) {
+            return -22;
+        }
+        let Some(retained) = (*storage).pcie_gen2_retained.get() else {
+            return 0;
+        };
+        let pci = (*storage).pci.as_ptr();
+        let owner = (*storage).gv100_owner_gen;
+        let (bar0_ok, tls_ok, settled_ok) = restore_gen2_snapshot_direct(pci, retained);
+        if bar0_ok && tls_ok && settled_ok {
+            (*storage).pcie_gen2_retained.set(None);
+            let _ = release_pcie_gen2_recovery_for_owner(owner, real_gv100_module_put);
+            0
+        } else if reserved_pcie_gen2_recovery_for_owner(owner) {
+            // The saved port target was written back and the link settled at the
+            // captured speed (only BAR0 readback failed): the port side is confirmed,
+            // so the waiting record keeps no bridge obligation (`upstream_tls = 0`)
+            // and a later occupant of that port cannot receive the old target.
+            let mut waiting = retained;
+            if tls_ok && settled_ok {
+                waiting.upstream_tls = 0;
+            }
+            let _ = store_pcie_gen2_recovery_for_owner(owner, &waiting);
+            if handoff_pcie_gen2_recovery_for_owner(owner, real_gv100_module_put) {
+                (*storage).pcie_gen2_retained.set(None);
+            }
+            -5
+        } else {
+            // No-DSN card: no cross-removal waiting record (a same-model replacement in
+            // this slot is indistinguishable). Drop the instance snapshot; the opt-in
+            // parameter re-latches on the next bind/open when the restore is confirmed.
+            (*storage).pcie_gen2_retained.set(None);
+            -6
         }
     }
 }
@@ -4941,5 +6210,607 @@ mod pm_tests {
             assert!(!ok && prev.is_none(), "{boot0:#x}");
         }
         assert_eq!(PINS.load(Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(test)]
+mod gen2_retention_tests {
+    use super::*;
+
+    // These tests share the module-lifetime retention table and the GETS/PUTS counters;
+    // serialize them so one test's reservation/release cannot race another's asserts.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    static GETS: AtomicUsize = AtomicUsize::new(0);
+    static PUTS: AtomicUsize = AtomicUsize::new(0);
+    fn hook_get() -> bool {
+        GETS.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+    fn hook_get_refuse() -> bool {
+        false
+    }
+    fn hook_put() {
+        PUTS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    const DEVICE: u16 = 0x1c09;
+
+    fn sample(upstream_key: u64) -> nv_rs_core::gpu::pcie_bif::PcieGen2Retained {
+        nv_rs_core::gpu::pcie_bif::PcieGen2Retained {
+            backup: nv_rs_core::gpu::pcie_bif::PcieGen2Backup {
+                priv_misc1: 0xc0b4_0500,
+                vsec_hier: 0,
+                ltssm: 0,
+                link_config0: 0x2008_5800,
+                xp3g_ovr0: 0,
+                xp3g_ovr3: 0,
+                xp3g_val0: 0,
+                xp3g_val3: 0,
+            },
+            gpu_tls: 1,
+            upstream_tls: 4,
+            orig_speed: 1,
+            upstream_key,
+        }
+    }
+
+    struct StatusMock(u32);
+    impl nv_rs_core::gpu::registers::RegisterIo for StatusMock {
+        fn read32(&mut self, _offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            Ok(self.0)
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bridge_obligation_settlement_accepts_any_speed_up_to_target_pair_minimum() {
+        // A replacement endpoint may negotiate any speed up to min(gpu_tls, saved_tls),
+        // not the predecessor's exact effective speed.
+        assert!(wait_gen2_link_settled_at_most_io(
+            &mut StatusMock((1 << 16) | (4 << 20)),
+            3
+        ));
+        assert!(wait_gen2_link_settled_at_most_io(
+            &mut StatusMock((2 << 16) | (4 << 20)),
+            3
+        ));
+        assert!(wait_gen2_link_settled_at_most_io(
+            &mut StatusMock((3 << 16) | (4 << 20)),
+            3
+        ));
+        // Invalid cap never counts as settled.
+        assert!(!wait_gen2_link_settled_at_most_io(
+            &mut StatusMock((1 << 16) | (4 << 20)),
+            0
+        ));
+    }
+
+    #[test]
+    fn retained_gen2_snapshot_reserves_pins_and_adopts_only_for_same_identity() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x1111_2222_3333_4444u64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0x9900;
+        let dsn = 0x1122_3344_5566_7788u64;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0xc000_0000_0001_0000u64;
+
+        // Refusal paths: zero owner, unpinnable module, or no recoverable identity
+        // reserve nothing and take no module reference.
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            0, id_key, dsn, boot0, DEVICE, bridge, hook_get, hook_put
+        ));
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            owner,
+            id_key,
+            dsn,
+            boot0,
+            DEVICE,
+            bridge,
+            hook_get_refuse,
+            hook_put
+        ));
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            owner, 0, dsn, boot0, DEVICE, bridge, hook_get, hook_put
+        ));
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, 0, DEVICE, bridge, hook_get, hook_put
+        ));
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, 0, bridge, hook_get, hook_put
+        ));
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, 0, boot0, DEVICE, 0, hook_get, hook_put
+        ));
+        // A no-DSN card is refused even when a bridge identity is present: the fallback
+        // composite cannot identify a card across removal.
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, 0, boot0, DEVICE, bridge, hook_get, hook_put
+        ));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+
+        // Reservation takes exactly one module reference before any hardware write.
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, DEVICE, bridge, hook_get, hook_put
+        ));
+        let snap = sample(bridge);
+        // A payload for a different bridge cannot be stored under this identity.
+        assert!(!store_pcie_gen2_recovery_for_owner(
+            owner,
+            &sample(bridge ^ 1)
+        ));
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &snap));
+        // Handoff (failed restore at removal) keeps the pin and waits for re-probe.
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+
+        // Wrong owner, unreadable DSN (unresolved, not a claim), wrong DSN, wrong BDF,
+        // wrong PMC_BOOT_0, wrong device or wrong bridge must not touch the record.
+        // Known-field mismatches must be ruled out BEFORE an unreadable DSN is
+        // classified as unresolved (they are not this record's card).
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(0, id_key, dsn, boot0, DEVICE, bridge),
+            Gen2Adopt::None
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, 0, boot0, DEVICE, bridge),
+            Gen2Adopt::Unresolved
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, 0, boot0, 0x1c0a, bridge),
+            Gen2Adopt::None
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, 0, 0x0240_0500, DEVICE, bridge),
+            Gen2Adopt::None
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, 0, boot0, DEVICE, bridge ^ 1),
+            Gen2Adopt::None
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key ^ 1, 0, boot0, DEVICE, bridge),
+            Gen2Adopt::None
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, 0xdead_beef, boot0, DEVICE, bridge),
+            Gen2Adopt::None
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key ^ 1, dsn, boot0, DEVICE, bridge),
+            Gen2Adopt::None
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, dsn, 0x0240_0500, DEVICE, bridge),
+            Gen2Adopt::None
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, dsn, boot0, 0x1c0a, bridge),
+            Gen2Adopt::None
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, dsn, boot0, DEVICE, bridge ^ 1),
+            Gen2Adopt::None
+        ));
+
+        // Correct card adopts exactly once, keeping the same pin (no extra get/put).
+        let adopter = 0xaaaa_bbbbu64;
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(adopter, id_key, dsn, boot0, DEVICE, bridge),
+            Gen2Adopt::Adopted(retained) if retained == snap
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(10, id_key, dsn, boot0, DEVICE, bridge),
+            Gen2Adopt::None
+        ));
+
+        // Confirmed restore releases the slot and its single module reference.
+        release_pcie_gen2_recovery_for_owner(adopter, hook_put);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(adopter, id_key, dsn, boot0, DEVICE, bridge),
+            Gen2Adopt::None
+        ));
+    }
+
+    #[test]
+    fn no_dsn_card_never_takes_a_table_slot_or_adopts_across_removal() {
+        let _serial = serial();
+        // P106-090 has no PCIe DSN capability (pci_get_dsn returns 0). The composite of
+        // BDF + PMC_BOOT_0 + device ID + bridge key also matches a same-model replacement
+        // in the same slot, so no cross-removal record is reserved or adopted for it: the
+        // snapshot lives on the live instance only and is re-latched per open.
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x2222_3333_4444_5555u64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0x9a00;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0xc000_0000_0001_0000u64;
+
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, 0, boot0, DEVICE, bridge, hook_get, hook_put
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 0);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+
+        // A legacy no-DSN slot (not producible by current reservation code) is never
+        // adopted by a matching replacement; handoff releases it and its module pin
+        // instead of keeping it waiting.
+        {
+            let _guard = Gv100RetentionGuard::lock();
+            // SAFETY: the retention spinlock is held for the whole access.
+            let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+            let slot = slots.iter_mut().find(|s| !s.occupied).expect("free slot");
+            *slot = RetainedGen2Slot {
+                occupied: true,
+                reserved: true,
+                module_pinned: true,
+                owner_gen: owner,
+                bdf_key: id_key,
+                dsn: 0,
+                boot0,
+                device: DEVICE,
+                upstream_key: bridge,
+                ..EMPTY_RETAINED_GEN2_SLOT
+            };
+        }
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, 0, boot0, DEVICE, bridge),
+            Gen2Adopt::None
+        ));
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+        assert!(!reserved_pcie_gen2_recovery_for_owner(owner));
+    }
+
+    #[test]
+    fn gen2_bridge_obligation_handoff_keeps_the_pin_until_completed() {
+        let _serial = serial();
+        PUTS.store(0, Ordering::SeqCst);
+        let bridge = 0xc000_0000_0001_0000u64;
+        // Invalid identities/targets/speeds are refused, never recorded.
+        assert_eq!(
+            retain_gen2_bridge_obligation(0, 4, 1),
+            Gen2BridgeObligationHandoff::NotRecorded
+        );
+        assert_eq!(
+            retain_gen2_bridge_obligation(0x8000_0000_0001_0000, 4, 1),
+            Gen2BridgeObligationHandoff::NotRecorded
+        );
+        assert_eq!(
+            retain_gen2_bridge_obligation(bridge, 0, 1),
+            Gen2BridgeObligationHandoff::NotRecorded
+        );
+        assert_eq!(
+            retain_gen2_bridge_obligation(bridge, 6, 1),
+            Gen2BridgeObligationHandoff::NotRecorded
+        );
+        assert_eq!(
+            retain_gen2_bridge_obligation(bridge, 4, 0),
+            Gen2BridgeObligationHandoff::NotRecorded
+        );
+        assert!(pending_gen2_bridge_obligation(bridge).is_none());
+        assert!(!bridge_has_pending_gen2_recovery(bridge));
+
+        assert_eq!(
+            retain_gen2_bridge_obligation(bridge, 3, 1),
+            Gen2BridgeObligationHandoff::RecordedOwnPin
+        );
+        assert_eq!(pending_gen2_bridge_obligation(bridge), Some((3, 1)));
+        assert!(bridge_has_pending_gen2_recovery(bridge));
+        // A new reservation behind this port is refused while the obligation is owed.
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            0x5151_0000_0000_0001,
+            0x8000_0000_0000_0000u64 | 0x9d00,
+            0x1111_2222_3333_4444u64,
+            0x0240_0400,
+            DEVICE,
+            bridge,
+            hook_get,
+            hook_put
+        ));
+        // An identical handoff dedupes: the existing obligation keeps its own pin,
+        // so the caller may release the card record together with its pin. A second
+        // obligation with a *different* target for the same port is refused.
+        assert_eq!(
+            retain_gen2_bridge_obligation(bridge, 3, 1),
+            Gen2BridgeObligationHandoff::AlreadyRecorded
+        );
+        assert_eq!(
+            retain_gen2_bridge_obligation(bridge, 4, 1),
+            Gen2BridgeObligationHandoff::NotRecorded
+        );
+        assert_eq!(pending_gen2_bridge_obligation(bridge), Some((3, 1)));
+        assert!(pending_gen2_bridge_obligation(bridge ^ 0x40).is_none());
+
+        // Completion clears the obligation and releases exactly one pin.
+        assert!(complete_gen2_bridge_obligation(bridge, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+        assert!(pending_gen2_bridge_obligation(bridge).is_none());
+        assert!(!bridge_has_pending_gen2_recovery(bridge));
+        assert!(!complete_gen2_bridge_obligation(bridge, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+
+        // Capacity: a full table refuses handoff, so the caller keeps the card
+        // record instead of dropping the port obligation.
+        for i in 0..4u64 {
+            assert_eq!(
+                retain_gen2_bridge_obligation(bridge + i, 4, 1),
+                Gen2BridgeObligationHandoff::RecordedOwnPin
+            );
+        }
+        assert_eq!(
+            retain_gen2_bridge_obligation(bridge + 4, 4, 1),
+            Gen2BridgeObligationHandoff::NotRecorded
+        );
+        for i in 0..4u64 {
+            assert!(complete_gen2_bridge_obligation(bridge + i, hook_put));
+        }
+        assert_eq!(PUTS.load(Ordering::SeqCst), 5);
+        assert!(pending_gen2_bridge_obligation(bridge).is_none());
+    }
+
+    #[test]
+    fn gen2_retirement_verdict_requires_card_readback_and_bridge_verification() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x4111_2222_3333_4444u64;
+        let old_key = 0x8000_0000_0000_0000u64 | 0x9c00;
+        let dsn = 0x1234_5678_9abc_def1u64;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0xc000_0000_0001_0000u64;
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            owner, old_key, dsn, boot0, DEVICE, bridge, hook_get, hook_put
+        ));
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &sample(bridge)));
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+
+        // Probe-time: the same card at the same address whose bridge DSN is now
+        // unreadable is unresolved (fail closed), not silently "not ours".
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, old_key, dsn, boot0, DEVICE, 0),
+            Gen2Adopt::Unresolved
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, old_key, dsn, boot0, DEVICE, 0x8000_0000_0001_0000),
+            Gen2Adopt::Unresolved
+        ));
+        // A different card (different DSN) behind an unreadable bridge is not ours.
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, old_key, dsn ^ 1, boot0, DEVICE, 0),
+            Gen2Adopt::None
+        ));
+        // A different verified bridge key is a genuine mismatch, not unresolved.
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, old_key, dsn, boot0, DEVICE, bridge ^ 1),
+            Gen2Adopt::None
+        ));
+
+        let candidate = waiting_gen2_at_other_address(old_key ^ 0x40, dsn, boot0, DEVICE)
+            .expect("candidate");
+        // Unrestored declaration readback or endpoint target: fail closed, never retire.
+        assert_eq!(
+            verify_gen2_retirement(&candidate, 1, 4, true, false),
+            Gen2RetireVerdict::CardUnrestored
+        );
+        assert_eq!(
+            verify_gen2_retirement(&candidate, 2, 4, true, true),
+            Gen2RetireVerdict::CardUnrestored
+        );
+        // Restored card + restored bridge target on the captured bridge: retire.
+        assert_eq!(
+            verify_gen2_retirement(&candidate, 1, 4, true, true),
+            Gen2RetireVerdict::Retire
+        );
+        // Restored card, changed bridge or changed bridge target: bridge unverifiable.
+        assert_eq!(
+            verify_gen2_retirement(&candidate, 1, 4, false, true),
+            Gen2RetireVerdict::BridgeUnverifiable
+        );
+        assert_eq!(
+            verify_gen2_retirement(&candidate, 1, 1, true, true),
+            Gen2RetireVerdict::BridgeUnverifiable
+        );
+        // A record without a captured bridge target retires on the card-side proof only.
+        let mut no_bridge = candidate;
+        no_bridge.upstream_tls = 0;
+        assert_eq!(
+            verify_gen2_retirement(&no_bridge, 1, 0, false, true),
+            Gen2RetireVerdict::Retire
+        );
+        assert_eq!(
+            verify_gen2_retirement(&no_bridge, 1, 0, false, false),
+            Gen2RetireVerdict::CardUnrestored
+        );
+        // Leave the table clean for the other tests.
+        assert!(retire_waiting_gen2_slot(&candidate, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn waiting_gen2_record_at_another_address_retires_only_when_verified_once() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x3111_2222_3333_4444u64;
+        let old_key = 0x8000_0000_0000_0000u64 | 0x9b00;
+        let new_key = old_key ^ 0x40;
+        let dsn = 0x8877_6655_4433_2211u64;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0xc000_0000_0001_0000u64;
+
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            owner, old_key, dsn, boot0, DEVICE, bridge, hook_get, hook_put
+        ));
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &sample(bridge)));
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+
+        // A waiting, module-pinned record of this card is a candidate regardless of
+        // the address it was captured at (same-address records whose bridge differs
+        // are handled by the same verified gate). Another card's identity is not.
+        let same_address =
+            waiting_gen2_at_other_address(old_key, dsn, boot0, DEVICE).expect("same-address record");
+        assert_eq!(same_address.bdf_key, old_key);
+        assert_eq!(
+            verify_gen2_retirement(&same_address, 1, 4, true, true),
+            Gen2RetireVerdict::Retire
+        );
+        assert!(waiting_gen2_at_other_address(new_key, 0, boot0, DEVICE).is_none());
+        assert!(waiting_gen2_at_other_address(new_key, dsn ^ 1, boot0, DEVICE).is_none());
+        assert!(waiting_gen2_at_other_address(new_key, dsn, boot0 ^ 1, DEVICE).is_none());
+        assert!(waiting_gen2_at_other_address(new_key, dsn, boot0, 0x1c0a).is_none());
+        let candidate =
+            waiting_gen2_at_other_address(new_key, dsn, boot0, DEVICE).expect("candidate");
+        assert_eq!(candidate.owner_gen, owner);
+        assert_eq!(candidate.bdf_key, old_key);
+        assert_eq!(candidate.gpu_tls, 1);
+        assert_eq!(candidate.orig_speed, 1);
+
+        // A copy that no longer matches the stored record (e.g. changed payload after
+        // the readback was taken) retires nothing and keeps the pin.
+        let mut stale = candidate;
+        stale.backup.xp3g_val3 ^= 0x20;
+        assert!(!retire_waiting_gen2_slot(&stale, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert!(waiting_gen2_at_other_address(new_key, dsn, boot0, DEVICE).is_some());
+
+        // Verified retirement clears the waiting record and releases its one pin.
+        assert!(retire_waiting_gen2_slot(&candidate, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+        assert!(waiting_gen2_at_other_address(new_key, dsn, boot0, DEVICE).is_none());
+        // Neither a repeat retirement nor adoption sees the retired record.
+        assert!(!retire_waiting_gen2_slot(&candidate, hook_put));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, old_key, dsn, boot0, DEVICE, bridge),
+            Gen2Adopt::None
+        ));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unverified_bridge_key_is_not_replayed_across_removal() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x5555_6666_7777_8888u64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0x9c00;
+        let dsn = 0x1122_3344_5566_7788u64;
+        let boot0 = 0x0240_0400u32;
+        // A bridge key without bit 62 carries no bridge DSN (BDF and IDs only).
+        let unverified = 0x8000_0000_0001_0000u64;
+        let verified = 0xc000_0000_0001_0000u64;
+
+        let install = |upstream_key: u64| {
+            let _guard = Gv100RetentionGuard::lock();
+            // SAFETY: the retention spinlock is held for the whole access.
+            let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+            let slot = slots.iter_mut().find(|s| !s.occupied).expect("free slot");
+            *slot = RetainedGen2Slot {
+                occupied: true,
+                reserved: false,
+                module_pinned: true,
+                owner_gen: owner,
+                bdf_key: id_key,
+                dsn,
+                boot0,
+                device: DEVICE,
+                upstream_key,
+                gpu_tls: 1,
+                upstream_tls: 4,
+                ..EMPTY_RETAINED_GEN2_SLOT
+            };
+        };
+
+        // A reservation behind a bridge without a DSN is refused before any hardware
+        // write: such a record could never be adopted across removal.
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, DEVICE, unverified, hook_get, hook_put
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 0);
+        // The waiting record carries a bridge target captured on a bridge without a DSN:
+        // a replacement bridge at the same address would produce the same key, so the
+        // record is not adopted across removal.
+        install(unverified);
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, dsn, boot0, DEVICE, unverified),
+            Gen2Adopt::None
+        ));
+        // The same record with a DSN-verified bridge key adopts once.
+        {
+            let _guard = Gv100RetentionGuard::lock();
+            // SAFETY: the retention spinlock is held for the whole access.
+            let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+            let slot = slots
+                .iter_mut()
+                .find(|s| s.occupied && !s.reserved)
+                .expect("waiting slot");
+            slot.upstream_key = verified;
+        }
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, id_key, dsn, boot0, DEVICE, verified),
+            Gen2Adopt::Adopted(_)
+        ));
+        release_pcie_gen2_recovery_for_owner(9, hook_put);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unreadable_dsn_on_rebind_stays_unresolved_until_reverified() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x3333_4444_5555_6666u64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0x9b00;
+        let dsn = 0x1122_3344_5566_7788u64;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0xc000_0000_0001_0000u64;
+
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, DEVICE, bridge, hook_get, hook_put
+        ));
+        let snap = sample(bridge);
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &snap));
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+
+        // Probe with an unreadable DSN at the same PCI address: the record stays waiting
+        // (pin held, not claimed, not cleared) and the caller is told it is unresolved.
+        // A known-field mismatch with an unreadable DSN is ruled out first, not unresolved.
+        let adopter = 0xcccc_ddddu64;
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(adopter, id_key, 0, boot0, 0x1c0a, bridge),
+            Gen2Adopt::None
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(adopter, id_key, 0, boot0, DEVICE, bridge ^ 1),
+            Gen2Adopt::None
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(adopter, id_key, 0, boot0, DEVICE, bridge),
+            Gen2Adopt::Unresolved
+        ));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(adopter, id_key, 0, boot0, DEVICE, bridge),
+            Gen2Adopt::Unresolved
+        ));
+
+        // A later identity retry that reads the DSN again adopts the same record once.
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(adopter, id_key, dsn, boot0, DEVICE, bridge),
+            Gen2Adopt::Adopted(retained) if retained == snap
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        release_pcie_gen2_recovery_for_owner(adopter, hook_put);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
     }
 }
