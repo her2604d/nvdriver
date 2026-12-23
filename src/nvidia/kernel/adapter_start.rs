@@ -3112,8 +3112,6 @@ fn park_legacy_runtime(
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
         fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
         fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
-        fn nv_rs_rmapi_node_trylock() -> i32;
-        fn nv_rs_rmapi_node_unlock();
         fn nv_rs_runtime_set_clock_available(pci: *mut core::ffi::c_void, available: bool);
         fn nv_rs_runtime_set_clock_blocked(pci: *mut core::ffi::c_void, blocked: bool);
         fn nv_rs_runtime_clock_tick_due(pci: *mut core::ffi::c_void) -> bool;
@@ -3129,10 +3127,11 @@ fn park_legacy_runtime(
             match nv_rs_runtime_park_wait(pci) {
                 1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                 2 => {
-                    if nv_rs_rmapi_node_trylock() != 0 {
-                        crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, false);
-                        nv_rs_rmapi_node_unlock();
-                    }
+                    // update_live_telemetry takes the node lock itself (try_acquire for
+                    // blocking_node_lock=false). The old outer trylock made the inner
+                    // try_acquire fail on the same non-recursive mutex, so the signed
+                    // runtime never published temp1/mem_clock/pstate to hwmon.
+                    crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, false);
                 }
                 3 => nv_rs_runtime_hshub_complete(pci, -95),
                 4 => {
