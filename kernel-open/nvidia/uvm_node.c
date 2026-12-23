@@ -1307,7 +1307,8 @@ void nv_rs_uvm_hmm_tree_gone(u32 gpu_id, u64 va_space)
             if (block->gpu_id != gpu_id || block->va_space != va_space)
                 continue;
             for (i = 0; i < NV_RS_HMM_BLOCK_PAGES; i++) {
-                if (block->dma[i] || test_bit(i, block->mapped) || test_bit(i, block->held))
+                if (block->dma[i] || test_bit(i, block->mapped) || test_bit(i, block->held) ||
+                    block->stale_dma[i] || block->stale_pfn[i])
                     nv_rs_uvm_hmm_page_drop(block, i);
             }
             block->kept = false;
@@ -1431,7 +1432,7 @@ static bool nv_rs_uvm_hmm_block_span(const struct nv_rs_hmm_block *block, u32 gp
 bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
 {
     struct nv_rs_uvm_handle *handle;
-    struct nv_rs_hmm_block *block;
+    struct nv_rs_hmm_block *block, *next;
     bool confirmed = true, held = false;
     u64 first, last, i;
 
@@ -1446,6 +1447,17 @@ bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
                 if (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])
                     held = true;
             }
+        }
+    }
+    /* blocks of closed files that still hold pages of this tree are held just the same */
+    list_for_each_entry(block, &nv_rs_hmm_orphans, link) {
+        if (!nv_rs_uvm_hmm_block_span(block, gpu_id, va_space, start, end, &first, &last))
+            continue;
+        if (!nv_rs_uvm_hmm_retire(block, first, last))
+            confirmed = false;
+        for (i = first; i <= last; i++) {
+            if (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])
+                held = true;
         }
     }
     /* a page held from an earlier retirement whose TLB invalidate failed may still be translated: one more
@@ -1464,6 +1476,24 @@ bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
                         (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i]))
                         nv_rs_uvm_hmm_page_drop(block, i);
                 }
+            }
+        }
+        /* and the closed files' blocks: their pages the range covered go once confirmed, and an orphan
+         * left without any page is freed (a retiring block is freed by its release) */
+        list_for_each_entry_safe(block, next, &nv_rs_hmm_orphans, link) {
+            if (!confirmed)
+                break;
+            if (block->lost ||
+                !nv_rs_uvm_hmm_block_span(block, gpu_id, va_space, start, end, &first, &last))
+                continue;
+            for (i = first; i <= last; i++) {
+                if (!test_bit(i, block->mapped) &&
+                    (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i]))
+                    nv_rs_uvm_hmm_page_drop(block, i);
+            }
+            if (!block->retiring && !nv_rs_uvm_hmm_block_keeps(block)) {
+                list_del(&block->link);
+                kvfree(block);
             }
         }
     }
