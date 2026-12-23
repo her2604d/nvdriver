@@ -127,7 +127,10 @@ def load_elf(path):
                 sec = elf.get_section_by_name(name)
                 if sec is None:
                     raise MissingPrerequisite(f"{path}: missing ELF section {name}")
-                sections[name] = (bytearray(sec.data()) if name != ".bss" else bytearray(sec["sh_size"]))
+                data = bytearray(sec.data()) if name != ".bss" else bytearray(sec["sh_size"])
+                if not data:
+                    raise MissingPrerequisite(f"{path}: empty ELF section {name}")
+                sections[name] = data
             symbol_bytes = None
             strings = None
             for name in (".symtab", ".strtab"):
@@ -311,41 +314,51 @@ def witness_from_trace(path):
     silently). A truncated or malformed capture is not a full witness block.
     """
     import re
-    pat = re.compile(r"^([RW]) 4 ([0-9.]+) \d+ (0x[0-9a-fA-F]+) (0x[0-9a-fA-F]+)")
-    access = re.compile(r"^[RW] 4 ")
+    pat = re.compile(r"^([RW]) 4 ([0-9.]+) \d+ (0x[0-9a-fA-F]+) (0x[0-9a-fA-F]+)(?=\s|$)")
+    access = re.compile(r"^[RW] 4\s")
+    # Address-only parse for an access line whose strict value token is malformed:
+    # the window check must run before deciding the line makes the witness bad.
+    address_only = re.compile(r"^[RW] 4\s+\S+\s+\d+\s+(0x[0-9a-fA-F]+)\b")
     phase = None
     rows = []
     complete = False
     well_formed = True
     offsets = {0x88150, 0x8b980, 0x8b900, 0x88a10, 0x88a20}
-    for line in path.open(errors="ignore"):
-        if line.startswith("MARK "):
-            if "workload start" in line:
-                phase = "workload"
-            elif "workload end" in line:
-                phase = "post"
-            continue
-        if phase != "workload":
-            continue
-        m = pat.match(line)
-        if not m:
-            if access.match(line):
-                # An in-window access line the parser does not accept: reject the
-                # witness instead of skipping it and matching a subset of rows.
-                well_formed = False
-            continue
-        rw, ts, addr, value = m.groups()
-        address = int(addr, 16)
-        if not 0x81000000 <= address < 0x82000000:
-            continue
-        offset = address - 0x81000000
-        # The first SEQ trigger (0x137300) closes the latch block; check it
-        # before the latch-offset filter, which does not include that register.
-        if rw == "W" and offset == 0x137300:
-            complete = True
-            break
-        if offset in offsets:
-            rows.append([rw, offset, int(value, 16)])
+    with path.open(errors="ignore") as stream:
+        for line in stream:
+            if line.startswith("MARK "):
+                if "workload start" in line:
+                    phase = "workload"
+                elif "workload end" in line:
+                    phase = "post"
+                continue
+            if phase != "workload":
+                continue
+            m = pat.match(line)
+            if not m:
+                if access.match(line):
+                    # An in-window access line the strict parser does not accept:
+                    # reject the witness instead of skipping it and matching a
+                    # subset of rows. Out-of-window records are excluded first, so
+                    # their unrelated value formatting cannot fail the witness.
+                    loose = address_only.match(line)
+                    if loose:
+                        address = int(loose.group(1), 16)
+                        if 0x81000000 <= address < 0x82000000:
+                            well_formed = False
+                continue
+            rw, ts, addr, value = m.groups()
+            address = int(addr, 16)
+            if not 0x81000000 <= address < 0x82000000:
+                continue
+            offset = address - 0x81000000
+            # The first SEQ trigger (0x137300) closes the latch block; check it
+            # before the latch-offset filter, which does not include that register.
+            if rw == "W" and offset == 0x137300:
+                complete = True
+                break
+            if offset in offsets:
+                rows.append([rw, offset, int(value, 16)])
     return rows, complete, well_formed
 
 
@@ -440,25 +453,28 @@ def main():
         try:
             available = trace_path.is_file()
             witness["available"] = available
-            if available:
-                rows, complete, well_formed = witness_from_trace(trace_path)
-                witness["accesses"] = rows
-                witness["complete"] = complete
-                witness["well_formed"] = well_formed
-                expected = [
-                    ["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195],
-                    ["R", 0x8B980, 0x0200A043], ["W", 0x8B980, 0x0200A043],
-                    ["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195],
-                    ["R", 0x8B900, 0x53FF0000], ["W", 0x8B900, 0xABFF0000],
-                    ["R", 0x88A10, 0x08640864], ["W", 0x88A10, 0x081E081E],
-                    ["R", 0x88A20, 0x00000600], ["W", 0x88A20, 0x00000601],
-                    ["R", 0x88A20, 0x00000600],
-                ]
-                # A truncated (no SEQ trigger) or malformed capture is not a
-                # complete witness, even if the rows seen so far match the prefix.
-                witness["matches"] = complete and well_formed and rows == expected
-                if not witness["matches"]:
-                    raise OracleMismatch(("trace witness", complete, well_formed, rows))
+            if not available:
+                print(f"SKIP: witness trace not found at {trace_path} "
+                      "(NV_RS_GP106_MCLK_WITNESS=1)", file=sys.stderr)
+                return 2
+            rows, complete, well_formed = witness_from_trace(trace_path)
+            witness["accesses"] = rows
+            witness["complete"] = complete
+            witness["well_formed"] = well_formed
+            expected = [
+                ["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195],
+                ["R", 0x8B980, 0x0200A043], ["W", 0x8B980, 0x0200A043],
+                ["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195],
+                ["R", 0x8B900, 0x53FF0000], ["W", 0x8B900, 0xABFF0000],
+                ["R", 0x88A10, 0x08640864], ["W", 0x88A10, 0x081E081E],
+                ["R", 0x88A20, 0x00000600], ["W", 0x88A20, 0x00000601],
+                ["R", 0x88A20, 0x00000600],
+            ]
+            # A truncated (no SEQ trigger) or malformed capture is not a
+            # complete witness, even if the rows seen so far match the prefix.
+            witness["matches"] = complete and well_formed and rows == expected
+            if not witness["matches"]:
+                raise OracleMismatch(("trace witness", complete, well_formed, rows))
         except OSError as error:
             print(f"SKIP: cannot read witness trace {trace_path}: {error}",
                   file=sys.stderr)

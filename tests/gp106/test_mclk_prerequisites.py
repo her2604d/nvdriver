@@ -27,7 +27,8 @@ def load_oracle():
     return module
 
 
-def minimal_elf(*, symtab=b"\x00" * 24, strtab=b"\x00", rela_text=b""):
+def minimal_elf(*, symtab=b"\x00" * 24, strtab=b"\x00", rela_text=b"",
+                data=b"\x00", rodata=b"\x00"):
     """Build a small relocatable ELF64 with the sections the oracle reads."""
     names = [b"", b".text", b".data", b".rodata", b".bss", b".symtab",
              b".strtab", b".rela.text", b".shstrtab"]
@@ -38,8 +39,8 @@ def minimal_elf(*, symtab=b"\x00" * 24, strtab=b"\x00", rela_text=b""):
         shstrtab += name + b"\x00"
     contents = {
         b".text": b"\xc3",
-        b".data": b"",
-        b".rodata": b"",
+        b".data": data,
+        b".rodata": rodata,
         b".bss": b"",
         b".symtab": symtab,
         b".strtab": strtab,
@@ -157,6 +158,11 @@ class MclkPrerequisiteTests(unittest.TestCase):
             unterminated.write_bytes(minimal_elf(symtab=b"\x00" * 24, strtab=b"abc"))
             with self.assertRaises(oracle.MissingPrerequisite):
                 oracle.load_elf(unterminated)
+            # A zero-size mapped section cannot be backed by UC memory.
+            empty = Path(work) / "empty-data.o"
+            empty.write_bytes(minimal_elf(data=b""))
+            with self.assertRaises(oracle.MissingPrerequisite):
+                oracle.load_elf(empty)
             # A well-formed reference parses.
             valid = Path(work) / "valid.o"
             valid.write_bytes(minimal_elf())
@@ -195,7 +201,9 @@ class MclkPrerequisiteTests(unittest.TestCase):
             rows, [["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195]])
 
         # Uppercase hex is accepted; a genuinely unparseable in-window access line
-        # marks the capture as malformed instead of being skipped.
+        # marks the capture as malformed instead of being skipped. A trailing
+        # garbage suffix is not a complete hex value token, and out-of-window
+        # records with malformed values are excluded before that judgement.
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "mmiotrace.txt"
             path.write_text("\n".join(head + [
@@ -207,6 +215,31 @@ class MclkPrerequisiteTests(unittest.TestCase):
         self.assertTrue(complete)
         self.assertFalse(well_formed)
         self.assertEqual(len(rows), 3)
+
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "mmiotrace.txt"
+            path.write_text("\n".join([
+                "MARK 4 1.0 workload start",
+                "R 4 1.1 1 0x%x 0xe0000195ZZ" % (base + 0x88150),
+                "W 4 1.2 1 0x83000000 0xnothex",
+                "W 4 1.3 1 0x%x 0x00000000" % (base + 0x137300),
+            ]) + "\n")
+            rows, complete, well_formed = oracle.witness_from_trace(path)
+        self.assertTrue(complete)
+        self.assertFalse(well_formed)
+        self.assertEqual(rows, [])
+
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "mmiotrace.txt"
+            path.write_text("\n".join(head + [
+                "W 4 1.2 1 0x83000000 0xnothex",
+                "W 4 1.3 1 0x%x 0x00000000" % (base + 0x137300),
+            ]) + "\n")
+            rows, complete, well_formed = oracle.witness_from_trace(path)
+        self.assertTrue(complete)
+        self.assertTrue(well_formed)
+        self.assertEqual(rows, [["R", 0x88150, 0xE0000195],
+                                ["W", 0x88150, 0xE0000195]])
 
     def test_unreadable_witness_is_a_prerequisite_gap(self):
         oracle = load_oracle()
@@ -233,6 +266,23 @@ class MclkPrerequisiteTests(unittest.TestCase):
             finally:
                 trace.chmod(0o600)
         self.assertIn("SKIP:", err.getvalue())
+
+    def test_missing_witness_is_a_prerequisite_gap(self):
+        oracle = load_oracle()
+        if oracle._MISSING_IMPORT:
+            self.skipTest(f"reference imports unavailable: {oracle._MISSING_IMPORT}")
+        reference = Path("/home/user/p106_nvdriver/refs/nv-kernel-580.196.07.o_binary")
+        if not reference.is_file():
+            self.skipTest("stock 580.196.07 reference not present; witness SKIP test needs the oracle to run")
+        with tempfile.TemporaryDirectory() as work:
+            with mock.patch.object(oracle, "ROOT", Path(work) / "repo" / "x"):
+                with mock.patch.dict(os.environ, {
+                        "NV_RS_GP106_MCLK_BINARY": str(reference),
+                        "NV_RS_GP106_MCLK_WITNESS": "1"}, clear=True):
+                    with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                        self.assertEqual(oracle.main(), 2)
+        self.assertIn("SKIP:", err.getvalue())
+        self.assertIn("witness trace not found", err.getvalue())
 
     def test_unreadable_binary_path_reports_skip(self):
         oracle = load_oracle()
