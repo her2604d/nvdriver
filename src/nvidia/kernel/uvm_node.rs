@@ -5788,6 +5788,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         };
         let mut backend = KernelUvmBackend::default();
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        let target_environment = other.as_deref().map(environment);
         let rc = with_rmapi_lock(|| {
             match (&mut *file).ioctl(
                 &environment(&*file),
@@ -5796,6 +5797,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
                 slice,
                 mm_same,
                 other,
+                target_environment.as_ref(),
                 mm_live,
             ) {
                 Ok(rc) => rc,

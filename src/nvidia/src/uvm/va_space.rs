@@ -4488,6 +4488,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         block: &mut [u8],
         mm_target_same: bool,
         mm_target_other: Option<&mut Self>,
+        mm_target_environment: Option<&Environment>,
         mm_live: bool,
     ) -> Result<i32, Unavailable> {
         if command == ioctl::UVM_DEINITIALIZE {
@@ -4532,7 +4533,13 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                             status::WARN_NOTHING_TO_DO
                         }
                     } else if let Some(other) = mm_target_other.filter(|other| other.kind == 1) {
-                        let result = other.va_space.bind_mm(environment, self.kind == 0, mm_live);
+                        // The target file's process may have negotiated a different RM major
+                        // than the caller's (open-module environment); bind it under its own.
+                        let target_environment = mm_target_environment.unwrap_or(environment);
+                        let result =
+                            other
+                                .va_space
+                                .bind_mm(target_environment, self.kind == 0, mm_live);
                         if result == status::OK {
                             self.kind = 2;
                         }
