@@ -15,8 +15,11 @@ runs of this oracle only: carrying NV_RS_ORIGINAL into validate_all.sh makes the
 legacy GM200/GV100 clock-gating checks select this 580.196.07 object and fail on
 their pinned 580.178.04 digest; for a full validation run pass this oracle's own
 NV_RS_GP106_MCLK_BINARY and leave the legacy variables for the 580.178.04 object.
-Exit status 2 means prerequisites are missing (validate_all reports SKIP), 1
-means a real oracle mismatch.
+NV_RS_GP106_MCLK_WITNESS=1 additionally verifies the stock mmiotrace witness
+(../mmiotrace-p106-p0/mmiotrace.txt): an unreadable capture is SKIP (2), a
+truncated or malformed one is a mismatch (1). Without the variable the file's
+presence does not gate the run. Exit status 2 means prerequisites are
+missing (validate_all reports SKIP), 1 means a real oracle mismatch.
 """
 import hashlib
 import json
@@ -302,15 +305,18 @@ class Oracle:
 def witness_from_trace(path):
     """Extract the stock P8->P0 clock-latch host accesses from mmiotrace.
 
-    Returns `(rows, complete)`, where `complete` is True only when the closing
-    SEQ trigger write (`0x137300`) was seen. A capture that ends before the
-    trigger is truncated and must not be accepted as a full witness block.
+    Returns `(rows, complete, well_formed)`: `complete` is True only when the
+    closing SEQ trigger write (`0x137300`) was seen and `well_formed` is False
+    when an in-window access line could not be parsed (it is never skipped
+    silently). A truncated or malformed capture is not a full witness block.
     """
     import re
-    pat = re.compile(r"^([RW]) 4 ([0-9.]+) \d+ (0x[0-9a-f]+) (0x[0-9a-f]+)")
+    pat = re.compile(r"^([RW]) 4 ([0-9.]+) \d+ (0x[0-9a-fA-F]+) (0x[0-9a-fA-F]+)")
+    access = re.compile(r"^[RW] 4 ")
     phase = None
     rows = []
     complete = False
+    well_formed = True
     offsets = {0x88150, 0x8b980, 0x8b900, 0x88a10, 0x88a20}
     for line in path.open(errors="ignore"):
         if line.startswith("MARK "):
@@ -323,6 +329,10 @@ def witness_from_trace(path):
             continue
         m = pat.match(line)
         if not m:
+            if access.match(line):
+                # An in-window access line the parser does not accept: reject the
+                # witness instead of skipping it and matching a subset of rows.
+                well_formed = False
             continue
         rw, ts, addr, value = m.groups()
         address = int(addr, 16)
@@ -336,7 +346,7 @@ def witness_from_trace(path):
             break
         if offset in offsets:
             rows.append([rw, offset, int(value, 16)])
-    return rows, complete
+    return rows, complete, well_formed
 
 
 def main():
@@ -357,6 +367,14 @@ def main():
                   "(set NV_RS_GP106_MCLK_BINARY to run)", file=sys.stderr)
             return 2
         oracle = Oracle(binary)
+        # Every case entry point must exist before any case runs: a missing symbol
+        # is a prerequisite gap (SKIP/2), not a KeyError traceback or OracleMismatch.
+        missing = [name for name in (
+            "_nv017311rm", "_nv017076rm", "_nv017835rm", "_nv017821rm")
+            if name not in oracle.by_name]
+        if missing:
+            raise MissingPrerequisite(
+                f"{binary} lacks case entry symbols: {', '.join(missing)}")
     except (ImportError, OSError, KeyError, MissingPrerequisite) as error:
         print(f"SKIP: {error}", file=sys.stderr)
         return 2
@@ -410,27 +428,41 @@ def main():
                 ["R", 0x88A20, 0x00000601]],
          poll_clear=False, timer_status=0x65)
 
-    # Stock trace witness, when the P106-090 capture is present beside the repo.
+    # Stock trace witness: verified only when explicitly selected
+    # (NV_RS_GP106_MCLK_WITNESS=1). The mere presence of a capture beside the
+    # checkout must not make the whole gate depend on its contents; when selected,
+    # an unreadable capture is a prerequisite gap (SKIP/2) and a truncated or
+    # malformed one is a real mismatch (exit 1).
     trace_path = ROOT.parent / "mmiotrace-p106-p0/mmiotrace.txt"
-    witness = {"path": str(trace_path), "available": trace_path.is_file()}
-    if trace_path.is_file():
-        rows, complete = witness_from_trace(trace_path)
-        witness["accesses"] = rows
-        witness["complete"] = complete
-        expected = [
-            ["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195],
-            ["R", 0x8B980, 0x0200A043], ["W", 0x8B980, 0x0200A043],
-            ["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195],
-            ["R", 0x8B900, 0x53FF0000], ["W", 0x8B900, 0xABFF0000],
-            ["R", 0x88A10, 0x08640864], ["W", 0x88A10, 0x081E081E],
-            ["R", 0x88A20, 0x00000600], ["W", 0x88A20, 0x00000601],
-            ["R", 0x88A20, 0x00000600],
-        ]
-        # A truncated capture that ends before the closing SEQ trigger is not a
-        # complete witness, even if the rows seen so far match the prefix.
-        witness["matches"] = complete and rows == expected
-        if not witness["matches"]:
-            raise OracleMismatch(("trace witness", complete, rows))
+    witness = {"path": str(trace_path),
+               "selected": os.environ.get("NV_RS_GP106_MCLK_WITNESS", "") == "1"}
+    if witness["selected"]:
+        try:
+            available = trace_path.is_file()
+            witness["available"] = available
+            if available:
+                rows, complete, well_formed = witness_from_trace(trace_path)
+                witness["accesses"] = rows
+                witness["complete"] = complete
+                witness["well_formed"] = well_formed
+                expected = [
+                    ["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195],
+                    ["R", 0x8B980, 0x0200A043], ["W", 0x8B980, 0x0200A043],
+                    ["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195],
+                    ["R", 0x8B900, 0x53FF0000], ["W", 0x8B900, 0xABFF0000],
+                    ["R", 0x88A10, 0x08640864], ["W", 0x88A10, 0x081E081E],
+                    ["R", 0x88A20, 0x00000600], ["W", 0x88A20, 0x00000601],
+                    ["R", 0x88A20, 0x00000600],
+                ]
+                # A truncated (no SEQ trigger) or malformed capture is not a
+                # complete witness, even if the rows seen so far match the prefix.
+                witness["matches"] = complete and well_formed and rows == expected
+                if not witness["matches"]:
+                    raise OracleMismatch(("trace witness", complete, well_formed, rows))
+        except OSError as error:
+            print(f"SKIP: cannot read witness trace {trace_path}: {error}",
+                  file=sys.stderr)
+            return 2
 
     output = ROOT / "target/gp106-mclk"
     output.mkdir(parents=True, exist_ok=True)

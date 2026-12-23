@@ -174,10 +174,11 @@ class MclkPrerequisiteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "mmiotrace.txt"
             path.write_text("\n".join(head) + "\n")
-            rows, complete = oracle.witness_from_trace(path)
+            rows, complete, well_formed = oracle.witness_from_trace(path)
         self.assertEqual(
             rows, [["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195]])
         self.assertFalse(complete)
+        self.assertTrue(well_formed)
 
         # With the closing SEQ trigger the block is complete and later accesses
         # (after the trigger) are not part of the witness.
@@ -187,10 +188,51 @@ class MclkPrerequisiteTests(unittest.TestCase):
                 "W 4 1.3 1 0x%x 0x00000000" % (base + 0x137300),
                 "W 4 1.4 1 0x%x 0x00000001" % (base + 0x88150),
             ]) + "\n")
-            rows, complete = oracle.witness_from_trace(path)
+            rows, complete, well_formed = oracle.witness_from_trace(path)
         self.assertTrue(complete)
+        self.assertTrue(well_formed)
         self.assertEqual(
             rows, [["R", 0x88150, 0xE0000195], ["W", 0x88150, 0xE0000195]])
+
+        # Uppercase hex is accepted; a genuinely unparseable in-window access line
+        # marks the capture as malformed instead of being skipped.
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "mmiotrace.txt"
+            path.write_text("\n".join(head + [
+                "R 4 1.25 1 0x%X 0xE0000195" % (base + 0x88150),
+                "R 4 1.3 1 0x%x 0xZZZZ" % (base + 0x88150),
+                "W 4 1.4 1 0x%x 0x00000000" % (base + 0x137300),
+            ]) + "\n")
+            rows, complete, well_formed = oracle.witness_from_trace(path)
+        self.assertTrue(complete)
+        self.assertFalse(well_formed)
+        self.assertEqual(len(rows), 3)
+
+    def test_unreadable_witness_is_a_prerequisite_gap(self):
+        oracle = load_oracle()
+        if oracle._MISSING_IMPORT:
+            self.skipTest(f"reference imports unavailable: {oracle._MISSING_IMPORT}")
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root can read a mode-000 file")
+        reference = Path("/home/user/p106_nvdriver/refs/nv-kernel-580.196.07.o_binary")
+        if not reference.is_file():
+            self.skipTest("staff 580.196.07 reference not present; witness SKIP test needs the oracle to run")
+        with tempfile.TemporaryDirectory() as work:
+            witness_dir = Path(work) / "repo" / "mmiotrace-p106-p0"
+            witness_dir.mkdir(parents=True)
+            trace = witness_dir / "mmiotrace.txt"
+            trace.write_bytes(b"data")
+            trace.chmod(0)
+            try:
+                with mock.patch.object(oracle, "ROOT", Path(work) / "repo" / "x"):
+                    with mock.patch.dict(os.environ, {
+                            "NV_RS_GP106_MCLK_BINARY": str(reference),
+                            "NV_RS_GP106_MCLK_WITNESS": "1"}, clear=True):
+                        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                            self.assertEqual(oracle.main(), 2)
+            finally:
+                trace.chmod(0o600)
+        self.assertIn("SKIP:", err.getvalue())
 
     def test_unreadable_binary_path_reports_skip(self):
         oracle = load_oracle()
