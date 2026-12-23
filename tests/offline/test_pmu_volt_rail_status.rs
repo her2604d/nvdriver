@@ -4,6 +4,7 @@ use core::{
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
+    gv100_p0_boost::{VID0_PWM_0, VID0_PWM_1},
     gv100_pmu_tables, pmu_events,
     pmu_fbq::{
         self, COMMAND_ELEMENT, ELEMENTS, FixedSurface, HPQ_HEAD, Io, LPQ_HEAD, LPQ_OFFSET,
@@ -43,6 +44,8 @@ struct Reg {
     cpuctl: Cell<u32>,
     pwm0: Cell<u32>,
     pwm1: Cell<u32>,
+    pwm_reads: Vec<u32>,
+    fail_read: Option<u32>,
     icd_sel: Cell<u32>,
     icd_writes: RefCell<Vec<u32>>,
 }
@@ -53,17 +56,27 @@ impl Default for Reg {
             cpuctl: Cell::new(0),
             pwm0: Cell::new(0x00a0),
             pwm1: Cell::new(0x0043),
+            pwm_reads: Vec::new(),
+            fail_read: None,
             icd_sel: Cell::new(0),
             icd_writes: RefCell::new(Vec::new()),
         }
     }
 }
 
+type LockedGpuRegisters = Reg;
+
 impl Reg {
     fn pci_token(&self) -> u32 {
         0
     }
     fn read32(&mut self, off: u32) -> Result<u32, NvStatus> {
+        if matches!(off, VID0_PWM_0 | VID0_PWM_1) {
+            self.pwm_reads.push(off);
+        }
+        if self.fail_read == Some(off) {
+            return Err(pmu_fbq::INVALID_STATE);
+        }
         Ok(match off {
             0x0010_a100 => self.cpuctl.get(),
             0x0010_a20c => match self.icd_sel.get() >> 8 {
@@ -72,8 +85,8 @@ impl Reg {
                 0x0e => 0x0000_0042,
                 _ => 0,
             },
-            0x0002_0340 => self.pwm0.get(),
-            0x0002_0344 => self.pwm1.get(),
+            VID0_PWM_0 => self.pwm0.get(),
+            VID0_PWM_1 => self.pwm1.get(),
             other => panic!("unexpected register read {other:#x}"),
         })
     }
@@ -173,6 +186,7 @@ struct PmuIo<'a, 'b> {
     rail_set_posts: Vec<u8>,
     rail_set_mode: Option<(usize, Mode)>,
     interrupt_passes: usize,
+    pwm_on_message: Option<(u32, u32)>,
     auto_replied: usize,
     set_rpcs: Vec<u32>,
     fail_on_func: Option<u8>,
@@ -260,6 +274,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             rail_set_posts: Vec::new(),
             rail_set_mode: None,
             interrupt_passes: 0,
+            pwm_on_message: None,
             auto_replied: 0,
             set_rpcs: Vec::new(),
             fail_on_func: None,
@@ -442,6 +457,10 @@ impl Io for PmuIo<'_, '_> {
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
         self.interrupt_passes += 1;
         if self.mode == Mode::Before || self.regs[&MSGQ_HEAD] != self.regs[&MSGQ_TAIL] {
+            if let Some((period, duty)) = self.pwm_on_message.take() {
+                self.registers.pwm0.set(period);
+                self.registers.pwm1.set(duty);
+            }
             self.regs.insert(irq::IRQSTAT, irq::BIT_MESSAGE);
             return Ok(true);
         }
@@ -1020,5 +1039,103 @@ fn completed_rail_set_timeout_status_allows_retry_with_status_surface_held() {
             assert_eq!(io.rail_set_posts.len(), ordinal + 2);
             assert!(io.held());
         });
+    }
+}
+
+#[test]
+fn vid_pair_reads_both_words_in_order_on_error() {
+    let mut regs = Reg {
+        fail_read: Some(VID0_PWM_0),
+        ..Reg::default()
+    };
+    assert_eq!(read_vid0_pwm_pair(&mut regs), (u32::MAX, 0x43));
+    assert_eq!(regs.pwm_reads, [VID0_PWM_0, VID0_PWM_1]);
+}
+
+#[test]
+fn voltage_load_validates_pwm_before_service_and_after_retirement() {
+    let load = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_load(io, None);
+    for live in [false, true] {
+        for duty in [0, 160] {
+            with_rail_set_mode(1, Mode::Silent, |io| {
+                if live {
+                    io.mode = Mode::Silent;
+                    let mut rpc = [0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE];
+                    pmu_volt::init_volt_set_voltage_rpc(
+                        &mut rpc,
+                        pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
+                        0,
+                        825_000,
+                    );
+                    let tr = &mut *io.state.transport.borrow_mut();
+                    assert_eq!(tr.execute(io, &mut rpc), Ok(pmu_fbq::TIMEOUT));
+                    assert!(tr.has_unretired_voltage_set());
+                } else {
+                    assert_eq!(load(io), (0x65, 0x6500));
+                    assert!(io.surface_held(RAIL_SET));
+                }
+                io.rail_set_mode = None;
+                io.mode = Mode::AutoReply;
+                assert_without_bar2_or_posts(io, load, (0x63, 0x6300), 1);
+                io.enqueue_reply(*io.posts.last().unwrap());
+
+                // This reply must remain queued across all entry paths until PWM is valid.
+                let tail = io.regs[&MSGQ_TAIL];
+                io.registers.pwm0.set(0);
+                assert_without_bar2_or_posts(io, load, (0x80, 0x80), 0);
+                assert_without_bar2_or_posts(
+                    io,
+                    |io| runtime_pmu_volt_init_and_scale(io, 825_000).loaded,
+                    false,
+                    0,
+                );
+                assert_eq!(scale_logs().last().unwrap().0, 0x80);
+                assert_without_bar2_or_posts(
+                    io,
+                    |io| runtime_pmu_volt_restore_to(io, 825_000, 750_000, false),
+                    Err(825_000),
+                    0,
+                );
+                assert_eq!(io.regs[&MSGQ_TAIL], tail);
+                assert_ne!(io.regs[&MSGQ_HEAD], tail);
+
+                io.registers.pwm0.set(160);
+                io.registers.pwm_reads.clear();
+                io.pwm_on_message = Some((320, duty));
+                if duty == 0 {
+                    assert_without_bar2_or_posts(io, load, (0x80, 0x80), 1);
+                } else {
+                    let before = (io.posts.len(), io.interrupt_passes);
+                    assert_eq!(load(io), (0, 0));
+                    assert_eq!(io.posts.len() - before.0, 7);
+                    assert_eq!(io.interrupt_passes - before.1, 8);
+                    // Firmware payload fields for VOLT_DEVICE_PWM.rawPeriod and VOLT_RAIL.bootVoltageuV.
+                    let device =
+                        pmu_volt::SS_OFF_VOLT_DEVICE_SET as usize + pmu_volt::VOLT_DEVICE_HDR_BYTES;
+                    let rail =
+                        pmu_volt::SS_OFF_VOLT_RAIL_SET as usize + pmu_volt::VOLT_RAIL_HDR_BYTES;
+                    assert_eq!(nv_rs_core::le::idx::u32(&io.surface, device + 0x1c), 320);
+                    assert_eq!(nv_rs_core::le::idx::u32(&io.surface, rail + 0x38), 800_000);
+                }
+                assert_eq!(
+                    io.registers.pwm_reads,
+                    [VID0_PWM_0, VID0_PWM_1, VID0_PWM_0, VID0_PWM_1],
+                );
+                assert_eq!(io.regs[&MSGQ_HEAD], io.regs[&MSGQ_TAIL]);
+                assert!(!io
+                    .state
+                    .transport
+                    .borrow()
+                    .has_unretired_voltage_mutation_or_rail_set());
+
+                if duty != 0 {
+                    io.registers.pwm_reads.clear();
+                    let passes = io.interrupt_passes;
+                    assert_eq!(load(io), (0, 0));
+                    assert_eq!(io.interrupt_passes - passes, 7);
+                    assert_eq!(io.registers.pwm_reads, [VID0_PWM_0, VID0_PWM_1]);
+                }
+            });
+        }
     }
 }

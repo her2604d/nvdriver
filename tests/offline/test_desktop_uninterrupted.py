@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import signal
+import socket
 import stat
 import subprocess
 import tempfile
@@ -19,6 +20,14 @@ DESKTOP_RELEASE = ROOT / "tools/desktop_release.sh"
 def bash(body, **kwargs):
     script = f"set -euo pipefail\nsource {shlex.quote(str(DESKTOP_RELEASE))}\n{body}\n"
     return subprocess.run(["bash", "-c", script], text=True, timeout=30, **kwargs)
+
+
+def stalled_reader():
+    """(reader, writer): a stream nobody reads that holds far less than the tests write. A socket pair, not a pipe:
+    uutils tail (Ubuntu's default since 25.10) enlarges a pipe to 1 MiB, so the whole log fits and nothing waits."""
+    reader, writer = socket.socketpair()
+    writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+    return reader, writer
 
 
 class PublishTests(unittest.TestCase):
@@ -166,11 +175,13 @@ class FinishUninterruptedTests(unittest.TestCase):
             # A caller's timeout sends SIGTERM to the script alone while the copy waits for a stalled reader: the copy
             # ends, and the script exits with the run's own status.
             done = Path(tmp) / "done"
+            reader, writer = stalled_reader()
             process = subprocess.Popen(
                 ["bash", "-c", finish_script(tmp, "for i in $(seq 1 4000); do echo line-$i-padding-padding; done\n"
                                                   f"touch {shlex.quote(str(done))}\nexit 3")],
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=writer,
             )
+            writer.close()
             try:
                 # the run has done its work (before that, the lock may be free only because it is not taken yet)
                 for _ in range(200):
@@ -191,7 +202,7 @@ class FinishUninterruptedTests(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
                     process.wait()
-                process.stderr.close()
+                reader.close()
 
     def test_a_signal_before_the_write_is_named_still_ends_it(self):
         # The signal came after the report started its write but before `copy` named it: the handler found nothing to
@@ -304,16 +315,18 @@ class FinishUninterruptedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             done = Path(tmp) / "done"
             # A reader that stays open and reads nothing (a terminal stopped with Ctrl+S, a stalled SSH session): the
-            # script writes far more than a pipe holds (within the log's limit) and still reaches its end; only the final copy
+            # script writes far more than the stream holds (within the log's limit) and still reaches its end; only the final copy
             # of the log waits
             # for the reader, after the lock is released, and it can be interrupted again.
+            reader, writer = stalled_reader()
             process = subprocess.Popen(
                 ["bash", "-c", finish_script(
                     tmp,
                     "for i in $(seq 1 4000); do echo line-$i-padding-padding-padding; done\n"
                     f"touch {shlex.quote(str(done))}")],
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
+                stdout=subprocess.DEVNULL, stderr=writer, start_new_session=True,
             )
+            writer.close()
             try:
                 for _ in range(200):
                     if done.exists():
@@ -335,7 +348,7 @@ class FinishUninterruptedTests(unittest.TestCase):
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
-                process.stderr.close()
+                reader.close()
 
 
 if __name__ == "__main__":

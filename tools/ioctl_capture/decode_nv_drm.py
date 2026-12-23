@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_drm_ioctl_abi as abi  # noqa: E402
 
 DRM_INCLUDE = Path("/usr/include/drm")
-NV620_HEADER = Path("/usr/src/nvidia-620.73.04/nvidia-drm/nv_drm_common_ioctl.h")
+NV620_HEADER = abi.STOCK_620_DRM_IOCTL_H
 CACHE = abi.ROOT / "target" / "ioctl_capture" / "nv_drm_layout.json"
 DRM_COMMAND_BASE, DRM_COMMAND_END = 0x40, 0xA0
 

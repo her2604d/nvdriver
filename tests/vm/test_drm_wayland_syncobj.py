@@ -446,6 +446,7 @@ int main(void) {
                 extract_function(source, "static enum nv_rs_prime_sem_read nv_rs_prime_fence_read_disowned("),
                 extract_function(source, "static enum nv_rs_prime_sem_read nv_rs_prime_fence_read_sem("),
                 extract_function(source, "static void nv_rs_prime_poll_work("),
+                extract_function(source, "static void nv_rs_semsurf_fence_init("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_prime_fence("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_semsurf_fence("),
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
@@ -632,7 +633,6 @@ struct nv_rs_gem_object {
     struct nv_rs_kms_semsurf *semsurf;
     u64 fence_ctx_id;
     u64 fence_sem_index;
-    atomic64_t fence_seqno;
     spinlock_t fence_signal_lock;
     struct list_head fence_signal_list;
     struct mutex fence_signal_mutex;
@@ -1325,6 +1325,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_semsurf_waiter_fired("),
                 extract_function(source, "static void nv_rs_semsurf_timeout_work("),
                 extract_function(source, "static bool nv_rs_cancel_active_fences("),
+                extract_function(source, "static void nv_rs_semsurf_fence_init("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_semsurf_fence("),
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wcb_if_queued("),
@@ -1517,7 +1518,6 @@ struct nv_rs_gem_object {
     struct nv_rs_kms_semsurf *semsurf;
     u64 fence_ctx_id;
     u64 fence_sem_index;
-    atomic64_t fence_seqno;
     spinlock_t fence_signal_lock;
     struct list_head fence_signal_list;
     struct mutex fence_signal_mutex;

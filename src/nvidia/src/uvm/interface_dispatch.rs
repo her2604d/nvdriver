@@ -450,8 +450,11 @@ impl<S: PmaStorage> PmaRanges<S> {
         let capacity = self.storage.free_batch().len();
         for batch in pages.chunks(capacity) {
             let ordered = &mut self.storage.free_batch_mut()[..batch.len()];
+            // Kernel-object constraint (`AGENTS.md §4`): `le::idx::copy` operates on `&[u8]`;
+            // route each `u64` through `black_box` so LLVM's loop-idiom pass cannot fold this
+            // copy into a `memcpy` GOT libcall when `free_pages` inlines into `pma_free_pages`.
             for (dst, &src) in ordered.iter_mut().zip(batch) {
-                *dst = src;
+                *dst = core::hint::black_box(src);
             }
             if !ordered.is_sorted() {
                 heapsort_by_key(ordered, |&page| page);

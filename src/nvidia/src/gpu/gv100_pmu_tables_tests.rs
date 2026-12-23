@@ -688,6 +688,55 @@ fn gpu_thermal_rom_preserves_group_slots_and_last_adjustment() {
 }
 
 #[test]
+fn gpu_thermal_device0_projection_checks_sparse_slots_and_publishes_header_last() {
+    use pmu_volt::THERM_CHANNEL_HDR_BYTES;
+
+    let mut rom_rows = [[0; 5]; 33];
+    rom_rows[18] = [1, 0, 2, 1, 0];
+    rom_rows[31] = [1, 0, 9, 4, 0];
+    rom_rows[32] = [1, 1, 1, 0, 0];
+    let project = |rom_rows: &[[u8; 5]], out: &mut [u8; GV100_THERM_CHANNEL_PROJECTION_BYTES]| {
+        Gv100GpuThermalChannels {
+            channels: RomRows {
+                bytes: rom_rows.as_flattened(),
+                stride: 5,
+            },
+            adjustments: None,
+        }
+        .write_device0_projection(out)
+    };
+
+    let mut out = [0xa5; GV100_THERM_CHANNEL_PROJECTION_BYTES];
+    assert_eq!(project(&rom_rows, &mut out), Some(0x8004_0000));
+    let (header, rows) = out.split_at(THERM_CHANNEL_HDR_BYTES);
+    let mut expected = [0; THERM_CHANNEL_HDR_BYTES];
+    expected[..12].copy_from_slice(&[2, 1, 0x23, 0, 32, 0, 0, 0, 0, 0, 4, 0x80]);
+    assert_eq!(header, expected);
+    let (rows, _) = rows.as_chunks::<THERM_CHANNEL_ENTRY_BYTES>();
+    for (slot, row) in rows.iter().enumerate() {
+        match slot {
+            18 => assert_eq!((row[0], row[0x1c], row[0x25]), (1, 1, 2)),
+            31 => assert_eq!((row[0], row[0x1c], row[0x25]), (1, 4, 9)),
+            _ => assert_eq!(row, &[0; THERM_CHANNEL_ENTRY_BYTES], "hole at {slot}"),
+        }
+    }
+
+    // With a valid header already in scratch, each failure must invalidate it.
+    for (slot, row) in [(32, [1, 0, 1, 0, 0]), (31, [1, 0, 10, 0, 0])] {
+        let mut rejected = rom_rows;
+        rejected[slot] = row;
+        let mut scratch = out;
+        assert_eq!(project(&rejected, &mut scratch), None);
+        assert_eq!(
+            scratch[..THERM_CHANNEL_HDR_BYTES],
+            [0; THERM_CHANNEL_HDR_BYTES]
+        );
+    }
+    assert_eq!(project(&[[0; 5]], &mut out), None);
+    assert_eq!(out, [0; GV100_THERM_CHANNEL_PROJECTION_BYTES]);
+}
+
+#[test]
 fn table_slots_past_the_declared_p_data_are_absent() {
     let mut rom = rom_with_p(4);
     // Slot 0x3c holds a plausible in-ROM pointer, but the token declares 4 data bytes.

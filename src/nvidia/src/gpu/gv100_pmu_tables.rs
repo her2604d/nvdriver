@@ -363,6 +363,59 @@ impl Gv100GpuThermalChannels<'_> {
     }
 }
 
+#[cfg(not(target_os = "none"))]
+const GV100_THERM_CHANNEL_PROJECTION_SLOTS: usize = 32;
+
+/// Scratch bytes for the host device-0 projection header and its 32 sparse slots.
+#[cfg(not(target_os = "none"))]
+pub const GV100_THERM_CHANNEL_PROJECTION_BYTES: usize = pmu_volt::THERM_CHANNEL_HDR_BYTES
+    + GV100_THERM_CHANNEL_PROJECTION_SLOTS * THERM_CHANNEL_ENTRY_BYTES;
+
+#[cfg(not(target_os = "none"))]
+impl Gv100GpuThermalChannels<'_> {
+    /// Projects the checked device-0 rows in their original slots for offline
+    /// inspection. Returns the initialized mask and leaves holes zeroed.
+    ///
+    /// The header describes only these rows. Its class-specific group metadata
+    /// is zero. Firmware upload requires a full group with independently
+    /// sourced metadata and validated slot references.
+    ///
+    /// Empty selections, malformed device-0 rows, and selected slots above 31
+    /// return `None`. On failure the header remains zero and rows may be partial.
+    pub fn write_device0_projection(
+        &self,
+        out: &mut [u8; GV100_THERM_CHANNEL_PROJECTION_BYTES],
+    ) -> Option<u32> {
+        le::idx::zero(out);
+        let (header, rows) =
+            out.split_first_chunk_mut::<{ pmu_volt::THERM_CHANNEL_HDR_BYTES }>()?;
+
+        // The checked ROM count is a byte. Falcon 0x8e9d..0x8eb0 and
+        // 0x17a42..0x17a62 establish the 32-slot window for this layout.
+        let mut overflow_row = [0; THERM_CHANNEL_ENTRY_BYTES];
+        for slot in GV100_THERM_CHANNEL_PROJECTION_SLOTS..self.channels.iter().len() {
+            if self.write_group_slot(slot as u8, &mut overflow_row)? {
+                return None;
+            }
+        }
+
+        let mut mask = 0;
+        let (rows, _) = rows.as_chunks_mut::<THERM_CHANNEL_ENTRY_BYTES>();
+        for (slot, row) in rows.iter_mut().enumerate() {
+            if self.write_group_slot(slot as u8, row)? {
+                mask |= 1 << slot;
+            }
+        }
+        if mask == 0 {
+            return None;
+        }
+
+        pmu_volt::write_therm_channel_grp_hdr(header, mask);
+        header[1] = 1; // Captured GV100 class-0x23 group tag.
+        Some(mask)
+    }
+}
+
 /// Bounds-checked byte writer over one group region.
 struct Out<'s, S: FnMut(u32, u8)> {
     sink: &'s mut S,
