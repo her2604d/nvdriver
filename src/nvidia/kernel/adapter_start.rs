@@ -2530,15 +2530,20 @@ fn boot_maxwell_pascal_pre_gsp(
         restore_prior_memory_tuning(pci, lease, &mut guard);
         return Err(-5);
     }
+    // An outstanding bridge-side Gen2 obligation handed off from an earlier moved
+    // card is discharged here: on the same DSN-verified bridge the saved target is
+    // written back if needed and confirmed by readback before the obligation and its
+    // pin are released. Independent of `pcie_gen2_unlock`.
+    let _ = guard.restore_pcie_gen2_bridge_obligation();
     // A waiting, module-pinned Gen2 recovery record of this card's verified DSN that
     // was captured at another PCI address can never be adopted by exact link. Retire
     // it (releasing its pin) only when the card's own BAR0 declaration readback,
     // recorded targets and settled link prove the obligation is already gone; an
     // address mismatch alone is never treated as restoration. If a record of this
     // card is still unrestored the open fails closed (same stance as an unresolved
-    // identity); a restored card whose recorded bridge cannot be verified is
-    // retired on the card-side proof and the bridge is reported. Independent of
-    // `pcie_gen2_unlock`.
+    // identity); a restored card whose recorded bridge cannot be verified keeps the
+    // port obligation (record or bridge table) and reports it with note 9.
+    // Independent of `pcie_gen2_unlock`.
     match guard.retire_pcie_gen2_recovery_if_gone() {
         crate::gpu::Gen2RetireVerdict::CardUnrestored => {
             restore_prior_memory_tuning(pci, lease, &mut guard);
@@ -3073,6 +3078,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         restore_prior_memory_tuning(pci, lease, &mut guard);
         return Err(-5);
     }
+    // An outstanding bridge-side Gen2 obligation handed off from an earlier moved
+    // card is discharged on the same DSN-verified bridge (see the inner path above).
+    let _ = guard.restore_pcie_gen2_bridge_obligation();
     // A waiting, module-pinned Gen2 recovery record of this card's verified DSN that
     // was captured at another PCI address can never be adopted by exact link; retire
     // it only once the card's own state proves the obligation is already gone (see
