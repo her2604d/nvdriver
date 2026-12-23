@@ -1,6 +1,7 @@
 #ifndef DMA_MOCK_H
 #define DMA_MOCK_H
 #include "linux/types.h"
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +30,13 @@ static inline s64 atomic64_cmpxchg(atomic64_t *a,s64 old,s64 new_value){long lon
 #define is_power_of_2(n) ((n)!=0 && (((n)&((n)-1))==0))
 typedef u64 dma_addr_t;
 struct mutex {pthread_mutex_t value;};
+#define DEFINE_MUTEX(n) struct mutex n = {PTHREAD_MUTEX_INITIALIZER}
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+#define THIS_MODULE 0
+static unsigned mock_module_refs;
+static bool mock_module_going;
+static inline bool try_module_get(int module){(void)module;if(mock_module_going)return false;mock_module_refs++;return true;}
+static inline void module_put(int module){(void)module;assert(mock_module_refs);mock_module_refs--;}
 static inline void mutex_init(struct mutex *m){assert(!pthread_mutex_init(&m->value,0));}
 static inline void mutex_lock(struct mutex *m){assert(!pthread_mutex_lock(&m->value));}
 static inline void mutex_unlock(struct mutex *m){assert(!pthread_mutex_unlock(&m->value));}

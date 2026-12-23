@@ -74,6 +74,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `set_pages_array_wc` + `pat_enabled` (`<asm/set_memory.h>`, `<asm/memtype.h>`) | x86 declarations + `Module.symvers` exports (5.6+ `<asm/memtype.h>`) | `nvidia/rmapi_node.c`, `tests/vm/edu_adapter_test.c` (via `NV_RS_HAVE_PAT_WC_POOL` from `kernel-open/compat_probes.mk`) |
 | `NR_KERNEL_MISC_RECLAIMABLE` + `mod_node_page_state` (`<linux/mmzone.h>`, `<linux/vmstat.h>`) | enum + declaration + `Module.symvers` export (Stock 620.73.04/620.85.02 `nv-vm.c:410-418`) | `nvidia/rmapi_node.c` (`nv_rs_ho_pool_mod_reclaimable`, via `NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE` from `kernel-open/compat_probes.mk`) |
 
+- **Recognising the AMD-Vi driver** (`nv_rs_dev_iommu_is_amd_vi` in `rmapi_node.c`) needs no guard and no symbol: `dev->iommu->iommu_dev->dev` exists in every supported kernel, and the driver has registered its instances as `ivhd%d` in each release checked (5.15, 6.1, 6.6, 6.12, 6.18, 7.0, 7.3). Its `iommu_ops` are static and `iommu_ops.owner` is `NULL` for every built-in IOMMU driver, so neither identifies it. If a kernel renames the instances, the guard page of SD-26 silently stops being used and DMA addresses are stock's again.
 - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.
 
 ## ENDBR / IBT (`CONFIG_X86_KERNEL_IBT=y` + `CONFIG_OBJTOOL_WERROR=y`)

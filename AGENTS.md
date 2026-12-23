@@ -70,6 +70,7 @@ The exact kernel wait PID 1 was stuck in is not known; nothing recorded its stac
 ### Never do these
 
 - Never reset a GPU through sysfs (`.../reset`, `.../remove` + rescan) or with `setpci` bridge resets. The original driver cannot recover from it on this board.
+- Never write `/sys/bus/pci/drivers/nvidia_rs/release_retained` on this machine: it resets the GPU (FLR) to free the memory a failed GSP-RM teardown kept (`docs/STOCK_DIVERGENCES.md`, SD-49).
 - Never trace the original driver with `mmiotrace` across a workload. It oopses on page-crossing copies. Any mmiotrace needs the user's explicit confirmation.
 - Never run `reboot`, `shutdown`, `systemctl reboot` or `poweroff` yourself. Rebooting is the user's decision. If you believe a reboot is needed, say so and give them the procedure below.
 - Never run a hardware experiment whose failure mode is "the original driver cannot initialize this GPU afterwards" without first telling the user that the cost of failure is a reboot that may hang, and getting a yes for that specific experiment. The standing approval for bring-up levels on `0000:b3:00.0` does not cover this.

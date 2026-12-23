@@ -21,6 +21,14 @@ loopback check passes (`6a102b1a` / `51de0ba1`); session open,
 teardown is clean (`rmmod` rc=0, no Xid) and stock `620.85.02` restores.
 The card's compute speed-select lock was released before boot by a community EFI unlock (outside nvdriver).
 
+## Tesla V100-SXM2-32GB, stock driver baseline (575.57.08), kernel 6.12.113 — [full report](FIELD-REPORT-v100-sxm2-stock-baseline.md)
+
+Stock driver only, for comparison with nvdriver. At idle with GPC 1290 MHz, stock runs XBAR / SYS / NVD at 1237 / 1207 / 1170 MHz with
+750 mV commanded. Under load it uses GPC 1530 and 1447 / 1417 / 1372 MHz with 856 to 862 mV. It raises the rail and all
+four clocks together. Stock also preempts a compute kernel in the middle: 59 of 59 small kernels of a second process ran
+while all 640 blocks of a 3 s kernel were paused, with a median latency of 0.62 ms. The rail is the commanded value, not a
+sensor reading. One card, one session.
+
 ## V100-SXM2-32GB, Ubuntu 26.04, kernel 7.0.0-44 — [full report](FIELD-REPORT-v100-sxm2.md)
 
 Single card, bare metal, a 251B-class MoE (`IQ3_S`, 84 GiB, ~45 GiB of experts streamed) at

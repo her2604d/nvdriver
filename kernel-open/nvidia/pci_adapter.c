@@ -275,7 +275,7 @@ struct nv_rs_pci {
 #endif
 #endif
 };
-static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p);
+static int nv_rs_pci_quiesce_function(struct pci_dev *pdev);
 
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_RELAXED_ORDERING)) && !defined(NV_RS_PCI_TEST_EDU)
 /* Unbounded per-device deferred restore list. Each entry holds pci_dev_get(pdev)
@@ -945,7 +945,7 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     WRITE_ONCE(p->removed, true);
     /* Record quiescence while this binding still owns the function. */
     if (p->retained_dma && !p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev)) {
-        int error = nv_rs_pci_quiesce_dma_locked(p);
+        int error = nv_rs_pci_quiesce_function(p->pdev);
         WRITE_ONCE(p->removed_dma_drained, !error);
         if (error)
             dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d); this PCI function remains pinned, and unbind alone did not drain DMA\n", error);
@@ -981,7 +981,7 @@ static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
     if (!old->removed)
         error = -EBUSY;
     else if (!old->removed_dma_drained && !pci_dev_is_disconnected(pdev)) {
-        error = nv_rs_pci_quiesce_dma_locked(old);
+        error = nv_rs_pci_quiesce_function(old->pdev);
         if (!error)
             WRITE_ONCE(old->removed_dma_drained, true);
     }
@@ -1620,23 +1620,166 @@ int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev)
     return error;
 }
 
-static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
+static int nv_rs_pci_quiesce_function(struct pci_dev *pdev)
 {
     u16 command, status;
 
-    if (!pci_is_pcie(p->pdev))
+    if (!pci_is_pcie(pdev))
         return -ENODEV;
-    pci_clear_master(p->pdev);
-    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) ||
+    pci_clear_master(pdev);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
         command == U16_MAX || (command & PCI_COMMAND_MASTER))
         return -EIO;
-    if (!pci_wait_for_pending_transaction(p->pdev))
+    if (!pci_wait_for_pending_transaction(pdev))
         return -ETIMEDOUT;
-    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &status) ||
+    if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) ||
         status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND))
         return -EIO;
     return 0;
 }
+
+#ifndef NV_RS_PCI_TEST_EDU
+/* The rule for each GPU family is in Rust, with the chip tables (ga10x_gsp.rs). */
+extern bool nv_rs_gsp_after_reset_regs(u32 boot0, u32 boot42, u32 (*regs)[5]);
+extern int nv_rs_gsp_after_reset(u32 boot0, u32 boot42, const u32 (*values)[5]);
+
+/* 0 only if BAR0 shows no sign of a GSP-RM: WPR2 clear and the GSP RISC-V core not active, read once the GSP
+ * falcon has halted and the GPU's own boot has completed, as stock waits after an FLR (gpuWaitForGfwBootComplete_TU102),
+ * for at most `wait_ms`. -EOPNOTSUPP: no rule for this GPU. */
+static int nv_rs_pci_gsp_state(struct pci_dev *pdev, void __iomem *bar0, const char *when,
+                               unsigned int wait_ms)
+{
+    u32 boot0 = readl(bar0), boot42 = readl(bar0 + 0xa00), regs[5], v[5];
+    unsigned int i, ms;
+    int error;
+
+    (void)when; /* the host fixtures compile the logs away */
+    if (boot0 == U32_MAX) {
+        dev_warn(&pdev->dev, "nvidia_rs: %s: BAR0 reads all ones\n", when);
+        return -ENODEV;
+    }
+    if (!nv_rs_gsp_after_reset_regs(boot0, boot42, &regs))
+        return -EOPNOTSUPP;
+    for (ms = 0;; ms += 10) {
+        for (i = 0; i < 5; ++i)
+            v[i] = readl(bar0 + regs[i]);
+        error = nv_rs_gsp_after_reset(boot0, boot42, &v);
+        if (error != -EAGAIN || ms >= wait_ms)
+            break;
+        msleep(10);
+    }
+    dev_info(&pdev->dev, "nvidia_rs: %s: WPR2 hi 0x%08x, GSP core status 0x%08x, falcon 0x%08x, GFW boot 0x%08x: %s\n",
+             when, v[3], v[4], v[0], v[2], error ? "GSP-RM may still run" : "no sign of GSP-RM");
+    return error == -EAGAIN ? -ETIMEDOUT : error;
+}
+
+/* NV_PBUS_SW_SCRATCH(30), the same on Turing, Ampere and Ada (gpuReadPBusScratch_TU102). Bit 0 is stock's
+ * GPU_RESET_REQUIRED (gpuSetResetScratchBit_GP100). Stock never clears it, and while it is set reports that the GPU
+ * needs a reset, so it must not stay behind. */
+#define NV_RS_PBUS_SW_SCRATCH30 0x1478
+#define NV_RS_GPU_RESET_REQUIRED 0x1U
+
+static bool nv_rs_pci_scratch_readable(u32 value)
+{
+    return value != U32_MAX && (value >> 20) != 0xbad;
+}
+
+static const char *nv_rs_pci_witness_result(u32 set, u32 after)
+{
+    if (!nv_rs_pci_scratch_readable(set) || !(set & NV_RS_GPU_RESET_REQUIRED))
+        return "could not be set";
+    if (!nv_rs_pci_scratch_readable(after))
+        return "unreadable after the reset";
+    return after & NV_RS_GPU_RESET_REQUIRED ? "survived" : "cleared";
+}
+
+/* Logs whether the FLR cleared the mark set before it, and takes back a mark that is ours. Only a log line: nobody has
+ * verified that an FLR clears this register, so the release must not depend on it. */
+static void nv_rs_pci_finish_witness(struct pci_dev *pdev, void __iomem *scratch, u32 before, u32 set)
+{
+    u32 after = pci_device_is_present(pdev) ? readl(scratch) : U32_MAX;
+    const char *result = nv_rs_pci_witness_result(set, after);
+
+    (void)result; /* the host fixtures compile the logs away */
+    dev_info(&pdev->dev, "nvidia_rs: reset witness: %s (scratch 30: 0x%08x, set 0x%08x, after the reset 0x%08x)\n",
+             result, before, set, after);
+    if (!nv_rs_pci_scratch_readable(before) || (before & NV_RS_GPU_RESET_REQUIRED))
+        return; /* not written */
+    if (nv_rs_pci_scratch_readable(after)) {
+        if (!(after & NV_RS_GPU_RESET_REQUIRED))
+            return;
+        /* Only our bit: the reset may have changed the others. */
+        writel(after & ~NV_RS_GPU_RESET_REQUIRED, scratch);
+        after = readl(scratch);
+    }
+    if (!nv_rs_pci_scratch_readable(after) || (after & NV_RS_GPU_RESET_REQUIRED))
+        dev_warn(&pdev->dev, "nvidia_rs: the reset mark may still be set (scratch 30: 0x%08x): the stock driver would report that this GPU needs a reset\n",
+                 after);
+}
+
+/* Function-level reset of a GPU without a driver. 0 only if the reset completed, the function then answers with bus
+ * mastering off and no transaction pending, and BAR0 shows no sign of GSP-RM. That proves the reset only if WPR2 was
+ * set before it; otherwise it is a consistency check, because the registers may have read the same before. The config
+ * checks alone prove nothing: they held before the reset too, and firmware that survived would write to its old
+ * addresses as soon as the next driver turns mastering on. FLR only: pci_reset_function() may fall back to a bus
+ * reset. The caller holds the device lock (pci_dev_trylock()) and keeps the function runtime-resumed. */
+int nv_rs_pci_flr_unbound(struct pci_dev *pdev)
+{
+    void __iomem *bar0, *scratch;
+    u32 before, set;
+    u16 pmcsr;
+    int error;
+
+    if (pdev->driver)
+        return -EBUSY;
+    if (pcie_reset_flr(pdev, true) || pci_resource_len(pdev, 0) < SZ_2M)
+        return -EOPNOTSUPP;
+    /* A refused resume leaves the function in D3hot; its state can only be saved and restored in D0. A function
+     * without No_Soft_Reset loses it on the way there: nothing valid would be left to save. */
+    if (pdev->pm_cap) {
+        if (pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmcsr) || pmcsr == U16_MAX)
+            return -EIO;
+        if ((pmcsr & PCI_PM_CTRL_STATE_MASK) && !(pmcsr & PCI_PM_CTRL_NO_SOFT_RESET))
+            return -EOPNOTSUPP;
+    }
+    error = pci_set_power_state(pdev, PCI_D0);
+    if (error)
+        return error;
+    pci_clear_master(pdev);
+    error = pci_enable_device_mem(pdev);
+    if (error)
+        return error;
+    bar0 = pci_iomap(pdev, 0, 0);
+    if (!bar0) {
+        error = -ENOMEM;
+        goto disable;
+    }
+    /* A GPU that cannot be identified or has no rule is not reset. Any other state is what the reset is for. */
+    error = nv_rs_pci_gsp_state(pdev, bar0, "before the FLR", 0);
+    if (error == -ENODEV || error == -EOPNOTSUPP)
+        goto unmap;
+    error = nv_rs_pci_save_state_master_disabled(pdev);
+    if (error)
+        goto unmap;
+    scratch = bar0 + NV_RS_PBUS_SW_SCRATCH30;
+    before = readl(scratch);
+    if (nv_rs_pci_scratch_readable(before) && !(before & NV_RS_GPU_RESET_REQUIRED))
+        writel(before | NV_RS_GPU_RESET_REQUIRED, scratch);
+    set = readl(scratch);
+    error = pcie_reset_flr(pdev, false);
+    pci_restore_state(pdev);
+    if (!error)
+        error = nv_rs_pci_quiesce_function(pdev);
+    if (!error)
+        error = nv_rs_pci_gsp_state(pdev, bar0, "after the FLR", 4000);
+    nv_rs_pci_finish_witness(pdev, scratch, before, set);
+unmap:
+    pci_iounmap(pdev, bar0);
+disable:
+    pci_disable_device(pdev);
+    return error;
+}
+#endif
 
 static int nv_rs_pci_quiesce_dma_context(struct nv_rs_pci *p, bool retained)
 {
@@ -1651,7 +1794,7 @@ static int nv_rs_pci_quiesce_dma_context(struct nv_rs_pci *p, bool retained)
         mutex_unlock(&p->access);
         return retained ? nv_rs_pci_drain_removed_dma(p) : -ENODEV;
     } else {
-        error = nv_rs_pci_quiesce_dma_locked(p);
+        error = nv_rs_pci_quiesce_function(p->pdev);
         if (error && retained)
             nv_rs_pci_track_retained_dma_locked(p);
     }
@@ -1707,7 +1850,7 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
     if (device_trylock(&p->pdev->dev)) {
         if (!p->pdev->driver) {
             mutex_lock(&p->access);
-            error = nv_rs_pci_quiesce_dma_locked(p);
+            error = nv_rs_pci_quiesce_function(p->pdev);
             if (!error)
                 WRITE_ONCE(p->removed_dma_drained, true);
             mutex_unlock(&p->access);

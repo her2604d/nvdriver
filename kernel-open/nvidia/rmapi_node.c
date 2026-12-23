@@ -1063,6 +1063,15 @@ struct nv_rs_rmapi_dma_map {
      * than one page (nv_dma_map_pages -> nv_dma_map_scatterlist). Otherwise each page is mapped on its own as it is
      * first asked for, or a single contiguous range of `map_bytes` bytes (e.g. RUSD). */
     struct sg_table sgt;
+    /* Optional 4 KiB guard page prepended at SG[0] on AMD-Vi (`pgsize_bitmap & 8 KiB`) when
+     * `dm->sgt` would otherwise map a significant portion of a >= 32 MiB allocation with
+     * `8 KiB .. 256 KiB` (`NextLevel=7`) IOMMU PTEs, shifting every allocation page's IOVA
+     * parity by +4 KiB so `iommu_map_nosync` emits 4 KiB PTEs instead of thrashing the
+     * Zen 3 / AMD-Vi `NextLevel=7` IOTLB. `sg_pad_charge` pays for the page and for what `charge`
+     * does not cover of the table behind it, and is refunded with the page
+     * (nv_rs_rmapi_dma_free_sg_pad). */
+    struct page *sg_pad_page;
+    u64 sg_pad_charge;
     bool sg_mapped;
     u64 map_bytes;
     bool coherent;
@@ -3942,6 +3951,81 @@ static void nv_rs_rmapi_return_map_charge(u64 token, u64 pages, bool user_pinned
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
+/* Frees the optional AMD-Vi guard page. Returns the pages the caller refunds for it, storage first and charge after. */
+static inline u64 nv_rs_rmapi_dma_free_sg_pad(struct nv_rs_rmapi_dma_map *dm)
+{
+    u64 charge = dm->sg_pad_charge;
+
+    if (!dm->sg_pad_page)
+        return 0;
+    __free_page(dm->sg_pad_page);
+    dm->sg_pad_page = NULL;
+    dm->sg_pad_charge = 0;
+    return charge;
+}
+
+static inline u64 nv_rs_rmapi_dma_sg_lead_bytes(const struct nv_rs_rmapi_dma_map *dm)
+{
+    return dm->sg_pad_page ? PAGE_SIZE : 0;
+}
+
+/* A walk over the DMA addresses of a range of a whole-allocation scatterlist map: one piece per page, or per part of a
+ * page where the range or a DMA segment starts or ends inside it. Offsets are those of the allocation; the walk skips the
+ * guard page in front of it (`sg_pad_page`, stock divergence SD-26). nv_rs_rmapi_dma_single_sg_base() and
+ * nv_rs_rmapi_dma_load_segments() skip it on their own. */
+struct nv_rs_dma_sg_walk {
+    struct scatterlist *sg;
+    unsigned int segs_left; /* `sg` and the segments after it */
+    u64 lead;
+    u64 seg_off, pos, end; /* start of `sg`, next byte and end of the range, as offsets into the table */
+    /* the current piece */
+    u64 offset;
+    dma_addr_t addr;
+    size_t len;
+};
+
+/* False when the range does not fit the address arithmetic. */
+static inline bool nv_rs_dma_sg_walk_start(struct nv_rs_dma_sg_walk *walk, const struct nv_rs_rmapi_dma_map *dm,
+                                           u64 offset, u64 length)
+{
+    u64 lead = nv_rs_rmapi_dma_sg_lead_bytes(dm);
+
+    if (offset > U64_MAX - lead || length > U64_MAX - lead - offset)
+        return false;
+    walk->sg = dm->sgt.sgl;
+    walk->segs_left = dm->sgt.nents;
+    walk->lead = lead;
+    walk->seg_off = 0;
+    walk->pos = lead + offset;
+    walk->end = walk->pos + length;
+    return true;
+}
+
+static inline bool nv_rs_dma_sg_walk_next(struct nv_rs_dma_sg_walk *walk)
+{
+    while (walk->segs_left && walk->pos < walk->end) {
+        u64 seg_end = walk->seg_off + sg_dma_len(walk->sg);
+
+        if (walk->pos < seg_end) {
+            u64 stop = (walk->pos & PAGE_MASK) + PAGE_SIZE;
+
+            if (stop > seg_end)
+                stop = seg_end;
+            if (stop > walk->end)
+                stop = walk->end;
+            walk->offset = walk->pos - walk->lead;
+            walk->addr = sg_dma_address(walk->sg) + (dma_addr_t)(walk->pos - walk->seg_off);
+            walk->len = (size_t)(stop - walk->pos);
+            walk->pos = stop;
+            return true;
+        }
+        walk->seg_off = seg_end;
+        walk->sg = sg_next(walk->sg);
+        walk->segs_left--;
+    }
+    return false;
+}
+
 /* Frees an empty map and returns its charge, all with the ledger's lock held, storage first and charge after it: the
  * order nv_rs_rmapi_alloc_destroy() keeps for a record's pages. A refund issued while the encoded-address array is
  * still allocated would let a concurrent admission - or the same record's next map - spend headroom the array still
@@ -3957,6 +4041,7 @@ static void nv_rs_rmapi_dma_map_free_locked(struct nv_rs_rmapi_dma_map *dm)
     bool user_pinned = dm->user_pinned;
 
     WARN_ON_ONCE(dm->sg_mapped || dm->contiguous);
+    index_charge += nv_rs_rmapi_dma_free_sg_pad(dm);
     kvfree(dm->mapped_pfn_ranks ? dm->mapped_pfn_ranks : dm->mapped_pfn_bits);
     kvfree(dm->sorted_mapped_pfns);
     dm->sorted_mapped_pfns = NULL;
@@ -4053,7 +4138,7 @@ static void nv_rs_rmapi_dma_map_free_unmapped(struct nv_rs_rmapi_dma_map *dm)
         sg_free_table(&dm->sgt);
     charge = dm->charge;
     reserved = dm->reserved;
-    index_charge = dm->sorted_mapped_charge + dm->mapped_pfn_charge;
+    index_charge = dm->sorted_mapped_charge + dm->mapped_pfn_charge + nv_rs_rmapi_dma_free_sg_pad(dm);
     user_pinned = dm->user_pinned;
     alloc_token = dm->alloc_token;
     put_device(dm->dev);
@@ -4143,6 +4228,254 @@ static void nv_rs_rmapi_dma_map_unmap_pending_unlock(struct nv_rs_rmapi_alloc *a
 /* NV_DMA_MAX_SEGMENT_SIZE (620.73.04 nv-linux.h:1059) */
 #define NV_RS_DMA_MAX_SEGMENT_SIZE 0x80000000u
 
+#ifdef CONFIG_IOMMU_API
+/* The IOMMU domain that translates `dev`'s DMA; NULL without an IOMMU or in passthrough. */
+static struct iommu_domain *nv_rs_dev_translating_domain(struct device *dev)
+{
+    struct iommu_domain *domain = dev ? iommu_get_domain_for_dev(dev) : NULL;
+
+    return domain && domain->type != IOMMU_DOMAIN_IDENTITY ? domain : NULL;
+}
+
+/* Whether the IOMMU `dev` sits behind is driven by Linux's AMD-Vi driver. Its ops are static, so the
+ * driver is recognised by the name it registers every IOMMU instance under, "ivhd%d" (init.c
+ * iommu_init_pci -> iommu_device_sysfs_add, unchanged from 5.15 to 7.3); VT-d registers "dmar%d" and
+ * virtio-iommu its virtio bus name. That name is the /sys/class/iommu entry, and `dev->iommu` holds
+ * the instance for as long as `dev` has a domain. */
+static bool nv_rs_dev_iommu_is_amd_vi(const struct device *dev)
+{
+    const struct iommu_device *iommu = dev->iommu ? dev->iommu->iommu_dev : NULL;
+
+    return iommu && iommu->dev && str_has_prefix(dev_name(iommu->dev), "ivhd");
+}
+
+/* Returns true when `dev` is translated by an AMD-Vi v1 page table that may hold 8 KiB
+ * (`NextLevel=7`) PTEs. The page size alone does not say so: virtio-iommu advertises whatever mask
+ * the hypervisor configured, 8 KiB included. The AMD-Vi driver alone does not either: its v2
+ * tables are 4K/2M/1G, and `amd_iommu=nohugepages` limits v1 to 4K. */
+static bool nv_rs_dev_has_amdv1_8k_iommu(struct device *dev)
+{
+    const struct iommu_domain *domain = nv_rs_dev_translating_domain(dev);
+
+    return domain && (domain->pgsize_bitmap & (PAGE_SIZE << 1)) != 0 &&
+           nv_rs_dev_iommu_is_amd_vi(dev);
+}
+
+/* Counts how many bytes of `sgt` will be mapped with AMD-Vi `NextLevel=7` cliff superpages
+ * (`8 KiB .. 256 KiB`, orders 1..6) when `sgt` is placed at `iova_base + init_off` with
+ * `iova_base` aligned to >= 512 KiB (which `alloc_iova` guarantees for allocations >= 1 MiB).
+ * When `fast_large_out` is non-NULL, also records bytes covered by >= 512 KiB (`512K`/`1M`/`2M`)
+ * mappings that do not hit the Zen 3 / AMD-Vi `NextLevel=7` IOTLB cliff. */
+static u64 nv_rs_sg_amdv1_nl7_bytes(const struct sg_table *sgt, u64 init_off,
+                                    u64 *fast_large_out)
+{
+    const u64 sz_8k = (u64)PAGE_SIZE << 1;
+    const u64 sz_512k = (u64)PAGE_SIZE << 7;
+    struct scatterlist *sg;
+    unsigned int i;
+    u64 iova_off = init_off;
+    u64 bytes_nl7 = 0;
+    u64 fast_large = 0;
+
+    for_each_sgtable_sg(sgt, sg, i) {
+        u64 phys = (u64)sg_phys(sg);
+        u64 len = sg->length;
+        u64 x = iova_off ^ phys;
+
+        if ((x & PAGE_SIZE) == 0) {
+            u64 s8 = ALIGN(iova_off, sz_8k);
+            u64 e8 = ALIGN_DOWN(iova_off + len, sz_8k);
+
+            if (e8 > s8) {
+                if ((x & (sz_512k - 1)) == 0) {
+                    u64 s512 = ALIGN(iova_off, sz_512k);
+                    u64 e512 = ALIGN_DOWN(iova_off + len, sz_512k);
+
+                    if (e512 > s512) {
+                        bytes_nl7 += (s512 - s8) + (e8 - e512);
+                        fast_large += e512 - s512;
+                    } else {
+                        bytes_nl7 += e8 - s8;
+                    }
+                } else {
+                    bytes_nl7 += e8 - s8;
+                }
+            }
+        }
+        iova_off += len;
+    }
+    if (fast_large_out)
+        *fast_large_out = fast_large;
+    return bytes_nl7;
+}
+
+/* The pages sg_alloc_table() allocates for `nents` entries: chunks of one page, where every chunk but the last gives one
+ * entry to the link to the next. Admits the guard page of stock divergence SD-26 only; nv_rs_rmapi_dma_sg_pages(), which
+ * every record reserves for its map, does not count the links. */
+static u64 nv_rs_rmapi_dma_sg_table_pages(u64 nents)
+{
+    const u64 per_chunk = PAGE_SIZE / sizeof(struct scatterlist);
+
+    return nents <= per_chunk ? 1 : DIV_ROUND_UP_ULL(nents - 1, per_chunk - 1);
+}
+#endif
+
+/* stock divergence SD-26: on AMD-Vi translating domains, `iommu_map_nosync` emits `NextLevel=7`
+ * (`8 KiB .. 256 KiB`) PTEs whenever a physically contiguous run has matching IOVA/phys bit 12
+ * without reaching >= 512 KiB alignment; buffers whose `8 KiB .. 256 KiB` `NextLevel=7` coverage
+ * exceeds the Zen 3 / AMD-Vi IOTLB capacity (~32-64 MiB) suffer a severe DMA / SM zero-copy cliff
+ * (-18% to -29%). Unlike stock `nv_dma_map_scatterlist()`, prepending one private 4 KiB guard page
+ * at `SG[0]` flips bit 12 of `(iova ^ phys)` for every real page without altering any physical
+ * address. It is done only when that strictly reduces the `8 KiB .. 256 KiB` `NextLevel=7`
+ * coverage; runs that had the other parity before may still get such PTEs. Buffers smaller than 32 MiB (`< 8192` pages, e.g. 1-2 MiB CUDA
+ * staging/copy buffers) cannot thrash the IOTLB and are left unpadded so they retain 2 MiB/64 KiB
+ * GPU PTE alignment. A buffer that does not fit in one DMA segment boundary window (4 GiB) with the guard page
+ * is left unpadded as well: `iommu_dma_map_sg()` moves the segment that would straddle the boundary behind it,
+ * and the pages from there on lose the 4 KiB shift. So is the buffer of an untrusted PCI device (Thunderbolt):
+ * `iommu_dma_map_sg()` maps each of its entries at an IOVA of its own, so a leading entry shifts nothing. */
+static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
+                                              struct page **pages, u64 *bytes_nl7_out)
+{
+    *bytes_nl7_out = 0;
+#ifdef CONFIG_IOMMU_API
+    {
+        struct sg_table padded;
+        struct scatterlist *src, *dst;
+        struct page *pad;
+        unsigned int i;
+        u64 total_bytes, bytes_nl7, fast_large = 0, padded_nl7, min_nl7;
+        u64 sg_paid, old_table, new_table, peak_charge, keep_charge;
+
+        if (!nv_rs_dev_has_amdv1_8k_iommu(dm->dev) ||
+            (dev_is_pci(dm->dev) && to_pci_dev(dm->dev)->untrusted) ||
+            dm->count < 8192 || dm->count > UINT_MAX - 1 ||
+            dm->sgt.orig_nents == 0 || dm->sgt.orig_nents >= UINT_MAX)
+            return false;
+
+        total_bytes = dm->count << PAGE_SHIFT;
+        if (total_bytes > dma_get_seg_boundary(dm->dev) - (PAGE_SIZE - 1))
+            return false;
+        bytes_nl7 = nv_rs_sg_amdv1_nl7_bytes(&dm->sgt, 0, &fast_large);
+        *bytes_nl7_out = bytes_nl7;
+        min_nl7 = min_t(u64, total_bytes >> 3, 32ULL << 20);
+        if (bytes_nl7 < min_nl7)
+            return false;
+        /* Preserve predominantly >= 512 KiB / 2 MiB THP mappings: a 4 KiB leading offset
+         * would also split every aligned large-page run into 4 KiB PTEs. */
+        if (fast_large > (total_bytes >> 1))
+            return false;
+
+        padded_nl7 = nv_rs_sg_amdv1_nl7_bytes(&dm->sgt, PAGE_SIZE, NULL);
+        if (padded_nl7 >= bytes_nl7)
+            return false;
+
+        /* Admit the peak before allocating: two guard-page candidates (both are held while an adjacent PFN is
+         * replaced) and the replacement table, which lives beside `dm->sgt` until that is freed. What the map paid
+         * beyond its page addresses is for its table and counts towards both; a batched lookup paid for none. Only
+         * the guard page and what the map did not pay of the new table stay charged.
+         * Call `nv_rs_alloc_reg_charge_extra` directly so an opportunistic padding miss
+         * leaves `nv_rs_rmapi_extra_charge_need` untouched and keeps the unpadded table. */
+        sg_paid = dm->charge - nv_rs_rmapi_dma_array_pages(dm->count);
+        old_table = nv_rs_rmapi_dma_sg_table_pages(dm->sgt.orig_nents);
+        new_table = nv_rs_rmapi_dma_sg_table_pages((u64)dm->sgt.orig_nents + 1);
+        keep_charge = 1 + (new_table > sg_paid ? new_table - sg_paid : 0);
+        peak_charge = 2 + (old_table + new_table > sg_paid ? old_table + new_table - sg_paid : 0);
+        if (!nv_rs_alloc_reg_charge_extra(peak_charge, dm->user_pinned,
+                                          nv_rs_rmapi_total_pool_pages(),
+                                          nv_rs_rmapi_total_max_pages(),
+                                          nv_rs_rmapi_memory_max_pages()))
+            return false;
+
+        pad = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        if (!pad) {
+            nv_rs_alloc_reg_uncharge_extra(peak_charge, dm->user_pinned);
+            return false;
+        }
+        if (page_to_pfn(pad) + 1 == page_to_pfn(pages[0])) {
+            struct page *pad2 = alloc_page(GFP_KERNEL | __GFP_ZERO);
+
+            __free_page(pad);
+            if (!pad2 || page_to_pfn(pad2) + 1 == page_to_pfn(pages[0])) {
+                if (pad2)
+                    __free_page(pad2);
+                nv_rs_alloc_reg_uncharge_extra(peak_charge, dm->user_pinned);
+                return false;
+            }
+            pad = pad2;
+        }
+        if (sg_alloc_table(&padded, dm->sgt.orig_nents + 1, GFP_KERNEL)) {
+            __free_page(pad);
+            nv_rs_alloc_reg_uncharge_extra(peak_charge, dm->user_pinned);
+            return false;
+        }
+        dst = padded.sgl;
+        sg_set_page(dst, pad, PAGE_SIZE, 0);
+        for_each_sgtable_sg(&dm->sgt, src, i) {
+            dst = sg_next(dst);
+            sg_set_page(dst, sg_page(src), src->length, src->offset);
+        }
+        sg_free_table(&dm->sgt);
+        dm->sgt = padded;
+        dm->sg_pad_page = pad;
+        dm->sg_pad_charge = keep_charge;
+        nv_rs_alloc_reg_uncharge_extra(peak_charge - keep_charge, dm->user_pinned);
+        return true;
+    }
+#else
+    (void)dm;
+    (void)pages;
+    return false;
+#endif
+}
+
+/* Drops the whole-allocation scatterlist of a record nobody else can see, with its guard page and
+ * `sg_pad_charge`. `mapped` says that dma_map_sgtable() succeeded on it: then it is unmapped first, without
+ * a CPU sync, and the page addresses read back from it are cleared. */
+static void nv_rs_rmapi_dma_drop_sgt_locked(struct nv_rs_rmapi_dma_map *dm, bool mapped)
+{
+    u64 pad_pages;
+
+    if (mapped)
+        dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, DMA_ATTR_SKIP_CPU_SYNC);
+    sg_free_table(&dm->sgt);
+    pad_pages = nv_rs_rmapi_dma_free_sg_pad(dm);
+    if (pad_pages)
+        nv_rs_alloc_reg_uncharge_extra(pad_pages, dm->user_pinned);
+    if (mapped)
+        memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
+}
+
+/* Reads each page's DMA address back from the mapped scatterlist (nv_load_dma_map_scatterlist, 620.73.04
+ * nv-dma.c:327-354). One segment over the whole range needs no per-page addresses (nv_rs_rmapi_dma_single_sg_base).
+ * False when the segments do not cover every page, with the addresses read so far left in `encoded`. Behind a guard
+ * page (stock divergence SD-26), which is the first page of the table and skipped, a segment has to be one or more whole
+ * pages that end below 2^64: an empty first one would leave the guard page to the next, and an address past the end
+ * would wrap. Anything else is refused as well: the caller still has the unpadded table to try. */
+static bool nv_rs_rmapi_dma_load_segments(struct nv_rs_rmapi_dma_map *dm)
+{
+    u64 lead = nv_rs_rmapi_dma_sg_lead_bytes(dm);
+    struct scatterlist *sg;
+    unsigned int i;
+    u64 off, page = 0;
+
+    if (lead) {
+        for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
+            u64 addr = sg_dma_address(sg), len = sg_dma_len(sg);
+
+            if (((addr | len) & ~PAGE_MASK) || !len || len > U64_MAX - addr)
+                return false;
+        }
+    }
+    if (dm->sgt.nents == 1 && (u64)sg_dma_len(dm->sgt.sgl) >= (dm->count << PAGE_SHIFT) + lead)
+        return true;
+    for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
+        for (off = lead; off < sg_dma_len(sg) && page < dm->count; off += PAGE_SIZE)
+            dm->encoded[page++] = (u64)sg_dma_address(sg) + off + 1;
+        lead = 0;
+    }
+    return page == dm->count;
+}
+
 /* nv_dma_map_scatterlist (620.73.04 nv-dma.c:356-399): every page of the allocation in one scatterlist
  * (NV_ALLOC_DMA_SUBMAP_SCATTERLIST, nv-linux.h:1060-1068), mapped with one dma_map_sg, and each page's DMA address
  * read back from the DMA segments, which the mapping may have merged (nv_load_dma_map_scatterlist, nv-dma.c:327-354).
@@ -4150,49 +4483,43 @@ static void nv_rs_rmapi_dma_map_unmap_pending_unlock(struct nv_rs_rmapi_alloc *a
  * caller maps page by page. Called with nv_rs_rmapi_alloc_lock held, on a record nobody else can see yet. */
 static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct page **pages)
 {
-    struct scatterlist *sg;
-    unsigned int i;
-    u64 off, page = 0;
+    bool try_pad = true;
 
     /* nv_dma_map_pages (nv-dma.c:486-559) maps a single page without a scatterlist */
     if (dm->count < 2 || dm->count > UINT_MAX)
         return false;
-    if (sg_alloc_table_from_pages_segment(&dm->sgt, pages, (unsigned int)dm->count, 0,
-                                          (unsigned long)dm->count << PAGE_SHIFT,
-                                          NV_RS_DMA_MAX_SEGMENT_SIZE, GFP_KERNEL))
-        return false;
-    if (dma_map_sgtable(dm->dev, &dm->sgt, dm->dir, 0)) {
-        sg_free_table(&dm->sgt);
-        return false;
+    for (;;) {
+        u64 bytes_nl7 = 0;
+        bool padded = false, mapped;
+
+        if (sg_alloc_table_from_pages_segment(&dm->sgt, pages, (unsigned int)dm->count, 0,
+                                              (unsigned long)dm->count << PAGE_SHIFT,
+                                              NV_RS_DMA_MAX_SEGMENT_SIZE, GFP_KERNEL))
+            return false;
+        if (try_pad)
+            padded = nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, pages, &bytes_nl7);
+        mapped = dma_map_sgtable(dm->dev, &dm->sgt, dm->dir, 0) == 0;
+        if (mapped && nv_rs_rmapi_dma_load_segments(dm)) {
+            dm->sg_mapped = true;
+            pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, %u DMA segments (amdv1_pad=%u bytes_nl7=%llu)\n",
+                     dm->count, dm->sgt.orig_nents, dm->sgt.nents, padded ? 1u : 0u, bytes_nl7);
+            return true;
+        }
+        /* Not mapped, or mapped short: page-aligned segments cover every page, and a table that does not
+         * is never used. The guard page is optional, so a padded table that failed is retried once
+         * without it before the caller degrades to per-page mappings. */
+        nv_rs_rmapi_dma_drop_sgt_locked(dm, mapped);
+        if (!padded)
+            return false;
+        try_pad = false;
     }
-    if (dm->sgt.nents == 1 && (u64)sg_dma_len(dm->sgt.sgl) >= (dm->count << PAGE_SHIFT)) {
-        dm->sg_mapped = true;
-        pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, 1 DMA segment\n",
-                 dm->count, dm->sgt.orig_nents);
-        return true;
-    }
-    for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
-        for (off = 0; off < sg_dma_len(sg) && page < dm->count; off += PAGE_SIZE)
-            dm->encoded[page++] = (u64)sg_dma_address(sg) + off + 1;
-    }
-    if (page != dm->count) {
-        /* page-aligned segments cover every page; a table that does not is never used */
-        dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, DMA_ATTR_SKIP_CPU_SYNC);
-        sg_free_table(&dm->sgt);
-        memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
-        return false;
-    }
-    dm->sg_mapped = true;
-    pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, %u DMA segments\n",
-             dm->count, dm->sgt.orig_nents, dm->sgt.nents);
-    return true;
 }
 
 static inline bool nv_rs_rmapi_dma_single_sg_base(const struct nv_rs_rmapi_dma_map *dm, u64 *base_out)
 {
     if (!dm->sg_mapped || dm->sgt.nents != 1)
         return false;
-    *base_out = (u64)sg_dma_address(dm->sgt.sgl);
+    *base_out = (u64)sg_dma_address(dm->sgt.sgl) + nv_rs_rmapi_dma_sg_lead_bytes(dm);
     return true;
 }
 
@@ -4212,10 +4539,8 @@ static void nv_rs_rmapi_dma_unmap_whole_discard(struct nv_rs_rmapi_dma_map *dm)
 {
     if (!dm->sg_mapped)
         return;
-    dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, DMA_ATTR_SKIP_CPU_SYNC);
-    sg_free_table(&dm->sgt);
+    nv_rs_rmapi_dma_drop_sgt_locked(dm, true);
     memset(&dm->sgt, 0, sizeof(dm->sgt));
-    memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
     dm->sg_mapped = false;
     dm->needs_sync = false;
 }
@@ -6019,37 +6344,15 @@ static void nv_rs_dma_sync_range(struct nv_rs_rmapi_dma_map *dm,
     req_end = req_start + ctx->length;
 
     if (dm->sg_mapped) {
-        struct scatterlist *sg;
-        unsigned int i;
-        u64 seg_off = 0;
+        struct nv_rs_dma_sg_walk walk;
 
-        for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
-            u64 seg_len = sg_dma_len(sg);
-            u64 seg_end = seg_off + seg_len;
-
-            if (seg_off >= req_end)
-                break;
-            if (seg_end > req_start) {
-                u64 ov_start = seg_off > req_start ? seg_off : req_start;
-                u64 ov_end = seg_end < req_end ? seg_end : req_end;
-                u64 seg_rel_off = ov_start - seg_off;
-                size_t chunk_len = (size_t)(ov_end - ov_start);
-                dma_addr_t addr = sg_dma_address(sg) + (dma_addr_t)seg_rel_off;
-
-                while (chunk_len) {
-                    size_t room = PAGE_SIZE - (size_t)(ov_start & ~PAGE_MASK);
-                    size_t piece = chunk_len < room ? chunk_len : room;
-
-                    if (for_device)
-                        dma_sync_single_for_device(dm->dev, addr, piece, dm->dir);
-                    else
-                        dma_sync_single_for_cpu(dm->dev, addr, piece, dm->dir);
-                    addr += piece;
-                    ov_start += piece;
-                    chunk_len -= piece;
-                }
-            }
-            seg_off = seg_end;
+        if (!nv_rs_dma_sg_walk_start(&walk, dm, req_start, ctx->length))
+            return;
+        while (nv_rs_dma_sg_walk_next(&walk)) {
+            if (for_device)
+                dma_sync_single_for_device(dm->dev, walk.addr, walk.len, dm->dir);
+            else
+                dma_sync_single_for_cpu(dm->dev, walk.addr, walk.len, dm->dir);
         }
         return;
     }
@@ -6413,40 +6716,20 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
     req_end = req_start + ctx->length;
 
     if (dm->sg_mapped) {
-        struct scatterlist *sg;
-        unsigned int i;
-        u64 seg_off = 0;
+        struct nv_rs_dma_sg_walk walk;
 
-        for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
-            u64 seg_len = sg_dma_len(sg);
-            u64 seg_end = seg_off + seg_len;
+        if (!nv_rs_dma_sg_walk_start(&walk, dm, req_start, ctx->length)) {
+            ctx->needs_sync = true;
+            return;
+        }
+        while (nv_rs_dma_sg_walk_next(&walk)) {
+            u64 pg = walk.offset >> PAGE_SHIFT;
 
-            if (seg_off >= req_end)
-                break;
-            if (seg_end > req_start) {
-                u64 ov_start = seg_off > req_start ? seg_off : req_start;
-                u64 ov_end = seg_end < req_end ? seg_end : req_end;
-                u64 seg_rel_off = ov_start - seg_off;
-                size_t chunk_len = (size_t)(ov_end - ov_start);
-                dma_addr_t addr = sg_dma_address(sg) + (dma_addr_t)seg_rel_off;
-
-                while (chunk_len) {
-                    u64 pg = ov_start >> PAGE_SHIFT;
-                    u64 in_page_off = ov_start & ~PAGE_MASK;
-                    size_t room = PAGE_SIZE - (size_t)in_page_off;
-                    size_t piece = chunk_len < room ? chunk_len : room;
-
-                    if (pg >= alloc->count ||
-                        nv_rs_dma_addr_needs_sync(dm->dev, addr, alloc->pages[pg], in_page_off)) {
-                        ctx->needs_sync = true;
-                        return;
-                    }
-                    addr += piece;
-                    ov_start += piece;
-                    chunk_len -= piece;
-                }
+            if (pg >= alloc->count ||
+                nv_rs_dma_addr_needs_sync(dm->dev, walk.addr, alloc->pages[pg], walk.offset & ~PAGE_MASK)) {
+                ctx->needs_sync = true;
+                return;
             }
-            seg_off = seg_end;
         }
         return;
     }
@@ -7984,16 +8267,11 @@ void nv_rs_rmapi_os_mem_unpin_atomic(u64 token)
 static bool nv_rs_dev_has_translating_iommu(struct device *dev)
 {
 #ifdef CONFIG_IOMMU_API
-    if (dev) {
-        struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-
-        if (domain && domain->type != IOMMU_DOMAIN_IDENTITY)
-            return true;
-    }
+    return nv_rs_dev_translating_domain(dev) != NULL;
 #else
     (void)dev;
-#endif
     return false;
+#endif
 }
 
 #ifndef NV_RS_PCI_TEST_EDU
