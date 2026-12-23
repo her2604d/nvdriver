@@ -281,10 +281,14 @@ pub fn enable_replayable_fault_buffer(
 }
 
 /// Disables the GV100 hardware replayable fault buffer (`queue 1`) and masks its HUB interrupt.
+/// Confirms `FAULT_BUFFER_SIZE` readback is readable and `SIZE_ENABLE` is clear before returning.
 pub fn disable_replayable_fault_buffer(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     io.write32(HUB_INTR_EN_CLEAR, HUB_INTR_REPLAYABLE)?;
     io.write32(FAULT_BUFFER_SIZE, 0)?;
-    let _ = io.read32(FAULT_BUFFER_SIZE)?;
+    let readback = io.read32(FAULT_BUFFER_SIZE)?;
+    if readback == u32::MAX || (readback >> 20) == 0xbad || (readback & SIZE_ENABLE) != 0 {
+        return Err(crate::rmapi::status::INVALID_STATE);
+    }
     Ok(())
 }
 
