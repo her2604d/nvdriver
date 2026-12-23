@@ -27,6 +27,7 @@
 #include <linux/mutex.h>
 #include <linux/errno.h>
 #include <linux/mmap_lock.h>
+#include <linux/version.h>
 #include <linux/workqueue.h>
 #include <asm/processor.h>
 
@@ -251,9 +252,14 @@ static int nv_rs_hmm_range_fault_on(struct nv_rs_hmm_mm_notifier *n,
 static u64 nv_rs_hmm_pfn_cpu(u64 pfn)
 {
     unsigned long flags = (unsigned long)pfn;
+    unsigned long rejected = HMM_PFN_ERROR;
 
-    if (!(flags & HMM_PFN_VALID) || (flags & (HMM_PFN_ERROR | HMM_PFN_P2PDMA |
-                                              HMM_PFN_P2PDMA_BUS)))
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+    /* enum hmm_pfn_flags members added with the P2PDMA HMM API (no #ifdef can
+     * test an enum constant). Older kernels do not define or return them. */
+    rejected |= HMM_PFN_P2PDMA | HMM_PFN_P2PDMA_BUS;
+#endif
+    if (!(flags & HMM_PFN_VALID) || (flags & rejected))
         return 0;
     return (u64)(unsigned long)page_address(hmm_pfn_to_page(flags));
 }
