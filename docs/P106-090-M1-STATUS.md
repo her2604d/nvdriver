@@ -2,8 +2,8 @@
 
 | Поле | Значение |
 |---|---|
-| Версия отчёта | **v1.0** |
-| Дата | **2026-12-24 00:52 CET (2026-12-23 23:52 UTC)** |
+| Версия отчёта | **v1.1** |
+| Дата | **2026-12-24 00:55 CET (2026-12-23 23:55 UTC)** |
 | Ветка / коммит | **`v3/gp106-gr` @ `8db5c93c`** (`wt-v3-gr`) |
 | Целевая карта | **P106-090** (`10de:1c09`, GP106), `0000:04:00.0`, VBIOS `86.06.5B.00.0A` |
 | Стенд | CachyOS, Linux `7.3.9-1-cachyos`, i5-11400, 16 GB RAM, 3× P106-090 |
@@ -91,7 +91,69 @@
 - idle V3 снят через 5 с после open; stock — после полного остывания/сброса в P8 (~1.5 мин); поэтому idle-сравнение приблизительное по времени;
 - D2D stock имеет заметный разброс между сессиями (в другом прогоне 79.059 GB/s); трактовать D2D как «на уровне stock», а не устойчивый +2.5%.
 
-## 4. Что осталось сделать до M1 100%
+## 4. Методика работы: субагенты и пайплайн
+
+### 4.1 Субагенты (делегирование)
+
+Тяжёлые offline-задачи разбивались на изолированные фоновые `delegate_task`-ветки; родитель (этот агент) оставлял за собой интеграцию, сборку, железо, root/askpass, ребуты и финальную проверку результатов детей по артефактам, а не по их summary.
+
+| Delegation | Задачи | Что дало |
+|---|---|---|
+| `deleg_5aa69032` (2) | Ребейз PR #332 на `upstream/master` → ветка `p106/332-rebase-master`; merge `upstream/master` в `p106/gp106-on-1483` → ветка `p106/gp106-on-master`, сборка/коммиты/пуш | `p106/332-rebase-master` (ветка A) проверена и отклонена по HW (`cuCtxCreate 999`); `p106/gp106-on-master` стал базой для GP107/Pascal GR/CUDA-стека, который затем вошёл в V3 |
+| `deleg_cc8e09d2` (4) | CUDA: разобрать/подготовить #1607 + #1611 на свежий master и список нужных HW-данных; Core: offline-проработка #1760 (INA3221/PMGR I2C через PMU) и оценка #631; PCIe: ребейз/ревью-фиксы #1930 и оценка #2072; Graphics: аудит GP106 GR по рецепту GP100 (#2385/#2362/#2363/#2277) и план первого патча | Параллельно закрыты offline-исследования по четырём подсистемам; результаты использованы как вход для V2/V3 и списка следующих работ. Итоговые патчи/решения родитель перепроверял сборкой и тестами |
+| `deleg_07077b54` (1) | Спланировать HW-тесты для 3× P106-090 (разные тесты на картах) → `HW-TEST-PLAN-3CARDS.md` | Готовый план многокарточных HW-прогонов (`HW-TEST-PLAN-3CARDS.md`) |
+
+Правила делегирования:
+- субагенты не трогают железо, `/dev/nvidia*`, root/askpass, `insmod/rmmod` и ребут — это только зона родителя;
+- каждая ветка работает в своём worktree/ветке; перед стартом — синхронизация с `upstream/master`;
+- результат субагента не считается истиной, пока родитель не проверит `git log`, сборку, unit-тесты и HW-артефакты.
+
+### 4.2 Offline-first: сначала без ребутов
+
+Изначально работали по правилу «без паролей и ребутов, максимум offline»:
+- все merge/rebase/конфликты, правки Rust/C, `cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo test --workspace`, `sh tools/test_kernel_unit.sh`, `make modules` и `tools/check_kernel_module.py` выполнялись до любого касания железа;
+- сложные интеграции (V2 merge, V3 merge `p106/gp106-on-master`, конфликты `adapter_start.rs`/`rmapi_engine.rs`/`channel.rs`) разбирались в worktree без загрузки модуля;
+- если ошибка ловилась статически/юнит-тестами, правили без ребута.
+
+Но на P106-090 выяснилось: **достоверен только первый прогон после ребута**; после boost-прогона следующий без ребута ломается (`999`/teardown `−5`), а `GP107 retirement failed, reboot required` оставляет модуль залипшим до ребута. Поэтому перешли от «много мелких HW-попыток» к **накоплению offline-кандидата и одному комплексному прогону на чистый boot**.
+
+### 4.3 Один чистый boot = полный HW-тест
+
+`v3.sh` / `p106-v3-boot.service` выполняет за один заход:
+1. остановка держателей (`display-manager`, `strata`, `hermes-gateway`), ожидание освобождения `/dev/nvidia*` и `/dev/dri/*`;
+2. `health-pre` gate (taint/safe);
+3. выгрузка stock-модулей, `insmod nvidia_rs` с `pci_target=0000:04:00.0 driver_version=580.196.11 runtime_engines=1 pcie_gen2_unlock=1 gp10x_boost3=1`;
+4. first-open, `nv-rs-rmapi-probe`;
+5. снимок `hwmon-idle` (5 с без CUDA-клиента);
+6. CUDA bench (`p106_cuda_bench.py --runs 3 --json`), `hwmon` load;
+7. parity suite;
+8. снимки PCIe link до/после open/bench/teardown (`cap2_slsv`, `tls`, speed);
+9. `rmmod nvidia_rs`, восстановление stock, `health-post`, возврат display-manager и hermes-gateway;
+10. `v2-summary.json`, `run.log`, `dmesg-*`, `notes.txt`, `link.txt`, `hwmon*.txt`, `bench.log`, `parity.log`.
+
+Автоматизация ребута:
+- флаг `.v3-pending` + systemd unit `p106-v3-boot.service` (`WantedBy=multi-user.target`, `After=display-manager.service network-online.target`) — после ребута тест стартует сам и восстанавливает сервисы;
+- таймер ребута ставится root-уровня через `systemd-run --on-active=20s --unit=p106-v3-reboot-* /bin/systemctl reboot` (user-level timer один раз упал с `status=1`, поэтому используется system-level);
+- пароль/sudo — только через `SUDO_ASKPASS=/home/user/.hermes/profiles/p106/cache/scratch/askpass.sh` и `sudo -A -k -p ''`;
+- после boot-прогона сервис `p106-v3-boot.service` остаётся `inactive` (oneshot), флаг удаляется, повторный запуск без нового `.v3-pending` не происходит.
+
+### 4.4 Контроль качества и доказательность
+
+- Любой вывод в отчёте/чате подтверждается файлом в `hw-*` или `docs/`; сырые `bench.log`, `parity.log`, `notes.txt`, `dmesg-*` сохраняются.
+- Сравнение с stock — **в том же boot после teardown V3**, одинаковый `p106_cuda_bench.py`, одинаковый `--bdf`, те же 3 прогона; фиксируются samples, а не только median.
+- До 100% матрица не обновляется: сначала silicon-подтверждение, затем field-report/доки/PR; оговорки (`−436 MiB`, FMA/idle, optional libs, отсутствие KVM) остаются в отчёте явно.
+- После каждого изменения — сборка/тесты; после HW-прогона — чтение `v2-summary.json`, `notes.txt`, `hwmon*.txt`, `link.txt` и dmesg перед следующим шагом.
+
+### 4.5 Как продолжаем дальше
+
+Следующие итерации ведём тем же контуром:
+1. параллельные offline-ветки (при необходимости — субагенты на отдельные подсистемы) в своих worktree от свежего `upstream/master`;
+2. только offline: конфликты, код, `cargo fmt/check/test`, `test_kernel_unit.sh`, `make modules`, `check_kernel_module.py`;
+3. один сборный кандидат → `.v3-pending` → чистый boot → полный HW-suite (probe + bench + idle/load hwmon + parity + PCIe link + teardown/restore);
+4. разбор артефактов и A/B в том же boot; исправления вносятся offline, следующий HW-прогон — снова только после ребута;
+5. PR/доки/матрица обновляются только после подтверждения на кремнии.
+
+## 5. Что осталось сделать до M1 100%
 
 ### P0 — перенести V3 в upstream и закрыть CUDA/M1-паритет
 
@@ -134,7 +196,7 @@
 - [ ] Закрыть/объяснить все открытые pre-GSP issues (`#1593/#1616/#631/#1754/#2037/#2191/#2192/#2072/#1383/#488/#611` и др.) по правилу M1.
 - [ ] Обновить матрицу: `Pascal Mining` — Core/CUDA/Graphics = 100, Display `n/a`, vs. Proprietary заполнено; ни одной `partial`.
 
-## 5. Критерий готовности M1 (напоминание)
+## 6. Критерий готовности M1 (напоминание)
 
 100% = verified on silicon для **всех** карт строки (`P102-100`, `P104-100`, `P106-100`, `P106-090`):
 - field-report по каждой карте с `nvidia-smi` + CUDA round-trip и parity-дайджестами против stock;
@@ -142,7 +204,7 @@
 - Core/CUDA/Graphics 100% в матрице, Display `n/a`, vs. Proprietary заполнено;
 - ни одной `partial` ячейки; все pre-GSP issues закрыты фиксом или stock-equivalent объяснением.
 
-## 6. Быстрая шпаргалка по воспроизведению
+## 7. Быстрая шпаргалка по воспроизведению
 
 ```bash
 # V3 boot runner (root-обвязка остановки держателей, insmod, CUDA bench, parity, teardown)
