@@ -9,7 +9,14 @@ torch, no CUDA runtime, no nvcc. PTX is sm_61 so it works on P106-090/P106-100
 Prints progress lines, then one final JSON line with `passed` and the medians.
 Use it on the stock arm for a baseline and inside tools/rmapi_namespace_launcher.py
 for the nvidia_rs arm:
-    python3 tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 \
+
+Every command that opens /dev/nvidia* carries its own short timeout (AGENTS.md);
+a timeout is a stop signal, not something to retry. Single-card example:
+    timeout 120 python3 tests/p106/p106_cuda_bench.py --runs 3
+
+Namespace-launcher example (one --gpu-node/--bdf pair per card, the node resolved
+from that card's current BDF; see `tests/p106/README.md`):
+    timeout 180 python3 tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 \
         --bdf 0=0000:01:00.0 -- python3 tests/p106/p106_cuda_bench.py --runs 3 --json
 """
 from __future__ import annotations
@@ -54,10 +61,13 @@ STAGE = "start"
 T0 = 0.0
 
 
-def stage(name: str) -> None:
+def stage(name: str, stream=None) -> None:
     global STAGE
     STAGE = name
-    print(f"[{time.time() - T0:6.2f}s] [p106-bench] {name}", flush=True)
+    # Progress goes to the selected stream: stderr when --json is set, so stdout
+    # stays a single JSON document for any consumer.
+    print(f"[{time.time() - T0:6.2f}s] [p106-bench] {name}",
+          file=stream or sys.stdout, flush=True)
 
 
 def load_cuda():
@@ -141,6 +151,13 @@ def main(argv: list[str] | None = None) -> int:
     result: dict = {"passed": False, "stage": STAGE}
     if args.runs < 1:
         raise SystemExit("--runs must be >= 1")
+    # Validate the launch geometry before any CUDA call: an out-of-range --iters
+    # would be truncated by c_uint32 while the Python-side operation count kept
+    # the original value (inflating throughput), and 0 would claim zero ops.
+    if not 1 <= args.iters <= 0xFFFFFFFF:
+        raise SystemExit("--iters must be in 1..=0xffffffff")
+    if args.blocks < 1 or args.threads < 1:
+        raise SystemExit("--blocks and --threads must be >= 1")
     size = args.size_mib * 1024 * 1024
 
     cuda = load_cuda()
@@ -149,6 +166,27 @@ def main(argv: list[str] | None = None) -> int:
     dev = select_device(cuda, args.bdf)
     result["device"] = device_name(cuda, dev)
     result["bdf"] = (args.bdf or "").lower() or None
+    # Read the selected device's PCI bus id and UUID back: the launch then proves
+    # which physical card ran (a namespace launcher passes a node and a BDF
+    # separately, and the driver owns the BDF->node mapping).
+    get_pci_id = bind(cuda, "cuDeviceGetPCIBusId", C.c_int, [C.c_char_p, C.c_int, C.c_int])
+    pci_buf = C.create_string_buffer(32)
+    ck(get_pci_id(pci_buf, 32, dev), "cuDeviceGetPCIBusId")
+    actual_bdf = pci_buf.value.decode(errors="replace").lower()
+    result["pci_bdf"] = actual_bdf
+    result["bdf_verified"] = bool(args.bdf) and actual_bdf == args.bdf.lower()
+    if args.bdf and not result["bdf_verified"]:
+        raise RuntimeError(
+            f"--bdf {args.bdf} but the selected CUDA device reports PCI {actual_bdf}")
+    uuid_buf = (C.c_ubyte * 16)()
+    try:
+        get_uuid = bind(cuda, "cuDeviceGetUuid", C.c_int, [C.POINTER(C.c_ubyte), C.c_int])
+        if get_uuid(uuid_buf, dev) == 0:
+            raw = bytes(uuid_buf).hex()
+            result["uuid"] = (f"{raw[0:8]}-{raw[8:12]}-{raw[12:16]}-"
+                              f"{raw[16:20]}-{raw[20:32]}")
+    except AttributeError:
+        pass
     for attr, key in ((75, "cc_major"), (76, "cc_minor"), (16, "sm_count")):
         val = C.c_int()
         get_attr = bind(cuda, "cuDeviceGetAttribute", C.c_int, [C.POINTER(C.c_int), C.c_int, C.c_int])
@@ -180,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
 
     a = C.c_uint64()
     b = C.c_uint64()
-    stage("alloc")
+    stage("alloc", out)
     ck(alloc(C.byref(a), size), "alloc a")
     ck(alloc(C.byref(b), size), "alloc b")
 
@@ -193,21 +231,26 @@ def main(argv: list[str] | None = None) -> int:
             samples.append(time.perf_counter() - t)
         return samples
 
-    # D2D copy + correctness: dst is poisoned first; a 64 KiB sample of the
-    # copied bytes must equal the source byte 0x5A.
-    stage("d2d")
+    # D2D copy + correctness: dst is poisoned first; a 64 KiB head sample and a
+    # 64 KiB tail sample of the copied bytes must both equal the source byte 0x5A.
+    stage("d2d", out)
     ck(mset(a, 0x5A, size), "memset a")
     ck(mset(b, 0x00, size), "memset b")
     d2d_samples = timed(lambda: ck(d2d(b, a, size), "d2d copy"))
-    sample = (C.c_ubyte * 65536)()
-    ck(d2h(sample, b, len(sample)), "d2h check")
-    ck(d2h(sample, b.value + size - len(sample), len(sample)), "d2h check tail")
-    d2d_ok = all(v == 0x5A for v in sample)
+    # Verify the head before reading the tail into a separate buffer: reading the
+    # tail into the same `sample` would overwrite the head before it is checked.
+    sample_head = (C.c_ubyte * 65536)()
+    ck(d2h(sample_head, b, len(sample_head)), "d2h check head")
+    d2d_head_ok = all(v == 0x5A for v in sample_head)
+    sample_tail = (C.c_ubyte * 65536)()
+    ck(d2h(sample_tail, b.value + size - len(sample_tail), len(sample_tail)), "d2h check tail")
+    d2d_tail_ok = all(v == 0x5A for v in sample_tail)
+    d2d_ok = d2d_head_ok and d2d_tail_ok
     result["d2d_samples_gbps"] = [round(size / s / 1e9, 3) for s in d2d_samples]
     result["d2d_gbps"] = round(statistics.median(size / s for s in d2d_samples) / 1e9, 3)
     result["d2d_verified"] = d2d_ok
 
-    stage("memset")
+    stage("memset", out)
     memset_samples = timed(lambda: ck(mset(a, 0x22, size), "memset"))
     sample2 = (C.c_ubyte * 4096)()
     ck(d2h(sample2, a, len(sample2)), "d2h memset check")
@@ -216,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
     result["memset_gbps"] = round(statistics.median(size / s for s in memset_samples) / 1e9, 3)
     result["memset_verified"] = memset_ok
 
-    stage("fma")
+    stage("fma", out)
     mod = C.c_void_p()
     fn = C.c_void_p()
     ck(mod_load(C.byref(mod), PTX_FMA_SM61), "cuModuleLoadData fma_bench")
@@ -228,19 +271,25 @@ def main(argv: list[str] | None = None) -> int:
     def run_fma():
         ck(launch(fn.value, args.blocks, 1, 1, args.threads, 1, 1, 0, None, kargs, None), "launch fma_bench")
 
-    ck(mset(a, 0, 4 * args.blocks * args.threads), "clear fma output")
+    # The kernel writes one float per launched thread: clear exactly that many
+    # and verify only the launched output (up to the 4096-float read limit), so
+    # an untouched 0x22 memset pattern can never satisfy the FMA checks.
+    launched = args.blocks * args.threads
+    checked = min(4096, launched)
+    ck(mset(a, 0, 4 * launched), "clear fma output")
     run_fma()
     ck(sync(), "sync warmup fma")
     fma_samples = timed(run_fma)
-    flops = args.blocks * args.threads * args.iters * 8 * 2
-    host_out = (C.c_float * 4096)()
+    flops = launched * args.iters * 8 * 2
+    host_out = (C.c_float * checked)()
     ck(d2h(host_out, a, C.sizeof(host_out)), "d2h fma output")
     result["fma_samples_tflops"] = [round(flops / s / 1e12, 3) for s in fma_samples]
     result["fma_tflops"] = round(statistics.median(flops / s for s in fma_samples) / 1e12, 3)
+    result["fma_checked"] = checked
     result["fma_nonzero"] = any(v != 0.0 for v in host_out)
     result["fma_finite"] = all(v == v and abs(v) != float("inf") for v in host_out)
 
-    stage("cleanup")
+    stage("cleanup", out)
     for ptr in (a, b):
         ck(free(ptr), "cuMemFree")
     ck(bind(cuda, "cuCtxDestroy_v2", C.c_int, [C.c_void_p])(ctx), "cuCtxDestroy_v2")

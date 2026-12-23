@@ -175,11 +175,16 @@ def read_resources(dev_dir: Path) -> list[dict[str, int | None]]:
         if len(parts) != 3:
             continue
         start, end, flags = (int(p, 16) for p in parts)
+        if start == 0 and end == 0 and flags == 0:
+            # Unused sysfs resource row: no BAR, so its size is zero (not one byte).
+            size = 0
+        else:
+            size = (end - start + 1) if end >= start else 0
         out.append({
             "bar": index,
             "start": start,
             "end": end,
-            "size": (end - start + 1) if end >= start else 0,
+            "size": size,
             "flags": flags,
         })
     return out
@@ -364,6 +369,8 @@ def self_test() -> int:
         check(first["hwmon"]["hwmon0"]["pstate"] == "P0", first["hwmon"])
         check(first["hwmon"]["hwmon0"]["temp1_input"] == "35000", first["hwmon"])
         check(first["proc_information"]["Device Minor"] == "0", first["proc_information"])
+        check(first["resources"][0]["size"] == 0x1000000, first["resources"][0])
+        check(first["resources"][1]["size"] == 0, "unused resource row must report size 0")
         check(by_bdf["0000:02:00.0"]["product"] == "NVIDIA P106-100", by_bdf["0000:02:00.0"]["product"])
         check(by_bdf["0000:02:00.0"]["driver"] == "nvidia_rs", by_bdf["0000:02:00.0"]["driver"])
         check(by_bdf["0000:03:00.0"]["family"] == "other_nvidia", "non-GP106 classification")
