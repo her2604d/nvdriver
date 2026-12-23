@@ -149,8 +149,8 @@ impl Drop for HeapBuf {
     }
 }
 
-struct DevinitIo<'a, R = LockedGpuRegisters> {
-    guard: &'a mut R,
+pub(crate) struct DevinitIo<'a, R = LockedGpuRegisters> {
+    pub(crate) guard: &'a mut R,
 }
 
 impl<R: RegisterIo> RegisterIo for DevinitIo<'_, R> {
@@ -375,7 +375,7 @@ impl<R: RegisterIo> acr_unload::Services for DevinitIo<'_, R> {
     }
 }
 
-fn gp104_devinit_inputs() -> acr_unload::Inputs {
+pub(crate) fn gp104_devinit_inputs() -> acr_unload::Inputs {
     acr_unload::Inputs {
         acr: acr_unload::AcrBytes::GV100,
         gpu: GpuFlags {
@@ -648,6 +648,7 @@ pub(crate) fn cold_post_if_needed(
         byte_42f: false,
         word_f60: acr_unload::NO_IMAGE,
         dma_addresses_published: false,
+        descriptor_written: false,
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
     let mut io = DevinitIo {
