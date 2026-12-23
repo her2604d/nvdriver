@@ -129,6 +129,7 @@ u32 nv_rs_idle_pstate_gpc_khz(void);
 bool nv_rs_idle_pcie_gen(void);
 u32 nv_rs_pascal_tlb_ack(void);
 u32 nv_rs_vram_limit_mb(void);
+bool nv_rs_gp102_cold_post(void);
 u32 nv_rs_v100_internal_vram_mb(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);
 void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_ndiv, u32 applied_khz);
@@ -170,6 +171,7 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
  * worker clears it before it drops the lease, so read it after the reference count. */
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+void nv_rs_runtime_set_fast_tick(struct nv_rs_pci *pci, bool fast);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);

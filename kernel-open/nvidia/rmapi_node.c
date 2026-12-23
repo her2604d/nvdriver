@@ -400,23 +400,6 @@ void nv_rs_live_fan_lock_release(void)
     spin_unlock(&nv_rs_live_fan_lock);
 }
 
-/* Dedicated strict-leaf IRQ-safe spinlock guarding KcbQueue<N> (Events::kcb
- * and SEMSURF_KCB). Lock order: nv_rs_fast_semsurf_lock (spin_lock) ->
- * nv_rs_kcb_lock (spin_lock_irqsave, zero inner locks, never held across callbacks). */
-static DEFINE_SPINLOCK(nv_rs_kcb_lock);
-unsigned long nv_rs_kcb_lock_acquire(void);
-unsigned long nv_rs_kcb_lock_acquire(void)
-{
-    unsigned long flags;
-    spin_lock_irqsave(&nv_rs_kcb_lock, flags);
-    return flags;
-}
-void nv_rs_kcb_lock_release(unsigned long flags);
-void nv_rs_kcb_lock_release(unsigned long flags)
-{
-    spin_unlock_irqrestore(&nv_rs_kcb_lock, flags);
-}
-
 /* Per-slot leaf spinlocks serializing LiveIrqContext process-context state
  * transitions in rmapi_engine.rs so a SCHED_FIFO threaded IRQ handler cannot
  * busy-wait behind a preempted SCHED_OTHER holder on the same CPU. Never held
@@ -465,6 +448,22 @@ void nv_rs_live_irq_state_lock_release(u32 slot)
 {
     spin_unlock(nv_rs_live_irq_state_spinlock(slot));
 }
+/* Dedicated strict-leaf IRQ-safe spinlock guarding KcbQueue<N> (Events::kcb
+ * and SEMSURF_KCB). Lock order: nv_rs_fast_semsurf_lock (spin_lock) ->
+ * nv_rs_kcb_lock (spin_lock_irqsave, zero inner locks, never held across callbacks). */
+static DEFINE_SPINLOCK(nv_rs_kcb_lock);
+unsigned long nv_rs_kcb_lock_acquire(void);
+unsigned long nv_rs_kcb_lock_acquire(void)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&nv_rs_kcb_lock, flags);
+    return flags;
+}
+void nv_rs_kcb_lock_release(unsigned long flags);
+void nv_rs_kcb_lock_release(unsigned long flags)
+{
+    spin_unlock_irqrestore(&nv_rs_kcb_lock, flags);
+}
 /* Leaf mutex serializing GLOBAL_VERSION_STORE reads/writes so preemptible and PREEMPT_RT
  * kernels cannot livelock a same-CPU reader against a preempted writer. Zero inner locks. */
 static DEFINE_MUTEX(nv_rs_version_lock_mtx);
@@ -486,6 +485,10 @@ static bool nv_rs_gpu_nice_continuing;
 static void nv_rs_gpu_nice_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_gpu_nice_work, nv_rs_gpu_nice_work_fn);
 
+#define NV_RS_GPU_NICE_POLL_MS 250U
+#define NV_RS_GPU_NICE_CONTEND_MS 50U
+#define NV_RS_GPU_NICE_BATCH_MS 20U
+#define NV_RS_GPU_NICE_WORK_BUDGET 8U
 #ifndef NV_RS_PCI_TEST_EDU
 /* RUSD: the 620-layout shadows of GSP-RM 580 buffers that 0xde objects map are refreshed from
  * GSP-RM's page at the poll interval (gsp_route::rusd_refresh) while any is mapped. */
@@ -11916,6 +11919,8 @@ static noinline int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t
             }
         }
         /* A raw export could outlive a reprogramming of the aperture. */
+        if (pdev && nv_rs_rmapi_gpu_nodes[gpu].pascal_userd_gpu && nv_rs_runtime_engines())
+            pdev = NULL;
         if (pdev && export_size > 0) {
             bar1_id_tok = nv_rs_pascal_begin_bar1_identity(gpu, &bar1_id_gen);
             if (bar1_id_tok < 0)
@@ -14073,7 +14078,6 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic_set(&node->rtd3_enabled, 0);
         /* GP100/GP104/GP106 use a dedicated BAR1 root in the opt-in legacy runtime. */
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
-                                (desc->boot0 >> 20 & 0x1ff) == 0x132 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x136;
         added_gsp_gpu = nv_rs_wb_ho_track_gpu_node_locked(node, desc->boot0);
@@ -14518,9 +14522,6 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
             nv_rs_rmapi_allocs_unmap_dev(dev);
             nv_rs_uvm_unmap_gpu_dev(dev);
         }
-        put_device(dev);
-    }
-    if (dev)
         put_device(dev);
     }
     if (minor >= 0) {
@@ -15332,6 +15333,8 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                                 q->poll_not_before = retry_at;
                             } else if (q->poll_runtime_gen == 0 ||
                                        q->poll_runtime_gen == poll_blocked_runtime_gen) {
+                                if (q->poll_runtime_gen == 0 && !q->poll_external_queued)
+                                    q->poll_runtime_gen = poll_blocked_runtime_gen;
                                 if (next_retries > q->poll_retries)
                                     q->poll_retries = next_retries;
                                 q->poll_delayed = true;

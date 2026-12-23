@@ -1549,6 +1549,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     nv_rs_pci_configure_relaxed_ordering(p);
     mutex_init(&p->access);
+    mutex_init(&p->pramin_lock);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
     mutex_init(&p->pm_runtime_err_lock);
@@ -2495,6 +2496,16 @@ int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_access(p, offset, &value, true);
+}
+void nv_rs_pci_pramin_lock(struct nv_rs_pci *p)
+{
+    if (p)
+        mutex_lock(&p->pramin_lock);
+}
+void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p)
+{
+    if (p)
+        mutex_unlock(&p->pramin_lock);
 }
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value)
 {

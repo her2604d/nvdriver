@@ -2180,6 +2180,31 @@ mod tests {
     }
 
     #[test]
+    fn pascal_copy_runlists_match_gp107() {
+        // PTOP device-info records from a Quadro P2000 Mobile.
+        let words = [
+            0x8006183e, 0x80000003, 0x00400005, 0x9c028c3e, 0x8000004f, 0x001040ad, 0xa0030e3e,
+            0x8000004f, 0x041040b5, 0x94a3aa3e, 0x8000004f, 0x081040dd, 0x84289e3e, 0x80000043,
+            0x00084015, 0x8c679c3e, 0x80000037, 0x00087095, 0x8848243e, 0x8000003b, 0x001c80cd,
+            0x9080a63e, 0x8000003b, 0x041cc08d, 0x98c52c3e, 0x8000004f, 0x0c1040e5,
+        ];
+        assert_eq!(
+            fifo::pascal_copy_runlists(words),
+            Some([
+                Some(0),
+                Some(0),
+                Some(5),
+                Some(6),
+                None,
+                None,
+                None,
+                None,
+                None
+            ])
+        );
+    }
+
+    #[test]
     fn gtx_850m_copy_runlists_come_from_ptop_and_preempt_in_hardware() {
         // Nonzero words of BAR0 0x22700, read on a GTX 850M (10de:1391) under the stock 580.178.04.
         let gm107 = [
@@ -2253,31 +2278,6 @@ mod tests {
         assert!(!fifo::skips_tsg_preempt(true, true, 6, 0));
         assert!(!fifo::skips_tsg_preempt(true, false, 4, mask));
         assert!(fifo::skips_tsg_preempt(false, false, 4, 1 << 4));
-    }
-
-    #[test]
-    fn pascal_copy_runlists_match_gp107() {
-        // PTOP device-info records from a Quadro P2000 Mobile.
-        let words = [
-            0x8006183e, 0x80000003, 0x00400005, 0x9c028c3e, 0x8000004f, 0x001040ad, 0xa0030e3e,
-            0x8000004f, 0x041040b5, 0x94a3aa3e, 0x8000004f, 0x081040dd, 0x84289e3e, 0x80000043,
-            0x00084015, 0x8c679c3e, 0x80000037, 0x00087095, 0x8848243e, 0x8000003b, 0x001c80cd,
-            0x9080a63e, 0x8000003b, 0x041cc08d, 0x98c52c3e, 0x8000004f, 0x0c1040e5,
-        ];
-        assert_eq!(
-            fifo::pascal_copy_runlists(words),
-            Some([
-                Some(0),
-                Some(0),
-                Some(5),
-                Some(6),
-                None,
-                None,
-                None,
-                None,
-                None
-            ])
-        );
     }
 
     #[test]

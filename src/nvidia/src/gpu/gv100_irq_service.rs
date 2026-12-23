@@ -712,7 +712,6 @@ const PPBDMA_METHOD_SLOT_STRIDE: u32 = 8;
 /// SW-method slot with `VALID_TRUE | FIRST_TRUE | NV_PBDMA_NOP` (`0x8040_0008`) and zeros
 /// `PPBDMA_DATA<slot>` before W1C on `PPBDMA_INTR_0_DEVICE` (`0x0080_0000`).
 const PPBDMA_METHOD_CLEAR_NOP: u32 = 0x8040_0008;
-const PPBDMA_INTR_0_DEVICE: u32 = 0x0080_0000;
 const PPBDMA_METHOD0_VALID: u32 = 0x8000_0000;
 const MAX_PFIFO_DRAIN_PASSES: u8 = 64;
 const PFIFO_SCHED_ERROR_MAX_READS: u8 = 4;
@@ -1208,9 +1207,22 @@ pub fn service_pbdma_intr_with_sink(
     };
     let mut i0_clear = valid_i0;
     let mut device_incomplete = false;
-    if (valid_i0 & PPBDMA_INTR_0_DEVICE) != 0 && !service_pbdma_device_methods(io, p)? {
-        i0_clear &= !PPBDMA_INTR_0_DEVICE;
-        device_incomplete = true;
+    let mut device_err: Option<NvStatus> = None;
+    if (valid_i0 & PPBDMA_INTR_0_DEVICE) != 0 {
+        match service_pbdma_device_methods(io, p) {
+            Ok(true) => {}
+            Ok(false) => {
+                i0_clear &= !PPBDMA_INTR_0_DEVICE;
+                device_incomplete = true;
+            }
+            Err(e) => {
+                // Leave `DEVICE` out of the W1C write so a METHOD slot I/O error
+                // never blocks servicing/recording readable fatal bits (e.g.
+                // `MEMDAT_TIMEOUT`), then propagate the DEVICE error afterwards.
+                i0_clear &= !PPBDMA_INTR_0_DEVICE;
+                device_err = Some(e);
+            }
+        }
     }
     if i0_clear != 0 || valid_i1 != 0 {
         outcome.pbdma_id_mask |= 1u32 << p;
@@ -1244,7 +1256,7 @@ pub fn service_pbdma_intr_with_sink(
         }
         sink.record(summary, XID_PBDMA_ERROR);
     }
-    if let Some(e) = w_err {
+    if let Some(e) = w_err.or(device_err) {
         return Err(e);
     }
     if device_incomplete || unreadable_bank {
@@ -1368,25 +1380,27 @@ impl StormGuardedServicer {
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
         budget: &mut u8,
-    ) -> Result<(bool, bool), NvStatus> {
+    ) -> Result<(bool, bool, bool), NvStatus> {
         // Only a read of zero proves completion. Keep the flag on deferral,
         // the iteration cap or I/O error, even if a later drain succeeds.
         let mut incomplete = core::mem::replace(&mut outcome.pgraph_incomplete, true);
         let mut last_gr_intr = 0u32;
+        let mut last_serviced_real_exception = false;
         while *budget != 0 {
             let gr_intr = io.read32(PGRAPH_INTR)?;
             if gr_intr == 0 {
                 outcome.pgraph_incomplete = incomplete;
-                return Ok((true, false));
+                return Ok((true, false, false));
             }
-            if gr_intr == u32::MAX {
+            if is_pri_fault_word(gr_intr) {
                 return Err(NvStatus(0x40));
             }
             if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 && !sink.can_accept() {
-                return Ok((false, true));
+                return Ok((false, true, false));
             }
             *budget -= 1;
             last_gr_intr = gr_intr;
+            last_serviced_real_exception = false;
             outcome.pgraph_serviced |= gr_intr;
             if (gr_intr & PGRAPH_INTR_SW_METHOD) != 0 {
                 let trap_addr = io.read32(PGRAPH_TRAPPED_ADDR)?;
@@ -1461,6 +1475,9 @@ impl StormGuardedServicer {
                     }
                     sink.record(summary, xid);
                 }
+                if summary.exception != 0 || summary.sm_global_esr != 0 {
+                    last_serviced_real_exception = true;
+                }
                 clear_res?;
             }
             let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
@@ -1473,17 +1490,21 @@ impl StormGuardedServicer {
             }
         }
         let tail = io.read32(PGRAPH_INTR)?;
-        if tail == u32::MAX {
+        if is_pri_fault_word(tail) {
             return Err(NvStatus(0x40));
+        }
+        if tail == 0 {
+            outcome.pgraph_incomplete = incomplete;
+            return Ok((true, false, false));
         }
         if (tail & PGRAPH_INTR_EXCEPTION) != 0
             && (!sink.can_accept()
                 || (Self::is_pure_pgraph_exception_or_sw(tail)
                     && (last_gr_intr & PGRAPH_INTR_EXCEPTION) == 0))
         {
-            return Ok((false, true));
+            return Ok((false, true, false));
         }
-        Ok((tail == 0, false))
+        Ok((false, false, last_serviced_real_exception))
     }
 
     /// Accumulates serviced interrupt and exception telemetry into `outcome` as each source is
@@ -1498,6 +1519,10 @@ impl StormGuardedServicer {
         self.thread_service_into_with_sink(io, outcome, &mut noop)
     }
 
+    /// Variant of [`Self::thread_service_into`] that forwards every fatal PGRAPH
+    /// exception cleared during the pass into `sink` and stops BEFORE clearing an
+    /// exception if `sink.can_accept()` returns `false` (leaving it pending for the
+    /// next IRQ pass without quarantining `PMC_BIT_PGRAPH`).
     /// Drains pending `NV_PFIFO_INTR_0` sources using at most `*budget` passes,
     /// returning `(drained_to_zero, deferred_for_batch)` and updating `*budget` with
     /// remaining unused passes. Rejects `u32::MAX` readbacks before decoding or W1C.
@@ -1529,23 +1554,27 @@ impl StormGuardedServicer {
                     io.write32(PFIFO_INTR_RUNLIST, rl_evt)?;
                 }
             }
-            // Match stock `_nv028215rm` + `_nv028256rm` + `_nv027742rm`:
+            // Match stock `_nv028215rm` + `_nv028256rm` + `_nv027742rm` + `_nv027911rm` + `_nv028348rm`:
             // `PFIFO_INTR_0` bit 29 (`PBDMA_INTR`) is level-triggered from the per-PBDMA
             // `NV_PPBDMA_INTR_0/1` registers indexed by `NV_PFIFO_INTR_PBDMA_ID` (`0x25a0`).
+            // While any stalling bit in `NV_PPBDMA_INTR_0/1` is pending, hardware freezes the
+            // PBDMA on the faulting channel (`dev_pbdma.ref`), so resolve its instance block
+            // BEFORE W1C-clearing and enqueue Xid 32 RC recovery for all fatal bits.
+            let mut defer_pbdma = false;
             if (fifo & PFIFO_INTR_0_PBDMA_INTR) != 0 {
                 let pbdma_ids = io.read32(PFIFO_INTR_PBDMA_ID)?;
-                if pbdma_ids != u32::MAX {
-                    let mut rem = pbdma_ids & ((1u32 << GV100_PBDMA_COUNT) - 1);
-                    outcome.pbdma_id_mask |= rem;
-                    while rem != 0 {
-                        let p = rem.trailing_zeros();
-                        rem &= !(1u32 << p);
-                        if service_pbdma_intr_with_sink(io, p, outcome, sink, true)?
-                            == PbdmaServiceStep::DeferredForSink
-                        {
-                            defer_pbdma = true;
-                            deferred_for_batch = true;
-                        }
+                if is_pri_fault_word(pbdma_ids) {
+                    return Err(NvStatus(0x40));
+                }
+                let mut rem = pbdma_ids & ((1u32 << GV100_PBDMA_COUNT) - 1);
+                while rem != 0 {
+                    let p = rem.trailing_zeros();
+                    rem &= !(1u32 << p);
+                    if service_pbdma_intr_with_sink(io, p, outcome, sink, true)?
+                        == PbdmaServiceStep::DeferredForSink
+                    {
+                        defer_pbdma = true;
+                        deferred_for_batch = true;
                     }
                 }
             }
@@ -1651,7 +1680,7 @@ impl StormGuardedServicer {
         }
         if !deferred_for_batch {
             let tail = io.read32(PFIFO_INTR_0)?;
-            if tail == u32::MAX {
+            if is_pri_fault_word(tail) {
                 return Err(NvStatus(0x40));
             }
             if tail == 0 {
@@ -1696,7 +1725,7 @@ impl StormGuardedServicer {
                 *remaining &= !PMC_BIT_PFIFO;
                 return Ok(());
             }
-            if !*pfifo_drained || *pfifo_budget == 0 {
+            if !*pfifo_drained {
                 break;
             }
             let fresh_fifo = Self::tag_err(
@@ -1714,6 +1743,13 @@ impl StormGuardedServicer {
                 // Parent rollup remained asserted without serviceable leaf work.
                 *pfifo_drained = false;
                 break;
+            }
+            if *pfifo_budget == 0 {
+                // Tail drained cleanly to zero before a fresh readable PFIFO event
+                // asserted at budget exhaustion: keep PFIFO eligible for the next IRQ
+                // pass without adding another service pass.
+                *remaining &= !PMC_BIT_PFIFO;
+                return Ok(());
             }
             let (drained2, deferred2) = Self::tag_err(
                 self.drain_pfifo_intr(io, outcome, sink, pfifo_budget),
@@ -1748,10 +1784,6 @@ impl StormGuardedServicer {
         self.service_into_inner(io, outcome, sink, false)
     }
 
-    /// Variant of [`Self::thread_service_into`] that forwards every fatal PGRAPH
-    /// exception cleared during the pass into `sink` and stops BEFORE clearing an
-    /// exception if `sink.can_accept()` returns `false` (leaving it pending for the
-    /// next IRQ pass without quarantining `PMC_BIT_PGRAPH`).
     pub fn thread_service_into_with_sink(
         &mut self,
         io: &mut impl RegisterIo,
@@ -1780,19 +1812,28 @@ impl StormGuardedServicer {
             }
         }
         let mut pfifo_budget = MAX_PFIFO_DRAIN_PASSES;
+        let mut pfifo_err: Option<NvStatus> = None;
         let (mut pfifo_drained, mut pfifo_deferred_for_batch) =
             if (self.active_mask & PMC_BIT_PFIFO) != 0 {
-                Self::tag_err(
+                match Self::tag_err(
                     self.drain_pfifo_intr(io, outcome, sink, &mut pfifo_budget),
                     outcome,
                     PMC_BIT_PFIFO,
-                )?
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // Retain PFIFO error so callers can retry or isolate PFIFO,
+                        // while continuing independent PGRAPH/PMU/THERM/HUB servicing.
+                        pfifo_err = Some(e);
+                        (false, false)
+                    }
+                }
             } else {
                 (false, false)
             };
 
         let mut pgraph_budget = MAX_PFIFO_DRAIN_PASSES;
-        let (mut pgraph_drained, mut pgraph_deferred_for_batch) =
+        let (mut pgraph_drained, mut pgraph_deferred_for_batch, mut pgraph_last_real_ex) =
             if (self.active_mask & PMC_BIT_PGRAPH) != 0 {
                 Self::tag_err(
                     self.drain_pgraph_intr(io, outcome, sink, &mut pgraph_budget),
@@ -1800,7 +1841,7 @@ impl StormGuardedServicer {
                     PMC_BIT_PGRAPH,
                 )?
             } else {
-                (false, false)
+                (false, false, false)
             };
 
         if (self.active_mask & PMC_BIT_PMU) != 0 {
@@ -1828,12 +1869,17 @@ impl StormGuardedServicer {
             }
         }
 
+        if let Some(e) = pfifo_err {
+            return Err(e);
+        }
+
         // Storm breaker: any bit still asserted in NV_PMC_INTR_0 is quarantined out of
         // active_mask, EXCEPT a newly arrived PGRAPH SW-method trap (`PGRAPH_INTR == 0x10`),
         // a PGRAPH/PFIFO fault intentionally deferred because the caller's fatal batch reached
         // capacity (to be drained on the immediate next IRQ pass), or a racing PGRAPH/PFIFO
         // interrupt arriving after its leaf already drained to 0 within remaining budget.
         let mut remaining = Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
+        let mut used_pgraph_ex_grace = false;
         loop {
             self.evaluate_remaining_pfifo(
                 io,
@@ -1850,7 +1896,7 @@ impl StormGuardedServicer {
                 } else {
                     let fresh_gr = Self::tag_err(
                         io.read32(PGRAPH_INTR).and_then(|v| {
-                            if v == u32::MAX {
+                            if is_pri_fault_word(v) {
                                 Err(NvStatus(0x40))
                             } else {
                                 Ok(v)
@@ -1859,22 +1905,34 @@ impl StormGuardedServicer {
                         outcome,
                         PMC_BIT_PGRAPH,
                     )?;
+                    let pure_ex = Self::is_pure_pgraph_exception_or_sw(fresh_gr);
                     if fresh_gr == PGRAPH_INTR_SW_METHOD
                         || ((fresh_gr & PGRAPH_INTR_EXCEPTION) != 0
                             && (!sink.can_accept()
-                                || (pgraph_drained
-                                    && pgraph_budget == 0
-                                    && Self::is_pure_pgraph_exception_or_sw(fresh_gr))))
+                                || (pgraph_drained && pgraph_budget == 0 && pure_ex)))
                     {
                         remaining &= !PMC_BIT_PGRAPH;
+                    } else if pure_ex
+                        && sink.can_accept()
+                        && pgraph_budget == 0
+                        && pgraph_last_real_ex
+                        && !self.pgraph_ex_deferred
+                    {
+                        // A fresh exception re-asserted immediately after the final budgeted
+                        // pass cleared a real exception while the sink still accepts: defer
+                        // once so the next IRQ pass services it, while quarantining any
+                        // persistent exception storm on the following pass.
+                        remaining &= !PMC_BIT_PGRAPH;
+                        used_pgraph_ex_grace = true;
                     } else if fresh_gr != 0 && pgraph_drained && pgraph_budget != 0 {
-                        let (drained2, deferred2) = Self::tag_err(
+                        let (drained2, deferred2, last_real_ex2) = Self::tag_err(
                             self.drain_pgraph_intr(io, outcome, sink, &mut pgraph_budget),
                             outcome,
                             PMC_BIT_PGRAPH,
                         )?;
                         pgraph_drained = drained2;
                         pgraph_deferred_for_batch = deferred2;
+                        pgraph_last_real_ex = last_real_ex2;
                         remaining =
                             Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
                         continue;
@@ -1883,6 +1941,7 @@ impl StormGuardedServicer {
             }
             break;
         }
+        self.pgraph_ex_deferred = used_pgraph_ex_grace;
         if remaining != 0 {
             Self::tag_err(Self::mask_stall(io, remaining), outcome, remaining)?;
             self.active_mask &= !remaining;
@@ -3745,199 +3804,6 @@ mod tests {
     }
 
     #[test]
-    fn pgraph_detail_aggregation_preserves_zero_gpc0_tpc0_across_passes_gp10x_and_volta() {
-        /// Multi-pass mock GPU that serves a sequence of `PGRAPH_INTR_EXCEPTION` snapshots,
-        /// advancing to the next snapshot each time `PGRAPH_INTR` is W1C-cleared.
-        struct MultiPassPgraphGpu {
-            boot0: u32,
-            en0: u32,
-            passes: std::vec::Vec<BTreeMap<u32, u32>>,
-            idx: usize,
-        }
-        impl MultiPassPgraphGpu {
-            fn active(&self) -> bool {
-                self.idx < self.passes.len()
-            }
-        }
-        impl RegisterIo for MultiPassPgraphGpu {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                match offset {
-                    PMC_BOOT_0 => Ok(self.boot0),
-                    PMC_INTR_0 => Ok(if self.active() { PMC_BIT_PGRAPH } else { 0 }),
-                    PMC_INTR_EN_0 => Ok(self.en0),
-                    PGRAPH_INTR => Ok(if self.active() {
-                        PGRAPH_INTR_EXCEPTION
-                    } else {
-                        0
-                    }),
-                    PGRAPH_FIFO => Ok(1),
-                    _ => Ok(self
-                        .passes
-                        .get(self.idx)
-                        .and_then(|m| m.get(&offset).copied())
-                        .unwrap_or(0)),
-                }
-            }
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                match offset {
-                    PMC_INTR_EN_SET_0 => self.en0 |= value,
-                    PMC_INTR_EN_CLEAR_0 => self.en0 &= !value,
-                    PGRAPH_INTR
-                        if (value & PGRAPH_INTR_EXCEPTION) != 0 && self.idx < self.passes.len() =>
-                    {
-                        self.idx += 1;
-                    }
-                    _ => {}
-                }
-                Ok(())
-            }
-        }
-
-        let gpc0_tpc0 = 0x0050_4000u32;
-        let gpc0_tpc1 = 0x0050_4800u32;
-
-        // Helper builders for GP10x (detail = (gpc << 28) | (tpc << 24), so GPC0/TPC0 == 0).
-        let gp10x_fatal_tpc0 = || {
-            let mut m = BTreeMap::new();
-            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
-            m.insert(PGRAPH_EXCEPTION1, 1);
-            m.insert(FECS_CURRENT_CTX, 0x8000_0100);
-            m.insert(gpc0_tpc0 + 0x508, 2);
-            m.insert(gpc0_tpc0 + GP10X_SM_HWW_WARP_ESR, 0x0000_000f);
-            m
-        };
-        let gp10x_benign_tpc1 = || {
-            let mut m = BTreeMap::new();
-            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
-            m.insert(PGRAPH_EXCEPTION1, 1);
-            m.insert(gpc0_tpc1 + 0x508, 2);
-            m
-        };
-
-        // 1. GP10x: fatal GPC0/TPC0 (detail=0) followed by benign GPC0/TPC1 -> keeps 0.
-        let mut gpu = MultiPassPgraphGpu {
-            boot0: 0x1370_00a1,
-            en0: PMC_BIT_PGRAPH,
-            passes: std::vec![gp10x_fatal_tpc0(), gp10x_benign_tpc1()],
-            idx: 0,
-        };
-        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
-            .thread_service(&mut gpu)
-            .expect("gp10x fatal-then-benign succeeds");
-        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
-        assert_eq!(out.pgraph_exception_detail, 0);
-        assert!(out.pgraph_exception_detail_valid);
-        assert!(out.pgraph_exception_detail_fatal);
-
-        // 2. GP10x: benign GPC0/TPC1 followed by fatal GPC0/TPC0 (detail=0) -> reports 0.
-        let mut gpu = MultiPassPgraphGpu {
-            boot0: 0x1370_00a1,
-            en0: PMC_BIT_PGRAPH,
-            passes: std::vec![gp10x_benign_tpc1(), gp10x_fatal_tpc0()],
-            idx: 0,
-        };
-        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
-            .thread_service(&mut gpu)
-            .expect("gp10x benign-then-fatal succeeds");
-        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
-        assert_eq!(out.pgraph_exception_detail, 0);
-        assert!(out.pgraph_exception_detail_valid);
-        assert!(out.pgraph_exception_detail_fatal);
-
-        // Helper builders for Volta (GPC0/TPC0 with lrf_st=0 & g_esr=0 also yields detail == 0).
-        let volta_fatal_tpc0 = || {
-            let mut m = BTreeMap::new();
-            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
-            m.insert(PGRAPH_EXCEPTION1, 1);
-            m.insert(FECS_CURRENT_CTX, 0x8000_0200);
-            m.insert(gpc0_tpc0 + 0x508, 2);
-            m.insert(gpc0_tpc0 + 0x730, 0x0000_000d); // SM0 warp ESR -> Xid 13, detail == 0
-            m
-        };
-        let volta_benign_tpc1 = || {
-            let mut m = BTreeMap::new();
-            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
-            m.insert(PGRAPH_EXCEPTION1, 1);
-            m.insert(gpc0_tpc1 + 0x508, 2);
-            m.insert(gpc0_tpc1 + 0x358, 0x0020); // benign corrected LRF SBE -> detail 0x0100_0020
-            m
-        };
-
-        // 3. Volta: fatal GPC0/TPC0 (detail=0) followed by benign GPC0/TPC1 -> keeps 0.
-        let mut gpu = MultiPassPgraphGpu {
-            boot0: 0x1400_00a1,
-            en0: PMC_BIT_PGRAPH,
-            passes: std::vec![volta_fatal_tpc0(), volta_benign_tpc1()],
-            idx: 0,
-        };
-        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
-            .thread_service(&mut gpu)
-            .expect("volta fatal-then-benign succeeds");
-        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
-        assert_eq!(out.pgraph_exception_detail, 0);
-        assert!(out.pgraph_exception_detail_valid);
-        assert!(out.pgraph_exception_detail_fatal);
-
-        // 4. Volta: benign GPC0/TPC1 followed by fatal GPC0/TPC0 (detail=0) -> reports 0.
-        let mut gpu = MultiPassPgraphGpu {
-            boot0: 0x1400_00a1,
-            en0: PMC_BIT_PGRAPH,
-            passes: std::vec![volta_benign_tpc1(), volta_fatal_tpc0()],
-            idx: 0,
-        };
-        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
-            .thread_service(&mut gpu)
-            .expect("volta benign-then-fatal succeeds");
-        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
-        assert_eq!(out.pgraph_exception_detail, 0);
-        assert!(out.pgraph_exception_detail_valid);
-        assert!(out.pgraph_exception_detail_fatal);
-
-        // 5. Volta single pass: fatal GPC0/TPC0 (detail=0) alongside benign GPC0/TPC1 -> keeps 0.
-        let mut single = FakeGpu::new();
-        single.set(PMC_BOOT_0, 0x1400_00a1);
-        single.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
-        single.set(PGRAPH_EXCEPTION1, 1);
-        single.set(FECS_CURRENT_CTX, 0x8000_0300);
-        single.set(gpc0_tpc0 + 0x508, 2);
-        single.set(gpc0_tpc0 + 0x730, 0x0000_000d);
-        single.set(gpc0_tpc1 + 0x508, 2);
-        single.set(gpc0_tpc1 + 0x358, 0x0020);
-        let summary = clear_pgraph_exceptions(&mut single, false).unwrap();
-        assert_eq!(summary.gpc_detail, 0);
-        assert!(summary.gpc_detail_valid);
-        assert!(summary.gpc_detail_fatal);
-        assert_eq!(
-            summary.fatal_xid_code(),
-            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
-        );
-
-        // 6. Volta single pass: fatal global ESR on GPC0/TPC0 (detail=0) followed by
-        //    warp ESR + uncorrectable ECC on GPC0/TPC1 keeps GPC0/TPC0 as first fatal detail
-        //    while still capturing TPC1's warp_esr and sm_ecc_uncorrected.
-        let mut first_fatal = FakeGpu::new();
-        first_fatal.set(PMC_BOOT_0, 0x1400_00a1);
-        first_fatal.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
-        first_fatal.set(PGRAPH_EXCEPTION1, 1);
-        first_fatal.set(FECS_CURRENT_CTX, 0x8000_0400);
-        first_fatal.set(gpc0_tpc0 + 0x508, 2);
-        first_fatal.set(gpc0_tpc0 + 0x734, 0x0004); // MULTIPLE_WARP_ERRORS on TPC0 (detail == 0)
-        first_fatal.set(gpc0_tpc1 + 0x508, 2);
-        first_fatal.set(gpc0_tpc1 + 0x358, 0x8000); // uncorrectable LRF ECC on TPC1
-        first_fatal.set(gpc0_tpc1 + 0x730, 0x000d); // warp ESR on TPC1
-        let summary2 = clear_pgraph_exceptions(&mut first_fatal, false).unwrap();
-        assert_eq!(summary2.gpc_detail, 0);
-        assert!(summary2.gpc_detail_valid);
-        assert!(summary2.gpc_detail_fatal);
-        assert_eq!(summary2.warp_esr, 0x000d);
-        assert_eq!(summary2.sm_ecc_uncorrected, SM_ECC_UNIT_LRF);
-        assert_eq!(
-            summary2.fatal_xid_code(),
-            Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
-        );
-    }
-
-    #[test]
     fn drain_masked_keeps_pmc_enable_masked_and_clears_4_slot_pbdma_device() {
         let mut gpu = FakeGpu::new();
         assert!(StormGuardedServicer::mask_all(&mut gpu).is_ok());
@@ -5521,5 +5387,198 @@ mod tests {
         assert_eq!(step.deferred_mask, 0);
         assert_eq!(sink_ack.entries.len(), 1);
         assert_eq!(sink_ack.entries[0].0, 0x3456_7000);
+    }
+
+    #[test]
+    fn pgraph_detail_aggregation_preserves_zero_gpc0_tpc0_across_passes_gp10x_and_volta() {
+        /// Multi-pass mock GPU that serves a sequence of `PGRAPH_INTR_EXCEPTION` snapshots,
+        /// advancing to the next snapshot each time `PGRAPH_INTR` is W1C-cleared.
+        struct MultiPassPgraphGpu {
+            boot0: u32,
+            en0: u32,
+            passes: std::vec::Vec<BTreeMap<u32, u32>>,
+            idx: usize,
+        }
+        impl MultiPassPgraphGpu {
+            fn active(&self) -> bool {
+                self.idx < self.passes.len()
+            }
+        }
+        impl RegisterIo for MultiPassPgraphGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PMC_BOOT_0 => Ok(self.boot0),
+                    PMC_INTR_0 => Ok(if self.active() { PMC_BIT_PGRAPH } else { 0 }),
+                    PMC_INTR_EN_0 => Ok(self.en0),
+                    PGRAPH_INTR => Ok(if self.active() {
+                        PGRAPH_INTR_EXCEPTION
+                    } else {
+                        0
+                    }),
+                    PGRAPH_FIFO => Ok(1),
+                    _ => Ok(self
+                        .passes
+                        .get(self.idx)
+                        .and_then(|m| m.get(&offset).copied())
+                        .unwrap_or(0)),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    PMC_INTR_EN_SET_0 => self.en0 |= value,
+                    PMC_INTR_EN_CLEAR_0 => self.en0 &= !value,
+                    PGRAPH_INTR
+                        if (value & PGRAPH_INTR_EXCEPTION) != 0 && self.idx < self.passes.len() =>
+                    {
+                        self.idx += 1;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let gpc0_tpc0 = 0x0050_4000u32;
+        let gpc0_tpc1 = 0x0050_4800u32;
+
+        // Helper builders for GP10x (detail = (gpc << 28) | (tpc << 24), so GPC0/TPC0 == 0).
+        let gp10x_fatal_tpc0 = || {
+            let mut m = BTreeMap::new();
+            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            m.insert(PGRAPH_EXCEPTION1, 1);
+            m.insert(FECS_CURRENT_CTX, 0x8000_0100);
+            m.insert(gpc0_tpc0 + 0x508, 2);
+            m.insert(gpc0_tpc0 + GP10X_SM_HWW_WARP_ESR, 0x0000_000f);
+            m
+        };
+        let gp10x_benign_tpc1 = || {
+            let mut m = BTreeMap::new();
+            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            m.insert(PGRAPH_EXCEPTION1, 1);
+            m.insert(gpc0_tpc1 + 0x508, 2);
+            m
+        };
+
+        // 1. GP10x: fatal GPC0/TPC0 (detail=0) followed by benign GPC0/TPC1 -> keeps 0.
+        let mut gpu = MultiPassPgraphGpu {
+            boot0: 0x1370_00a1,
+            en0: PMC_BIT_PGRAPH,
+            passes: std::vec![gp10x_fatal_tpc0(), gp10x_benign_tpc1()],
+            idx: 0,
+        };
+        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+            .thread_service(&mut gpu)
+            .expect("gp10x fatal-then-benign succeeds");
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.pgraph_exception_detail, 0);
+        assert!(out.pgraph_exception_detail_valid);
+        assert!(out.pgraph_exception_detail_fatal);
+
+        // 2. GP10x: benign GPC0/TPC1 followed by fatal GPC0/TPC0 (detail=0) -> reports 0.
+        let mut gpu = MultiPassPgraphGpu {
+            boot0: 0x1370_00a1,
+            en0: PMC_BIT_PGRAPH,
+            passes: std::vec![gp10x_benign_tpc1(), gp10x_fatal_tpc0()],
+            idx: 0,
+        };
+        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+            .thread_service(&mut gpu)
+            .expect("gp10x benign-then-fatal succeeds");
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.pgraph_exception_detail, 0);
+        assert!(out.pgraph_exception_detail_valid);
+        assert!(out.pgraph_exception_detail_fatal);
+
+        // Helper builders for Volta (GPC0/TPC0 with lrf_st=0 & g_esr=0 also yields detail == 0).
+        let volta_fatal_tpc0 = || {
+            let mut m = BTreeMap::new();
+            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            m.insert(PGRAPH_EXCEPTION1, 1);
+            m.insert(FECS_CURRENT_CTX, 0x8000_0200);
+            m.insert(gpc0_tpc0 + 0x508, 2);
+            m.insert(gpc0_tpc0 + 0x730, 0x0000_000d); // SM0 warp ESR -> Xid 13, detail == 0
+            m
+        };
+        let volta_benign_tpc1 = || {
+            let mut m = BTreeMap::new();
+            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            m.insert(PGRAPH_EXCEPTION1, 1);
+            m.insert(gpc0_tpc1 + 0x508, 2);
+            m.insert(gpc0_tpc1 + 0x358, 0x0020); // benign corrected LRF SBE -> detail 0x0100_0020
+            m
+        };
+
+        // 3. Volta: fatal GPC0/TPC0 (detail=0) followed by benign GPC0/TPC1 -> keeps 0.
+        let mut gpu = MultiPassPgraphGpu {
+            boot0: 0x1400_00a1,
+            en0: PMC_BIT_PGRAPH,
+            passes: std::vec![volta_fatal_tpc0(), volta_benign_tpc1()],
+            idx: 0,
+        };
+        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+            .thread_service(&mut gpu)
+            .expect("volta fatal-then-benign succeeds");
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.pgraph_exception_detail, 0);
+        assert!(out.pgraph_exception_detail_valid);
+        assert!(out.pgraph_exception_detail_fatal);
+
+        // 4. Volta: benign GPC0/TPC1 followed by fatal GPC0/TPC0 (detail=0) -> reports 0.
+        let mut gpu = MultiPassPgraphGpu {
+            boot0: 0x1400_00a1,
+            en0: PMC_BIT_PGRAPH,
+            passes: std::vec![volta_benign_tpc1(), volta_fatal_tpc0()],
+            idx: 0,
+        };
+        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+            .thread_service(&mut gpu)
+            .expect("volta benign-then-fatal succeeds");
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.pgraph_exception_detail, 0);
+        assert!(out.pgraph_exception_detail_valid);
+        assert!(out.pgraph_exception_detail_fatal);
+
+        // 5. Volta single pass: fatal GPC0/TPC0 (detail=0) alongside benign GPC0/TPC1 -> keeps 0.
+        let mut single = FakeGpu::new();
+        single.set(PMC_BOOT_0, 0x1400_00a1);
+        single.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        single.set(PGRAPH_EXCEPTION1, 1);
+        single.set(FECS_CURRENT_CTX, 0x8000_0300);
+        single.set(gpc0_tpc0 + 0x508, 2);
+        single.set(gpc0_tpc0 + 0x730, 0x0000_000d);
+        single.set(gpc0_tpc1 + 0x508, 2);
+        single.set(gpc0_tpc1 + 0x358, 0x0020);
+        let summary = clear_pgraph_exceptions(&mut single, false).unwrap();
+        assert_eq!(summary.gpc_detail, 0);
+        assert!(summary.gpc_detail_valid);
+        assert!(summary.gpc_detail_fatal);
+        assert_eq!(
+            summary.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        );
+
+        // 6. Volta single pass: fatal global ESR on GPC0/TPC0 (detail=0) followed by
+        //    warp ESR + uncorrectable ECC on GPC0/TPC1 keeps GPC0/TPC0 as first fatal detail
+        //    while still capturing TPC1's warp_esr and sm_ecc_uncorrected.
+        let mut first_fatal = FakeGpu::new();
+        first_fatal.set(PMC_BOOT_0, 0x1400_00a1);
+        first_fatal.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        first_fatal.set(PGRAPH_EXCEPTION1, 1);
+        first_fatal.set(FECS_CURRENT_CTX, 0x8000_0400);
+        first_fatal.set(gpc0_tpc0 + 0x508, 2);
+        first_fatal.set(gpc0_tpc0 + 0x734, 0x0004); // MULTIPLE_WARP_ERRORS on TPC0 (detail == 0)
+        first_fatal.set(gpc0_tpc1 + 0x508, 2);
+        first_fatal.set(gpc0_tpc1 + 0x358, 0x8000); // uncorrectable LRF ECC on TPC1
+        first_fatal.set(gpc0_tpc1 + 0x730, 0x000d); // warp ESR on TPC1
+        let summary2 = clear_pgraph_exceptions(&mut first_fatal, false).unwrap();
+        assert_eq!(summary2.gpc_detail, 0);
+        assert!(summary2.gpc_detail_valid);
+        assert!(summary2.gpc_detail_fatal);
+        assert_eq!(summary2.warp_esr, 0x000d);
+        assert_eq!(summary2.sm_ecc_uncorrected, SM_ECC_UNIT_LRF);
+        assert_eq!(
+            summary2.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
+        );
     }
 }

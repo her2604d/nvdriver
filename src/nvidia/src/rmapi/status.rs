@@ -2,6 +2,7 @@
 use nv_rs_abi::NvStatus;
 
 pub const OK: NvStatus = NvStatus(0);
+pub const GPU_IS_LOST: NvStatus = NvStatus(0x0f);
 pub const GENERIC: NvStatus = NvStatus(0xffff);
 pub const BUFFER_TOO_SMALL: NvStatus = NvStatus(0x02);
 pub const BUSY_RETRY: NvStatus = NvStatus(0x03);

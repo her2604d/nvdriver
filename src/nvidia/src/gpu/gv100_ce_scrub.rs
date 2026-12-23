@@ -305,6 +305,35 @@ pub fn encode_init_push(sem_va: u64, seq: u32, out: &mut [u32]) -> Option<usize>
     encode_init_push_class(CLASS_VOLTA_DMA_COPY_A, sem_va, seq, out)
 }
 
+/// Selects a dedicated async Copy Engine runlist on Pascal from PTOP copy-engine
+/// runlists and the `CeMapping::stubbed()` LCE bitmask.
+///
+/// Prefers the highest-numbered unstubbed async LCE (`lce >= 2`, `runlist != 0`)
+/// so the internal CE channel avoids GRCE (runlist 0) and minimizes contention
+/// with user CUDA's primary async CE (typically LCE 2 / runlist 5 on GP102..107).
+/// Falls back to unstubbed async LCEs 0..2 with `runlist != 0` (GP100).
+pub fn select_pascal_scrub_ce_runlist(
+    copy_runlists: [Option<u8>; 9],
+    stubbed_lce_mask: u32,
+    max_runlists: usize,
+) -> Option<u32> {
+    let pick = |range: core::ops::Range<usize>| {
+        for lce in range.rev() {
+            if (stubbed_lce_mask & (1u32 << lce)) != 0 {
+                continue;
+            }
+            if let Some(rl) = copy_runlists[lce] {
+                let rl = u32::from(rl);
+                if rl != 0 && (rl as usize) < max_runlists {
+                    return Some(rl);
+                }
+            }
+        }
+        None
+    };
+    pick(2..9).or_else(|| pick(0..2))
+}
+
 /// Encodes a virtual-addressed zero-fill (`DST_TYPE_VIRTUAL = 0`) using 8-byte `REMAP`
 /// (with 1-byte tail if needed), optional Turing+ `DISABLE_PLC` (bit 26), and a SYS-flushed
 /// 1-word semaphore release.
@@ -1649,6 +1678,57 @@ mod tests {
         assert_eq!(buf[11], LAUNCH_DMA_PHYS_MEMCOPY_FLUSH);
         assert_eq!(buf[15], 42);
         assert_eq!(buf[17], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+    }
+
+    #[test]
+    fn pascal_init_push_classes_and_runlist_selection() {
+        let mut buf = [0u32; 16];
+        for class in [CLASS_PASCAL_DMA_COPY_A, CLASS_PASCAL_DMA_COPY_B] {
+            let n = encode_init_push_class(class, 0x1_0000_2000, 1, &mut buf).unwrap();
+            assert_eq!(n, 8);
+            assert_eq!(buf[0], method_inc(SUBCH_CE, METHOD_SET_OBJECT, 1));
+            assert_eq!(buf[1], class);
+            assert_eq!(buf[5], 1);
+            assert_eq!(buf[7], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+        }
+
+        // GP102/GP104: CE0=0, CE1=0, CE2=5, CE3=6; LCE 0..=3 active -> prefers CE3 (rl 6).
+        let gp102 = [
+            Some(0),
+            Some(0),
+            Some(5),
+            Some(6),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ];
+        assert_eq!(select_pascal_scrub_ce_runlist(gp102, !0x0fu32, 16), Some(6));
+        // GP107: LCE 3 stubbed (mask bit 3 set) -> falls back to CE2 (rl 5).
+        assert_eq!(select_pascal_scrub_ce_runlist(gp102, !0x07u32, 16), Some(5));
+        // GP100: CE0=6, CE1=7, CE2=0, CE3=8, CE4=9, CE5=10 -> prefers CE5 (rl 10).
+        let gp100 = [
+            Some(6),
+            Some(7),
+            Some(0),
+            Some(8),
+            Some(9),
+            Some(10),
+            None,
+            None,
+            None,
+        ];
+        assert_eq!(
+            select_pascal_scrub_ce_runlist(gp100, !0x3fu32, 16),
+            Some(10)
+        );
+        // GP100 if LCE 3..=5 stubbed -> falls back to LCE 1 (rl 7).
+        assert_eq!(select_pascal_scrub_ce_runlist(gp100, !0x07u32, 16), Some(7));
+        // GRCE-only (only rl 0 present) or all stubbed -> None.
+        let grce_only = [Some(0), Some(0), None, None, None, None, None, None, None];
+        assert_eq!(select_pascal_scrub_ce_runlist(grce_only, 0, 16), None);
+        assert_eq!(select_pascal_scrub_ce_runlist(gp102, u32::MAX, 16), None);
     }
 
     #[test]

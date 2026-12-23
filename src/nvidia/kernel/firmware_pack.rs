@@ -102,15 +102,17 @@ pub(crate) struct FirmwareBytes {
 impl FirmwareBytes {
     /// Request one NUL-terminated firmware file through Linux.
     /// # Safety
-    /// `pci` is the live adapter token of the calling owner, `path_cstr` is NUL-terminated,
-    /// and the caller is in sleepable process context without spinlocks held.
-    pub unsafe fn request_named(pci: *mut c_void, path_cstr: &[u8]) -> Result<Self, Error> {
-        let Requested { handle, data, size } =
-            unsafe { request_cstr(pci, path_cstr.as_ptr()) }.map_err(|e| Error::Request(e.errno()))?;
-        let loaded = Self { handle, data, size };
-        // Validate once here; `pack` relies on it.
-        Pack::parse(loaded.bytes()).map_err(Error::Format)?;
-        Ok(loaded)
+    /// `pci` is the live adapter token of the calling owner and the caller is
+    /// in sleepable process context without spinlocks held.
+    pub(crate) unsafe fn request(pci: *mut c_void, name: &[u8]) -> Result<Self, i32> {
+        unsafe {
+            if name.last() != Some(&0) {
+                return Err(-22);
+            }
+            let Requested { handle, data, size } =
+                request_cstr(pci, name.as_ptr()).map_err(|e| e.errno())?;
+            Ok(Self { handle, data, size })
+        }
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -121,7 +123,7 @@ impl FirmwareBytes {
 
 impl Drop for FirmwareBytes {
     fn drop(&mut self) {
-        unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
+        unsafe { nv_rs_firmware_release(self.handle.as_ptr()) }
     }
 }
 
@@ -169,11 +171,6 @@ impl LoadedPack {
     pub unsafe fn request_gp104_runtime(pci: *mut c_void) -> Result<Self, Error> {
         // SAFETY: caller upholds the sleepable process-context and `pci` pointer contract of `request_named`.
         unsafe { Self::request_named(pci, GP104_RUNTIME) }
-    }
-
-    fn bytes(&self) -> &[u8] {
-        // The loader keeps the buffer alive and unchanged until release.
-        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
     }
 
     pub fn size(&self) -> usize {

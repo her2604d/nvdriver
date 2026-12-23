@@ -540,8 +540,6 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool);
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_runtime_userd_degraded(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_pascal_bar1_identity_exposed(gpu_id: u32) -> bool;
@@ -3243,6 +3241,27 @@ pub(crate) unsafe fn bind_channel_context(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn stop_retained_channel(
+    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
+    info: nv_rs_core::rmapi::channel::ChannelInfo,
+    evict_main: bool,
+) -> nv_rs_abi::NvStatus {
+    use nv_rs_core::rmapi::status;
+
+    if evict_main {
+        return engine.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+    }
+    let disabled = engine.disable(info.gpu, info.id);
+    if disabled != status::OK {
+        return disabled;
+    }
+    engine.preempt_group(info.gpu, info.group_id, true, None)
+}
+
+/// Stops a channel during UVM unregister. Forward the immediate flag and
+/// confirmation result for GSP-RM channels. For GP107 copy channels, stop FIFO
+/// work without evicting a graphics context.
 /// Whether the live engine's checked evict leaves a channel stop unconfirmed: a failed register
 /// access does, a TSG preempt that timed out (0x65) does not (see [`stop_channel_context`]).
 #[cfg(not(nv_rs_edu_guest))]
@@ -3278,16 +3297,20 @@ pub(crate) unsafe fn stop_channel_context(
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
             let _ = node.classes.channels.mark_stopped(client, handle);
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                // Only a stop that could not be made is unconfirmed; a preempt timeout is a stop.
-                if eng.active
-                    && live_stop_unconfirmed(eng.evict_ctx_checked(
+                if eng.active {
+                    if eng.has_gp107_graphics() {
+                        let stop = stop_retained_channel(eng, info, info.has_graphics_object);
+                        if stop != nv_rs_core::rmapi::status::OK {
+                            return ChannelStop::Unconfirmed;
+                        }
+                    } else if live_stop_unconfirmed(eng.evict_ctx_checked(
                         info.gpu,
                         info.group_id,
                         info.id,
                         info.instance,
-                    ))
-                {
-                    return ChannelStop::Unconfirmed;
+                    )) {
+                        return ChannelStop::Unconfirmed;
+                    }
                 }
             }
         }
@@ -4087,6 +4110,143 @@ unsafe fn flush_gpu_cache(node: *mut Node, gpu_id: u32) {
     }
 }
 
+/// Boards whose live NAFLL clocks hwmon samples: the GP102 GTX 1080 Ti and the GP104
+/// GTX 1070 Ti (PMC_BOOT_0 architecture/implementation 0x132 / 0x134).
+#[cfg(not(nv_rs_edu_guest))]
+fn gp10x_clock_board(boot0: u32, pci_device_id: u32) -> bool {
+    matches!(
+        ((boot0 >> 20) & 0x1ff, pci_device_id),
+        (0x132, 0x1b06_10de)
+            | (0x134, 0x1b82_10de)
+            | (0x134, 0x1b80_10de)
+            | (0x136, 0x1c09_10de)
+    )
+}
+
+/// On-demand rate-limited hwmon refresh for pre-GSP GPUs (Maxwell/Pascal/Volta).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
+    unsafe {
+        if RMAPI_NODE_PTR.is_null() || !(*RMAPI_NODE_PTR).gpus.facts(gpu_id)
+            .is_some_and(|f| gp10x_clock_board(f.boot0, f.pci_device_id)) {
+            return;
+        }
+        let pci = (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .map_or(ptr::null_mut(), |e| e.pci);
+        if !pci.is_null() {
+            update_live_telemetry(pci, 0, None, None, None, false);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static GP10X_TELEMETRY: nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetryTable =
+    nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetryTable::new();
+
+/// Publishes validated GP10x PTHERM VID PWM calibration for live BAR0 voltage readback.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp10x_publish_vid_calibration(
+    pci: *mut core::ffi::c_void,
+    period: u32,
+    base_uv: u32,
+    scale_uv: u32,
+) {
+    #[cfg(not(test))]
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        if !pci.is_null() {
+            let gpu_id = nv_rs_pci_gpu_id(pci);
+            if gpu_id != u32::MAX {
+                GP10X_TELEMETRY.publish_vid_calibration(gpu_id, period, base_uv, scale_uv);
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = (pci, period, base_uv, scale_uv);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp10x_clear_vid_calibration(pci: *mut core::ffi::c_void) {
+    #[cfg(not(test))]
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        if !pci.is_null() {
+            let gpu_id = nv_rs_pci_gpu_id(pci);
+            if gpu_id != u32::MAX {
+                GP10X_TELEMETRY.clear(gpu_id);
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = pci;
+    }
+}
+
+/// Publishes live GP10x Boost 3.0 rail voltage, INA3221 board power, and optional SM clock to hwmon.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp10x_publish_power_volt(
+    pci: *mut core::ffi::c_void,
+    volt_uv: u32,
+    power_mw: u32,
+    power_cap_mw: u32,
+    gpc_mhz: Option<u32>,
+) {
+    #[cfg(not(test))]
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+            fn nv_rs_hwmon_set_limits(
+                gpu_id: u32,
+                power_cap_mw: u32,
+                temp_max_c: u32,
+                temp_crit_c: u32,
+            );
+            fn nv_rs_hwmon_update_gp10x_telemetry(
+                gpu_id: u32,
+                power_mw: u32,
+                volt_uv: u32,
+                gpc_mhz: u32,
+            );
+        }
+        if !pci.is_null() {
+            let gpu_id = nv_rs_pci_gpu_id(pci);
+            if gpu_id != u32::MAX {
+                GP10X_TELEMETRY.publish_power_volt(gpu_id, volt_uv, power_mw, power_cap_mw);
+                if power_cap_mw != 0 {
+                    nv_rs_hwmon_set_limits(
+                        gpu_id,
+                        power_cap_mw,
+                        nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_COOLDOWN_DEFAULT_C,
+                        nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_HARD_LATCH_C,
+                    );
+                }
+                nv_rs_hwmon_update_gp10x_telemetry(
+                    gpu_id,
+                    power_mw,
+                    volt_uv,
+                    gpc_mhz.unwrap_or(u32::MAX),
+                );
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = (pci, volt_uv, power_mw, power_cap_mw, gpc_mhz);
+    }
+}
+
+/// Refreshes live per-GPU temperature, NAFLL clocks, HBM2 MCLK, hardware GPU/memory
 /// Publishes the VBIOS version that an activation read (PROM, or the ACPI `_ROM` fallback) as
 /// one unit. `bios_version`, `bios_oem_version` and `bios_version_read` change in one
 /// `nv_rs_rmapi_node_lock` critical section. The procfs `Video BIOS:` line
@@ -4119,15 +4279,12 @@ fn refresh_live_pcie_link_caps(
     facts.pcie_link_caps = (caps.gpu != 0 && caps.gpu_ctrl_status != 0).then_some(caps);
 }
 
-/// Refreshes live per-GPU temperature, clocks, hardware GPU/memory
+
+/// Refreshes live per-GPU temperature, NAFLL clocks, HBM2 MCLK, hardware GPU/memory
 /// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
 ///
 /// # Safety
-/// `pci` is null or a live PCI handle. Caller does not hold the node lock. Blocking
-/// callers hold the RM API lock. Parked runtime ticks use trylock so they can yield
-/// to RM ioctls waiting for the worker.
-#[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
+/// `pci` is null or a live PCI handle.
 pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
     mclk_khz: u32,
@@ -4216,12 +4373,23 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_nvd_khz = khz;
             }
         } else {
+            let gp10x_boot0 = if gp10x_clock_board(f.boot0, f.pci_device_id) {
+                f.boot0
+            } else {
+                0
+            };
             let read_nafll_khz = |reg: u64| -> Option<u32> {
-                nv_rs_core::gpu::nafll_clock::decode_nafll_khz(f.boot0, rd(reg))
+                if gp10x_boot0 != 0 {
+                    nv_rs_core::gpu::gp107_clock_fll::decode_nafll_khz(gp10x_boot0, rd(reg))
+                } else {
+                    nv_rs_core::gpu::nafll_clock::decode_nafll_khz(f.boot0, rd(reg))
+                }
             };
             cur_gpc_khz = read_nafll_khz(0x13_2a58);
             if let Some(khz) = cur_gpc_khz {
                 f.live_gpc_khz = khz;
+            } else if gp10x_boot0 != 0 {
+                f.live_gpc_khz = 0;
             }
             if let Some(khz) = read_nafll_khz(0x13_6458) {
                 f.live_xbar_khz = khz;
@@ -4239,34 +4407,6 @@ pub(crate) unsafe fn update_live_telemetry(
             if !boot_id.is_gp10x() {
                 if let Some(khz) = read_nafll_khz(0x13_6658) {
                     f.live_nvd_khz = khz;
-                }
-            } else if boot_id.boot0_arch == 0x130
-                && ((boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06_10de)
-                    || (boot_id.boot0_impl == 0x4
-                        && matches!(f.pci_device_id, 0x1b82_10de | 0x1b80_10de)))
-                && crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0
-            {
-                // GP102/GP104 REFMPLL/DRAMPLL decode (same registers in both traces), sampled
-                // only while the MCLK switch is opted in.
-                let mux_f0 = rd(0x13_73f0);
-                let ref_coeff = rd(0x13_2024);
-                let ref_sdm = rd(0x13_2034);
-                let dram_coeff = rd(0x13_2004);
-                if (mux_f0 >> 20) != 0xbad
-                    && (ref_coeff >> 20) != 0xbad
-                    && (ref_sdm >> 20) != 0xbad
-                    && (dram_coeff >> 20) != 0xbad
-                {
-                    if let Some(khz) = nv_rs_core::gpu::gp10x_mclk_p0::mclk_khz(
-                        mux_f0,
-                        ref_coeff,
-                        ref_sdm,
-                        dram_coeff,
-                    ) {
-                        if (200_000..=6_500_000).contains(&khz) {
-                            f.live_mclk_khz = khz;
-                        }
-                    }
                 }
             }
         }
@@ -4335,6 +4475,32 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_mclk_khz = 0;
                 f.live_mclk_observed = false;
                 invalidate_hwmon_mem_clk = true;
+                } else if boot_id.boot0_arch == 0x130
+                && ((boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06_10de)
+                    || (boot_id.boot0_impl == 0x4
+                        && matches!(f.pci_device_id, 0x1b82_10de | 0x1b80_10de)))
+                && crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0
+            {
+                // GP102/GP104 REFMPLL/DRAMPLL decode, sampled only while MCLK P0 is opted in.
+                let mux_f0 = rd(0x13_73f0);
+                let ref_coeff = rd(0x13_2024);
+                let ref_sdm = rd(0x13_2034);
+                let dram_coeff = rd(0x13_2004);
+                if (mux_f0 >> 20) != 0xbad
+                    && (ref_coeff >> 20) != 0xbad
+                    && (ref_sdm >> 20) != 0xbad
+                    && (dram_coeff >> 20) != 0xbad
+                {
+                    if let Some(khz) = nv_rs_core::gpu::gp10x_mclk_p0::mclk_khz(
+                        mux_f0, ref_coeff, ref_sdm, dram_coeff,
+                    ) {
+                        if (200_000..=6_500_000).contains(&khz) {
+                            f.live_mclk_khz = khz;
+                            f.live_mclk_observed = true;
+                            mclk_state = nv_rs_core::gpu::telemetry_validity::State::Valid;
+                        }
+                    }
+                }
             }
         }
         f.mclk_state = nv_rs_core::gpu::telemetry_validity::sampled_state(
@@ -4342,6 +4508,12 @@ pub(crate) unsafe fn update_live_telemetry(
             mclk_khz,
             mclk_state,
         );
+        let boost3_scope = gp10x_clock_board(f.boot0, f.pci_device_id);
+        let gp10x_cached = if boost3_scope {
+            Some(GP10X_TELEMETRY.snapshot(gpu_id))
+        } else {
+            None
+        };
         if let Some(uv) = hw_volt_uv {
             if (500_000..=1_500_000).contains(&uv) {
                 f.live_volt_uv = uv;
@@ -4350,19 +4522,22 @@ pub(crate) unsafe fn update_live_telemetry(
             if let Some(uv) = vp.live_volt_uv(&rd) {
                 f.live_volt_uv = uv;
             }
-        } else if cached.vid_period != 0 {
-            let raw_period = rd(u64::from(nv_rs_core::gpu::gp107_voltage::VID_PERIOD_REGISTER));
-            let raw_duty = rd(u64::from(nv_rs_core::gpu::gp107_voltage::VID_DUTY_REGISTER));
-            f.live_volt_uv = nv_rs_core::gpu::gp107_voltage::decode_vid_uv(
-                cached.vid_period,
-                cached.vid_base_uv,
-                cached.vid_scale_uv,
-                raw_period,
-                raw_duty,
-            )
-            .unwrap_or(0);
-        } else if boost3_scope {
-            if (500_000..=1_200_000).contains(&cached.volt_uv) {
+        } else if let Some(cached) = gp10x_cached {
+            if cached.vid_period != 0 {
+                let raw_period = rd(u64::from(
+                    nv_rs_core::gpu::gp107_voltage::VID_PERIOD_REGISTER,
+                ));
+                let raw_duty =
+                    rd(u64::from(nv_rs_core::gpu::gp107_voltage::VID_DUTY_REGISTER));
+                f.live_volt_uv = nv_rs_core::gpu::gp107_voltage::decode_vid_uv(
+                    cached.vid_period,
+                    cached.vid_base_uv,
+                    cached.vid_scale_uv,
+                    raw_period,
+                    raw_duty,
+                )
+                .unwrap_or(0);
+            } else if (500_000..=1_200_000).contains(&cached.volt_uv) {
                 f.live_volt_uv = cached.volt_uv;
             } else if cached.boost3_active {
                 f.live_volt_uv = 0;
@@ -4384,11 +4559,29 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_gpu_util_pct = u;
             u
         };
-        if let Some(mw) = hw_power_mw.filter(|mw| (100..=450_000).contains(mw)) {
+        let gp10x_power = gp10x_cached
+            .map(|cached| cached.power_mw)
+            .filter(|&mw| mw != 0);
+        let eff_power_mw = hw_power_mw.or(gp10x_power);
+        let (min_power, max_power) = if boost3_scope {
+            (5_000, 350_000)
+        } else {
+            (100, 450_000)
+        };
+        if let Some(mw) = eff_power_mw.filter(|mw| (min_power..=max_power).contains(mw)) {
             f.live_power_mw = mw;
         } else {
             f.live_power_mw = 0;
         }
+        let fan_pwm = if let Some(inverted) = f.fan_pwm_inverted {
+            let div = rd(u64::from(nv_rs_core::gpu::fan_cooler::GM107_PWM_DIV_REG));
+            let duty = rd(u64::from(nv_rs_core::gpu::fan_cooler::GM107_PWM_DUTY_REG));
+            let pwm = nv_rs_core::gpu::fan_cooler::decode_gm107_pwm_255(div, duty, inverted);
+            f.live_fan_pwm = pwm;
+            pwm
+        } else {
+            None
+        };
         #[cfg(test)]
         let _ = invalidate_hwmon_mem_clk;
         #[cfg(not(test))]
@@ -4426,6 +4619,24 @@ pub(crate) unsafe fn update_live_telemetry(
                 nv_rs_hwmon_invalidate_mem_clk(gpu_id);
             }
             nv_rs_hwmon_update_sample(gpu_id, &sample);
+            unsafe extern "C" {
+                fn nv_rs_hwmon_update_pwm(gpu_id: u32, pwm: i32);
+                fn nv_rs_hwmon_update_gp10x_telemetry(
+                    gpu_id: u32,
+                    power_mw: u32,
+                    volt_uv: u32,
+                    gpc_mhz: u32,
+                );
+            }
+            if boost3_scope {
+                nv_rs_hwmon_update_gp10x_telemetry(
+                    gpu_id,
+                    f.live_power_mw,
+                    f.live_volt_uv,
+                    f.live_gpc_khz / 1000,
+                );
+            }
+            nv_rs_hwmon_update_pwm(gpu_id, fan_pwm.map_or(-1, i32::from));
         }
     }
 }
@@ -4522,7 +4733,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             main_ctx_size,
             total_vram,
             effective_vram_probed,
+            graphics,
+            golden_image,
         )?;
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .init_pascal_scrub_ce(gpu_id, &node.classes.channels);
         let (_legacy_cursor, legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
@@ -4915,6 +5130,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 return Err(err);
             }
         };
+        if legacy_bar0_vaddr != 0
+            && !crate::rmapi_engine::register_live_gpu_bar0(gpu_id, legacy_bar0_vaddr as u64)
+        {
+            let _ = deactivate_runtime(pci);
+            return Err(-16);
+        }
         let legacy_nvlink_mask = node
             .gpus
             .facts(gpu_id)
@@ -4925,12 +5146,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 .and_then(|engine| engine.uvm_copy_runlists())
                 .unwrap_or([None; 9]),
         );
-        if legacy_bar0_vaddr != 0
-            && !crate::rmapi_engine::register_live_gpu_bar0(gpu_id, legacy_bar0_vaddr as u64)
-        {
-            let _ = deactivate_runtime(pci);
-            return Err(-16);
-        }
         // Keep RM-only activation independent of other GPUs' UVM descriptor exhaustion.
         let _ = crate::uvm_interface_ffi::register_live_legacy_gpu(
             gpu_id,
@@ -4952,12 +5167,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
             return Err(err);
         }
         crate::modeset_ffi::register_live_gpu(gpu_id);
+        let has_pascal_userd_degraded = (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|engine| engine.is_pascal_driver_userd_degraded());
         if has_pascal_userd_bar1 {
             nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
-        } else if (&*ptr::addr_of!(LIVE_ENGINES))
-            .by_gpu(gpu_id)
-            .is_some_and(|engine| engine.is_pascal_driver_userd_degraded())
-        {
+        } else if has_pascal_userd_degraded {
             nv_rs_rmapi_runtime_userd_degraded(gpu_id);
         }
     }
@@ -4972,8 +5187,20 @@ pub(crate) unsafe fn activate_legacy_runtime(
 pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
     unsafe {
         if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            engine.service_interrupts();
+            let mut batch = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
+            let _ = engine.service_interrupts(&mut batch);
         }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_bar1_retained(pci: *mut core::ffi::c_void) -> bool {
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    }
+    unsafe {
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        gpu_id != u32::MAX && (&*ptr::addr_of!(LIVE_ENGINES)).legacy_bar1_retained(gpu_id)
     }
 }
 
@@ -5024,16 +5251,41 @@ fn deactivate_runtime_gpu(gpu_id: u32, engines: &mut LiveEnginePool) -> bool {
 /// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
 #[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
 pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+    unsafe { deactivate_runtime_checked(pci, false) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn deactivate_runtime_checked(
+    pci: *mut core::ffi::c_void,
+    lost: bool,
+) -> Result<(), i32> {
     // SAFETY: The caller holds the RM API lock and provides a live PCI handle. The node lock
     // serializes node and engine access while the RM API lock is released.
     unsafe {
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
             nv_rs_rm_api_unlock();
-            nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
+            unsafe extern "C" {
+                fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
+            }
+            nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
             nv_rs_rmapi_node_lock();
+            if crate::gsp_bringup::has_active_session(gpu_id) {
+                crate::gsp_bringup::teardown_gsp_rm(gpu_id);
+            }
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let gp107 = engines.by_gpu(gpu_id).is_some_and(|engine| engine.has_gp107_graphics());
+            let stopped: Result<(), i32> = if lost {
+                if let Some(engine) = engines.by_gpu_mut(gpu_id) {
+                    engine.active = false;
+                }
+                Err(-19)
+            } else if engines.deactivate_gpu(gpu_id) {
+                Ok(())
+            } else {
+                Err(-5)
+            };
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
@@ -5042,7 +5294,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     &mut KernelOs,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     gpu_id,
-                    false,
+                    lost,
                 );
                 // Release kernel `ioremap_wc` dynamic BAR1 mappings and remove stale dynamic
                 // BAR1 mapping records before hardware teardown reclaims the BAR1 aperture,
@@ -5051,6 +5303,13 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 node.classes
                     .memory
                     .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
+                if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                    facts.video = None;
+                    if gp107 {
+                        facts.gr_fs = None;
+                        facts.gr_pes = None;
+                    }
+                }
             }
             let retired = deactivate_runtime_gpu(gpu_id, &mut *ptr::addr_of_mut!(LIVE_ENGINES));
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host"), not(test)))]

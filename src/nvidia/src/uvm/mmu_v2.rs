@@ -737,6 +737,24 @@ mod tests {
     }
 
     #[test]
+    fn external_mapping_attributes_honors_default_cached_and_overrides() {
+        // Default caching (0) follows the RM object's gpu_cacheable attribute.
+        let (prot, cached) = external_mapping_attributes(1, 0, false, true).unwrap();
+        assert_eq!((prot, cached), (Protection::ReadWriteAtomic, true));
+        // GPU_CACHEABLE_YES coherent sysmem -> VOL=0 (0x05), allowing L2 semaphore hits.
+        assert_eq!(make_pte_4k(0x1_2345_6000, false, prot, cached), 0x1234_5605);
+
+        let (prot, cached) = external_mapping_attributes(1, 0, false, false).unwrap();
+        assert_eq!((prot, cached), (Protection::ReadWriteAtomic, false));
+        // Default sysmem (GPU_CACHEABLE_NO) -> VOL=1 (0x0d).
+        assert_eq!(make_pte_4k(0x1_2345_6000, false, prot, cached), 0x1234_560d);
+
+        // Explicit ForceUncached (1) and ForceCached (2) override default_cached.
+        assert!(!external_mapping_attributes(0, 1, false, true).unwrap().1);
+        assert!(external_mapping_attributes(0, 2, false, false).unwrap().1);
+    }
+
+    #[test]
     fn external_2m_contiguity_and_hoisted_pte_template_match_exact() {
         let mut dmas = [0u64; 512];
         for (k, entry) in dmas.iter_mut().enumerate() {

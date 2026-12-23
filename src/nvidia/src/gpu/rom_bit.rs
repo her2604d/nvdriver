@@ -361,6 +361,27 @@ impl BitClockPtrs {
             Self::V2 { pll_info_ptr, .. } => pll_info_ptr,
         }
     }
+
+    /// Version 2 clocks table pointer (0 for version 1 tokens).
+    pub const fn clocks_table_ptr(&self) -> u32 {
+        match *self {
+            Self::V1 { .. } => 0,
+            Self::V2 {
+                clocks_table_ptr, ..
+            } => clocks_table_ptr,
+        }
+    }
+
+    /// Version 2 clock programming table pointer (0 for version 1 tokens).
+    pub const fn clock_programming_ptr(&self) -> u32 {
+        match *self {
+            Self::V1 { .. } => 0,
+            Self::V2 {
+                clock_programming_ptr,
+                ..
+            } => clock_programming_ptr,
+        }
+    }
 }
 
 /// Decoded BIT `'M'` (`0x4d`) MEMORY token, data version 2.

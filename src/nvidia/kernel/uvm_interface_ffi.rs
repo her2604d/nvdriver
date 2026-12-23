@@ -997,7 +997,7 @@ pub(crate) unsafe fn register_live_gv100(
             fault_ring_size,
             pma_window,
             0,
-        );
+        )
     }
 }
 
@@ -1039,7 +1039,7 @@ pub(crate) unsafe fn register_live_legacy_gpu(
             0,
             pma_window,
             active_nvlink_mask,
-        );
+        )
     }
 }
 
@@ -3318,6 +3318,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         },
                     ) {
                         return st.0;
+                    }
+                    if !is_video && cached {
+                        evict_gpu = Some(vas_gpu_id);
                     }
                 }
             }

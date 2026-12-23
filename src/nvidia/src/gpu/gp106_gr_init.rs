@@ -128,7 +128,7 @@ pub fn read_topology<I: Io>(io: &mut I) -> Result<Topology, NvStatus> {
             pascal.max_tpc_per_ppc = pascal.max_tpc_per_ppc.max(count);
             pascal.min_tpc_per_ppc = pascal.min_tpc_per_ppc.min(count);
         }
-        if seen.count_ones() != tpcs as u32 {
+        if seen.count_ones() != tpcs {
             return Err(GENERIC);
         }
         topology.tpcs[index] = tpcs as u8;

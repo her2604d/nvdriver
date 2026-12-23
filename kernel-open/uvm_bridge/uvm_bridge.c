@@ -18,6 +18,13 @@
 
 #include "nv_uvm_abi.h"
 
+/* Matches `nv_rs_core::gpu::bar0_poll::is_pri_fault_word`: rejects PCIe bus-loss
+ * (`U32_MAX`) and NVIDIA PRI fault words (`0xbad0_0000..=0xbadf_ffff`). */
+static inline bool uvm_bridge_is_pri_fault_word(u32 v)
+{
+	return v == U32_MAX || (v & 0xfff00000u) == 0xbad00000u;
+}
+
 /* Imported from nvidia_rs.ko (all 76 Rust UVM interface handlers). */
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
@@ -439,7 +446,7 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 				for (i = 0; i < 16; i++) {
 					if (pbdma_id & (1u << i)) {
 						u32 pi0 = readl(b + 0x40108 + i * 0x2000);
-						if (pi0 == U32_MAX)
+						if (uvm_bridge_is_pri_fault_word(pi0))
 							continue;
 						if (pi0 & 0x00800000u) {
 							/* Service all 4 PBDMA METHOD/DATA slots using RM's exact

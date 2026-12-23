@@ -6827,13 +6827,11 @@ mod tests {
         let caps106 = reg.query_copy_engines_caps(dev106).unwrap();
         assert_ne!(caps106.copy_engine_caps[0].flags & ce_cap_bits::GRCE, 0);
         assert_eq!(caps106.copy_engine_caps[1].flags, 0);
-        assert_ne!(
-            caps106.copy_engine_caps[2].flags & ce_cap_bits::SYSMEM_READ,
-            0
-        );
+        // GP102..GP108 (`_nv018881rm`): async CE2 reports `0x03e0` (`SYSMEM | P2P`) with
+        // no `SYSMEM_READ`/`SYSMEM_WRITE` direction bits.
         assert_eq!(
-            caps106.copy_engine_caps[2].flags & ce_cap_bits::SYSMEM_WRITE,
-            0
+            caps106.copy_engine_caps[2].flags,
+            ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P
         );
         assert_eq!(caps106.copy_engine_caps[3].flags, 0);
 
@@ -7051,7 +7049,7 @@ mod tests {
             0x0010_60dd,
         ])
         .unwrap();
-        let uuid_gm206 = [0x36; 16];
+        let uuid_gm206 = [0x26; 16];
         let mut gm206 = UvmGpuDescriptor::tesla_v100(uuid_gm206, 0x1401 << 16, 4 * (1 << 30));
         gm206.family = ArchFamily::Maxwell2;
         gm206.gpu_arch = 0x120;

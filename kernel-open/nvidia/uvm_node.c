@@ -188,6 +188,8 @@ u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
 void nv_rs_uvm_fault_poll_stop(void);
+void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val);
+u64 nv_rs_uvm_read64(void *cpu_ptr, u32 offset);
 void nv_rs_uvm_fault_poll_r620(bool on);
 void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                bool coherent, u32 offset, u64 val);
@@ -599,6 +601,8 @@ void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
     struct nv_rs_uvm_cpu_dma_record records[16] = {};
     u32 dead_head;
 
+    if (!dev)
+        return;
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
     dead_head = nv_rs_uvm_dma_detach_dev(dev);
     mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
@@ -610,6 +614,8 @@ void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
         if (!count)
             break;
+        if (!dma_quiesced)
+            continue;
         for (i = 0; i < count; i++) {
             dma_unmap_page(records[i].dev, (dma_addr_t)records[i].dma,
                            PAGE_SIZE, DMA_BIDIRECTIONAL);
@@ -617,7 +623,11 @@ void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
             put_device(records[i].dev);
         }
     }
-    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+}
+
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+{
+    nv_rs_uvm_retire_gpu_dma(dev, true);
 }
 
 void nv_rs_uvm_retire_pci_dma(struct device *dev)

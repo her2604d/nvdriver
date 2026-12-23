@@ -183,7 +183,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_page_structs(token: u64, out: *mut *mut c_void, count: *mut u32) -> u32;
-    fn nv_rs_rmapi_os_flush_gpu_cache();
+    fn nv_rs_rmapi_os_flush_gpu_cache(gpu_id: u32, op_mask: u32) -> i32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
     fn nv_rs_rmapi_os_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
@@ -686,9 +686,9 @@ impl OsMemory for KernelOs {
         status::OK
     }
     /// The node mutex keeps the published GPU alive until eviction completes.
-    fn flush_gpu_cache(&mut self, _gpu: u32) {
+    fn flush_gpu_cache(&mut self, gpu: u32) {
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(_gpu).filter(|g| g.is_gb20x()) {
+        if let Some(g) = crate::ga10x::get(gpu).filter(|g| g.is_gb20x()) {
             use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
             let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
             nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
@@ -696,8 +696,17 @@ impl OsMemory for KernelOs {
                 || now_ns() >= deadline,
             );
         }
-        // SAFETY: no arguments; node mutex held.
-        unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
+        let _ = self.flush_gpu_cache_op(gpu, nv_rs_core::mmu::l2_flush::OP_EVICT_SYSMEM);
+    }
+    /// Executes the requested BAR0 `NV_UFLUSH_*` operations (`op_mask`) with bounded polling.
+    fn flush_gpu_cache_op(&mut self, gpu: u32, op_mask: u32) -> NvStatus {
+        // SAFETY: node mutex held by caller; C helper validates live GPU slot and BAR0 lease.
+        match unsafe { nv_rs_rmapi_os_flush_gpu_cache(gpu, op_mask) } {
+            0 => status::OK,
+            -19 => status::GPU_IS_LOST,
+            -110 => status::TIMEOUT,
+            _ => status::INVALID_STATE,
+        }
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.

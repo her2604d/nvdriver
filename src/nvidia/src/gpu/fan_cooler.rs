@@ -234,6 +234,16 @@ pub const NV_THERM_PWM0: u32 = 0x0002_00e0;
 pub const NV_THERM_PWM1: u32 = 0x0002_00e4;
 /// `NV_PMGR_TACH0` (fan tachometer pulse period register).
 pub const NV_PMGR_TACH0: u32 = 0x0000_e728;
+/// GM107+ PGC6 SCI PWM period/config register (bits 12:0 = period; GP102 = 0x3e8).
+pub const GM107_PWM_DIV_REG: u32 = 0x0010_eb10;
+/// GM107+ PGC6 SCI PWM programmed duty register (bits 12:0 = duty).
+pub const GM107_PWM_DUTY_REG: u32 = 0x0010_eb14;
+/// GM107+ PGC6 SCI PWM status period register (bits 12:0 = actual period).
+pub const GM107_PWM_STATUS_DIV_REG: u32 = 0x0010_eb20;
+/// GM107+ PGC6 SCI PWM status duty register (bits 12:0 = actual duty).
+pub const GM107_PWM_STATUS_DUTY_REG: u32 = 0x0010_eb24;
+pub const GM107_PWM_MASK: u32 = 0x1fff;
+pub const GP102_EXPECTED_PWM_PERIOD: u32 = 0x03e8;
 
 /// GT215-GM107 PMGR tachometer control (bit 0 = enabled) and edge-count registers.
 pub const GT215_TACH_CTRL_REG: u32 = 0x0000_e720;
