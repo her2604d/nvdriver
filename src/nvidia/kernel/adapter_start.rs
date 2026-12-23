@@ -2001,8 +2001,11 @@ fn wait_gen2_link_settled<R: nv_rs_core::gpu::registers::RegisterIo>(
 /// bring-up refuses and teardown/the next open retries it.
 /// Bring-up note `NOTE_LEGACY_PCIE_GEN2_UNLOCK` values: 1 latch/pre-read failure,
 /// 2 already declared (nothing to do), 3 target request/retrain failed, 4 settle timeout,
-/// 5 restore confirmed, 6 unresolved identity (fail closed), 8 upstream bridge cannot
-/// declare Gen2 (max link speed below 5.0 GT/s or unreadable), high word set for a cleanup
+/// 5 restore confirmed, 6 unresolved identity (fail closed), 7 waiting Gen2 record
+/// of this card at another address not verified restored (fail closed), 8 upstream
+/// bridge cannot declare Gen2 (max link speed below 5.0 GT/s or unreadable), 9
+/// waiting record retired on verified card-side readback but its recorded bridge
+/// target could not be verified on the current bridge, high word set for a cleanup
 /// error status (`0x0010_0000 | errno`); success packs tag bit 16 + speed + width.
 #[inline(never)]
 fn apply_opt_in_pcie_gen2_unlock(
@@ -2158,15 +2161,16 @@ pub(crate) fn restore_gen2_record_with_io<R: nv_rs_core::gpu::registers::Registe
     if unsafe { nv_rs_pci_upstream_bridge_key(pci) } != retained.upstream_key {
         return false;
     }
-    if nv_rs_core::gpu::pcie_bif::restore_gen2_unlock(io, &retained.backup).is_err() {
-        return false;
-    }
+    // The saved link targets are restored even when the BAR0 readback failed: an
+    // upstream port must not keep the opt-in target for a later occupant. Both steps
+    // must be confirmed before the caller may clear the record.
+    let bar0_ok = nv_rs_core::gpu::pcie_bif::restore_gen2_unlock(io, &retained.backup).is_ok();
     // SAFETY: `pci` is the lease's live PCI token; the helper only writes the PCIe capability/TLS words it validates.
     // The captured pair is restored as it was captured (no new-request bridge cap clamp).
-    if unsafe {
+    let tls_ok = unsafe {
         nv_rs_pci_link_restore_target_and_retrain(pci, retained.gpu_tls, retained.upstream_tls)
-    } != 0
-    {
+    } == 0;
+    if !bar0_ok || !tls_ok {
         return false;
     }
     if wait_gen2_link_settled(io, retained.orig_speed).is_none() {
@@ -2541,9 +2545,24 @@ fn boot_maxwell_pascal_pre_gsp(
     // was captured at another PCI address can never be adopted by exact link. Retire
     // it (releasing its pin) only when the card's own BAR0 declaration readback,
     // recorded targets and settled link prove the obligation is already gone; an
-    // address mismatch alone is never treated as restoration. Independent of
+    // address mismatch alone is never treated as restoration. If a record of this
+    // card is still unrestored the open fails closed (same stance as an unresolved
+    // identity); a restored card whose recorded bridge cannot be verified is
+    // retired on the card-side proof and the bridge is reported. Independent of
     // `pcie_gen2_unlock`.
-    let _ = guard.retire_pcie_gen2_recovery_if_gone();
+    match guard.retire_pcie_gen2_recovery_if_gone() {
+        crate::gpu::Gen2RetireVerdict::CardUnrestored => {
+            restore_prior_memory_tuning(pci, lease, &mut guard);
+            // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 7) };
+            return Err(-5);
+        }
+        crate::gpu::Gen2RetireVerdict::BridgeUnverifiable => {
+            // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 9) };
+        }
+        _ => {}
+    }
     let owner_slot = crate::gpu_registry::key_for(lease)?.index() as usize;
     PascalFlushOwnerStore::prepare(owner_slot, &mut guard)?;
     let page = match PascalFlushPage::allocate(owner_slot, &mut guard) {
@@ -3097,8 +3116,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // A waiting, module-pinned Gen2 recovery record of this card's verified DSN that
     // was captured at another PCI address can never be adopted by exact link; retire
     // it only once the card's own state proves the obligation is already gone (see
-    // the inner path above; an address mismatch alone is never restoration).
-    let _ = guard.retire_pcie_gen2_recovery_if_gone();
+    // the inner path above; an address mismatch alone is never restoration). An
+    // unrestored record of this card fails the open closed.
+    match guard.retire_pcie_gen2_recovery_if_gone() {
+        crate::gpu::Gen2RetireVerdict::CardUnrestored => {
+            restore_prior_memory_tuning(pci, lease, &mut guard);
+            // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 7) };
+            return Err(-5);
+        }
+        crate::gpu::Gen2RetireVerdict::BridgeUnverifiable => {
+            // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 9) };
+        }
+        _ => {}
+    }
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
@@ -4320,7 +4352,11 @@ mod gen2_restore_tests {
             retained
         ));
         assert_eq!(io.priv_misc1 & (1 << 15), 1 << 15);
-        assert_eq!(link_calls(), 0);
+        // The saved link targets are still restored even though the BAR0 readback
+        // failed: an upstream port must not keep the opt-in target for a later
+        // occupant. The record stays pending because BAR0 did not confirm.
+        assert_eq!(link_calls(), 1);
+        assert_eq!(restore_calls(), 1);
 
         // Fault injection B (TLS): BAR0 restore succeeds and the link already reports the
         // saved Gen1 speed, but the TLS readback mismatch is reported -> not confirmed.
