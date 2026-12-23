@@ -831,6 +831,9 @@ struct nv_rs_rmapi_gpu_node {
     bool wb_ho_tracked;
     bool pascal_userd_gpu;
     bool userd_runtime_live;
+    bool userd_degraded_live;
+    bool pascal_bar1_identity_exposed;
+    u32 pascal_bar1_identity_inflight;
     bool userd_pm_lost;
     bool dyn_bar1_runtime_live;
     bool dyn_bar1_pm_lost;
@@ -9932,12 +9935,79 @@ u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descript
  * Volta USERD) are rounded to enclosing pages for remap_pfn_range while returning the exact
  * BAR1 physical offset to the caller. *owner is the owner token of the file that holds the
  * context, from the same fget: Rust keeps the frames until that file is released. */
+/* Admits a non-revocable BAR1 identity mapping/export on a Pascal USERD GPU only
+ * while degraded admission is live, holding an in-flight refcount until completion
+ * so concurrent activation cannot reprogram BAR1_BLOCK before the latch is set.
+ * Returns 0 (not tracked), 1 (admitted; caller must call end()), or -1 (blocked). */
+static int nv_rs_pascal_begin_bar1_identity(int gpu, unsigned int *generation_out)
+{
+    unsigned long flags;
+    int tok = 0;
+
+    if (!nv_rs_runtime_engines())
+        return 0;
+    if (gpu < 0 || gpu >= NV_RS_RMAPI_MAX_GPUS)
+        return -1;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (nv_rs_rmapi_gpu_nodes[gpu].pascal_userd_gpu) {
+        if (!nv_rs_rmapi_gpu_nodes[gpu].live ||
+            !nv_rs_rmapi_gpu_nodes[gpu].userd_degraded_live ||
+            nv_rs_rmapi_gpu_nodes[gpu].pascal_bar1_identity_inflight == U32_MAX) {
+            tok = -1;
+        } else {
+            nv_rs_rmapi_gpu_nodes[gpu].pascal_bar1_identity_inflight++;
+            *generation_out = nv_rs_rmapi_gpu_nodes[gpu].generation;
+            tok = 1;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return tok;
+}
+
+void nv_rs_pascal_end_bar1_identity(int gpu, unsigned int generation, bool succeeded)
+{
+    unsigned long flags;
+
+    if (gpu < 0 || gpu >= NV_RS_RMAPI_MAX_GPUS)
+        return;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (nv_rs_rmapi_gpu_nodes[gpu].live &&
+        nv_rs_rmapi_gpu_nodes[gpu].generation == generation) {
+        if (succeeded)
+            nv_rs_rmapi_gpu_nodes[gpu].pascal_bar1_identity_exposed = true;
+        if (nv_rs_rmapi_gpu_nodes[gpu].pascal_bar1_identity_inflight)
+            nv_rs_rmapi_gpu_nodes[gpu].pascal_bar1_identity_inflight--;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+/* Transfers an active Pascal BAR1 identity token onto a pending dma-buf fd so
+ * exposure commits only when nv_rs_dmabuf_publish_fd() actually delivers the fd;
+ * aborts (or immediate append updates to an already-visible fd) end immediately. */
+static void nv_rs_pascal_finish_pending_bar1_identity(struct nv_rs_dmabuf_pending *pending,
+                                                      int gpu, unsigned int gen, int tok,
+                                                      bool transfer_to_pending,
+                                                      bool succeeded)
+{
+    if (tok <= 0)
+        return;
+    if (transfer_to_pending && succeeded) {
+        pending->bar1_id_gpu = gpu;
+        pending->bar1_id_gen = gen;
+        pending->bar1_id_tok = tok;
+    } else {
+        nv_rs_pascal_end_bar1_identity(gpu, gen, succeeded);
+    }
+}
+
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
                              u64 *address, u64 *owner)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
     u64 aligned_off, aligned_len, io_phys = 0, user_addr = 0;
+    unsigned int bar1_id_gen = 0;
+    int bar1_id_tok = 0;
     u32 status = 0;
     if (!address || !owner || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
@@ -9954,8 +10024,8 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
-        /* Do not create an identity-window mapping before or after BAR1 takeover. */
+    } else if ((bar1_id_tok = nv_rs_pascal_begin_bar1_identity(context->gpu, &bar1_id_gen)) < 0) {
+        /* Do not create an identity-window mapping unless BAR1 takeover is safely inactive. */
         status = 0x56; /* NV_ERR_NOT_SUPPORTED */
     } else if (nv_rs_dyn_bar1_file_busy(context)) {
         status = NV_RS_STATUS_STATE_IN_USE;
@@ -9979,6 +10049,8 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         else
             status = NV_RS_STATUS_NO_MEMORY;
     }
+    if (bar1_id_tok > 0)
+        nv_rs_pascal_end_bar1_identity(context->gpu, bar1_id_gen, status == 0);
     fput(target);
     return status;
 }
@@ -10075,6 +10147,8 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
     struct nv_rs_rmapi_file *context;
     struct nv_rs_io_scatter *sc = NULL;
     u64 total_aligned = 0, first_user_addr = 0;
+    unsigned int bar1_id_gen = 0;
+    int bar1_id_tok = 0;
     u32 status;
 
     if (!address || !owner || !extents || count == 0 || count > 65536)
@@ -10088,17 +10162,20 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
+    bar1_id_tok = nv_rs_pascal_begin_bar1_identity(context->gpu, &bar1_id_gen);
+    if (bar1_id_tok < 0) {
+        fput(target);
+        return 0x56; /* NV_ERR_NOT_SUPPORTED */
+    }
     if (nv_rs_dyn_bar1_file_busy(context)) {
-        fput(target);
-        return NV_RS_STATUS_STATE_IN_USE;
-    }
-    if (!context->owner) {
+        status = NV_RS_STATUS_STATE_IN_USE;
+    } else if (!context->owner) {
         /* No owner token: nothing could key the pin, so no record is made. */
-        fput(target);
-        return NV_RS_STATUS_INVALID_STATE;
+        status = NV_RS_STATUS_INVALID_STATE;
+    } else {
+        status = nv_rs_build_bar1_scatter(context, bar1_base, extents, count, &sc,
+                                          &total_aligned, &first_user_addr);
     }
-    status = nv_rs_build_bar1_scatter(context, bar1_base, extents, count, &sc,
-                                      &total_aligned, &first_user_addr);
     if (status == 0) {
         int rc;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -10114,6 +10191,8 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
             status = NV_RS_STATUS_NO_MEMORY;
         }
     }
+    if (bar1_id_tok > 0)
+        nv_rs_pascal_end_bar1_identity(context->gpu, bar1_id_gen, status == 0);
     if (sc)
         kvfree(sc);
     fput(target);
@@ -10698,6 +10777,7 @@ void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost)
 
         if (node->live && node->gpu_id == gpu_id) {
             node->userd_runtime_live = false;
+            node->userd_degraded_live = false;
             node->userd_pm_lost |= pm_lost;
         }
     }
@@ -10711,9 +10791,8 @@ void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost)
     nv_rs_rmapi_revoke_dyn_bar1_runtime(gpu_id, pm_lost);
 }
 
-/* Only a successful runtime activation opens admission. PM resume clears the
- * lost latch after BAR0 verification, but does not publish an old runtime. */
-void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
+static void nv_rs_rmapi_set_runtime_userd_state(u32 gpu_id, bool verified_pm_resume,
+                                                bool degraded)
 {
     unsigned long flags;
     int i;
@@ -10730,14 +10809,50 @@ void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
             node->dyn_bar1_pm_lost = false;
         if (!node->pascal_userd_gpu)
             continue;
-        if (verified_pm_resume)
+        if (verified_pm_resume) {
             node->userd_pm_lost = false;
-        else if (!node->userd_pm_lost)
-            node->userd_runtime_live = true;
+        } else if (!node->userd_pm_lost) {
+            node->userd_runtime_live = !degraded;
+            node->userd_degraded_live = degraded;
+        }
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     mutex_unlock(&nv_rs_rmapi_userd_lock);
     mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
+}
+
+/* Only a successful runtime activation opens admission. PM resume clears the
+ * lost latch after BAR0 verification, but does not publish an old runtime. */
+void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
+{
+    nv_rs_rmapi_set_runtime_userd_state(gpu_id, verified_pm_resume, false);
+}
+
+/* Degraded runtime activation (no BAR1 USERD takeover) keeps dedicated USERD
+ * closed while admitting caller-owned identity BAR1 mappings until teardown. */
+void nv_rs_rmapi_runtime_userd_degraded(u32 gpu_id)
+{
+    nv_rs_rmapi_set_runtime_userd_state(gpu_id, false, true);
+}
+
+bool nv_rs_rmapi_pascal_bar1_identity_exposed(u32 gpu_id)
+{
+    unsigned long flags;
+    bool exposed = false;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        const struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (node->live && node->gpu_id == gpu_id &&
+            (node->pascal_bar1_identity_exposed || node->pascal_bar1_identity_inflight != 0)) {
+            exposed = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return exposed;
 }
 
 /* Returns the init-namespace TGID (stable across PID namespaces) for TSG nice tracking. */
@@ -11357,7 +11472,9 @@ static u32 nv_rs_dmabuf_resolve_one(u64 owner, u64 control_owner, bool admin, u3
                                     u32 h_memory, u64 offset, u64 size,
                                     struct nv_rs_dmabuf_extents *e, struct pci_dev **pdev,
                                     struct nv_rs_dmabuf_resolved *res,
-                                    struct nv_rs_dmabuf_pin *pin)
+                                    struct nv_rs_dmabuf_pin *pin,
+                                    int *bar1_id_gpu, unsigned int *bar1_id_gen,
+                                    int *bar1_id_tok)
 {
     resource_size_t bar1_start, bar1_len;
     struct pci_dev *gpu_pdev;
@@ -11389,8 +11506,15 @@ static u32 nv_rs_dmabuf_resolve_one(u64 owner, u64 control_owner, bool admin, u3
         !nv_rs_rmapi_gpu_nodes[res->gpu_minor].pdev)
         goto unpin;
     st = 0x00000056u; /* NV_ERR_NOT_SUPPORTED: BAR1 may be reprogrammed under the export */
-    if (nv_rs_rmapi_gpu_nodes[res->gpu_minor].pascal_userd_gpu && nv_rs_runtime_engines())
-        goto unpin;
+    if (*bar1_id_tok == 0) {
+        int tok = nv_rs_pascal_begin_bar1_identity(res->gpu_minor, bar1_id_gen);
+        if (tok < 0)
+            goto unpin;
+        if (tok > 0) {
+            *bar1_id_gpu = (int)res->gpu_minor;
+            *bar1_id_tok = tok;
+        }
+    }
     gpu_pdev = nv_rs_rmapi_gpu_nodes[res->gpu_minor].pdev;
     st = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT: cross-GPU mix */
     if (*pdev && *pdev != gpu_pdev)
@@ -11473,6 +11597,8 @@ int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 
     bool admin = capable(CAP_SYS_ADMIN);
     bool woken = false;
     u64 owner, control_owner = 0;
+    unsigned int bar1_id_gen = 0;
+    int bar1_id_gpu = -1, bar1_id_tok = 0;
     u32 st;
     int fd;
 
@@ -11497,7 +11623,7 @@ retry:
     if (context->control)
         control_owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
     st = nv_rs_dmabuf_resolve_one(owner, control_owner, admin, h_client, h_memory, offset, size,
-                                  &e, &pdev, &res, &pin);
+                                  &e, &pdev, &res, &pin, &bar1_id_gpu, &bar1_id_gen, &bar1_id_tok);
     if (st == 0) {
         dmabuf = nv_rs_dmabuf_export_create(pdev, res.client_owner, h_client, res.gpu_id, 1,
                                             size, allow_mmap, e.ext, e.count, &pin, 1);
@@ -11524,10 +11650,14 @@ unlocked:
     fput(rm_file);
     nv_rs_dmabuf_extents_free(&e);
     if (st != 0) {
+        if (bar1_id_tok > 0)
+            nv_rs_pascal_end_bar1_identity(bar1_id_gpu, bar1_id_gen, false);
         *status_out = st;
         return -EINVAL;
     }
     fd = nv_rs_dmabuf_reserve_fd(pending, dmabuf);
+    nv_rs_pascal_finish_pending_bar1_identity(pending, bar1_id_gpu, bar1_id_gen, bar1_id_tok,
+                                              true, fd >= 0);
     *status_out = fd >= 0 ? 0 : nv_rs_errno_to_nv_status(fd);
     return fd;
 }
@@ -11550,6 +11680,8 @@ static noinline int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t
     u32 gpu_id = 0, gpu_minor = 0, i;
     u64 client_owner = 0, control_owner = 0;
     struct nv_rs_pci_pm_hold wake = {};
+    unsigned int bar1_id_gen = 0;
+    int bar1_id_gpu = -1, bar1_id_tok = 0;
     bool admin = capable(CAP_SYS_ADMIN);
     bool woken = false;
 
@@ -11594,6 +11726,13 @@ static noinline int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t
         /* A raw export could outlive a reprogramming of the aperture. */
         if (pdev && nv_rs_rmapi_gpu_nodes[gpu].pascal_userd_gpu && nv_rs_runtime_engines())
             pdev = NULL;
+        if (pdev && export_size > 0) {
+            bar1_id_tok = nv_rs_pascal_begin_bar1_identity(gpu, &bar1_id_gen);
+            if (bar1_id_tok < 0)
+                pdev = NULL;
+            else if (bar1_id_tok > 0)
+                bar1_id_gpu = gpu;
+        }
         if (pdev) {
             pci_dev_get(pdev);
             owner = nv_rs_rmapi_gpu_nodes[gpu].owner;
@@ -11621,6 +11760,8 @@ static noinline int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t
         }
         if (owner)
             nv_rs_rmapi_start_done(&nv_rs_rmapi_gpu_nodes[gpu]);
+        nv_rs_pascal_finish_pending_bar1_identity(pending, bar1_id_gpu, bar1_id_gen, bar1_id_tok,
+                                                  true, status == 0);
         if (pdev)
             pci_dev_put(pdev);
         goto reply;
@@ -11664,7 +11805,8 @@ retry:
         memcpy(&size_i, top + 1576 + (size_t)i * 8, sizeof(size_i));
 
         status = nv_rs_dmabuf_resolve_one(context->owner, control_owner, admin, h_client, h_mem,
-                                          off_i, size_i, &ext, &pdev, &res, &pins[num_pins]);
+                                          off_i, size_i, &ext, &pdev, &res, &pins[num_pins],
+                                          &bar1_id_gpu, &bar1_id_gen, &bar1_id_tok);
         if (status != 0)
             break;
         num_pins++;
@@ -11725,6 +11867,8 @@ unlocked:
         else
             status = nv_rs_errno_to_nv_status(res_fd);
     }
+    nv_rs_pascal_finish_pending_bar1_identity(pending, bar1_id_gpu, bar1_id_gen, bar1_id_tok,
+                                              new_buf != NULL, status == 0);
     kfree(pins);
     nv_rs_dmabuf_extents_free(&ext);
 
@@ -13737,11 +13881,15 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic_set(&node->tensor_fp32_rate, 0);
         atomic_set(&node->gcx_support, 0);
         atomic_set(&node->rtd3_enabled, 0);
-        /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
+        /* GP100/GP104/GP106 use a dedicated BAR1 root in the opt-in legacy runtime. */
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
-                                (desc->boot0 >> 20 & 0x1ff) == 0x134;
+                                (desc->boot0 >> 20 & 0x1ff) == 0x134 ||
+                                (desc->boot0 >> 20 & 0x1ff) == 0x136;
         added_gsp_gpu = nv_rs_wb_ho_track_gpu_node_locked(node, desc->boot0);
         node->userd_runtime_live = false;
+        node->userd_degraded_live = false;
+        node->pascal_bar1_identity_exposed = false;
+        node->pascal_bar1_identity_inflight = 0;
         node->userd_pm_lost = false;
         node->dyn_bar1_runtime_live = false;
         node->dyn_bar1_pm_lost = false;
@@ -13767,6 +13915,9 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->live = false;
         dropped_wb_ho = nv_rs_wb_ho_take_gpu_node_locked(node, &dropped_gsp_gpu);
         node->userd_runtime_live = false;
+        node->userd_degraded_live = false;
+        node->pascal_bar1_identity_exposed = false;
+        node->pascal_bar1_identity_inflight = 0;
         node->dyn_bar1_runtime_live = false;
         node->dyn_bar1_pm_lost = false;
         node->dyn_bar1_configured = false;
@@ -14080,6 +14231,10 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_gpu_nodes[minor].live = false;
         dropped_wb_ho = nv_rs_wb_ho_take_gpu_node_locked(&nv_rs_rmapi_gpu_nodes[minor],
                                                          &dropped_gsp_gpu);
+        nv_rs_rmapi_gpu_nodes[minor].userd_runtime_live = false;
+        nv_rs_rmapi_gpu_nodes[minor].userd_degraded_live = false;
+        nv_rs_rmapi_gpu_nodes[minor].pascal_bar1_identity_exposed = false;
+        nv_rs_rmapi_gpu_nodes[minor].pascal_bar1_identity_inflight = 0;
         nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_runtime_live = false;
         nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_configured = false;
         nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_static_end = 0;

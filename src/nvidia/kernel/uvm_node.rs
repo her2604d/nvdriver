@@ -3171,13 +3171,13 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;
             for i in 0..pages {
-                if !tree.map_page_4k(
-                    va + i * PAGE_4K,
+                let pte = mmu_v2::make_pte_4k(
                     phys + i * PAGE_4K,
                     true,
                     Protection::ReadWriteAtomic,
                     true,
-                ) {
+                ) | mmu_v2::PTE_PRIVILEGE_TRUE;
+                if !tree.write_pte_4k(va + i * PAGE_4K, pte) {
                     for j in 0..i {
                         tree.unmap_page_4k(va + j * PAGE_4K);
                     }

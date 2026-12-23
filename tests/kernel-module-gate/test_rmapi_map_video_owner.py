@@ -93,6 +93,50 @@ class TestMapVideoOwner(unittest.TestCase):
                     f"{name} must resolve the file descriptor with a single fget() (found {len(fgets)})",
                 )
 
+    def test_pascal_bar1_identity_guard_admits_degraded_and_latches_exposure(self):
+        for name in MAPS:
+            with self.subTest(name=name):
+                body = c_body(self.src, name)
+                self.assertIn("nv_rs_pascal_begin_bar1_identity(context->gpu", body)
+                self.assertIn("nv_rs_pascal_end_bar1_identity(context->gpu", body)
+
+        begin_body = c_body(self.src, "nv_rs_pascal_begin_bar1_identity")
+        self.assertIn("pascal_userd_gpu", begin_body)
+        self.assertIn("!nv_rs_rmapi_gpu_nodes[gpu].userd_degraded_live", begin_body)
+        self.assertIn("pascal_bar1_identity_inflight++", begin_body)
+
+        end_body = c_body(self.src, "nv_rs_pascal_end_bar1_identity")
+        self.assertIn("pascal_bar1_identity_exposed = true;", end_body)
+        self.assertIn("pascal_bar1_identity_inflight--", end_body)
+
+        exposed_body = c_body(self.src, "nv_rs_rmapi_pascal_bar1_identity_exposed")
+        self.assertIn("pascal_bar1_identity_exposed", exposed_body)
+        self.assertIn("pascal_bar1_identity_inflight", exposed_body)
+
+        revoke_body = c_body(self.src, "nv_rs_rmapi_revoke_runtime_userd")
+        self.assertIn("node->userd_degraded_live = false;", revoke_body)
+        self.assertNotIn("pascal_bar1_identity_exposed", revoke_body)
+        self.assertNotIn("pascal_bar1_identity_inflight", revoke_body)
+
+        rmapi_rs = (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8")
+        self.assertIn("nv_rs_rmapi_pascal_bar1_identity_exposed(gpu_id)", rmapi_rs)
+        self.assertIn("nv_rs_rmapi_runtime_userd_degraded(gpu_id)", rmapi_rs)
+
+        dmabuf_c = strip_comments(
+            (ROOT / "kernel-open/nvidia/dmabuf_p2p.c").read_text(encoding="utf-8")
+        )
+        publish_body = c_body(dmabuf_c, "nv_rs_dmabuf_publish_fd")
+        delivered_branch, failed_branch = publish_body.split("} else {", 1)
+        self.assertIn("if (delivered)", delivered_branch)
+        self.assertIn(
+            "nv_rs_pascal_end_bar1_identity(pending->bar1_id_gpu, pending->bar1_id_gen, true)",
+            delivered_branch,
+        )
+        self.assertIn(
+            "nv_rs_pascal_end_bar1_identity(pending->bar1_id_gpu, pending->bar1_id_gen, false)",
+            failed_branch,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

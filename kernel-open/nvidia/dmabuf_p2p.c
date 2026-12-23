@@ -840,10 +840,18 @@ void nv_rs_dmabuf_publish_fd(struct nv_rs_dmabuf_pending *pending, bool delivere
     if (!pending->dmabuf)
         return;
     if (delivered) {
+        if (pending->bar1_id_tok > 0) {
+            nv_rs_pascal_end_bar1_identity(pending->bar1_id_gpu, pending->bar1_id_gen, true);
+            pending->bar1_id_tok = 0;
+        }
         fd_install(pending->fd, pending->dmabuf->file);
     } else {
         put_unused_fd(pending->fd);
         dma_buf_put(pending->dmabuf);
+        if (pending->bar1_id_tok > 0) {
+            nv_rs_pascal_end_bar1_identity(pending->bar1_id_gpu, pending->bar1_id_gen, false);
+            pending->bar1_id_tok = 0;
+        }
     }
     pending->dmabuf = NULL;
 }
