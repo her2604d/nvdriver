@@ -8631,14 +8631,16 @@ impl LiveEngine {
             None => match self
                 .pci_read32_checked(u64::from(nv_rs_core::fifo::init::PBDMA_COUNT_REG))
             {
-                Ok(word) if word != u32::MAX => {
-                    if is_pri_fault_word(word) {
-                        0
-                    } else {
-                        (word & 0xff).min(nv_rs_core::fifo::init::MAX_PBDMAS)
-                    }
+                Ok(word) if word != u32::MAX && !is_pri_fault_word(word) => {
+                    (word & 0xff).min(nv_rs_core::fifo::init::MAX_PBDMAS)
                 }
-                _ => return PfifoPollOutcome::Deferred,
+                _ => {
+                    return if pci_is_removed(self.pci) {
+                        PfifoPollOutcome::Deferred
+                    } else {
+                        PfifoPollOutcome::RetryableIoError
+                    };
+                }
             },
         };
         let mut checked_io = IrqCheckedIo(self.pci);
@@ -27958,7 +27960,7 @@ mod tests {
             fn fixture_mmio_fail_read(offset: u64);
             fn fixture_mmio_writes() -> u32;
         }
-        let writes = |fails: bool| {
+        let run = |fails: bool| {
             // SAFETY: the unit tests run one at a time; this closure owns the fixture device and
             // disables the register map before it returns.
             unsafe {
@@ -27971,16 +27973,59 @@ mod tests {
                 let mut eng = LiveEngine::new();
                 eng.pci = fixture_pci_create();
                 eng.arch_mode = EngineArchMode::VoltaGv100;
-                eng.clear_pfifo_pbdma_intrs();
+                let outcome = eng.clear_pfifo_pbdma_intrs_outcome(None);
                 let writes = fixture_mmio_writes();
                 let pci = core::mem::replace(&mut eng.pci, core::ptr::null_mut());
                 fixture_mmio_disable();
                 assert_eq!(fixture_pci_close(pci), 0);
-                writes
+                (outcome, writes)
             }
         };
-        assert_ne!(writes(false), 0);
-        assert_eq!(writes(true), 0);
+        let (_, ok_writes) = run(false);
+        assert_ne!(ok_writes, 0);
+        let (fail_outcome, fail_writes) = run(true);
+        assert_eq!(fail_outcome, PfifoPollOutcome::RetryableIoError);
+        assert_eq!(fail_writes, 0);
+    }
+
+    #[test]
+    fn pbdma_count_pri_fault_and_all_ones_report_retryable_io_error_without_writes() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        for bad_word in [0xbadf_0100u32, u32::MAX] {
+            mock.with(|m| {
+                m.plain_regs.insert(0x2004, bad_word);
+                m.plain_regs.insert(0x2100, 0x100);
+                m.plain_regs.insert(pbdma_reg(0, 0x108), 0x0100_0000);
+                m.reg_writes.clear();
+            });
+            assert_eq!(
+                eng.clear_pfifo_pbdma_intrs_outcome(None),
+                PfifoPollOutcome::RetryableIoError,
+                "unreadable 0x2004 word {bad_word:#x} must report RetryableIoError"
+            );
+            assert!(
+                mock.with(|m| m.reg_writes.is_empty()),
+                "unreadable 0x2004 word {bad_word:#x} must perform zero MMIO writes"
+            );
+        }
+        // Valid zero count still clears 0x2100 and completes cleanly.
+        mock.with(|m| {
+            m.plain_regs.insert(0x2004, 0);
+            m.plain_regs.insert(0x2100, 0x100);
+            m.reg_writes.clear();
+        });
+        assert_eq!(
+            eng.clear_pfifo_pbdma_intrs_outcome(None),
+            PfifoPollOutcome::Complete,
+            "valid 0x2004 == 0 must still complete cleanly"
+        );
+        assert!(
+            mock.with(|m| m.reg_writes.contains(&(0x2100, 0x100))),
+            "valid 0x2004 == 0 must still acknowledge 0x2100"
+        );
     }
 
     #[test]

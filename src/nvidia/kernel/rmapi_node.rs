@@ -4011,7 +4011,7 @@ unsafe fn finish_runtime_activation(
                 fault_ring_size,
                 pma_window,
             );
-            if let Err(err) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).arm_runtime_irq(gpu_id) {
+            if let Err(err) = arm_runtime_irq_locked(gpu_id) {
                 let _ = deactivate_runtime(pci);
                 return Err(err);
             }
@@ -4021,6 +4021,18 @@ unsafe fn finish_runtime_activation(
         flush_gpu_cache(node_ptr, gpu_id);
     }
     Ok(())
+}
+
+/// Arms runtime interrupts for `gpu_id` under `nv_rs_rmapi_node_lock` and drops the guard
+/// before returning so failure callers can invoke `deactivate_runtime` without nesting locks.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn arm_runtime_irq_locked(gpu_id: u32) -> Result<(), i32> {
+    // SAFETY: Caller holds `nv_rs_rm_api_lock` and has released `nv_rs_rmapi_node_lock`.
+    // Re-acquiring `RmapiNodeLockGuard` serializes mutable access to `LIVE_ENGINES`.
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).arm_runtime_irq(gpu_id)
+    }
 }
 
 /// Flushes cached RM responses after publication. Caller holds the RM API lock and passes the live node.
@@ -4797,7 +4809,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),
         );
-        if let Err(err) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).arm_runtime_irq(gpu_id) {
+        if let Err(err) = arm_runtime_irq_locked(gpu_id) {
             let _ = deactivate_runtime(pci);
             return Err(err);
         }

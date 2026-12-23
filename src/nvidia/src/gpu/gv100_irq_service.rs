@@ -1880,16 +1880,21 @@ impl StormGuardedServicer {
         // interrupt arriving after its leaf already drained to 0 within remaining budget.
         let mut remaining = Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
         let mut used_pgraph_ex_grace = false;
+        let mut recheck_pfifo_err: Option<NvStatus> = None;
         loop {
-            self.evaluate_remaining_pfifo(
-                io,
-                outcome,
-                sink,
-                &mut remaining,
-                &mut pfifo_drained,
-                &mut pfifo_deferred_for_batch,
-                &mut pfifo_budget,
-            )?;
+            if recheck_pfifo_err.is_none()
+                && let Err(e) = self.evaluate_remaining_pfifo(
+                    io,
+                    outcome,
+                    sink,
+                    &mut remaining,
+                    &mut pfifo_drained,
+                    &mut pfifo_deferred_for_batch,
+                    &mut pfifo_budget,
+                )
+            {
+                recheck_pfifo_err = Some(e);
+            }
             if (remaining & PMC_BIT_PGRAPH) != 0 {
                 if pgraph_deferred_for_batch {
                     remaining &= !PMC_BIT_PGRAPH;
@@ -1940,6 +1945,9 @@ impl StormGuardedServicer {
                 }
             }
             break;
+        }
+        if let Some(e) = recheck_pfifo_err {
+            return Err(e);
         }
         self.pgraph_ex_deferred = used_pgraph_ex_grace;
         if remaining != 0 {
@@ -5579,6 +5587,79 @@ mod tests {
         assert_eq!(
             summary2.fatal_xid_code(),
             Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
+        );
+    }
+
+    #[test]
+    fn recheck_pfifo_error_still_completes_independent_pgraph_recheck() {
+        struct RecheckGpu {
+            pmc_reads: usize,
+            pfifo_reads: usize,
+            pgraph_reads: usize,
+            pgraph_writes: std::vec::Vec<u32>,
+        }
+        impl RegisterIo for RecheckGpu {
+            fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+                match reg {
+                    PMC_INTR_EN_0 => Ok(0),
+                    PMC_INTR_0 => {
+                        self.pmc_reads += 1;
+                        if self.pmc_reads == 1 {
+                            Ok(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
+                        } else {
+                            Ok(PMC_BIT_PFIFO)
+                        }
+                    }
+                    PFIFO_INTR_0 => {
+                        self.pfifo_reads += 1;
+                        if self.pfifo_reads == 1 {
+                            Ok(0)
+                        } else {
+                            // Late PRI fault on PFIFO recheck.
+                            Ok(0xbadf_0000)
+                        }
+                    }
+                    PGRAPH_INTR => {
+                        self.pgraph_reads += 1;
+                        match self.pgraph_reads {
+                            1 => Ok(0),
+                            2 | 3 => Ok(0x200),
+                            _ => Ok(0),
+                        }
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, reg: u32, val: u32) -> Result<(), NvStatus> {
+                if reg == PGRAPH_INTR {
+                    self.pgraph_writes.push(val);
+                }
+                Ok(())
+            }
+        }
+
+        let mut gpu = RecheckGpu {
+            pmc_reads: 0,
+            pfifo_reads: 0,
+            pgraph_reads: 0,
+            pgraph_writes: std::vec::Vec::new(),
+        };
+        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut outcome = ServiceOutcome::default();
+        let mut noop = ();
+        let err = servicer
+            .thread_service_into_with_sink(&mut gpu, &mut outcome, &mut noop)
+            .expect_err("retained late PFIFO recheck error must be returned");
+        assert_eq!(err, NvStatus(0x40));
+        assert_eq!(outcome.error_source_mask, PMC_BIT_PFIFO);
+        assert_eq!(
+            gpu.pgraph_writes,
+            std::vec![0x200],
+            "independent PGRAPH recheck must still drain and acknowledge fresh work"
+        );
+        assert_eq!(
+            gpu.pfifo_reads, 2,
+            "failed PFIFO recheck must not be re-polled on loop retry"
         );
     }
 }

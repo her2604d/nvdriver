@@ -721,7 +721,17 @@ int nv_rs_irq_quiesce(void *ptr)
         if (err) {
             if (was_armed) {
                 s->armed = true;
-                (void)s->ops.unmask(s->context);
+                if (s->ops.unmask(s->context) != 0) {
+                    if (s->ops.mask(s->context) == 0) {
+                        s->armed = false;
+                        if (s->ops.mask(s->context) == 0) {
+                            s->mask_required = false;
+                            return 0;
+                        }
+                        s->armed = true;
+                        (void)s->ops.unmask(s->context);
+                    }
+                }
             } else {
                 s->mask_required = true;
             }
