@@ -66,6 +66,8 @@ struct nv_rs_hmm_mm_notifier {
     struct list_head node;
     struct mmu_interval_notifier mni;
     u64 mm;
+    /* VA spaces holding this mm; the whole-mm notifier goes when the last one does. */
+    unsigned int refs;
 };
 
 static LIST_HEAD(nv_rs_hmm_notifiers);
@@ -85,11 +87,16 @@ static bool nv_rs_hmm_invalidate(struct mmu_interval_notifier *mni,
         container_of(mni, struct nv_rs_hmm_mm_notifier, mni);
     unsigned long end = range->end == ULONG_MAX ? range->end : range->end - 1;
 
+    /* As radeon_mn_invalidate / amdgpu_hmm_invalidate_gfx: an unblockable range
+     * (atomic context) cannot take the RM node/UVM mutexes; report that sleeping
+     * was required so the caller retries in blockable context. */
+    if (!mmu_notifier_range_blockable(range))
+        return false;
+    mmu_interval_set_seq(mni, cur_seq);
     /* invalidate() may sleep; the Rust side takes the RM node lock and the UVM lock
      * (mmap_lock -> RM node -> UVM order) and unmaps every pageable GPU PTE in
      * [range->start, end] before returning. */
     nv_rs_uvm_hmm_invalidate_with_locks(n->mm, range->start, end, cur_seq);
-    mmu_interval_set_seq(mni, cur_seq);
     return true;
 }
 
@@ -109,12 +116,14 @@ int nv_rs_hmm_mm_register_notifiers(u64 handle)
     if (!n)
         return -ENOMEM;
     n->mm = handle;
+    n->refs = 1;
     INIT_LIST_HEAD(&n->node);
 
     mutex_lock(&nv_rs_hmm_notifiers_lock);
     list_for_each_entry(e, &nv_rs_hmm_notifiers, node) {
         if (e->mm == handle) {
-            /* same mm: the existing whole-mm notifier already covers the VA space */
+            /* Same mm: its whole-mm notifier already covers this VA space too. */
+            e->refs++;
             mutex_unlock(&nv_rs_hmm_notifiers_lock);
             kfree(n);
             return 0;
@@ -178,7 +187,7 @@ static void nv_rs_hmm_mm_defer_remove(u64 handle)
 
     mutex_lock(&nv_rs_hmm_notifiers_lock);
     list_for_each_entry(e, &nv_rs_hmm_notifiers, node) {
-        if (e->mm == handle) {
+        if (e->mm == handle && --e->refs == 0) {
             list_move_tail(&e->node, &nv_rs_hmm_pending_remove);
             schedule_work(&nv_rs_hmm_remove_work);
             break;
