@@ -22,6 +22,7 @@ unsafe extern "C" {
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_upstream_bridge_key(pci: *mut c_void) -> u64;
+    fn nv_rs_pci_link_get_target_gen(pci: *mut c_void, gpu_tls: *mut u32, upstream_tls: *mut u32) -> i32;
     fn nv_rs_pci_link_set_target_and_retrain(pci: *mut c_void, gpu_tls: u32, upstream_tls: u32) -> i32;
     fn nv_rs_pci_link_restore_target_and_retrain(pci: *mut c_void, gpu_tls: u32, upstream_tls: u32) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
@@ -1174,6 +1175,57 @@ impl LockedGpuRegisters {
                 gpu.gv100_owner_gen,
                 real_gv100_module_put,
             );
+        }
+    }
+    /// Retires a waiting, module-pinned Gen2 recovery record of this card's verified
+    /// DSN captured at another PCI address once the card's own state proves the
+    /// recovery obligation is already gone: the BAR0 declaration registers read back
+    /// exactly as the pre-latch backup, the endpoint target equals the recorded one,
+    /// the bridge (for a record that captured one) is the same DSN-verified bridge
+    /// still reading its recorded target, and the link is settled at the original
+    /// speed. A changed PCI address alone is never treated as restoration; without
+    /// that readback proof the record stays waiting with its module pin held.
+    /// Independent of `pcie_gen2_unlock`; returns true only when a record was retired.
+    pub(crate) fn retire_pcie_gen2_recovery_if_gone(&mut self) -> bool {
+        use nv_rs_core::gpu::pcie_bif::gen2_declaration_is_restored;
+        // SAFETY: the locked register guard pins this instance's live `KernelGpu`
+        // storage; the PCI helpers only read the DSN, bridge identity and targets.
+        unsafe {
+            let raw = self.registers.gpu.raw.as_ptr();
+            let Some(id) = (*raw).pci_identity else {
+                return false;
+            };
+            let pci = self.pci_token();
+            let dsn = if (*raw).pci_dsn != 0 {
+                (*raw).pci_dsn
+            } else {
+                nv_rs_pci_dsn(pci)
+            };
+            let Some(candidate) = waiting_gen2_at_other_address(
+                gp100_bdf_key(id),
+                dsn,
+                (*raw).boot.boot0,
+                (*raw).device,
+            ) else {
+                return false;
+            };
+            let (mut gpu_tls, mut upstream_tls) = (0u32, 0u32);
+            if nv_rs_pci_link_get_target_gen(pci, &mut gpu_tls, &mut upstream_tls) != 0 {
+                return false;
+            }
+            if gpu_tls != candidate.gpu_tls {
+                return false;
+            }
+            if candidate.upstream_tls != 0
+                && (nv_rs_pci_upstream_bridge_key(pci) != candidate.upstream_key
+                    || upstream_tls != candidate.upstream_tls)
+            {
+                return false;
+            }
+            if !gen2_declaration_is_restored(self, &candidate.backup, candidate.orig_speed) {
+                return false;
+            }
+            retire_waiting_gen2_slot(&candidate, real_gv100_module_put)
         }
     }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
@@ -2329,6 +2381,120 @@ fn release_pcie_gen2_recovery_for_owner(owner_gen: u64, module_put: fn()) -> boo
         module_put();
     }
     found
+}
+
+/// A waiting (handed-off), module-pinned Gen2 recovery record of the probing card's
+/// verified DSN captured at another PCI address. Only records whose bridge-side
+/// obligation can be verified from the current bridge are candidates.
+#[derive(Clone, Copy)]
+struct WaitingGen2AtOtherAddress {
+    owner_gen: u64,
+    bdf_key: u64,
+    dsn: u64,
+    boot0: u32,
+    device: u16,
+    upstream_key: u64,
+    upstream_tls: u32,
+    gpu_tls: u32,
+    orig_speed: u32,
+    backup: nv_rs_core::gpu::pcie_bif::PcieGen2Backup,
+}
+
+/// Finds a waiting, module-pinned Gen2 record of this card (non-zero matching DSN,
+/// `PMC_BOOT_0` and device ID) captured at a different PCI address. An address
+/// mismatch alone never qualifies a record for retirement; it only selects the
+/// record whose own hardware state is then read back.
+fn waiting_gen2_at_other_address(
+    id_key: u64,
+    dsn: u64,
+    boot0: u32,
+    device: u16,
+) -> Option<WaitingGen2AtOtherAddress> {
+    if id_key == 0 || dsn == 0 || boot0 == 0 || device == 0 {
+        return None;
+    }
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &*RETAINED_GEN2_SNAPSHOTS.0.get() };
+    slots
+        .iter()
+        .find(|slot| {
+            slot.occupied
+                && !slot.reserved
+                && slot.module_pinned
+                && slot.dsn == dsn
+                && slot.boot0 == boot0
+                && slot.device == device
+                && slot.bdf_key != id_key
+                && (slot.upstream_key == 0
+                    || (slot.upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) != 0)
+        })
+        .map(|slot| WaitingGen2AtOtherAddress {
+            owner_gen: slot.owner_gen,
+            bdf_key: slot.bdf_key,
+            dsn: slot.dsn,
+            boot0: slot.boot0,
+            device: slot.device,
+            upstream_key: slot.upstream_key,
+            upstream_tls: slot.upstream_tls,
+            gpu_tls: slot.gpu_tls,
+            orig_speed: slot.orig_speed,
+            backup: nv_rs_core::gpu::pcie_bif::PcieGen2Backup {
+                priv_misc1: slot.priv_misc1,
+                vsec_hier: slot.vsec_hier,
+                ltssm: slot.ltssm,
+                link_config0: slot.link_config0,
+                xp3g_ovr0: slot.xp3g_ovr0,
+                xp3g_ovr3: slot.xp3g_ovr3,
+                xp3g_val0: slot.xp3g_val0,
+                xp3g_val3: slot.xp3g_val3,
+            },
+        })
+}
+
+/// Retires the waiting record copied into `candidate` after its recovery obligation
+/// was verified gone from the card's own state, and releases its module reference.
+/// The slot is cleared only if it is still exactly the same waiting record (owner
+/// generation, address, DSN, boot word, device, bridge, targets and backup payload).
+fn retire_waiting_gen2_slot(candidate: &WaitingGen2AtOtherAddress, module_put: fn()) -> bool {
+    let mut retired = false;
+    let mut put = false;
+    {
+        let _guard = Gv100RetentionGuard::lock();
+        // SAFETY: the retention spinlock is held for the whole access.
+        let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+        for slot in slots.iter_mut() {
+            if slot.occupied
+                && !slot.reserved
+                && slot.module_pinned
+                && slot.owner_gen == candidate.owner_gen
+                && slot.bdf_key == candidate.bdf_key
+                && slot.dsn == candidate.dsn
+                && slot.boot0 == candidate.boot0
+                && slot.device == candidate.device
+                && slot.upstream_key == candidate.upstream_key
+                && slot.upstream_tls == candidate.upstream_tls
+                && slot.gpu_tls == candidate.gpu_tls
+                && slot.orig_speed == candidate.orig_speed
+                && slot.priv_misc1 == candidate.backup.priv_misc1
+                && slot.vsec_hier == candidate.backup.vsec_hier
+                && slot.ltssm == candidate.backup.ltssm
+                && slot.link_config0 == candidate.backup.link_config0
+                && slot.xp3g_ovr0 == candidate.backup.xp3g_ovr0
+                && slot.xp3g_ovr3 == candidate.backup.xp3g_ovr3
+                && slot.xp3g_val0 == candidate.backup.xp3g_val0
+                && slot.xp3g_val3 == candidate.backup.xp3g_val3
+            {
+                put = slot.module_pinned;
+                *slot = EMPTY_RETAINED_GEN2_SLOT;
+                retired = true;
+                break;
+            }
+        }
+    }
+    if put {
+        module_put();
+    }
+    retired
 }
 
 #[derive(Clone, Copy)]
@@ -4786,6 +4952,60 @@ mod gen2_retention_tests {
         assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
         assert_eq!(PUTS.load(Ordering::SeqCst), 1);
         assert!(!reserved_pcie_gen2_recovery_for_owner(owner));
+    }
+
+    #[test]
+    fn waiting_gen2_record_at_another_address_retires_only_when_verified_once() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x3111_2222_3333_4444u64;
+        let old_key = 0x8000_0000_0000_0000u64 | 0x9b00;
+        let new_key = old_key ^ 0x40;
+        let dsn = 0x8877_6655_4433_2211u64;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0xc000_0000_0001_0000u64;
+
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            owner, old_key, dsn, boot0, DEVICE, bridge, hook_get, hook_put
+        ));
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &sample(bridge)));
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+
+        // Only a waiting, module-pinned record with the same verified DSN, boot word
+        // and device at a different address is a candidate; a same-address record is
+        // adoption's job, and any other mismatch is not this card.
+        assert!(waiting_gen2_at_other_address(old_key, dsn, boot0, DEVICE).is_none());
+        assert!(waiting_gen2_at_other_address(new_key, 0, boot0, DEVICE).is_none());
+        assert!(waiting_gen2_at_other_address(new_key, dsn ^ 1, boot0, DEVICE).is_none());
+        assert!(waiting_gen2_at_other_address(new_key, dsn, boot0 ^ 1, DEVICE).is_none());
+        assert!(waiting_gen2_at_other_address(new_key, dsn, boot0, 0x1c0a).is_none());
+        let candidate =
+            waiting_gen2_at_other_address(new_key, dsn, boot0, DEVICE).expect("candidate");
+        assert_eq!(candidate.owner_gen, owner);
+        assert_eq!(candidate.bdf_key, old_key);
+        assert_eq!(candidate.gpu_tls, 1);
+        assert_eq!(candidate.orig_speed, 1);
+
+        // A copy that no longer matches the stored record (e.g. changed payload after
+        // the readback was taken) retires nothing and keeps the pin.
+        let mut stale = candidate;
+        stale.backup.xp3g_val3 ^= 0x20;
+        assert!(!retire_waiting_gen2_slot(&stale, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert!(waiting_gen2_at_other_address(new_key, dsn, boot0, DEVICE).is_some());
+
+        // Verified retirement clears the waiting record and releases its one pin.
+        assert!(retire_waiting_gen2_slot(&candidate, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+        assert!(waiting_gen2_at_other_address(new_key, dsn, boot0, DEVICE).is_none());
+        // Neither a repeat retirement nor adoption sees the retired record.
+        assert!(!retire_waiting_gen2_slot(&candidate, hook_put));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_verified(9, old_key, dsn, boot0, DEVICE, bridge),
+            Gen2Adopt::None
+        ));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
     }
 
     #[test]
