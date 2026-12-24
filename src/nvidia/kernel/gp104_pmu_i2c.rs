@@ -937,14 +937,18 @@ fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
     }
 }
 
-fn pmu_is_halted_or_reset(guard: &mut LockedGpuRegisters) -> bool {
-    let halted = guard
-        .read(nv_rs_core::gpu::acr_load::PMU_BASE + flcn::CPUCTL)
-        .is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & flcn::CPUCTL_HALTED != 0);
-    let held_in_reset = guard
-        .read(pmu_unload::ENGINE_RESET)
-        .is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & 1 != 0);
+fn pmu_stop_observation(cpuctl: Result<u32, i32>, reset: Result<u32, i32>) -> bool {
+    let halted =
+        cpuctl.is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & flcn::CPUCTL_HALTED != 0);
+    let held_in_reset =
+        reset.is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & 1 != 0);
     halted || held_in_reset
+}
+
+fn pmu_is_halted_or_reset(guard: &mut LockedGpuRegisters) -> bool {
+    let cpuctl = guard.read(nv_rs_core::gpu::acr_load::PMU_BASE + flcn::CPUCTL);
+    let reset = guard.read(pmu_unload::ENGINE_RESET);
+    pmu_stop_observation(cpuctl, reset)
 }
 
 fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
@@ -2159,12 +2163,7 @@ fn run_acr_unload(
     })();
 
     let halted_or_reset = pmu_is_halted_or_reset(&mut guard);
-    let dma_can_release = !pmu_state.descriptor_written
-        || halted_or_reset
-        || (exec_res.is_ok()
-            && !pmu_state.byte_42f
-            && pmu_state.word_f60 == acr_unload::NO_IMAGE);
-    if dma_can_release {
+    if acr_unload_dma_can_release(&pmu_state, halted_or_reset, exec_res.is_ok()) {
         if dma.unmap(&backing, &mapping).is_ok() {
             let _ = dma.release(&backing);
         }
@@ -2174,6 +2173,24 @@ fn run_acr_unload(
     }
     guard.retain_devinit_dma(dma);
     Err(-5)
+}
+
+/// Decides whether the ACR unload launch may release its DMA context.
+///
+/// `stop_confirmed` is recorded completion evidence from the unload launch itself
+/// (both reset steps and the Falcon halt were observed). The `word_f60 == NO_IMAGE`
+/// fallback never matches the HS launch path because `launch` leaves `IMAGE_TYPE`
+/// in `word_f60`. Retain DMA unless recorded evidence or a valid current halt/reset
+/// observation confirms the stop.
+fn acr_unload_dma_can_release(
+    pmu_state: &acr_unload::PmuState,
+    halted_or_reset: bool,
+    exec_ok: bool,
+) -> bool {
+    !pmu_state.descriptor_written
+        || halted_or_reset
+        || pmu_state.stop_confirmed
+        || (exec_ok && !pmu_state.byte_42f && pmu_state.word_f60 == acr_unload::NO_IMAGE)
 }
 
 fn e_code(e: &gp106_sec2_inputs::Error) -> u32 {
@@ -3353,6 +3370,58 @@ mod tests {
                 assert_eq!(fixture_module_pins(), 0);
                 fixture_gp104_disable();
             }
+        }
+
+        #[test]
+        fn unload_dma_releases_on_recorded_stop_confirmed_after_cpuctl_read_failure() {
+            // CPUCTL read failed and ENGINE_RESET is clear, so the current observation
+            // (`halted_or_reset`) is false. launch_hs leaves IMAGE_TYPE in word_f60, but
+            // stop_confirmed records the completed unload stop and permits DMA release.
+            let state = acr_unload::PmuState {
+                byte_42f: false,
+                word_f60: acr_unload::IMAGE_TYPE,
+                dma_addresses_published: true,
+                stop_confirmed: true,
+                descriptor_written: true,
+                ..acr_unload::PmuState::default()
+            };
+            let current_observation = pmu_stop_observation(Err(-5), Ok(0));
+            assert!(!current_observation);
+            assert!(acr_unload_dma_can_release(&state, current_observation, true));
+        }
+
+        #[test]
+        fn unload_dma_retains_without_recorded_confirmation_or_live_observation() {
+            let state = acr_unload::PmuState {
+                byte_42f: false,
+                word_f60: acr_unload::IMAGE_TYPE,
+                dma_addresses_published: true,
+                stop_confirmed: false,
+                descriptor_written: true,
+                ..acr_unload::PmuState::default()
+            };
+            // No recorded stop and no valid current halt/reset observation: fail closed.
+            let no_observation = pmu_stop_observation(Err(-5), Ok(0));
+            assert!(!no_observation);
+            assert!(!acr_unload_dma_can_release(&state, no_observation, true));
+            assert!(!acr_unload_dma_can_release(&state, no_observation, false));
+            // A live halt/reset observation still permits release.
+            assert!(pmu_stop_observation(Ok(flcn::CPUCTL_HALTED), Ok(0)));
+            assert!(acr_unload_dma_can_release(&state, true, true));
+        }
+
+        #[test]
+        fn unload_dma_releases_clean_no_image_completion() {
+            let state = acr_unload::PmuState {
+                byte_42f: false,
+                word_f60: acr_unload::NO_IMAGE,
+                dma_addresses_published: true,
+                stop_confirmed: false,
+                descriptor_written: true,
+                ..acr_unload::PmuState::default()
+            };
+            assert!(acr_unload_dma_can_release(&state, false, true));
+            assert!(!acr_unload_dma_can_release(&state, false, false));
         }
 
         #[test]
