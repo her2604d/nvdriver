@@ -1331,10 +1331,11 @@ impl LockedGpuRegisters {
     /// bridge side of any waiting card record on that bridge: the saved port target is
     /// written back through the restore helper with the endpoint target passed as its
     /// current value, confirmed by `LnkCtl2` readback AND a bounded post-retrain
-    /// settlement check at the captured speed; only then is the obligation/pin released
-    /// or the waiting record's bridge side recorded as completed. This runs in the
-    /// common pre-dispatch open path, so a successor GPU behind an altered port cannot
-    /// start ahead of the restore even when `pcie_gen2_unlock` is disabled.
+    /// settlement check at no higher than the lower of the endpoint and restored
+    /// bridge targets; only then is the obligation/pin released or the waiting record's
+    /// bridge side recorded as completed. This runs in the common pre-dispatch open
+    /// path, so a successor GPU behind an altered port cannot start ahead of the
+    /// restore even when `pcie_gen2_unlock` is disabled.
     ///
     /// Returns [`Gen2BridgeObligationState`]: `NothingPending` lets startup continue
     /// untouched; `Restored` means an obligation was completed (note 5); `Failed`
@@ -1351,27 +1352,19 @@ impl LockedGpuRegisters {
             let bridge_locator = nv_rs_pci_upstream_bridge_locator(pci);
             let table = pending_gen2_bridge_obligation(bridge_key, bridge_locator);
             let waiting = pending_waiting_gen2_bridge_obligation(bridge_key, bridge_locator);
-            let (saved_tls, orig_speed) = match (table, waiting) {
+            let saved_tls = match (table, waiting) {
                 (Gen2BridgeLookup::None, WaitingBridgeLookup::None) => {
                     return Gen2BridgeObligationState::NothingPending;
                 }
-                (
-                    Gen2BridgeLookup::Unverified,
-                    _,
-                )
-                | (
-                    _,
-                    WaitingBridgeLookup::Unverified | WaitingBridgeLookup::Ambiguous,
-                ) => return Gen2BridgeObligationState::Failed,
-                (
-                    Gen2BridgeLookup::Pending {
-                        upstream_tls,
-                        orig_speed,
-                    },
-                    WaitingBridgeLookup::None,
-                ) => (upstream_tls, orig_speed),
+                (Gen2BridgeLookup::Unverified, _)
+                | (_, WaitingBridgeLookup::Unverified | WaitingBridgeLookup::Ambiguous) => {
+                    return Gen2BridgeObligationState::Failed;
+                }
+                (Gen2BridgeLookup::Pending { upstream_tls, .. }, WaitingBridgeLookup::None) => {
+                    upstream_tls
+                }
                 (Gen2BridgeLookup::None, WaitingBridgeLookup::Pending(candidate)) => {
-                    (candidate.upstream_tls, candidate.orig_speed)
+                    candidate.upstream_tls
                 }
                 (
                     Gen2BridgeLookup::Pending {
@@ -1387,7 +1380,7 @@ impl LockedGpuRegisters {
                         // guess which captured target to write.
                         return Gen2BridgeObligationState::Failed;
                     }
-                    (upstream_tls, orig_speed)
+                    upstream_tls
                 }
             };
             let (mut gpu_tls, mut upstream_tls) = (0u32, 0u32);
@@ -1411,11 +1404,15 @@ impl LockedGpuRegisters {
                 }
             }
             // The targets read as saved; the retrain still needs a bounded settlement
-            // check before the obligation (and its pin) may be released. If the link is
-            // not yet settled, one restore-helper retrain is attempted first.
-            if !wait_gen2_link_settled_io(self, orig_speed) {
+            // check before the obligation (and its pin) may be released. A link that
+            // trained may settle at any legitimate speed up to the lower of the current
+            // endpoint target and the restored bridge target (not at a predecessor's
+            // recorded speed). If the link is not yet settled, one restore-helper
+            // retrain is attempted first.
+            let max_settled = gpu_tls.min(saved_tls);
+            if !wait_gen2_link_settled_io_at_most(self, max_settled) {
                 if nv_rs_pci_link_restore_target_and_retrain(pci, gpu_tls, saved_tls) != 0
-                    || !wait_gen2_link_settled_io(self, orig_speed)
+                    || !wait_gen2_link_settled_io_at_most(self, max_settled)
                 {
                     return Gen2BridgeObligationState::Failed;
                 }
@@ -3100,19 +3097,28 @@ fn bridge_has_pending_gen2_recovery(bridge_key: u64) -> bool {
         .any(|slot| slot.occupied && slot.bridge_key == bridge_key)
 }
 
-/// Bounded wait for the link to settle at `want_speed` (training bit clear, effective
-/// speed equal) after a retrain issued by a Gen2 recovery path.
-fn wait_gen2_link_settled_io<R: nv_rs_core::gpu::registers::RegisterIo>(
+/// True when `status` reports completed link training (training bit clear) at an
+/// effective speed in `min_speed..=max_speed`. The caller validates the bounds.
+fn gen2_link_status_settled_between(status: u32, min_speed: u32, max_speed: u32) -> bool {
+    use nv_rs_core::gpu::pcie_bif::LINK_STATUS_TRAINING_BIT;
+    let speed = (status >> 16) & 0xf;
+    (status & LINK_STATUS_TRAINING_BIT) == 0 && speed >= min_speed && speed <= max_speed
+}
+
+/// Bounded wait for the link to settle at a speed in `min_speed..=max_speed` (training
+/// bit clear, effective speed in range) after a retrain issued by a Gen2 recovery path.
+fn wait_gen2_link_settled_io_between<R: nv_rs_core::gpu::registers::RegisterIo>(
     io: &mut R,
-    want_speed: u32,
+    min_speed: u32,
+    max_speed: u32,
 ) -> bool {
-    use nv_rs_core::gpu::pcie_bif::{LINK_STATUS_TRAINING_BIT, NV_XVE_LINK_CONTROL_STATUS};
-    if !(1..=5).contains(&want_speed) {
+    use nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS;
+    if !(1..=5).contains(&min_speed) || min_speed > max_speed || max_speed > 5 {
         return false;
     }
     for _ in 0..100 {
         if let Ok(status) = io.read32(NV_XVE_LINK_CONTROL_STATUS) {
-            if (status & LINK_STATUS_TRAINING_BIT) == 0 && ((status >> 16) & 0xf) == want_speed {
+            if gen2_link_status_settled_between(status, min_speed, max_speed) {
                 return true;
             }
         }
@@ -3120,6 +3126,25 @@ fn wait_gen2_link_settled_io<R: nv_rs_core::gpu::registers::RegisterIo>(
         unsafe { nv_rs_os_busy_us(1000) };
     }
     false
+}
+
+/// Bounded wait for the link to settle at exactly `want_speed`.
+fn wait_gen2_link_settled_io<R: nv_rs_core::gpu::registers::RegisterIo>(
+    io: &mut R,
+    want_speed: u32,
+) -> bool {
+    wait_gen2_link_settled_io_between(io, want_speed, want_speed)
+}
+
+/// Bounded wait for the link to settle at any legitimate speed no higher than
+/// `max_speed` (after restoring a captured bridge target, the link trains to the lower
+/// of the current endpoint target and the restored bridge target, not to a
+/// predecessor's recorded speed).
+fn wait_gen2_link_settled_io_at_most<R: nv_rs_core::gpu::registers::RegisterIo>(
+    io: &mut R,
+    max_speed: u32,
+) -> bool {
+    wait_gen2_link_settled_io_between(io, 1, max_speed)
 }
 
 /// Clears the bridge obligation for `bridge_key` after its target was confirmed
@@ -5446,6 +5471,26 @@ mod gen2_retention_tests {
             upstream_locator: 0,
             upstream_restored: false,
         }
+    }
+
+    #[test]
+    fn bridge_obligation_settlement_accepts_speed_up_to_lower_restored_target() {
+        use nv_rs_core::gpu::pcie_bif::LINK_STATUS_TRAINING_BIT;
+        let status = |speed: u32| speed << 16;
+        // Endpoint target 4, restored bridge target 2: settling at 1 or 2 is legitimate.
+        assert!(gen2_link_status_settled_between(status(1), 1, 2));
+        assert!(gen2_link_status_settled_between(status(2), 1, 2));
+        assert!(!gen2_link_status_settled_between(status(3), 1, 2));
+        assert!(!gen2_link_status_settled_between(status(0), 1, 2));
+        // Training must have completed even at an acceptable speed.
+        assert!(!gen2_link_status_settled_between(
+            status(2) | LINK_STATUS_TRAINING_BIT,
+            1,
+            2
+        ));
+        // Exact-speed checks keep requiring equality.
+        assert!(gen2_link_status_settled_between(status(2), 2, 2));
+        assert!(!gen2_link_status_settled_between(status(1), 2, 2));
     }
 
     #[test]
