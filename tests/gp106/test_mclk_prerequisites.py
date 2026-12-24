@@ -28,7 +28,7 @@ def load_oracle():
 
 
 def minimal_elf(*, symtab=b"\x00" * 24, strtab=b"\x00", rela_text=b"",
-                data=b"\x00", rodata=b"\x00"):
+                data=b"\x00", rodata=b"\x00", bss_size=8):
     """Build a small relocatable ELF64 with the sections the oracle reads."""
     names = [b"", b".text", b".data", b".rodata", b".bss", b".symtab",
              b".strtab", b".rela.text", b".shstrtab"]
@@ -56,7 +56,7 @@ def minimal_elf(*, symtab=b"\x00" * 24, strtab=b"\x00", rela_text=b"",
     placed = {}
     for name in names[1:]:
         if name == b".bss":
-            placed[name] = (0, 8)
+            placed[name] = (0, bss_size)
             continue
         placed[name] = (header_size + len(body), len(contents[name]))
         body += contents[name]
@@ -163,6 +163,11 @@ class MclkPrerequisiteTests(unittest.TestCase):
             empty.write_bytes(minimal_elf(data=b""))
             with self.assertRaises(oracle.MissingPrerequisite):
                 oracle.load_elf(empty)
+            # A .bss that cannot be mapped is refused before it is allocated.
+            huge = Path(work) / "huge-bss.o"
+            huge.write_bytes(minimal_elf(bss_size=(1 << 64) - 1))
+            with self.assertRaises(oracle.MissingPrerequisite):
+                oracle.load_elf(huge)
             # A well-formed reference parses.
             valid = Path(work) / "valid.o"
             valid.write_bytes(minimal_elf())
@@ -196,6 +201,25 @@ class MclkPrerequisiteTests(unittest.TestCase):
             with self.assertRaises(oracle.MissingPrerequisite):
                 oracle.Oracle(bad)
 
+
+    def test_case_entry_outside_text_is_a_prerequisite_gap(self):
+        oracle = load_oracle()
+        if oracle.ELFFile is None or oracle.Uc is None:
+            self.skipTest("pyelftools/unicorn not available")
+        names = ("_nv029077rm", *oracle.CASE_ENTRIES)
+        strtab, symtab = b"\x00", b"\x00" * 24
+        for name in names:
+            section, value = (2, 0) if name == names[0] else (1, 0x1000)
+            symtab += struct.pack("<IBBHQQ", len(strtab), 0x10, 0, section, value, 8)
+            strtab += name.encode() + b"\x00"
+        with tempfile.TemporaryDirectory() as work:
+            bad = Path(work) / "entry-outside.o"
+            bad.write_bytes(minimal_elf(data=b"\x00" * 8, strtab=strtab, symtab=symtab))
+            with mock.patch.object(oracle.Oracle, "install_handlers"), \
+                    mock.patch.dict(os.environ, {"NV_RS_GP106_MCLK_BINARY": str(bad)}, clear=True), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(oracle.main(), 2)
+        self.assertIn("outside .text", err.getvalue())
 
     def test_witness_requires_the_closing_seq_trigger(self):
         oracle = load_oracle()
@@ -284,8 +308,23 @@ class MclkPrerequisiteTests(unittest.TestCase):
         self.assertEqual(rows, [["R", 0x88150, 0xE0000195],
                                 ["W", 0x88150, 0xE0000195]])
 
-        # An in-window access of another width must also invalidate the witness.
-        for width_line in ("R 8 1.25 1 0x%x 0x0000000000000000" % (base + 0x88150),
+        # Rows of a workload that ended before its trigger do not count for the next one.
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "mmiotrace.txt"
+            path.write_text("\n".join(head + [
+                "MARK 4 1.25 workload end",
+                "MARK 4 1.26 workload start",
+                "W 4 1.3 1 0x%x 0x00000000" % (base + 0x137300),
+            ]) + "\n")
+            rows, complete, well_formed = oracle.witness_from_trace(path)
+        self.assertEqual((rows, complete, well_formed), ([], True, True))
+
+        # An in-window access of another or malformed width, or with a malformed timestamp,
+        # must also invalidate the witness.
+        for width_line in ("R bad 1.25 1 0x%x 0x0" % (base + 0x88150),
+                           "R 4 . 1 0x%x 0xe0000195" % (base + 0x88150),
+                           "R 4 1..25 1 0x%x 0xe0000195" % (base + 0x88150),
+                           "R 8 1.25 1 0x%x 0x0000000000000000" % (base + 0x88150),
                            "W 1 1.25 1 0x%x 0x00" % (base + 0x88150)):
             with tempfile.TemporaryDirectory() as work:
                 path = Path(work) / "mmiotrace.txt"

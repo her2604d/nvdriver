@@ -30,7 +30,9 @@ case "${1:-}" in
             if [ "$status" -eq 2 ]; then
                 # Child exit 2 means an oracle prerequisite is absent (SKIP in validate_all).
                 echo "SKIP: gp106 $area prerequisites missing" >&2
-                missing="$missing $area"
+                # mclk alone runs another release's object (580.196.07): without it the areas of the
+                # 580.178.04 object still pass, instead of hiding behind a SKIP of the whole step.
+                [ "$area" = mclk ] || missing="$missing $area"
                 continue
             fi
             if [ "$status" -ne 0 ]; then

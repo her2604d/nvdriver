@@ -73,10 +73,12 @@ DEFAULT_BINARY = ROOT / "target/reference-580.196.07-nvidia.ko"
 BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
 EXT, HEAP, OBJ, STACK, STOP = 0x08000000, 0x40000000, 0x48000000, 0x4c000000, 0x4d000000
 HEAP_SIZE, OBJ_SIZE = 0x200000, 0x200000
+BSS_LIMIT = HEAP - BASES[".bss"]  # .bss is mapped below the heap
 MASK64 = (1 << 64) - 1
 
 
 REFERENCE_VERSION = b"580.196.07"
+CASE_ENTRIES = ("_nv017311rm", "_nv017076rm", "_nv017835rm", "_nv017821rm")
 # Upper bound for one emulated stock call (instructions); a looping entry stops
 # at this limit and fails the STOP-sentinel check instead of blocking.
 EMU_INSTRUCTION_LIMIT = 5_000_000
@@ -127,6 +129,8 @@ def load_elf(path):
                 sec = elf.get_section_by_name(name)
                 if sec is None:
                     raise MissingPrerequisite(f"{path}: missing ELF section {name}")
+                if name == ".bss" and sec["sh_size"] > BSS_LIMIT:
+                    raise MissingPrerequisite(f"{path}: .bss of {sec['sh_size']:#x} bytes does not fit its mapping")
                 data = bytearray(sec.data()) if name != ".bss" else bytearray(sec["sh_size"])
                 if not data:
                     raise MissingPrerequisite(f"{path}: empty ELF section {name}")
@@ -326,15 +330,15 @@ def witness_from_trace(path):
     silently). A truncated or malformed capture is not a full witness block.
     """
     import re
-    pat = re.compile(r"^([RW]) 4 ([0-9.]+) \d+ (0x[0-9a-fA-F]+) (0x[0-9a-fA-F]+)(?=\s|$)")
-    # Any numeric width is recognized by the filters so an in-window access of
-    # another width cannot slip through the width-4 strict parser unnoticed.
-    access = re.compile(r"^[RW] \d+\s")
+    pat = re.compile(r"^([RW]) 4 (\d+(?:\.\d+)?) \d+ (0x[0-9a-fA-F]+) (0x[0-9a-fA-F]+)(?=\s|$)")
+    # Any width token is recognized by the filters so an in-window access of
+    # another or a corrupted width cannot slip through the width-4 strict parser unnoticed.
+    access = re.compile(r"^[RW] \S+\s")
     # Address-only parse for an access line whose strict width, value or map-ID
     # token is malformed: the window check must run before deciding the line
     # makes the witness bad. The map-ID field is accepted as any token so a bad
     # map ID cannot hide an in-window address from this check.
-    address_only = re.compile(r"^[RW] \d+\s+\S+\s+\S+\s+(0x[0-9a-fA-F]+)\b")
+    address_only = re.compile(r"^[RW] \S+\s+\S+\s+\S+\s+(0x[0-9a-fA-F]+)\b")
     phase = None
     rows = []
     complete = False
@@ -347,6 +351,8 @@ def witness_from_trace(path):
             if line.startswith("MARK "):
                 if "workload start" in line:
                     phase = "workload"
+                    # A block that ended before its trigger is no part of this one.
+                    rows, well_formed = [], True
                 elif "workload end" in line:
                     phase = "post"
                 continue
@@ -400,12 +406,15 @@ def main():
         oracle = Oracle(binary)
         # Every case entry point must exist before any case runs: a missing symbol
         # is a prerequisite gap (SKIP/2), not a KeyError traceback or OracleMismatch.
-        missing = [name for name in (
-            "_nv017311rm", "_nv017076rm", "_nv017835rm", "_nv017821rm")
-            if name not in oracle.by_name]
+        missing = [name for name in CASE_ENTRIES if name not in oracle.by_name]
         if missing:
             raise MissingPrerequisite(
                 f"{binary} lacks case entry symbols: {', '.join(missing)}")
+        text = range(BASES[".text"], BASES[".text"] + len(oracle.sections[".text"]))
+        outside = [name for name in CASE_ENTRIES if oracle.by_name[name] not in text]
+        if outside:
+            raise MissingPrerequisite(
+                f"{binary}: case entry symbols outside .text: {', '.join(outside)}")
     except (ImportError, OSError, KeyError, MissingPrerequisite) as error:
         print(f"SKIP: {error}", file=sys.stderr)
         return 2
