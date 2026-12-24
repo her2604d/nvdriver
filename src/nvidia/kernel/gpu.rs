@@ -1341,9 +1341,8 @@ impl LockedGpuRegisters {
             let bridge_key = nv_rs_pci_upstream_bridge_key(pci);
             let bridge_locator = nv_rs_pci_upstream_bridge_locator(pci);
             let bridge_dsn = nv_rs_pci_upstream_bridge_dsn(pci);
-            let table = pending_gen2_bridge_obligation(bridge_key, bridge_locator, bridge_dsn);
-            let waiting =
-                pending_waiting_gen2_bridge_obligation(bridge_key, bridge_locator, bridge_dsn);
+            let (table, waiting) =
+                pending_gen2_bridge_obligations(bridge_key, bridge_locator, bridge_dsn);
             let saved_tls = match (table, waiting) {
                 (Gen2BridgeLookup::None, WaitingBridgeLookup::None) => {
                     return Gen2BridgeObligationState::NothingPending;
@@ -2935,6 +2934,20 @@ enum Gen2BridgeLookup {
     Unverified,
 }
 
+// A waiting record can move to the bridge table during handoff. Snapshot both
+// under the same lock, releasing it before any PCI access or retraining.
+fn pending_gen2_bridge_obligations(
+    bridge_key: u64,
+    bridge_locator: u64,
+    bridge_dsn: u64,
+) -> (Gen2BridgeLookup, WaitingBridgeLookup) {
+    let guard = Gv100RetentionGuard::lock();
+    (
+        pending_gen2_bridge_obligation(&guard, bridge_key, bridge_locator, bridge_dsn),
+        pending_waiting_gen2_bridge_obligation(&guard, bridge_key, bridge_locator, bridge_dsn),
+    )
+}
+
 /// The saved port target and settle speed of the outstanding bridge obligation for
 /// the current bridge. Exact key match authorizes replay for a verified bridge; when a
 /// different key appears at the same location, the stored raw bridge DSN is compared
@@ -2942,6 +2955,7 @@ enum Gen2BridgeLookup {
 /// explain the key change) fails closed, while a readable different DSN is a genuinely
 /// different replacement bridge at that location.
 fn pending_gen2_bridge_obligation(
+    _guard: &Gv100RetentionGuard,
     bridge_key: u64,
     bridge_locator: u64,
     bridge_dsn: u64,
@@ -2949,7 +2963,6 @@ fn pending_gen2_bridge_obligation(
     if bridge_key == 0 {
         return Gen2BridgeLookup::None;
     }
-    let _guard = Gv100RetentionGuard::lock();
     // SAFETY: the retention spinlock is held for the whole access.
     let slots = unsafe { &*GEN2_BRIDGE_OBLIGATIONS.0.get() };
     let mut unverified = false;
@@ -2995,6 +3008,7 @@ enum WaitingBridgeLookup {
 /// an unreadable DSN or the same DSN fails closed, while a readable different DSN is a
 /// genuinely different replacement bridge.
 fn pending_waiting_gen2_bridge_obligation(
+    _guard: &Gv100RetentionGuard,
     bridge_key: u64,
     bridge_locator: u64,
     bridge_dsn: u64,
@@ -3002,7 +3016,6 @@ fn pending_waiting_gen2_bridge_obligation(
     if bridge_key == 0 {
         return WaitingBridgeLookup::None;
     }
-    let _guard = Gv100RetentionGuard::lock();
     // SAFETY: the retention spinlock is held for the whole access.
     let slots = unsafe { &*RETAINED_GEN2_SNAPSHOTS.0.get() };
     let mut candidate: Option<WaitingGen2AtOtherAddress> = None;
@@ -5694,11 +5707,18 @@ mod gen2_retention_tests {
         assert!(store_pcie_gen2_recovery_for_owner(1, &sample(bridge)));
         assert!(handoff_pcie_gen2_recovery_for_owner(1, hook_put));
         let candidate = waiting_gen2_at_other_address(key, 2, boot, DEVICE).unwrap();
+        let snapshot = || pending_gen2_bridge_obligations(bridge, 0, BRIDGE_DSN);
+        assert!(matches!(snapshot(), (Gen2BridgeLookup::None, WaitingBridgeLookup::Pending(_))));
         handoff_waiting_gen2_bridge(&candidate, hook_put);
+        assert!(matches!(
+            snapshot(),
+            (Gen2BridgeLookup::Pending { upstream_tls: 4, orig_speed: 1 }, WaitingBridgeLookup::None)
+        ));
         assert!(waiting_gen2_at_other_address(key, 2, boot, DEVICE).is_none());
         assert_eq!(GETS.load(Ordering::SeqCst), 1);
         assert_eq!(PUTS.load(Ordering::SeqCst), 0);
         assert!(complete_gen2_bridge_obligation(bridge, hook_put));
+        assert!(matches!(snapshot(), (Gen2BridgeLookup::None, WaitingBridgeLookup::None)));
         handoff_waiting_gen2_bridge(&candidate, hook_put);
         assert!(!complete_gen2_bridge_obligation(bridge, hook_put));
         assert_eq!(PUTS.load(Ordering::SeqCst), 1);
@@ -5732,7 +5752,7 @@ mod gen2_retention_tests {
             Gen2BridgeObligationHandoff::NotRecorded
         );
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge, bridge_locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(bridge, bridge_locator, BRIDGE_DSN).0,
             Gen2BridgeLookup::None
         );
         assert!(!bridge_has_pending_gen2_recovery(bridge));
@@ -5742,7 +5762,7 @@ mod gen2_retention_tests {
             Gen2BridgeObligationHandoff::RecordedOwnPin
         );
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge, bridge_locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(bridge, bridge_locator, BRIDGE_DSN).0,
             Gen2BridgeLookup::Pending {
                 upstream_tls: 3,
                 orig_speed: 1
@@ -5753,15 +5773,15 @@ mod gen2_retention_tests {
         // as nothing pending. A genuinely different verified bridge is not ours.
         let unverified_same_location = bridge & !GEN2_BRIDGE_KEY_DSN_VERIFIED;
         assert_eq!(
-            pending_gen2_bridge_obligation(unverified_same_location, bridge_locator, 0),
+            pending_gen2_bridge_obligations(unverified_same_location, bridge_locator, 0).0,
             Gen2BridgeLookup::Unverified
         );
         assert_eq!(
-            pending_gen2_bridge_obligation(unverified_same_location, bridge_locator ^ 0x40, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(unverified_same_location, bridge_locator ^ 0x40, BRIDGE_DSN).0,
             Gen2BridgeLookup::None
         );
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge ^ 0x40, bridge_locator, BRIDGE_DSN ^ 1),
+            pending_gen2_bridge_obligations(bridge ^ 0x40, bridge_locator, BRIDGE_DSN ^ 1).0,
             Gen2BridgeLookup::None
         );
         assert!(bridge_has_pending_gen2_recovery(bridge));
@@ -5788,14 +5808,14 @@ mod gen2_retention_tests {
             Gen2BridgeObligationHandoff::NotRecorded
         );
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge, bridge_locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(bridge, bridge_locator, BRIDGE_DSN).0,
             Gen2BridgeLookup::Pending {
                 upstream_tls: 3,
                 orig_speed: 1
             }
         );
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge ^ 0x40, bridge_locator, BRIDGE_DSN ^ 1),
+            pending_gen2_bridge_obligations(bridge ^ 0x40, bridge_locator, BRIDGE_DSN ^ 1).0,
             Gen2BridgeLookup::None
         );
 
@@ -5803,7 +5823,7 @@ mod gen2_retention_tests {
         assert!(complete_gen2_bridge_obligation(bridge, hook_put));
         assert_eq!(PUTS.load(Ordering::SeqCst), 1);
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge, bridge_locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(bridge, bridge_locator, BRIDGE_DSN).0,
             Gen2BridgeLookup::None
         );
         assert!(!bridge_has_pending_gen2_recovery(bridge));
@@ -5827,7 +5847,7 @@ mod gen2_retention_tests {
         }
         assert_eq!(PUTS.load(Ordering::SeqCst), 5);
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge, bridge_locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(bridge, bridge_locator, BRIDGE_DSN).0,
             Gen2BridgeLookup::None
         );
     }
@@ -5852,22 +5872,22 @@ mod gen2_retention_tests {
             Gen2BridgeObligationHandoff::RecordedOwnPin
         );
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN).0,
             Gen2BridgeLookup::Pending {
                 upstream_tls: 3,
                 orig_speed: 1
             }
         );
         assert_eq!(
-            pending_gen2_bridge_obligation(unverified, locator, 0),
+            pending_gen2_bridge_obligations(unverified, locator, 0).0,
             Gen2BridgeLookup::Unverified
         );
         assert_eq!(
-            pending_gen2_bridge_obligation(other_bridge, locator, other_dsn),
+            pending_gen2_bridge_obligations(other_bridge, locator, other_dsn).0,
             Gen2BridgeLookup::None
         );
         assert_eq!(
-            pending_gen2_bridge_obligation(other_bridge, locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(other_bridge, locator, BRIDGE_DSN).0,
             Gen2BridgeLookup::Unverified
         );
         assert!(complete_gen2_bridge_obligation(bridge, hook_put));
@@ -5885,21 +5905,21 @@ mod gen2_retention_tests {
         snap.upstream_locator = locator;
         assert!(store_pcie_gen2_recovery_for_owner(owner, &snap));
         assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
-        let candidate = match pending_waiting_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN) {
+        let candidate = match pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN).1 {
             WaitingBridgeLookup::Pending(candidate) => candidate,
             _ => panic!("waiting port obligation must be found"),
         };
         assert_eq!(candidate.upstream_dsn, BRIDGE_DSN);
         assert!(matches!(
-            pending_waiting_gen2_bridge_obligation(unverified, locator, 0),
+            pending_gen2_bridge_obligations(unverified, locator, 0).1,
             WaitingBridgeLookup::Unverified
         ));
         assert!(matches!(
-            pending_waiting_gen2_bridge_obligation(other_bridge, locator, other_dsn),
+            pending_gen2_bridge_obligations(other_bridge, locator, other_dsn).1,
             WaitingBridgeLookup::None
         ));
         assert!(matches!(
-            pending_waiting_gen2_bridge_obligation(other_bridge, locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(other_bridge, locator, BRIDGE_DSN).1,
             WaitingBridgeLookup::Unverified
         ));
         assert!(mark_waiting_gen2_bridge_restored(&candidate));
@@ -6073,22 +6093,22 @@ mod gen2_retention_tests {
         // The common pre-dispatch bridge gate finds the waiting record's port work
         // by bridge key, and fails closed when the same location's bridge DSN is
         // transiently unreadable; a different location/bridge is not ours.
-        let candidate = match pending_waiting_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN) {
+        let candidate = match pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN).1 {
             WaitingBridgeLookup::Pending(candidate) => candidate,
             _ => panic!("waiting port obligation must be found"),
         };
         assert!(!candidate.upstream_restored);
         assert_eq!(candidate.upstream_tls, 4);
         assert!(matches!(
-            pending_waiting_gen2_bridge_obligation(unverified, locator, 0),
+            pending_gen2_bridge_obligations(unverified, locator, 0).1,
             WaitingBridgeLookup::Unverified
         ));
         assert!(matches!(
-            pending_waiting_gen2_bridge_obligation(unverified, locator ^ 0x40, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(unverified, locator ^ 0x40, BRIDGE_DSN).1,
             WaitingBridgeLookup::None
         ));
         assert!(matches!(
-            pending_waiting_gen2_bridge_obligation(bridge ^ 0x40, locator, BRIDGE_DSN ^ 1),
+            pending_gen2_bridge_obligations(bridge ^ 0x40, locator, BRIDGE_DSN ^ 1).1,
             WaitingBridgeLookup::None
         ));
 
@@ -6099,7 +6119,7 @@ mod gen2_retention_tests {
         assert_eq!(GETS.load(Ordering::SeqCst), 1);
         assert_eq!(PUTS.load(Ordering::SeqCst), 0);
         assert!(matches!(
-            pending_waiting_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN).1,
             WaitingBridgeLookup::None
         ));
         assert!(!bridge_has_pending_gen2_recovery(bridge));
@@ -6440,7 +6460,7 @@ mod gen2_retention_tests {
         assert_eq!(GETS.load(Ordering::SeqCst), 1);
         assert_eq!(PUTS.load(Ordering::SeqCst), 0);
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN).0,
             Gen2BridgeLookup::Pending {
                 upstream_tls: 3,
                 orig_speed: 1
@@ -6501,7 +6521,7 @@ mod gen2_retention_tests {
         assert!(waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE).is_none());
         assert_eq!(occupied_bridge_obligations(bridge), 1);
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN).0,
             Gen2BridgeLookup::Pending {
                 upstream_tls: 4,
                 orig_speed: 1
@@ -6527,7 +6547,7 @@ mod gen2_retention_tests {
         assert!(waiting_gen2_at_other_address(id_key2, dsn2, boot0, DEVICE).is_none());
         assert_eq!(occupied_bridge_obligations(bridge), 1);
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN).0,
             Gen2BridgeLookup::Pending {
                 upstream_tls: 4,
                 orig_speed: 1
@@ -6538,7 +6558,7 @@ mod gen2_retention_tests {
         assert_eq!(PUTS.load(Ordering::SeqCst), 2);
         assert_eq!(occupied_bridge_obligations(bridge), 0);
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN).0,
             Gen2BridgeLookup::None
         );
     }
@@ -6582,7 +6602,7 @@ mod gen2_retention_tests {
         assert!(waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE).is_none());
         assert_eq!(occupied_bridge_obligations(bridge), 1);
         assert_eq!(
-            pending_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN),
+            pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN).0,
             Gen2BridgeLookup::Pending {
                 upstream_tls: 4,
                 orig_speed: 1
