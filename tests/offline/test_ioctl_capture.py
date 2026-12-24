@@ -203,7 +203,10 @@ static void run_control(uint64_t nested_ptr) {
     memcpy(top + 24, &len, 4);
     memcpy(params + 0, &count, 4);
     memcpy(params + 8, &nested_ptr, 8);
-    ioctl(7, (32U << 16) | ('F' << 8) | 0x2a, top);
+    if (ioctl(7, (32U << 16) | ('F' << 8) | 0x2a, top) != 0) {
+        fputs("nested control ioctl failed", stderr);
+        exit(5);
+    }
 }
 int main(void) {
     pthread_once(&ioctl_once, resolve_real_ioctl);
