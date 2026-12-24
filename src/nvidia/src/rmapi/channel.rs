@@ -3058,6 +3058,30 @@ impl<A: RmAlloc> Table<A> {
         ) {
             Ok(notifier) => notifier,
             Err(st) => {
+                let nh = if error != 0 {
+                    error
+                } else {
+                    group.error_notifier
+                };
+                if let Some(m) = resolver.memory(request.client, nh) {
+                    let (kind, off) = match m.backing {
+                        Backing::Video {
+                            offset, scatter_id, ..
+                        } => (1u32 | (scatter_id.min(0xff) << 8), offset),
+                        Backing::System { .. } => (2, 0),
+                        _ => (3, 0),
+                    };
+                    engine.ch_diag(request.gpu, 0x100f, st.0, nh, kind);
+                    engine.ch_diag(
+                        request.gpu,
+                        0x1010,
+                        m.gpu,
+                        (off + m.window.0) as u32,
+                        (m.size & 0xffff_ffff) as u32,
+                    );
+                } else {
+                    engine.ch_diag(request.gpu, 0x1011, st.0, nh, 0);
+                }
                 cleanup_rm_group(self, engine);
                 return st;
             }
