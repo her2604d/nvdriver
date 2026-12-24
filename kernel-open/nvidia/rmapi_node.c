@@ -12576,6 +12576,13 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
              * the shared pr_info_ratelimited bucket ahead of real alloc failures. */
             if (st != 0 && !(hclass == 0x83deu && st == 0x19u))
                 pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
+            if (st != 0 && hclass == 0xc06fU)
+                pr_info_ratelimited("nvidia_rs: rt RM_ALLOC 0xc06f status=0x%x root=0x%x parent=0x%x new=0x%x psize=0x%zx vaspace=0x%x userd0=0x%x f24=0x%x\n",
+                                    st, *(u32 *)(top + 0), *(u32 *)(top + 4),
+                                    *(u32 *)(top + 8), length,
+                                    (length >= 0x24 && params) ? *(u32 *)(params + 0x1c) : 0xffffffffU,
+                                    (length >= 0x24 && params) ? *(u32 *)(params + 0x20) : 0xffffffffU,
+                                    (length >= 0x24 && params) ? *(u32 *)(params + 0x24) : 0xffffffffU);
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
             u32 size = *(u32 *)(top + 24);
@@ -12594,11 +12601,20 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                    cmd == 0x90960104u || cmd == 0x90960105u) && st == 0x80u))
                 pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x size=%u\n",
                                     cmd, st, size);
+            if (st != 0 && cmd == 0x906f0101u && params && length >= 16)
+                pr_info_ratelimited("nvidia_rs: rt RM_CONTROL 0x906f0101 hObject=0x%x p0=0x%x p1=0x%x p2=0x%x p3=0x%x\n",
+                                    *(u32 *)(top + 4), *(u32 *)(params + 0),
+                                    *(u32 *)(params + 4), *(u32 *)(params + 8),
+                                    *(u32 *)(params + 12));
         } else if (request.command == 0x4e && request.size >= 0x38) {
             u32 st = *(u32 *)(top + 40);
             if (st != 0)
-                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY handle=0x%x status=0x%x\n",
-                                    *(u32 *)(top + 8), st);
+                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY handle=0x%x status=0x%x hdev=0x%x off=0x%llx len=0x%llx flags=0x%x\n",
+                                    *(u32 *)(top + 8), st,
+                                    *(u32 *)(top + 4),
+                                    *(u64 *)(top + 16),
+                                    *(u64 *)(top + 24),
+                                    *(u32 *)(top + 44));
         } else if (request.command == 0x57 && request.size >= 0x40) {
             u32 st = *(u32 *)(top + 56);
             if (st != 0) {

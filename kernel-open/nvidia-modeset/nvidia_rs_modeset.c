@@ -4073,19 +4073,28 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	u64 aligned_size, max_bytes;
 	u32 page_count, i;
 
-	if (!dev || size == 0)
+	if (!dev || size == 0) {
+		pr_info_ratelimited("nvidia_rs_modeset: alloc_memory rejected dev=%d size=0x%llx flags=0x%x\n",
+				    dev != NULL, size, flags);
 		return NULL;
+	}
 
 	max_bytes = (u64)max_alloc_mb << 20;
 	aligned_size = PAGE_ALIGN(size);
-	if (aligned_size == 0 || aligned_size > max_bytes)
+	if (aligned_size == 0 || aligned_size > max_bytes) {
+		pr_info_ratelimited("nvidia_rs_modeset: alloc_memory range rejected size=0x%llx aligned=0x%llx max=0x%llx flags=0x%x\n",
+				    size, aligned_size, max_bytes, flags);
 		return NULL;
+	}
 
 	page_count = (u32)(aligned_size >> PAGE_SHIFT);
 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 	if (!entry)
 		return NULL;
 	kms_init_mem_entry_sync(entry);
+	pr_info_ratelimited("nvidia_rs_modeset: alloc_memory enter size=0x%llx aligned=0x%llx flags=0x%x rm_disp=%u rm_open=%u h_client=0x%x bar1_phys=0x%llx win_class=0x%x\n",
+			    size, aligned_size, flags, dev->rm_disp_ready, dev->rm_open,
+			    dev->h_client, dev->caps.bar1_phys, dev->caps.window_channel_class);
 
 	/*
 	 * Prefer RM-owned BAR1-mappable GPU VRAM (`0x0040` NV01_MEMORY_LOCAL_USER) when an
@@ -4122,6 +4131,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			st = kms_rm_alloc_sized(dev->h_client, NV_KMS_H_DEVICE, h_mem, 0x0040U,
 						mp, sizeof(mp));
 			if (st != 0) {
+				pr_info_ratelimited("nvidia_rs_modeset: alloc_memory rm0040 failed st=0x%x slot=%u h_mem=0x%x size=0x%llx flags=0x%x\n",
+						    st, slot, h_mem, aligned_size, flags);
 				ida_free(&dev->fb_slot_ida, slot);
 			} else {
 				struct nv_rs_modeset_vram_alloc qinfo;
@@ -4161,6 +4172,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				if (!bar1_ok) {
 					/* Non-ReBAR GPU (e.g. 256 MiB BAR1): allocation landed above BAR1
 					 * or dynamic BAR1 window is full; free and fall through. */
+					pr_info_ratelimited("nvidia_rs_modeset: alloc_memory rm0040 bar1 failed slot=%u h_mem=0x%x vram_off=0x%llx vram_size=0x%llx qbar1=0x%llx\n",
+							    slot, h_mem, vram_off, vram_size, qinfo.bar1_phys);
 					if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
 						ida_free(&dev->fb_slot_ida, slot);
 				} else {
@@ -4223,6 +4236,11 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
 							bool mem_freed;
 
+							pr_info_ratelimited("nvidia_rs_modeset: alloc_memory rm0040 ctxdma failed slot=%u h_mem=0x%x h_ctx=0x%x win_class=0x%x ctx_freed=%u hw_ch=%u\n",
+									    slot, h_mem, h_ctx,
+									    dev->caps.window_channel_class,
+									    ctx_freed, dev->hw_channels_ready);
+
 							/* Drop the dynamic BAR1 window BEFORE freeing the RM
 							 * memory handle so BAR1 PTEs never outlive VRAM (#1272). */
 							if (bar1_cookie) {
@@ -4246,6 +4264,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 
 					mutex_lock(&nv_rs_kms_lock);
 					if (bar1_cookie && dev->bar1_revoke_epoch != revoke_epoch) {
+						pr_info_ratelimited("nvidia_rs_modeset: alloc_memory rm0040 bar1 revoked epoch=%llu/%llu slot=%u\n",
+								    revoke_epoch, dev->bar1_revoke_epoch, slot);
 						entry->mem.bar1_revoked = true;
 						entry->mem.bar1_zap_done = true;
 						entry->mem.bar1_cookie = 0;
@@ -4266,11 +4286,13 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	if (dev->rm_open && dev->caps.bar1_phys != 0 &&
 	    !(flags & (1U | NV_RS_KMS_ALLOC_FORCE_SYSMEM))) {
 		struct nv_rs_modeset_vram_alloc va;
+		int va_rc;
 
 		memset(&va, 0, sizeof(va));
-		if (nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
-					     1U | (block_linear ? 2U : 0U),
-					     &va) == 0 && va.size >= aligned_size) {
+		va_rc = nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
+						 1U | (block_linear ? 2U : 0U),
+						 &va);
+		if (va_rc == 0 && va.size >= aligned_size) {
 			u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
 
 			entry->scanout_vram_valid = 1;
@@ -4293,6 +4315,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				bool ctx_freed = true;
 
 				if (slot_id < 0) {
+					pr_info_ratelimited("nvidia_rs_modeset: alloc_memory vram2 slot exhausted slot_id=%d\n",
+							    slot_id);
 					nv_rs_modeset_vram_free(dev->gpu_id, va.token);
 					kms_destroy_mem_entry_sync(entry);
 					kfree(entry);
@@ -4314,6 +4338,12 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
 					bool mem_freed = true;
 
+					pr_info_ratelimited("nvidia_rs_modeset: alloc_memory vram2 ctxdma failed slot=%u h_mem=0x%x h_ctx=0x%x win_class=0x%x ctx_freed=%u hw_ch=%u regmem=%u\n",
+							    slot, h_mem, h_ctx,
+							    dev->caps.window_channel_class,
+							    ctx_freed, dev->hw_channels_ready,
+							    entry->mem.rm_mem_handle != 0);
+
 					if (entry->mem.rm_mem_handle)
 						mem_freed = kms_rm_free_confirmed(
 							dev->h_client, NV_KMS_H_DEVICE,
@@ -4332,11 +4362,16 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			list_add_tail(&entry->link, &dev->mem_list);
 			mutex_unlock(&nv_rs_kms_lock);
 			return &entry->mem;
+		} else {
+			pr_info_ratelimited("nvidia_rs_modeset: alloc_memory vram alloc failed rc=%d size=0x%llx va.size=0x%llx flags=0x%x\n",
+					    va_rc, aligned_size, va.size, flags);
 		}
 	}
 
 	entry->mem.pages = kvcalloc(page_count, sizeof(struct page *), GFP_KERNEL);
 	if (!entry->mem.pages) {
+		pr_info_ratelimited("nvidia_rs_modeset: alloc_memory pages kvcalloc failed pages=%u size=0x%llx flags=0x%x\n",
+				    page_count, aligned_size, flags);
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
 		return NULL;
@@ -4366,6 +4401,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		for (i = 0; i < page_count; i++) {
 			entry->mem.pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
 			if (!entry->mem.pages[i]) {
+				pr_info_ratelimited("nvidia_rs_modeset: alloc_memory sysmem page alloc failed at=%u/%u size=0x%llx flags=0x%x\n",
+						    i, page_count, aligned_size, flags);
 				entry->mem.page_count = i;
 				kms_free_memory_entry(dev, entry);
 				return NULL;
@@ -4389,6 +4426,9 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && !entry->mem.no_scanout &&
 		    dev->caps.window_channel_class < 0xc97eU &&
 		    entry->mem.rm_ctxdma_handle == 0U) {
+			pr_info_ratelimited("nvidia_rs_modeset: alloc_memory sysmem ctxdma missing size=0x%llx flags=0x%x win_class=0x%x rm_disp=%u\n",
+					    aligned_size, flags, dev->caps.window_channel_class,
+					    dev->rm_disp_ready);
 			kms_free_memory_entry(dev, entry);
 			return NULL;
 		}
