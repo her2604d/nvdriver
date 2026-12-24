@@ -2424,8 +2424,9 @@ impl PciDsnState {
 }
 
 /// Bit 62 of `nv_rs_pci_upstream_bridge_key`: the bridge key carries the bridge's own
-/// PCIe DSN (bit 63 marks a present bridge). Cross-removal adoption replays a bridge
-/// target only for such a key.
+/// PCIe DSN (bit 63 marks a present bridge). DSN-identified card records replay a
+/// bridge target across removal only for such a key; location-scoped no-DSN records
+/// match the exact location-only bridge key instead.
 const GEN2_BRIDGE_KEY_DSN_VERIFIED: u64 = 1 << 62;
 
 /// Monotonic generation assigned to each waiting Gen2 record and bridge obligation so a
@@ -2446,13 +2447,15 @@ fn next_gen2_obligation_generation() -> u64 {
 /// same-model replacement at the same PCI address, so its record is keyed by PCI
 /// location plus `PMC_BOOT_0`, device ID and upstream bridge identity and is adopted
 /// only to restore (blocking bring-up until restoration is confirmed), never to start a
-/// new unlock. An upstream bridge without its own PCIe DSN is refused: its target could
-/// not be replayed across removal, so the record would be an obligation that can never
-/// be adopted. Refuses without state change when the card has no DSN-verified bridge key,
-/// zero owner, zero PCI address, zero `PMC_BOOT_0`, zero device ID, when an existing
-/// bridge key carries no bridge DSN, when the table is full, or when the module cannot be
-/// pinned. An idempotent call for an owner that already holds a reserved slot releases
-/// the extra reference and returns true.
+/// new unlock. For a DSN-identified card, an upstream bridge without its own PCIe DSN is
+/// refused: its target could not be replayed across removal, so the record would be an
+/// obligation that can never be adopted. A no-DSN card (P106-090) is location-scoped
+/// and may reserve behind a no-DSN bridge, matching that bridge by its location-only
+/// key. Refuses without state change when a DSN-identified card has no DSN-verified
+/// bridge key, zero owner, zero PCI address, zero `PMC_BOOT_0`, zero device ID, when a
+/// verified bridge key's raw DSN read failed, when the table is full, or when the module
+/// cannot be pinned. An idempotent call for an owner that already holds a reserved slot
+/// releases the extra reference and returns true.
 fn reserve_pcie_gen2_recovery_for_owner(
     owner_gen: u64,
     id_key: u64,
@@ -2485,6 +2488,9 @@ fn reserve_pcie_gen2_recovery_for_owner(
 /// State-carrying reservation helper. A DSN-capable card with an unreadable DSN is
 /// refused before any module pin or slot: its unlock is deferred until the DSN is
 /// readable, so the retained snapshot is never keyed as a no-DSN location record.
+/// A card with no DSN capability (PciDsnState::Absent) is location-scoped and may use a
+/// no-DSN upstream bridge (key without bit 62); its bridge target is then replayed only
+/// on that exact location-only bridge key.
 #[allow(clippy::too_many_arguments)]
 fn reserve_pcie_gen2_recovery_for_owner_dsn(
     owner_gen: u64,
@@ -2503,15 +2509,20 @@ fn reserve_pcie_gen2_recovery_for_owner_dsn(
     if dsn == PciDsnState::Unreadable {
         return false;
     }
+    let no_dsn_card = dsn == PciDsnState::Absent;
     let dsn = dsn.value();
     // The known fields stored alongside the record identify the PCI location/model for
     // a no-DSN card and add the per-card DSN when present. A card without a DSN still
     // reserves capacity and a module pin before any hardware write so a failed restore
     // can keep its snapshot pending instead of discarding the only copy.
-    // A bridge target can be replayed across removal only into a bridge whose key carries
-    // its own DSN. Reserving behind a bridge without one would leave an obligation that
-    // can never be adopted (and no normal release path), so refuse before any write.
-    if upstream_key != 0 && (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0 {
+    // A record carrying a per-card DSN can be matched across removal only while its
+    // bridge target is replayed into a bridge whose key carries the bridge's own DSN.
+    // A location-scoped no-DSN card (P106-090) cannot be identified across removal by
+    // anything other than PCI location/model, and its real root port exposes no PCIe
+    // DSN either: its record keys the bridge by the same location-only key (BDF and
+    // IDs) and is restored only on that exact key, so requiring a DSN-verified bridge
+    // would refuse the unlock before any hardware write on that hardware.
+    if !no_dsn_card && upstream_key != 0 && (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0 {
         return false;
     }
     // The bridge key and the raw bridge DSN are read separately. A verified key with an
@@ -2519,8 +2530,9 @@ fn reserve_pcie_gen2_recovery_for_owner_dsn(
     // removal recovery then failed, a replacement bridge at the same BDF with the same
     // IDs and a different readable DSN would compare as `Unverified` against that stored
     // zero, failing every later open closed. Refuse the reservation before any hardware
-    // mutation instead.
-    if upstream_key != 0 && upstream_dsn == 0 {
+    // mutation instead. A genuinely no-DSN bridge (key without bit 62) has a zero raw
+    // DSN by definition and is not an inconsistent read.
+    if upstream_key != 0 && upstream_dsn == 0 && (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) != 0 {
         return false;
     }
     // A port that still owes a Gen2 recovery (a waiting record or a handed-off bridge
@@ -2670,10 +2682,16 @@ fn adopt_retained_pcie_gen2_with_dsn(
         {
             continue;
         }
-        // A bridge target captured on a bridge whose key carries no DSN (BDF and IDs
-        // only) is not replayed across removal: a replacement bridge at the same
-        // address would produce the same key. Instance-local recovery still restores it.
-        if slot.upstream_tls != 0 && (slot.upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0 {
+        // For a DSN-identified card, a bridge target captured on a bridge whose key
+        // carries no DSN (BDF and IDs only) is not replayed across removal: a
+        // replacement bridge at the same address would produce the same key. A
+        // location-scoped no-DSN record is already keyed by PCI location/model and
+        // restores only on that exact bridge key, matching the policy that allows its
+        // reservation behind the same no-DSN root port.
+        if slot.dsn != 0
+            && slot.upstream_tls != 0
+            && (slot.upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0
+        {
             continue;
         }
         if slot.dsn == 0 {
@@ -3191,8 +3209,13 @@ fn pending_waiting_gen2_bridge_obligation(
         {
             continue;
         }
-        // Unverified stored bridge identities are never replayed across removal.
-        if slot.upstream_key != 0 && (slot.upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0 {
+        // DSN-identified records with an unverified stored bridge identity are never
+        // replayed across removal. A location-scoped no-DSN record restores its port
+        // side only on the exact same location-only bridge key.
+        if slot.dsn != 0
+            && slot.upstream_key != 0
+            && (slot.upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0
+        {
             continue;
         }
         if slot.upstream_key != bridge_key {
@@ -7011,6 +7034,121 @@ mod gen2_retention_tests {
         ));
         assert!(complete_pending_bridge_obligation(bridge));
         assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn no_dsn_card_behind_no_dsn_bridge_reserves_and_restores_location_scoped() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x7111_2222_3333_4444u64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0xa900;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0x8000_0000_001b_0400u64;
+        let locator = 0x8000_0000_0000_2301u64;
+        let other_bridge = bridge ^ 0x40;
+        let dsn = 0x1234_5678_9abc_def7u64;
+
+        // DSN-capable cards keep the bridge-DSN requirement: an unverified bridge
+        // still refuses reservation before any slot or pin, and an unreadable card
+        // DSN is deferred.
+        assert!(!reserve_pcie_gen2_recovery_for_owner_dsn(
+            owner,
+            id_key,
+            PciDsnState::Readable(dsn),
+            boot0,
+            DEVICE,
+            bridge,
+            0,
+            hook_get,
+            hook_put
+        ));
+        assert!(!reserve_pcie_gen2_recovery_for_owner_dsn(
+            owner,
+            id_key,
+            PciDsnState::Unreadable,
+            boot0,
+            DEVICE,
+            bridge,
+            0,
+            hook_get,
+            hook_put
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 0);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+
+        // The P106-090 has no DSN capability and its root port exposes no bridge DSN:
+        // the location-scoped reservation still takes a slot and module pin before the
+        // latch write.
+        assert!(reserve_pcie_gen2_recovery_for_owner_dsn(
+            owner,
+            id_key,
+            PciDsnState::Absent,
+            boot0,
+            DEVICE,
+            bridge,
+            0,
+            hook_get,
+            hook_put
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        let mut snap = sample(bridge);
+        snap.upstream_locator = locator;
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &snap));
+
+        // A failed teardown restore keeps the record pinned; the exact location-only
+        // bridge key finds and adopts it for restoration once.
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            pending_gen2_bridge_obligations(bridge, locator, 0).1,
+            WaitingBridgeLookup::Pending(_)
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_with_dsn(
+                9,
+                id_key,
+                PciDsnState::Readable(dsn),
+                boot0,
+                DEVICE,
+                bridge
+            ),
+            Gen2Adopt::None
+        ));
+        assert!(matches!(
+            adopt_retained_pcie_gen2_with_dsn(
+                9,
+                id_key,
+                PciDsnState::Absent,
+                boot0,
+                DEVICE,
+                other_bridge
+            ),
+            Gen2Adopt::None
+        ));
+        let adopter = 0x7222_2222_3333_4444u64;
+        assert!(matches!(
+            adopt_retained_pcie_gen2_with_dsn(
+                adopter,
+                id_key,
+                PciDsnState::Absent,
+                boot0,
+                DEVICE,
+                bridge
+            ),
+            Gen2Adopt::Adopted(retained) if retained == snap
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            pending_gen2_bridge_obligations(bridge, locator, 0).1,
+            WaitingBridgeLookup::None
+        ));
+
+        // Confirmed restore releases the slot and its single module pin.
+        assert!(release_pcie_gen2_recovery_for_owner(adopter, hook_put));
         assert_eq!(PUTS.load(Ordering::SeqCst), 1);
     }
 
