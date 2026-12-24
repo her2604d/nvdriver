@@ -5197,6 +5197,104 @@ fn gr_info_list<'a>(params: &[u8], nested: &'a mut [u8]) -> Option<&'a mut [[u8;
     nested.as_chunks_mut::<8>().0.get_mut(..count)
 }
 
+/// GR info entries where GP10x Pascal (`arch = [0x130, impl != 0]`) differs from the GV100
+/// values in `fill_gr_info`. Stock 580.196.11 on P106-090 (GP106, `10de:1c09`,
+/// `captures-user/vk-stock2.jsonl`, `0x801104` nested reply entry `id=0 value=1`) answers
+/// index 0 (`MAXCLIPS`) with 1.
+const fn gp10x_gr_info(idx: u32) -> Option<u32> {
+    match idx {
+        0x00 => Some(1),
+        _ => None,
+    }
+}
+
+fn gr_tpc_count(fs: &GrFloorsweeping) -> u32 {
+    let gpc_count = fs.gpc_mask.count_ones() as usize;
+    let mut tpc_count = 0u32;
+    for &mask in fs.tpc_masks.iter().take(gpc_count) {
+        tpc_count += mask.count_ones();
+    }
+    tpc_count
+}
+
+/// 0x20801206 `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` (`_nv058184rm`, 40 bytes) on a GP10x
+/// pre-GSP GPU: ten words of the chip's ZCULL geometry. Stock 580.196.11 on P106-090
+/// (GP106, 5 active TPCs, capture `captures-user/vk-stock2.jsonl`):
+/// `[80, 32, 1024, 5120, 32, 192, 1152, 16, 80, 64]`. The width/subregion-width alignment
+/// is 16 pixels per active TPC and the aliquot total is that alignment times 64; the
+/// remaining values are the GP10x ZCULL geometry constants observed in the same capture.
+#[inline(never)]
+pub fn gr_zcull_info(tpc_count: u32, params: &mut [u8]) -> NvStatus {
+    if params.len() < 40 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(width) = tpc_count.checked_mul(16) else {
+        return status::INVALID_ARGUMENT;
+    };
+    let Some(aliquot_total) = width.checked_mul(64) else {
+        return status::INVALID_ARGUMENT;
+    };
+    let words = [width, 32, 1024, aliquot_total, 32, 192, 1152, 16, width, 64];
+    for (index, &word) in words.iter().enumerate() {
+        put(params, 4 * index, word);
+    }
+    status::OK
+}
+
+/// 0x20801320 `NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO` (`_nv057663rm`, 904 bytes) on a
+/// GP10x pre-GSP GPU: the RM memory manager's framebuffer region table. Stock 580.196.11
+/// on P106-090 (GP106, 6 GiB, `captures-user/vk-stock2.jsonl`) answers one region:
+/// `numFBRegions = 1`, base 0, limit `0x1_7b40_ffff` (= 6 GiB - `0x04bf_0000` reserved - 1),
+/// reserved 0, performance 6, supportCompressed = supportISO = 1, protected 0, regionTag 0.
+/// Its fifteen unused descriptors carry the 0x01 fill in descriptor bytes 0x1f..=0x30;
+/// that fill is reproduced so the reply matches the captured 904 bytes.
+pub const FB_REGION_INFO_BYTES: usize = 904;
+const FB_REGION_ENTRY: usize = 0x38;
+const FB_REGION_MAX: usize = 16;
+const GP106_6G_VRAM_BYTES: u64 = 6 << 30;
+const GP106_6G_VRAM_RESERVED: u64 = 0x04bf_0000;
+
+#[inline(never)]
+pub fn fb_region_info(total_bytes: u64, params: &mut [u8]) -> NvStatus {
+    if params.len() < FB_REGION_INFO_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    clear(&mut params[..FB_REGION_INFO_BYTES]);
+    if total_bytes == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    let reserved = if total_bytes == GP106_6G_VRAM_BYTES {
+        GP106_6G_VRAM_RESERVED
+    } else if total_bytes / 8 < 512 * 1024 * 1024 {
+        (total_bytes / 8) & !0xfff
+    } else {
+        512 * 1024 * 1024
+    };
+    let Some(limit) = total_bytes
+        .checked_sub(reserved)
+        .and_then(|value| value.checked_sub(1))
+    else {
+        return status::NOT_SUPPORTED;
+    };
+    put(params, 0, 1);
+    let base = 8;
+    params[base + 8..base + 16].copy_from_slice(&limit.to_le_bytes());
+    put(params, base + 24, 6);
+    params[base + 28] = 1;
+    params[base + 29] = 1;
+    let mut index = 1usize;
+    while index < FB_REGION_MAX {
+        let start = base + index * FB_REGION_ENTRY + 0x1f;
+        let mut at = start;
+        while at < start + 18 {
+            params[at] = 1;
+            at += 1;
+        }
+        index += 1;
+    }
+    status::OK
+}
+
 /// GR info entries where GM107 differs from the GV100 values in `fill_gr_info`,
 /// as stock 580.178.04 returns them on a GTX 850M (`10de:1391`).
 const fn gm107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
@@ -5254,6 +5352,11 @@ fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -
         let val = match (arch, gm107_gr_info(idx, sm_count)) {
             ([0x110, 7, _], Some(gm107)) => gm107,
             _ => val,
+        };
+        let val = if arch[0] == 0x130 && arch[1] != 0 {
+            gp10x_gr_info(idx).unwrap_or(val)
+        } else {
+            val
         };
         put(entry, 4, val);
     }
@@ -9951,7 +10054,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         let no_bounds = va_size == 0 && va_start == 0 && va_limit == 0;
         let va_plain = flags == 0 && no_bounds;
-        let default_geometry = no_bounds && flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0;
+        // `_nv022272rm` reads vaSpaceSize only with VASPACE_SIZE (0x8) and `_nv022139rm`
+        // reads vaStart/vaLimit only with RESTRICT_RANGE (0x800); without those request
+        // flags the range fields do not select a non-default geometry. The remaining
+        // flags allowed here must still be only RETRY_PTE_ALLOC_IN_SYS (0x4).
+        let range_requested = flags & (DEVICE_FLAG_VASPACE_SIZE | DEVICE_FLAG_RESTRICT_RANGE) != 0;
+        let default_geometry =
+            flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0 && (!range_requested || no_bounds);
         let (default_space_id, default_pdb, default_va_geometry) =
             if share != 0 && share != object.client {
                 self.classes
@@ -14555,6 +14664,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     Some(fs) => fill_gr_info(gpu.arch(), fs, entries),
                     None => status::NOT_SUPPORTED,
                 }
+            }
+            ctrl_ext7::CMD_DEV_1104 if gpu.arch()[0] == 0x130 && gpu.arch()[1] != 0 => {
+                match &gpu.gr_fs {
+                    Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
+                    None => status::NOT_SUPPORTED,
+                }
+            }
+            ctrl_ext3::CMD_GR12_1206 if gpu.arch()[0] == 0x130 && gpu.arch()[1] != 0 => {
+                match &gpu.gr_fs {
+                    Some(fs) => gr_zcull_info(gr_tpc_count(fs), params),
+                    None => status::NOT_SUPPORTED,
+                }
+            }
+            ctrl_ext3::CMD_FB_1320 if gpu.arch()[0] == 0x130 && gpu.arch()[1] != 0 => {
+                fb_region_info(gpu.usable_vram_bytes(), params)
             }
             CMD_GR_INFO => match &gpu.gr_fs {
                 Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
