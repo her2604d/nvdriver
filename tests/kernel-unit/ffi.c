@@ -808,3 +808,6 @@ bool nv_rs_pci_relaxed_ordering_active(void *pci)
     (void)pci;
     return false;
 }
+
+void nv_rs_hmm_lock(void) {}
+void nv_rs_hmm_unlock(void) {}

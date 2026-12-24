@@ -37,6 +37,9 @@ unsafe extern "C" {
     /// HMM (`uvm_node.c`): the tree `(gpu_id, va_space)` lost its video memory: its PTE slots are forgotten, and the
     /// pages they mapped stay held until the GPU's DMA is confirmed stopped (`nv_rs_uvm_hmm_gpu_quiesced`).
     fn nv_rs_uvm_hmm_tree_lost(gpu_id: u32, va_space: u64);
+    /// `hmm_adapter.h`: the mutex the HMM invalidation callback holds while it clears PTEs.
+    fn nv_rs_hmm_lock();
+    fn nv_rs_hmm_unlock();
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
     fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
     fn nv_rs_uvm_alloc_pt_page_for_dev(
@@ -5764,7 +5767,7 @@ pub(crate) unsafe fn r620_hmm_fault(
     use nv_rs_core::uvm::r620_faults::Access;
     use nv_rs_core::uvm::r620_service::Serviced;
     // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the trees and the deferred pages change.
-    let Some((_, file)) = (unsafe { hmm_tree(gpu_id, va_space) }) else {
+    let Some((tree, file)) = (unsafe { hmm_tree(gpu_id, va_space) }) else {
         return Serviced::Gone;
     };
     // SAFETY: an active tree's owner other than `KEPT_OWNER` is a live file: `nv_rs_uvm_file_release` destroys or
@@ -5781,7 +5784,21 @@ pub(crate) unsafe fn r620_hmm_fault(
     };
     let write = matches!(access, Access::Write | Access::AtomicWeak | Access::AtomicStrong);
     // SAFETY: as above, under `nv_rs_uvm_lock`.
-    unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).on_fault(key, write) }
+    let deferred = unsafe { &mut *ptr::addr_of_mut!(HMM_DEFERRED) };
+    // A CPU invalidation clears the PTE under `nv_rs_hmm_lock` without `nv_rs_uvm_lock`, so
+    // an entry recorded `Mapped` may be stale: revalidate the PTE under that lock before
+    // answering `Mapped`; a page whose PTE is gone is queued for resolution again.
+    if deferred.state(&key) == Some(nv_rs_core::uvm::hmm_faults::State::Mapped) {
+        // SAFETY: `nv_rs_uvm_lock` ranks above `nv_rs_hmm_lock` (the HMM invalidation callback
+        // takes only the latter), and the worker runs in process context.
+        unsafe { nv_rs_hmm_lock() };
+        let present = tree.hmm_pte_present(key.page) == Some(true);
+        unsafe { nv_rs_hmm_unlock() };
+        if !present {
+            deferred.invalidated(key);
+        }
+    }
+    deferred.on_fault(key, write)
 }
 
 /// Where the 4 KiB PTE of one HMM page is (HMM H3c): the HMM invalidation callback clears it without
@@ -5829,6 +5846,15 @@ impl SysmemPageTree {
             }
         };
         Some(HmmPteSlot { table })
+    }
+
+    /// Whether the 4 KiB PTE of `va` is present (nonzero), if a 4 KiB table covers it; `None`
+    /// when the table cannot be read (as [`Self::read64`]).
+    fn hmm_pte_present(&self, va: u64) -> Option<bool> {
+        let (p0, i0) = self.pde0_of(va)?;
+        let pt = self.find_child(p0, i0)?;
+        let offset = u32::from(self.indices(va).4) * 8;
+        self.read64(pt, offset).map(|v| v != 0)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
