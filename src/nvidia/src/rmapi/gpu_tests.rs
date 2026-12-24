@@ -1098,20 +1098,95 @@ fn device_default_va_caps_with_pte_retry() {
         caps(&mut node, client, 0, 0x4, 0).0,
         status::NOT_SUPPORTED.0
     );
-    // A requested 128 KiB page size or a configured VA size needs its own geometry.
+    // A requested 128 KiB page size changes the geometry and stays unsupported.
     assert_eq!(
         caps(&mut node, client, client, 0x404, 0).0,
         status::NOT_SUPPORTED.0
     );
+    // VASPACE_SIZE (0x8) with placement-only flags names the default space: stock
+    // `deviceInitClientShare` sets limit = vaSize - 1 and start VA_START_MIN, and
+    // 0x801806 reports the chip format geometry (49-bit, 64K big page here). This is
+    // libnvidia-glcore's device allocation (flags 0x100c, 1 TiB for all GL/EGL/Vulkan
+    // clients) and a plain 0x0c device.
+    assert_eq!(caps(&mut node, client, client, 0x0c, 1 << 32), expected);
+    assert_eq!(caps(&mut node, client, client, 0x100c, 1 << 40), expected);
+    // Bounds outside the format or below VA_START_MIN are refused at device allocation.
+    let sized = |node: &mut Node, flags: u32, va_size: u64| {
+        let mut device_params = [0; 56];
+        device_params[4..8].copy_from_slice(&client.to_le_bytes());
+        device_params[16..20].copy_from_slice(&flags.to_le_bytes());
+        device_params[24..32].copy_from_slice(&va_size.to_le_bytes());
+        alloc_for_client(node, &who, client, client, CLASS_DEVICE, &device_params).0
+    };
     assert_eq!(
-        caps(&mut node, client, client, 0x0c, 1 << 32).0,
-        status::NOT_SUPPORTED.0
+        sized(&mut node, 0x100c, (1 << 49) + 1),
+        status::INVALID_ARGUMENT.0
     );
+    assert_eq!(sized(&mut node, 0x0c, 0x8000), status::INVALID_ARGUMENT.0);
     let mut invalid_size = [0; 56];
     invalid_size[4..8].copy_from_slice(&client.to_le_bytes());
     invalid_size[16] = 0x0c;
     assert_eq!(
         alloc(&mut node, &who, client, CLASS_DEVICE, &invalid_size).0,
+        status::INVALID_ARGUMENT.0
+    );
+}
+
+/// The real Vulkan ICD device shape, as emitted by stock 580.196.11
+/// `libnvidia-glcore.so` (`0x9fef10`): `NV01_DEVICE_0` with `hClientShare` = the client,
+/// `flags = 0x100c` (`VASPACE_SIZE | RETRY_PTE_ALLOC_IN_SYS |
+/// VASPACE_PTABLE_PMA_MANAGED`), `vaSpaceSize = 1 TiB`, zero start/limit and `vaMode = 0`,
+/// followed by `0x801806` with `hVASpace = 0`. It must answer the default-space 192-byte
+/// vector; share=0 and geometry-changing flags still must not be given that reply.
+#[test]
+fn vulkan_device_va_size_0x100c_answers_default_va_caps() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let device = |node: &mut Node, share: u32, flags: u32, va_size: u64| {
+        let mut params = [0u8; 56];
+        params[4..8].copy_from_slice(&share.to_le_bytes());
+        params[16..20].copy_from_slice(&flags.to_le_bytes());
+        params[24..32].copy_from_slice(&va_size.to_le_bytes());
+        alloc_for_client(node, &who, client, client, CLASS_DEVICE, &params)
+    };
+    let caps = |node: &mut Node, device: u32| {
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut request = [0u8; 32];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[8..12].copy_from_slice(&super::vaspace::CMD_VA_CAPS.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(super::vaspace::VA_CAPS_BYTES as u32).to_le_bytes());
+        let mut reply = std::vec![0u8; super::vaspace::VA_CAPS_BYTES];
+        let (rc, top) = escape_call(node, &call, &request, &mut reply);
+        assert_eq!(rc, 0);
+        (word(&top, 28), reply)
+    };
+    let (rc, plain) = device(&mut node, client, 0, 0);
+    assert_eq!(rc, 0);
+    let (st, plain_caps) = caps(&mut node, plain);
+    assert_eq!(st, 0);
+    let (rc, vulkan) = device(&mut node, client, 0x100c, 1u64 << 40);
+    assert_eq!(rc, 0);
+    assert_eq!(caps(&mut node, vulkan), (0, plain_caps));
+    // hClientShare = 0 is the GPU global space, not this device's own.
+    let (rc, global) = device(&mut node, 0, 0x100c, 1u64 << 40);
+    assert_eq!(rc, 0);
+    assert_eq!(caps(&mut node, global).0, status::NOT_SUPPORTED.0);
+    // A big-page flag selects another geometry and stays unsupported.
+    let (rc, big_page) = device(&mut node, client, 0x120c, 1u64 << 40);
+    assert_eq!(rc, 0);
+    assert_eq!(caps(&mut node, big_page).0, status::NOT_SUPPORTED.0);
+    // A requested size past the 49-bit root is refused at allocation.
+    assert_eq!(
+        device(&mut node, client, 0x100c, (1u64 << 49) + 1).0,
         status::INVALID_ARGUMENT.0
     );
 }
@@ -29864,10 +29939,46 @@ fn gp106_vulkan_init_controls_match_stock_580_196_11() {
         status::OK.0
     );
     assert_eq!(&caps[..], &hex(STOCK_1806_192)[..]);
-    // A device that actually requests a VA size keeps its own geometry and is refused.
+    // Stock 580.196.11 libnvidia-glcore's device allocation (the first, real Vulkan ICD
+    // request; `libnvidia-glcore.so.580.196.11` at 0x9fef10): own share, flags 0x100c
+    // (VASPACE_SIZE|RETRY_PTE_ALLOC_IN_SYS|VASPACE_PTABLE_PMA_MANAGED), vaSpaceSize 1 TiB,
+    // zero start/limit, vaMode 0. Stock answers 0x801806 with the same default vector.
+    let mut vulkan = device_block(owner);
+    vulkan[16..20].copy_from_slice(&0x100cu32.to_le_bytes());
+    vulkan[24..32].copy_from_slice(&0x100_0000_0000u64.to_le_bytes());
+    vulkan[48] = 0;
+    let (rc, vulkan_device) = alloc(&mut node, &call.caller, owner, CLASS_DEVICE, &vulkan);
+    assert_eq!(rc, 0);
+    let mut caps = std::vec![0u8; 192];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, vulkan_device],
+            0x80_1806,
+            &mut caps,
+            &mut [],
+        ),
+        status::OK.0
+    );
+    assert_eq!(&caps[..], &hex(STOCK_1806_192)[..]);
+    // A device that requests VASPACE_SIZE bound by the chip's format and the implicit
+    // space's start is accepted; a bound past the format or below the start is refused at
+    // allocation, and a big-page flag still keeps its own geometry and is NOT_SUPPORTED.
     let mut explicit = device_block(owner);
     explicit[16..20].copy_from_slice(&0xcu32.to_le_bytes());
     explicit[24..32].copy_from_slice(&0x8000u64.to_le_bytes());
+    explicit[48] = 0;
+    let (rc, _) = alloc(&mut node, &call.caller, owner, CLASS_DEVICE, &explicit);
+    assert_eq!(rc, status::INVALID_ARGUMENT.0);
+    let mut too_big = explicit;
+    too_big[24..32].copy_from_slice(&((1u64 << 49) + 1).to_le_bytes());
+    let (rc, _) = alloc(&mut node, &call.caller, owner, CLASS_DEVICE, &too_big);
+    assert_eq!(rc, status::INVALID_ARGUMENT.0);
+    let mut explicit = device_block(owner);
+    explicit[16..20].copy_from_slice(&0xcu32.to_le_bytes());
+    explicit[24..32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
     explicit[48] = 0;
     let (rc, explicit_device) = alloc(&mut node, &call.caller, owner, CLASS_DEVICE, &explicit);
     assert_eq!(rc, 0);
@@ -29878,6 +29989,25 @@ fn gp106_vulkan_init_controls_match_stock_580_196_11() {
             &mut engine,
             &call,
             [owner, explicit_device],
+            0x80_1806,
+            &mut caps,
+            &mut [],
+        ),
+        status::OK.0
+    );
+    assert_eq!(&caps[..], &hex(STOCK_1806_192)[..]);
+    let mut big_page = device_block(owner);
+    big_page[16..20].copy_from_slice(&0x404u32.to_le_bytes());
+    big_page[48] = 0;
+    let (rc, big_page_device) = alloc(&mut node, &call.caller, owner, CLASS_DEVICE, &big_page);
+    assert_eq!(rc, 0);
+    let mut caps = std::vec![0u8; 192];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, big_page_device],
             0x80_1806,
             &mut caps,
             &mut [],

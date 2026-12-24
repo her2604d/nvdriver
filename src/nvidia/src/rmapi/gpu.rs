@@ -2420,6 +2420,10 @@ pub const MAX_DEVICE_INSTANCE: u32 = 0x1f;
 
 const DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS: u32 = 0x4;
 const DEVICE_FLAG_VASPACE_SIZE: u32 = 0x8;
+/// Placement-only device flag (`NV_DEVICE_ALLOCATION_FLAGS_VASPACE_PTABLE_PMA_MANAGED`);
+/// stock's device initialiser maps it to the space flag of the same name without changing
+/// its geometry.
+const DEVICE_FLAG_VASPACE_PTABLE_PMA_MANAGED: u32 = 0x1000;
 const DEVICE_FLAG_RESTRICT_RANGE: u32 = 0x800;
 const DEVICE_FLAG_2000: u32 = 0x2000;
 const DEVICE_FLAG_4000: u32 = 0x4000;
@@ -10054,13 +10058,37 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         let no_bounds = va_size == 0 && va_start == 0 && va_limit == 0;
         let va_plain = flags == 0 && no_bounds;
-        // `_nv022272rm` reads vaSpaceSize only with VASPACE_SIZE (0x8) and `_nv022139rm`
-        // reads vaStart/vaLimit only with RESTRICT_RANGE (0x800); without those request
-        // flags the range fields do not select a non-default geometry. The remaining
-        // flags allowed here must still be only RETRY_PTE_ALLOC_IN_SYS (0x4).
-        let range_requested = flags & (DEVICE_FLAG_VASPACE_SIZE | DEVICE_FLAG_RESTRICT_RANGE) != 0;
-        let default_geometry =
-            flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0 && (!range_requested || no_bounds);
+        // `_nv022139rm` reads vaStart/vaLimit only with RESTRICT_RANGE (0x800); without
+        // VASPACE_SIZE the range fields do not select a non-default geometry. Retrying
+        // page-table allocations in system memory (0x4) changes placement only.
+        let default_geometry = flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0;
+        // Stock's `libnvidia-glcore` device allocation (all GL/EGL/Vulkan clients; 580.196.11
+        // at 0x9fef10) passes hClientShare = own client, flags 0x100c
+        // (VASPACE_SIZE | RETRY_PTE_ALLOC_IN_SYS | VASPACE_PTABLE_PMA_MANAGED),
+        // vaSpaceSize = 0x100_0000_0000 (1 TiB), zero start/limit and vaMode 0, then asks
+        // 0x801806 with hVASpace = 0. Stock `deviceInitClientShare` builds that default
+        // space with limit = vaSize - 1 and start = VA_START_MIN; validate the bound and
+        // answer with the chip format geometry (0x801806 does not report the limit).
+        // Flags that select another geometry (big page 0x200/0x400, shared management
+        // 0x100, restrict range 0x800, ...) stay outside this mask.
+        let configured_geometry = if share == object.client
+            && flags & DEVICE_FLAG_VASPACE_SIZE != 0
+            && flags
+                & !(DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS
+                    | DEVICE_FLAG_VASPACE_SIZE
+                    | DEVICE_FLAG_VASPACE_PTABLE_PMA_MANAGED)
+                == 0
+        {
+            // va_size != 0 here: VASPACE_SIZE without a size is refused above.
+            let limit = va_size - 1;
+            let format = self.mmu_format(gpu_id);
+            if limit > vaspace::va_limit_max(format) || limit < vaspace::VA_START_MIN {
+                return status::INVALID_ARGUMENT;
+            }
+            true
+        } else {
+            false
+        };
         let (default_space_id, default_pdb, default_va_geometry) =
             if share != 0 && share != object.client {
                 self.classes
@@ -10075,7 +10103,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     .unwrap_or_else(|| (self.classes.alloc_space_id(), None, va_plain))
             } else {
                 // hClientShare == 0 names the GPU's global space, not this device's own space.
-                let known_geometry = va_plain || (share == object.client && default_geometry);
+                let known_geometry = va_plain
+                    || (share == object.client && (default_geometry || configured_geometry));
                 (self.classes.alloc_space_id(), None, known_geometry)
             };
         self.classes.insert(Entry {
