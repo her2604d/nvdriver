@@ -31,7 +31,10 @@ class DesktopInitramfsTests(unittest.TestCase):
                     failure = commands / writer
                     failure.write_text("#!/bin/sh\nexit 17\n")
                     failure.chmod(0o755)
-                    env = dict(os.environ, PATH=f"{commands}:/usr/bin:/bin", PYTHONPATH=str(TOOLS))
+                    host_path = os.environ.get("PATH") or os.defpath
+                    abs_entries = [os.path.abspath(p) if p else os.getcwd() for p in host_path.split(os.pathsep)]
+                    path = os.pathsep.join([str(commands), *abs_entries])
+                    env = dict(os.environ, PATH=path, PYTHONPATH=str(TOOLS))
                     result = subprocess.run([sys.executable, "-O", "-c", invoke], cwd=root,
                                             env=env, capture_output=True, text=True)
                     self.assertNotEqual(result.returncode, 0)

@@ -140,6 +140,7 @@ impl UvmGpuDescriptor {
             max_tpc_per_gpc_count: 7,
             fb_size_bytes: fb_size,
             reserved_fb_bytes,
+            // Not read from the GPU (stock divergence SD-113).
             ecc_enabled: true,
             nvlink_recovery_enabled: false,
             numa_enabled: false,

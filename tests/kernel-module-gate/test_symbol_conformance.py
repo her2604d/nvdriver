@@ -15,6 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import bridge_modversions  # noqa: E402
 import check_modeset_symbol_conformance as ms_check  # noqa: E402
 import check_uvm_symbol_conformance as uvm_check  # noqa: E402
 import stock_abi  # noqa: E402
@@ -454,6 +455,35 @@ class TestSymbolConformance(unittest.TestCase):
                         self.assertTrue(mod.has_modversions_section(ko))
                         with self.assertRaisesRegex(ValueError, "extended module versions"):
                             mod.parse_modversions(ko)
+
+    def test_uvm_and_modeset_share_bridge_modversions_helpers(self) -> None:
+        for attr in (
+            "MODVERSION_SECTION_NAMES",
+            "VERSION_MK",
+            "find_tool",
+            "run",
+            "uncompressed_ko",
+            "read_reference_driver_version",
+            "parse_versions_section",
+            "parse_symvers",
+            "read_extended_modversions",
+            "read_section_bytes",
+        ):
+            with self.subTest(attr=attr):
+                shared = getattr(bridge_modversions, attr)
+                self.assertIs(getattr(uvm_check, attr), shared)
+                self.assertIs(getattr(ms_check, attr), shared)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            symvers = Path(tmpdir) / "Module.symvers"
+            symvers.write_text("0xdeadbeef\tfoo_sym\tkernel-open/nvidia_rs\tEXPORT_SYMBOL\n")
+            self.assertEqual(bridge_modversions.parse_symvers(symvers), {"foo_sym": "0xdeadbeef"})
+            vmk = Path(tmpdir) / "version.mk"
+            vmk.write_text("REFERENCE_DRIVER_VERSION = 615.71.09\n")
+            self.assertEqual(bridge_modversions.read_reference_driver_version(vmk), "615.71.09")
+            self.assertEqual(
+                bridge_modversions.read_reference_driver_version(Path(tmpdir) / "missing.mk"), ""
+            )
 
 
 if __name__ == "__main__":

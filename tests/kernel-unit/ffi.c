@@ -23,6 +23,7 @@ size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap) { (void)out; (voi
 bool nv_rs_bringup_bar1(void) { return false; }
 bool nv_rs_runtime_engines(void) { return false; }
 bool nv_rs_nvlink_enabled(void) { return false; }
+bool nv_rs_disable_ecc(void) { return false; }
 void nv_rs_hardware_inventory_log(void *pci, u32 off, u32 value)
 { (void)pci; (void)off; (void)value; }
 void nv_rs_hardware_inventory_firmware(void *pci, int error, u32 records, u32 bytes)
@@ -326,7 +327,9 @@ u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes
     }
     return kernel_write_status;
 }
-u32 nv_rs_pci_gpu_id(void *) { return UINT32_MAX; }
+static _Thread_local u32 test_pci_gpu_id = UINT32_MAX;
+void nv_rs_test_pci_gpu_id_set(u32 gpu_id) { test_pci_gpu_id = gpu_id; }
+u32 nv_rs_pci_gpu_id(void *) { return test_pci_gpu_id; }
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }

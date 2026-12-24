@@ -162,6 +162,13 @@ pub mod chip {
             matches!(self, Self::Gm107 | Self::Gm108)
         }
 
+        /// Whether the chip has the PCIe P2P mailbox (`NV_P2P`, `0x139000`). On these four stock's
+        /// `_nv005953rm` / `_nv005902rm` install mailbox functions that touch no register, and on
+        /// a Tesla M10 and a Quadro K1200 (GM107) the registers answer with a PRI error.
+        pub const fn has_p2p_mailbox(self) -> bool {
+            !matches!(self, Self::Gm107 | Self::Gm108 | Self::Gp107 | Self::Gp108)
+        }
+
         /// Maxwell/Pascal lack Volta's `0xc361` doorbell (`_nv040435rm`) and use BAR1 USERD
         /// (`GP_PUT` at `+0x8c`, `_nv027839rm`). Kepler's USERD path is not established by
         /// the 470 REA yet, so it stays false until ported.

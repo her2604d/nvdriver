@@ -5,6 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
+
 
 DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
 MOCK = r"""
@@ -135,7 +140,7 @@ class ConnectorEdidTest(unittest.TestCase):
             probe = Path(tmp) / "probe"
             for flags in ([], ["-DNV_RS_HAVE_DRM_EDID_READ_CUSTOM"]):
                 with self.subTest(flags=flags):
-                    subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", *flags,
+                    subprocess.run([*cc_cmd(), "-std=c11", "-Wall", "-Werror", *flags,
                                     "-x", "c", "-", "-o", str(probe)],
                                    input=MOCK + source[start:end] + CASES, text=True, check=True)
                     subprocess.run([probe], cwd=tmp, check=True)

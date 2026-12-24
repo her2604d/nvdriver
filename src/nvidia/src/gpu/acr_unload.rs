@@ -146,7 +146,7 @@ pub struct PmuState {
     pub byte_42f: bool,
     /// +f60: type of the image started last, `NO_IMAGE` afterwards.
     pub word_f60: u32,
-    /// Whether this launch wrote the PMU DMA index words for its descriptor.
+    /// Whether this launch began to send its descriptor, which holds the DMA addresses.
     pub dma_addresses_published: bool,
     /// This ACR image observed a reset and halted after launch.
     pub stop_confirmed: bool,
@@ -792,7 +792,6 @@ fn launch<S: Services>(
     interrupt_mask(io, &falcon, false)?;
     // PMU+278 and +280: indexes 0 and 2 for the framebuffer, 1 unused, 3
     // and 4 for system memory.
-    pmu_state.dma_addresses_published = true;
     for (index, value) in [4, 0, 4, 5, 6].into_iter().enumerate() {
         io.write32(DMA_WORDS + index as u32 * 4, value)?;
     }
@@ -801,6 +800,8 @@ fn launch<S: Services>(
     // _nv052291rm.
     let value = io.read32(REG_10AE24)?;
     io.write32(REG_10AE24, value | 0x80)?;
+    // Set first: a transfer that fails part-way may have sent an address.
+    pmu_state.dma_addresses_published = true;
     // The status of the descriptor transfer is only logged.
     acr_load::dmem(io, &falcon, 0, descriptor)?;
     let hardware = flcn::rd(io, &falcon, HWCFG)?;

@@ -6124,9 +6124,14 @@ impl LiveEngine {
     /// The runlist of `group` when it is one whose TSGs are not preempted through
     /// `TSG_PREEMPT` ([`Engine::preempt_group`] cycles its scheduling instead).
     fn tsg_preempt_skipped_runlist(&mut self, group: u32) -> Option<u8> {
-        let rl_u8 = self.tsg_runlist_of(group)?;
+        let runlist = self.tsg_runlist_of(group)?;
+        self.runlist_skips_tsg_preempt(runlist).then_some(runlist)
+    }
+
+    /// Whether the TSGs of `runlist` are not preempted through `TSG_PREEMPT`.
+    fn runlist_skips_tsg_preempt(&mut self, runlist: u8) -> bool {
         let copy_runlist_mask =
-            if matches!(rl_u8, 1..=5) && matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
+            if matches!(runlist, 1..=5) && matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
                 self.maxwell_copy_runlist_mask()
             } else {
                 0
@@ -6134,10 +6139,9 @@ impl LiveEngine {
         legacy_fifo::skips_tsg_preempt(
             self.arch_mode.is_legacy_8b_runlist(),
             self.arch_mode.is_maxwell(),
-            rl_u8,
+            runlist,
             copy_runlist_mask,
         )
-        .then_some(rl_u8)
     }
 
     /// Enables (GV100 command bit) or disables `channel` in CCSR. A word that cannot be read (or
@@ -10923,6 +10927,11 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    /// The runlist decides, not the group: a group that is no longer tracked has no runlist.
+    fn confirms_preempt(&mut self, _gpu: u32, runlist: u32) -> bool {
+        u8::try_from(runlist).is_ok_and(|runlist| !self.runlist_skips_tsg_preempt(runlist))
+    }
+
     fn group_on_gpu(&mut self, _gpu: u32, group: u32) -> bool {
         matches!(self.arch_mode, EngineArchMode::VoltaGv100)
             && nv_rs_core::fifo::preempt::gv100_group_on_gpu(group, |reg| self.read_pri_register(reg))
@@ -13454,6 +13463,10 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn confirms_preempt(&mut self, gpu: u32, runlist: u32) -> bool {
+        self.by_gpu_mut(gpu).is_some_and(|e| e.confirms_preempt(gpu, runlist))
+    }
+
     fn group_on_gpu(&mut self, gpu: u32, group: u32) -> bool {
         self.by_gpu_mut(gpu).is_none_or(|e| e.group_on_gpu(gpu, group))
     }
@@ -13617,6 +13630,8 @@ impl Engine for LiveEnginePool {
                 gpu, offset, bytes, clear_cbc,
             );
         }
+        // Stock divergence SD-109: the GA10x route has no compression-aware scrub, so a compressible
+        // kind is refused here and the allocation falls back to the uncompressed kind.
         if clear_cbc {
             return status::NOT_SUPPORTED;
         }
@@ -16095,11 +16110,22 @@ mod tests {
         );
     }
 
-    /// Allocates and schedules group `handle` with `channels` channels (`handle + 1..`) through the
-    /// RM constructors, on runlist 0 of the pool's GPU. Returns its hardware TSG id.
+    /// [`open_tsg_on`] for NV2080_ENGINE_TYPE_GR0, on runlist 0.
     fn open_tsg(
         table: &mut RmTable,
         pool: &mut LiveEnginePool,
+        handle: u32,
+        channels: u32,
+    ) -> u32 {
+        open_tsg_on(table, pool, 1, handle, channels)
+    }
+
+    /// Allocates and schedules group `handle` with `channels` channels (`handle + 1..`) through the
+    /// RM constructors, for `engine` of the pool's GPU. Returns its hardware TSG id.
+    fn open_tsg_on(
+        table: &mut RmTable,
+        pool: &mut LiveEnginePool,
+        engine: u8,
         handle: u32,
         channels: u32,
     ) -> u32 {
@@ -16110,7 +16136,7 @@ mod tests {
             Some(next.get())
         };
         let mut params = [0u8; ch::GROUP_PARAMS];
-        params[12] = 1; // NV2080_ENGINE_TYPE_GR0
+        params[12] = engine;
         let request = ch::GroupRequest {
             client: 1,
             handle,
@@ -16151,6 +16177,7 @@ mod tests {
                 status::OK
             );
             assert!(table.set_context_bound(1, handle + i, true));
+            assert_eq!(table.channel_bind(pool, 1, handle + i, &[engine, 0, 0, 0]), status::OK);
         }
         assert_eq!(table.schedule(pool, &TsgResolver, 1, handle, &[1, 0, 0]), status::OK);
         table.group(1, handle).unwrap().id
@@ -16217,6 +16244,72 @@ mod tests {
         }
         assert_eq!(pool.preempt_group(TSG_GPU + 1, 6, true, None), status::INVALID_STATE);
         pool.clear_and_free();
+    }
+
+    /// The runlist decides whether a preempt is a confirmation. Runlists 1 to 5 have none on GV100,
+    /// and on Maxwell unless PTOP names a copy engine there.
+    #[test]
+    fn a_preempt_confirms_nothing_on_a_runlist_that_skips_it() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        // Nonzero PTOP words of a GTX 850M (10de:1391): copy engines on runlists 4 and 0.
+        pool.engines[0].ptop_copy = legacy_fifo::pascal_copy_runlists([
+            0x8006183e, 0x80000003, 0x400005, 0x90828c3e, 0x80000007, 0x1040ad, 0x9403aa3e, 0x8000000f, 0x1060dd,
+            0x84289e3e, 0x80000043, 0x84085, 0x8c679c3e, 0x80000037, 0x87095, 0x8848243e, 0x8000003b, 0x1c80cd,
+        ]);
+        for (mode, unconfirmed) in [
+            (EngineArchMode::Maxwell(ChipId::Gm107), &[1u32, 2, 3, 5][..]),
+            (EngineArchMode::Maxwell(ChipId::Gm200), &[1, 2, 3, 4, 5]),
+            (EngineArchMode::Pascal(ChipId::Gp100), &[]),
+            (EngineArchMode::Pascal(ChipId::Gp104), &[]),
+            (EngineArchMode::VoltaGv100, &[1, 2, 3, 4, 5]),
+        ] {
+            pool.engines[0].arch_mode = mode;
+            for runlist in 0..=6 {
+                let confirms = pool.confirms_preempt(TSG_GPU, runlist);
+                assert_eq!(confirms, !unconfirmed.contains(&runlist), "{mode:?} {runlist}");
+            }
+        }
+        assert!(!pool.confirms_preempt(TSG_GPU + 1, 0), "no engine");
+        pool.clear_and_free();
+    }
+
+    /// The cleanup of a retired channel on a video runlist does not cycle the runlist's scheduling:
+    /// a restore that is lost there is recorded nowhere. On runlist 0 it preempts.
+    #[test]
+    fn retired_channel_cleanup_cycles_no_video_runlist() {
+        // NV2080_ENGINE_TYPE_GR0 and _NVDEC0.
+        for (mode, engine, runlist) in [
+            (EngineArchMode::Maxwell(ChipId::Gm200), 1, 0),
+            (EngineArchMode::Maxwell(ChipId::Gm200), 0x13, 1),
+            (EngineArchMode::VoltaGv100, 0x13, 1),
+        ] {
+            let mock = MockPraminGuard::install();
+            let mut pool = LiveEnginePool::new();
+            let mut table = RmTable::new_in();
+            activate_gv100(&mut pool, &mock, &table);
+            pool.engines[0].arch_mode = mode;
+            let group = open_tsg_on(&mut table, &mut pool, engine, 0x100, 1);
+            assert_eq!(pool.engines[0].tsg_runlist_of(group), Some(runlist));
+            let block = table.channel(1, 0x101).unwrap().instance.address;
+            let released = |pool: &LiveEnginePool| pool.engines[0].free_blocks.as_slice().contains(&block);
+            // An unreadable PFIFO interrupt word fails the unbind of the free.
+            set_reg(0x2100, u32::MAX);
+            table.channel_free(&mut pool, 1, 0x101);
+            assert!(!released(&pool));
+            set_reg(0x2100, 0);
+            mock.with(|m| m.reg_writes.clear());
+            table.reap_retired_channels(&mut pool, TSG_GPU, u32::from(runlist));
+            assert!(released(&pool));
+            mock.with(|m| {
+                let wrote = |reg: u64| m.reg_writes.iter().any(|w| w.0 == reg);
+                assert!(!wrote(SCHED_DISABLE_REG), "{mode:?} {runlist}: {:x?}", m.reg_writes);
+                assert_eq!(wrote(TSG_PREEMPT_REG), runlist == 0, "{mode:?} {runlist}: {:x?}", m.reg_writes);
+            });
+            pool.clear_and_free();
+        }
     }
 
     /// The limit is time on the clock, not a number of reads. A teardown waits several times for a

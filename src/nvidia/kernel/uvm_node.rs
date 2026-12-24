@@ -1128,7 +1128,6 @@ impl SysmemPageTree {
         cached: bool,
         mut cpu_to_dma: impl FnMut(u32, *mut c_void) -> u64,
     ) -> NvStatus {
-        // pitch, also from Turing on (stock divergence SD-52)
         let tpl = self.sysmem_pte_template(protection, cached, mmu_v2::PTE_KIND_PITCH);
         let tree_v3 = self.v3;
         let total_pages = pool.pages.len();
@@ -2371,7 +2370,7 @@ impl SysmemPageTree {
         )
     }
 
-    /// Pitch kind, also from Turing on (stock divergence SD-52).
+    /// UVM's default kind: pitch, which [`crate::gsp_route::ga10x_kind`] makes GENERIC_MEMORY from Turing on.
     fn map_page_4k(
         &mut self,
         va: u64,
@@ -4105,9 +4104,10 @@ fn map_external_sysmem_runs(
 }
 
 /// UVM peer mapping into a GA10x pair's BAR1 window: system-memory-aperture PTEs to the owner's BAR1 bus address,
-/// uncached, without atomics (PCIe), pitch kind (stock divergence SD-52); 2 MiB PTEs where the VA, the bus address and
-/// the length allow (as nvdriver's own video-memory path and NVIDIA's UVM for external memory), 4 KiB at the edges. With
-/// 4 KiB tables for 20 GiB of peer memory the V100's stores into it ran at a quarter of the speed.
+/// uncached, without atomics (PCIe), UVM's default kind whatever the object recorded (stock divergence SD-52); 2 MiB
+/// PTEs where the VA, the bus address and the length allow (as nvdriver's own video-memory path and NVIDIA's UVM for
+/// external memory), 4 KiB at the edges. With 4 KiB tables for 20 GiB of peer memory the V100's stores into it ran at a
+/// quarter of the speed.
 /// Maps a contiguous peer BAR1 span into `tree`. On error returns `(written_bytes, status)` so
 /// the caller can unmap any published prefix through checked rollback and TLB invalidation. The prefix includes a
 /// 2 MiB PTE whose failed store may have landed.
@@ -5195,7 +5195,7 @@ impl Backend for KernelUvmBackend {
             prot = mmu_v2::peer_protection(prot, has_nvlink);
         }
         let kind = if is_peer_vram {
-            // whatever the object recorded (stock divergence SD-52)
+            // UVM's default kind, whatever the object recorded (stock divergence SD-52)
             mmu_v2::PTE_KIND_PITCH
         } else if attributes.format_type == 1 {
             mmu_v2::PTE_KIND_GENERIC_16BX2
@@ -5265,7 +5265,7 @@ impl Backend for KernelUvmBackend {
                     length,
                     |cur, seg_phys, seg_len| {
                         // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window,
-                        // system-memory PTEs (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
+                        // system-memory PTEs (uncached, no atomics): a PCIe write to the peer's BAR; no mailbox
                         #[cfg(not(nv_rs_edu_guest))]
                         if is_peer_vram {
                             if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(
@@ -7143,7 +7143,6 @@ impl FaultPageMapper for ManagedFaultMapper {
                                     },
                                 );
                             if contiguous {
-                                // pitch, also from Turing on (stock divergence SD-52)
                                 let pte = mmu_v2::make_pte_4k_kind(
                                     base_dma,
                                     false,
@@ -12775,6 +12774,59 @@ mod tests {
             let tree = find_tree_mut(TOKEN).unwrap();
             let (p0, i0) = tree.pde0_of(base).unwrap();
             assert_eq!(tree.read64(tree.find_big_child(p0, i0).unwrap(), 0).unwrap(), expected_64k);
+        }
+    }
+
+    /// `make_pte_volta` writes PITCH, `make_pte_turing` and `make_pte_hopper` GENERIC_MEMORY, for every aperture.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn own_entries_have_the_default_kind_of_the_mmu() {
+        const RWA: Protection = Protection::ReadWriteAtomic;
+        for (leaf, v3, default, sked) in
+            [(false, false, 0x00, 0xca), (true, false, 0x06, 0x0f), (true, true, 0x06, 0x0f)]
+        {
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.owner = 1;
+            tree.v3 = v3;
+            tree.ga10x_leaf = leaf;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            let kind = |pte: u64| {
+                assert_eq!(pte & 1, 1);
+                if v3 { (pte >> 8) & 0xf } else { pte >> 56 }
+            };
+
+            let base = PAGE_2M;
+            let page = |i: u64| base + i * PAGE_4K;
+            assert!(tree.map_page_4k(page(0), 0x10_0000, false, RWA, false));
+            assert!(tree.map_page_4k(page(1), 0x10_1000, true, RWA, true));
+            assert!(tree.map_page_4k_in(page(2), 0x10_2000, RWA, false, SplitTlb::Unavailable));
+            assert_eq!(map_peer_bar1(&mut tree, page(3), 0x10_3000, PAGE_4K, RWA), Ok(()));
+            let pitch = mmu_v2::PTE_KIND_PITCH;
+            assert_eq!(map_vram_4k_run(&mut tree, page(4), 0x10_4000, 1, true, 2, RWA, false, pitch), Ok(1));
+            for i in 0..5 {
+                assert_eq!(kind(read_pte(&tree, page(i))), default, "leaf={leaf} v3={v3} page {i}");
+            }
+            assert_eq!(kind(tree.sysmem_pte_template(RWA, false, pitch)), default);
+
+            assert!(tree.map_sked_reflected_4k(page(5)));
+            assert_eq!(kind(read_pte(&tree, page(5))), sked);
+            assert!(tree.unmap_page_4k(page(0)));
+            assert_eq!(read_pte(&tree, page(0)), 0);
+
+            assert_eq!(tree.write_pte_2m(2 * PAGE_2M, pte_2m(PAGE_2M)), HugeMapResult::Mapped);
+            assert_eq!(map_peer_bar1(&mut tree, 3 * PAGE_2M, PAGE_2M, PAGE_2M, RWA), Ok(()));
+            for va in [2 * PAGE_2M, 3 * PAGE_2M] {
+                let (p0, i0) = tree.pde0_of(va).unwrap();
+                assert_eq!(kind(tree.pde0_low(p0, i0).unwrap()), default, "leaf={leaf} v3={v3} {va:#x}");
+            }
+
+            let mut pools = SemaphorePoolTable::new();
+            tree.destroy(&mut pools);
+            pools.pools.clear_and_free();
+        }
+        for (v3, sparse) in [(false, mmu_v2::make_sparse_pte()), (true, mmu_v3::make_sparse_pte())] {
+            assert_eq!(crate::gsp_route::ga10x_kind(sparse, v3), sparse);
         }
     }
 

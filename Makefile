@@ -89,9 +89,41 @@ check:
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	cd $(ROOT) && python3 tests/offline/test_ensure_host_rlibs.py
 	cd $(ROOT) && python3 tests/offline/test_vbios_clock_offset_range.py
+	cd $(ROOT) && python3 tests/vm/test_cc_helper.py
+	cd $(ROOT) && python3 tests/vm/test_connector_edid.py
+	cd $(ROOT) && python3 tests/vm/test_cuda12_workload_matrix.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_crc.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_guest_shutdown.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_initramfs.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_output_route.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_smoke_args.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_smoke_result.py
+	cd $(ROOT) && python3 tests/vm/test_drm_connector_reprobe.py
+	cd $(ROOT) && python3 tests/vm/test_drm_hotplug_list_lock.py
+	cd $(ROOT) && python3 tests/vm/test_drm_imported_framebuffer.py
+	cd $(ROOT) && python3 tests/vm/test_drm_wayland_syncobj.py
 	cd $(ROOT) && python3 tests/vm/test_ga10x_core_parity_cleanup.py
-	cd $(ROOT) && python3 tests/vm/test_vfio_parity_diff.py
+	cd $(ROOT) && python3 tests/vm/test_gl_vk_probe_args.py
+	cd $(ROOT) && python3 tests/vm/test_gl_vk_probe_egl_device.py
+	cd $(ROOT) && python3 tests/vm/test_gpu_load_gate.py
+	cd $(ROOT) && python3 tests/vm/test_gsp_620_oracle.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_0x40_nvos02_flags.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_c67d_bounds.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_dp_aux_lock.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_output_protocol.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_unload_retained_backing.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_vblank_period.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_boot_displays.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_connector_names.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_idle_base_channel.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_frequency.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_static_routing.py
+	cd $(ROOT) && python3 tests/vm/test_run_guest_report.py
+	cd $(ROOT) && python3 tests/vm/test_validate_guest_steps.py
 	cd $(ROOT) && python3 tests/vm/test_vfio_guest_helpers.py
+	cd $(ROOT) && python3 tests/vm/test_vfio_parity_diff.py
+	cd $(ROOT) && python3 tests/vm/test_vram_scatter_granularity.py
+	cd $(ROOT) && python3 tests/vm/test_vulkan_selection.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench
@@ -224,6 +256,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_cached_source_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_prom_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_vbios_voltage_map_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_inforom_locate_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_pf_rom_linux_leaves_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_backing_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_default_size_binary.py --check
@@ -259,7 +292,7 @@ test-host-adapters:
 	cd $(ROOT) && tools/check_irq_mock.sh
 	cd $(ROOT) && tools/test_pci_bridge.sh
 	cd $(ROOT) && mkdir -p target
-	cd $(ROOT) && $(CC) -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
+	cd $(ROOT) && $(CC) -std=c11 -Wall -Wextra -Werror -I kernel-open/common -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
 	cd $(ROOT) && target/pci-fixtures
 # Requires QEMU/KVM and sudo access for reading the host kernel and /dev/kvm.
 # No host device is passed through to the guest.

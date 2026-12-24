@@ -1,13 +1,15 @@
 """Compiled-C regression tests for nvidia_rs_drm SEMSURF/PRIME fence & wait refcount lifetimes."""
 
 import ctypes
-import os
 from pathlib import Path
-import shlex
-import shutil
 import subprocess
 import tempfile
 import unittest
+
+if __package__:
+    from .cc_helper import available_cc_cmds, cc_cmd
+else:
+    from cc_helper import available_cc_cmds, cc_cmd
 
 
 DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
@@ -38,10 +40,6 @@ def extract_function(source: str, signature_prefix: str) -> str:
             end = source.index("\n}\n", close_paren) + 3
             return source[start:end]
         pos = close_paren + 1
-
-
-def cc_cmd() -> list[str]:
-    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
 
 
 # The nv_rs_trace_emit.h interface the extracted functions call: no trace, NV_RS_WAIT_TIMEOUT yields its test.
@@ -2741,13 +2739,11 @@ int run_tests(void) {
     return 0;
 }
 """
-        compilers = [c for c in ("gcc", "clang") if shutil.which(c)]
-        self.assertTrue(compilers, "expected gcc or clang")
-        for idx, compiler in enumerate(compilers):
+        for idx, compiler in enumerate(available_cc_cmds()):
             with tempfile.TemporaryDirectory() as tmp:
                 lib_path = Path(tmp) / f"lazy_ctxdma_{idx}.so"
                 subprocess.run(
-                    [compiler, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(lib_path)],
+                    [*compiler, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(lib_path)],
                     input=harness,
                     text=True,
                     check=True,

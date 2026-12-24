@@ -6,6 +6,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
+
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = r"""
@@ -75,7 +80,7 @@ class DesktopCrcTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "crc-test"
             subprocess.run(
-                ["cc", "-x", "c", "-", "-o", str(binary)],
+                [*cc_cmd(), "-x", "c", "-", "-o", str(binary)],
                 cwd=ROOT, input=FIXTURE, text=True, check=True,
             )
             unavailable = (errno.ENODEV, errno.ENODEV)
@@ -102,7 +107,7 @@ class DesktopCrcTests(unittest.TestCase):
                 with self.subTest(fixture=rel):
                     exe = Path(tmp) / Path(rel).stem
                     subprocess.run(
-                        ["cc", "-Wall", "-Wextra", "-Werror", str(ROOT / rel), "-o", str(exe)],
+                        [*cc_cmd(), "-Wall", "-Wextra", "-Werror", str(ROOT / rel), "-o", str(exe)],
                         cwd=ROOT, check=True,
                     )
                     subprocess.run([str(exe)], check=True)
@@ -112,7 +117,7 @@ class DesktopCrcTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             smoke_exe = Path(tmp) / "desktop-drm-smoke"
             subprocess.run(
-                ["cc", "-O0", "-Wall", "-Wextra", "-Werror",
+                [*cc_cmd(), "-O0", "-Wall", "-Wextra", "-Werror",
                  str(ROOT / "tools/desktop_drm_smoke.c"), "-o", str(smoke_exe)],
                 cwd=ROOT, check=True,
             )
@@ -156,7 +161,7 @@ int main(void) {
 }
 """
             eval_exe = Path(tmp) / "eval-test"
-            subprocess.run(["cc", "-x", "c", "-", "-o", str(eval_exe)], cwd=ROOT, input=eval_src, text=True, check=True)
+            subprocess.run([*cc_cmd(), "-x", "c", "-", "-o", str(eval_exe)], cwd=ROOT, input=eval_src, text=True, check=True)
             subprocess.run([str(eval_exe)], check=True)
 
 

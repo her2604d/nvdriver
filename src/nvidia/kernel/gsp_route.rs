@@ -2559,7 +2559,7 @@ fn answer_cpu_rm_entries(g: &Ga10xGpu, cmd: u32, v2: &mut [u8]) {
         0x2080_1823 => {
             cpu_rm_info::patch_bus_info_list(v2, 4, n, g.boot_id().arch_family(), || g.link_caps())
         }
-        0x2080_0102 => cpu_rm_info::patch_gpu_info_list(v2, 4, n),
+        0x2080_0102 => cpu_rm_info::patch_gpu_info_list(v2, 4, n, g.boot_id().arch_family()),
         _ => {}
     }
 }
@@ -2582,9 +2582,11 @@ fn try_get_info_cached(g: &mut Ga10xGpu, class: u32, cmd: u32, params: &mut [u8]
                     .or_else(|| cpu_rm_info::bus_gart_info(idx, family))
             })
         }
-        0x2080_0102 => g
-            .rm_ctrl_cache
-            .try_get_info(class, cmd, params, cpu_rm_info::gpu_info),
+        0x2080_0102 => {
+            let family = g.boot_id().arch_family();
+            g.rm_ctrl_cache
+                .try_get_info(class, cmd, params, |idx| cpu_rm_info::gpu_info(idx, family))
+        }
         0x2080_1303 => g.rm_ctrl_cache.try_get_info(class, cmd, params, |idx| {
             matches!(idx, 0x09 | 0x12 | 0x16).then_some(0)
         }),
@@ -5125,7 +5127,8 @@ fn dev_gr_get_info_v1_gsp(
 }
 
 /// Translates v1 `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`0x2080_0123`, 16 B + optional `u32[n]`)
-/// through GSP-RM `0x2080_0170` (`GPU_GET_ENGINES_V2`, 340 B) + `objs::kernel_view`.
+/// through GSP-RM `0x2080_0170` (`GPU_GET_ENGINES_V2`, 340 B) + `objs::kernel_view`. The reply
+/// follows the same rules as without GSP-RM ([`nv_rs_core::rmapi::providers::kernel_ce::engines_v1`]).
 #[inline(never)]
 fn gpu_get_engines_v1_gsp(
     g: &mut Ga10xGpu,
@@ -5135,6 +5138,11 @@ fn gpu_get_engines_v1_gsp(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> Option<i32> {
+    let refused = nv_rs_core::rmapi::providers::kernel_ce::engines_v1_request(params);
+    if refused != nv_rs_core::rmapi::status::OK {
+        wr(top, 28, refused.0);
+        return Some(0);
+    }
     let v2 = scratch(340);
     let r = gpu_engines_v2_cached(g, client, object, v2);
     if r != Ok(0) {
@@ -5142,25 +5150,14 @@ fn gpu_get_engines_v1_gsp(
         return Some(0);
     }
     let total = (rd(v2, 0) as usize).min(84);
-    let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
-    if ptr == 0 {
-        wr(params, 0, total as u32);
-        wr(top, 28, 0);
-    } else {
-        let cap = rd(params, 0) as usize;
-        let max_n = cap.min(nested.len() / 4);
-        let copy_n = total.min(max_n);
-        for i in 0..copy_n {
-            wr(nested, i * 4, rd(v2, 4 + i * 4));
-        }
-        wr(params, 0, copy_n as u32);
-        wr(top, 28, if total > max_n { 0x3a } else { 0 });
-    }
+    let types = (0..total).map(|i| rd(v2, 4 + i * 4));
+    let st = nv_rs_core::rmapi::providers::kernel_ce::engines_v1(types, params, nested);
+    wr(top, 28, st.0);
     trace(
-        b"control GPU_GET_ENGINES v1->v2 (object, count, has_list)\0",
+        b"control GPU_GET_ENGINES v1->v2 (object, count, status)\0",
         object,
         total as u32,
-        u32::from(ptr != 0),
+        st.0,
         0,
     );
     Some(0)
@@ -13375,17 +13372,19 @@ pub(crate) fn ga10x_unmap_default_root(
     None
 }
 
-/// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
-/// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`), and from Hopper on (`v3`, [`mmu_v3`]) in MMU format
-/// version 3. It reads no GPU state: the UVM page tree, also under `.mmap` without the RM API lock, passes what it
-/// learned of the GPU ([`ga10x_gpu`]) when it was made. Stock leaves the 0xfe of a Volta's memory object as it is
-/// (stock divergence SD-52).
+/// A leaf PTE for a GPU run by GSP-RM (Turing and later): the Volta kinds UVM uses mapped to Turing's (PITCH 0x00 and
+/// GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06, SMSKED_MESSAGE 0xca -> 0x0f; `make_pte_turing`, 580.178.04
+/// uvm_turing_mmu.c:106, :116; `make_pte_hopper`, uvm_hopper_mmu.c:200, :230), and from Hopper on (`v3`, [`mmu_v3`]) in
+/// MMU format version 3. An entry without the valid bit (unmapped, sparse) has no kind and stays as it is.
+/// It reads no GPU state: the UVM page tree, also under `.mmap` without the RM API lock, passes what it learned of the
+/// GPU ([`ga10x_gpu`]) when it was made. Stock leaves the 0xfe of a Volta's memory object as it is (stock divergence
+/// SD-52).
 pub(crate) fn ga10x_kind(pte: u64, v3: bool) -> u64 {
     if pte & 1 == 0 {
         return pte;
     }
     let kind = match (pte >> 56) & 0xff {
-        0xfe => 0x06,
+        0x00 | 0xfe => 0x06,
         0xca => 0x0f,
         k => k,
     };
@@ -16694,6 +16693,24 @@ mod tests {
     }
 
     #[test]
+    fn info_v2_answers_compr_bit_backing_copy_type_on_the_host_for_ga102() {
+        // GSP-RM 580.178.04 answers VIRTUAL (1); stock 620.85.02's CPU-RM PHYSICAL (0) on an RTX 3090 [O].
+        let mut v2 = [0u8; 12];
+        wr(&mut v2, 0, 1);
+        wr(&mut v2, 4, 0x45);
+        wr(&mut v2, 8, 1);
+        let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, 0x1720_00a1); // GA102
+            ga10x::with_test_control_gpu(1, gsp, || {
+                let g = ga10x::get(1).expect("test gpu");
+                assert_eq!(info_v2(g, 0x2080, 1, 2, 0x2080_0102, &mut v2), Ok(0));
+                assert_eq!(rd(&v2, 8), 0);
+            })
+        });
+        let _ = result;
+    }
+
+    #[test]
     fn failed_record_rollback_preserves_chan_and_blocks_duplicate_retry() {
         let gpu = 0x0007_0003u32;
         let client = 0xc1e0_0003u32;
@@ -17151,6 +17168,56 @@ mod tests {
 
         drop_client(gpu, client);
         assert_eq!(res, Some(ST_NO_MEMORY));
+    }
+
+    /// With GSP-RM, GET_ENGINES v1 answers by the rules of stock `_nv057801rm` as well.
+    #[test]
+    fn get_engines_v1_refuses_a_list_without_room_for_every_engine() {
+        const ENGINES: [u32; 4] = [0x1, 0x9, 0x13, 0x26];
+        const GPU: u32 = 1;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let g = ga10x::get(GPU).unwrap();
+                // A bad request is refused without asking GSP-RM: the engines are not cached yet,
+                // and this test has no kernel call to ask for them.
+                for (count, list) in [(5, 0), (0, 0x1000), (0x4_0001, 0x1000)] {
+                    let (mut top, mut params) = ([0u8; 32], [0u8; 16]);
+                    wr(&mut params, 0, count);
+                    wr(&mut params, 8, list);
+                    let sent = gpu_get_engines_v1_gsp(g, 2, 3, &mut top, &mut params, &mut []);
+                    assert_eq!((sent, rd(&top, 28), rd(&params, 0)), (Some(0), 0x1f, count));
+                }
+                let mut v2 = [0u8; 340];
+                wr(&mut v2, 0, ENGINES.len() as u32);
+                for (i, engine) in ENGINES.into_iter().enumerate() {
+                    wr(&mut v2, 4 + 4 * i, engine);
+                }
+                let cache = &mut g.rm_ctrl_cache;
+                cache.note_answer(0x2080, 0x2080_0170, None, 0, Some(&mut v2));
+                // (count, list pointer) -> (status, count)
+                for (count, list, expected) in [
+                    (0, 0, (0, 4)),
+                    (5, 0, (0x1f, 5)),
+                    (0, 0x1000, (0x1f, 0)),
+                    (3, 0x1000, (0x2, 3)),
+                    (4, 0x1000, (0, 4)),
+                    (6, 0x1000, (0, 4)),
+                ] {
+                    let (mut top, mut params) = ([0u8; 32], [0u8; 16]);
+                    let mut nested = std::vec![0xa5u8; if list == 0 { 0 } else { 4 * count as usize }];
+                    wr(&mut params, 0, count);
+                    wr(&mut params, 8, list);
+                    let sent = gpu_get_engines_v1_gsp(g, 2, 3, &mut top, &mut params, &mut nested);
+                    assert_eq!(sent, Some(0));
+                    assert_eq!((rd(&top, 28), rd(&params, 0)), expected, "{count} {list:#x}");
+                    for i in 0..nested.len() / 4 {
+                        let written = expected.0 == 0 && i < ENGINES.len();
+                        let word = if written { ENGINES[i] } else { 0xa5a5_a5a5 };
+                        assert_eq!(rd(&nested, 4 * i), word, "{count} word {i}");
+                    }
+                }
+            })
+        });
     }
 
     #[test]

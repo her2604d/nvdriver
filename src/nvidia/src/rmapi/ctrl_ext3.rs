@@ -595,27 +595,8 @@ fn dev_gr_1110(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20800123` (`_nv057801rm`): `u64@8 == 0` -> `u32@0 = 16; OK`; `u32@0 == 0 || u32@0 > 64`
-/// -> `INVALID_ARGUMENT`; else `INVALID_POINTER`.
-#[inline(never)]
-fn gpu_0123_ms(params: &mut [u8]) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u64(params, 8) == 0 {
-        put_u32(params, 0, 16);
-        status::OK
-    } else {
-        let cnt = get_u32(params, 0);
-        if cnt == 0 || cnt > 64 {
-            status::INVALID_ARGUMENT
-        } else {
-            status::INVALID_POINTER
-        }
-    }
-}
-
-/// `0x20800124` (`_nv057795rm`): `u32@0 == 0 || u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`,
+/// `0x20800124` without a class database of the GPU (`gpu.rs` answers it on chips before
+/// Turing): `u32@0 == 0 || u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`,
 /// else `INVALID_POINTER`.
 #[inline(never)]
 fn gpu_0124_ms(params: &mut [u8]) -> NvStatus {
@@ -805,23 +786,6 @@ fn bif_3b01_3b02_ms(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20800123` (`_nv057801rm`): if `u64@8 == 0` writes GV100 count `u32@0 = 16`, `OK`;
-/// else zeroes `params[8..16]` and returns `INVALID_ARGUMENT`.
-#[inline(never)]
-fn gpu_0123(params: &mut [u8]) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 8) == 0 && get_u32(params, 12) == 0 {
-        put_u32(params, 0, 16);
-        status::OK
-    } else {
-        put_u32(params, 8, 0);
-        put_u32(params, 12, 0);
-        status::INVALID_ARGUMENT
-    }
-}
-
 /// `0x2080018c` (`_nv057813rm`): zeroes 20 B and writes `u32@0 = 2`, returns `OK`.
 #[inline(never)]
 fn gpu_018c(params: &mut [u8]) -> NvStatus {
@@ -867,7 +831,6 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_DEV_GR_1110 => dev_gr_1110(params),
         CMD_DEV_OS_1E01 => dev_os_1e01(params),
         CMD_DMA_2503 => dma_check_count_2503(params),
-        CMD_GPU_0123 => gpu_0123_ms(params),
         CMD_GPU_0124 => gpu_0124_ms(params),
         CMD_GPU_013B => gpu_013b(params),
         CMD_GPU_0147 => gpu_0147(params),

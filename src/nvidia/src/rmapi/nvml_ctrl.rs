@@ -247,7 +247,12 @@ pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, 
 /// copied into a buffer, while this one reads the PROM through 32-bit BAR0 reads with no
 /// stack buffer (kernel frames are capped at 1 KiB), like `read_prom_bios_version`.
 #[inline(never)]
-pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+pub fn read_prom_vbios_ecc_capable(rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+    read_prom_vbios_ecc_gate(rd32, &mut 0)
+}
+
+/// [`read_prom_vbios_ecc_capable`], with the word that holds the gate byte in `word`.
+fn read_prom_vbios_ecc_gate(mut rd32: impl FnMut(u64) -> u32, word: &mut u32) -> Option<bool> {
     const TOKEN_INFO: u8 = 0x69;
     const ECC_FLAGS_BYTE: u32 = 0x43;
     let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
@@ -274,7 +279,9 @@ pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<b
         }
         if version == 2 && size > ECC_FLAGS_BYTE {
             gate_set = true;
-            gate_bit = prom_u8(&mut rd32, dptr + ECC_FLAGS_BYTE) & 1 != 0;
+            let at = dptr + ECC_FLAGS_BYTE;
+            *word = rd32(PROM_BASE + u64::from(at & !3));
+            gate_bit = prom_u8(&mut |_| *word, at) & 1 != 0;
         } else {
             gate_bit = false;
         }
@@ -283,6 +290,46 @@ pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<b
         Some(gate_bit)
     } else {
         None
+    }
+}
+
+/// GV100: `Some(true)` with ECC on for all six units, `Some(false)` with ECC off for all of them and the VBIOS gate
+/// open, `None` for anything else, also after a failed read (`rd32` gives `None`) or a PRI error word. With
+/// `report_disabled` (`disable_ecc=1`) this function reads nothing and the answer is `None`.
+///
+/// Stock 580.178.04 takes the ECC state of the `0x2080012f` units from FECS register `0x409660` [D]: bit 16 for unit 0
+/// (FBPA) and bit 15 for unit 1 (L2) in `_nv031834rm`. Units 3 to 6 are on with bit 12, 13, 14 or 17 (`_nv033918rm`,
+/// `_nv033911rm`, `_nv033914rm`, `_nv033905rm`) or with an override byte, which `_nv044618rm` sets for all four once
+/// bit 15 or 16 passes its checks. With ECC on the two registers read `0x3f100` and `0x111` [O]. With ECC off
+/// `_nv037353rm` loads the `EEN` object, which the reply needs, only when the VBIOS sets the gate and its bit [D], so
+/// no gate is not enough there.
+#[inline(never)]
+pub fn read_gv100_ecc_units(
+    report_disabled: bool,
+    mut rd32: impl FnMut(u64) -> Option<u32>,
+) -> Option<bool> {
+    const FECS_ECC_READOUT: u64 = 0x40_9660;
+    const FBPA_ECC_CONTROL: u64 = 0x9a_050c;
+    const UNITS: u32 = 0x3_f000;
+    if report_disabled {
+        return None;
+    }
+    let known = |word: &u32| !crate::gpu::bar0_poll::is_pri_fault_word(*word);
+    let readout = rd32(FECS_ECC_READOUT).filter(known)?;
+    let (mut status, mut gate_word) = (PromReadStatus::default(), 0);
+    let gate = read_prom_vbios_ecc_gate(status.reader(&mut rd32), &mut gate_word);
+    let gate = status.finish(Some(gate))?;
+    match readout & UNITS {
+        // Flash may hold all ones (`prom_read32_checked`) or the pattern of a PRI error, but a lost GPU or a failed read
+        // returns them too, and here they could open the gate. Unknown is safe: bit 0 of `0x9a050c` then decides.
+        _ if !known(&gate_word) => None,
+        UNITS => {
+            let control = rd32(FBPA_ECC_CONTROL).filter(known)?;
+            // Otherwise `_nv044618rm` leaves FBPA and L2 off (bit 4: `_nv044317rm`) [D].
+            (control & 0x10 != 0 && gate != Some(false)).then_some(true)
+        }
+        0 => (gate == Some(true)).then_some(false),
+        _ => None,
     }
 }
 
@@ -5145,6 +5192,33 @@ impl VbiosTeslaClocks {
         vpstates: [[0; 9]; 4],
         vpstate_selectors: [0; 6],
     };
+
+    /// Clears every field in place. A bulk assignment would become a `memset`, which the
+    /// kernel build cannot link; `black_box` keeps each store a scalar one.
+    pub fn clear(&mut self) {
+        self.read = core::hint::black_box(false);
+        for pstate in &mut self.pstates {
+            for domain in pstate {
+                for value in domain {
+                    *value = core::hint::black_box(0);
+                }
+            }
+        }
+        for value in &mut self.programming {
+            *value = core::hint::black_box(0);
+        }
+        for value in &mut self.fixed_mhz {
+            *value = core::hint::black_box(0);
+        }
+        for vpstate in &mut self.vpstates {
+            for value in vpstate {
+                *value = core::hint::black_box(0);
+            }
+        }
+        for value in &mut self.vpstate_selectors {
+            *value = core::hint::black_box(0);
+        }
+    }
 }
 
 /// Reads [`VbiosTeslaClocks`] into `out`, in place: the kernel build cannot link the `memcpy`
@@ -6362,6 +6436,66 @@ mod tests {
         let p = prom_with_token(b'B', 2, 0x8b, 0x00);
         assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
         assert_eq!(read_prom_vbios_ecc_capable(|_| 0), None);
+    }
+
+    /// ECC is on with all six unit bits, bit 4 of `0x9a050c` and a VBIOS gate that is not closed (`0x3f100` and `0x111`
+    /// in stock's V100 trace [O]), and off only without any of the six and with a gate that is there and open.
+    #[test]
+    fn gv100_ecc_units_are_unknown_unless_every_read_agrees() {
+        let open = prom_with_token(b'i', 2, 0x44, 0x01);
+        let closed = prom_with_token(b'i', 2, 0x44, 0xfe);
+        let missing = prom_with_token(b'i', 1, 0x44, 0x01);
+        // All ones up to the BIT header, and as the word that holds the gate byte.
+        let (mut padded, mut blank, mut fault) = (open, open, open);
+        padded[..0x1b0].fill(0xff);
+        blank[0x440..0x444].fill(0xff);
+        // Data at 0x402: the gate is byte 1 of the word at 0x444, which is odd in this PRI error word.
+        fault[0x1c0] = 0x02;
+        fault[0x444..0x448].copy_from_slice(&0xbadf_1100u32.to_le_bytes());
+        let read = |readout: Option<u32>, control: Option<u32>, prom: &[u8], fail: Option<u64>| {
+            let mut asked = 0;
+            let units = read_gv100_ecc_units(false, |addr| match addr {
+                0x40_9660 => {
+                    asked += 1;
+                    readout
+                }
+                0x9a_050c => control,
+                _ => (fail != Some(addr)).then(|| prom_reader(prom)(addr)),
+            });
+            assert_eq!(asked, 1);
+            units
+        };
+        const ON: Option<u32> = Some(0x3_f100);
+        const OFF: Option<u32> = Some(0x100);
+        const CONTROL: Option<u32> = Some(0x111);
+        // `disable_ecc=1`: no register is read.
+        assert_eq!(read_gv100_ecc_units(true, |_| panic!()), None);
+        let proms = [&open, &padded, &missing, &closed, &blank, &fault];
+        let each = |readout| proms.map(|prom| read(readout, CONTROL, prom, None));
+        assert_eq!(
+            each(ON),
+            [Some(true), Some(true), Some(true), None, None, None]
+        );
+        assert_eq!(
+            each(OFF),
+            [Some(false), Some(false), None, None, None, None]
+        );
+        assert_eq!(read(Some(0), CONTROL, &open, None), Some(false));
+        for readout in [ON, OFF] {
+            assert_eq!(read(readout, CONTROL, &open, Some(PROM_BASE)), None);
+        }
+        // Bit 4 of `0x9a050c`, not bit 0, and only for "on".
+        assert_eq!(read(ON, Some(0x10), &open, None), Some(true));
+        for control in [Some(0x101), None, Some(u32::MAX), Some(0xbadf_1110)] {
+            assert_eq!(read(ON, control, &open, None), None, "{control:x?}");
+            assert_eq!(read(OFF, control, &open, None), Some(false));
+        }
+        assert_eq!(read(None, CONTROL, &open, None), None);
+        let mixed = (12..18).flat_map(|bit| [0x100 | 1 << bit, 0x3_f100 & !(1 << bit)]);
+        for readout in mixed.chain([u32::MAX, 0xbad0_0000, 0xbadf_0100]) {
+            let units = read(Some(readout), CONTROL, &open, None);
+            assert_eq!(units, None, "{readout:#x}");
+        }
     }
 
     /// PROM with a BIT header at 0x1b0 and `tok_sz`-byte token entries

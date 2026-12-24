@@ -1017,7 +1017,8 @@ fn subdev_0303(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20801108` (`_nv057760rm`): writes `u32@0 = 0xffffffff, u32@4 = 0`, returns `OK`.
+/// `0x20801108` without a channel table (`gpu.rs` answers it on the chips without GSP-RM):
+/// writes `u32@0 = 0xffffffff, u32@4 = 0`, returns `OK`.
 #[inline(never)]
 fn subdev_1108(params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {

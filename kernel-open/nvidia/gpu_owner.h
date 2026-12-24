@@ -96,7 +96,7 @@ void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u
 void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv,
                                  u32 lock_us, u32 reason_mask);
 void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_sbe,
-                           u32 active_ndiv);
+                           u32 active_ndiv, u32 risen_subps);
 void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_khz,
                                  u32 fault_kind, u32 fault_fbpa, u32 fault_value);
 void nv_rs_hbm_clock_quiesce_abort_log(u32 gpu_id, u32 reason, u32 active_ndiv,
@@ -115,6 +115,7 @@ u32 nv_rs_idle_pstate_delay_s(void);
 u32 nv_rs_idle_pstate_gpc_khz(void);
 bool nv_rs_idle_pcie_gen(void);
 u32 nv_rs_pascal_tlb_ack(void);
+bool nv_rs_ri_inforom(void);
 u32 nv_rs_vram_limit_mb(void);
 u32 nv_rs_v100_internal_vram_mb(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);

@@ -5,10 +5,14 @@ from __future__ import annotations
 
 import ctypes
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
+
+if __package__:
+    from .cc_helper import available_cc_cmds
+else:
+    from cc_helper import available_cc_cmds
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODESET_SOURCE = REPO_ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
@@ -592,14 +596,12 @@ int run_tests(void) {
 }
 """
         )
-        compilers = [c for c in ("gcc", "clang") if shutil.which(c)]
-        self.assertTrue(compilers, "expected gcc or clang")
-        for idx, compiler in enumerate(compilers):
+        for idx, compiler in enumerate(available_cc_cmds()):
             with tempfile.TemporaryDirectory() as tmp:
                 lib_path = Path(tmp) / f"modeset_0x40_dyn_bar1_{idx}.so"
                 subprocess.run(
                     [
-                        compiler,
+                        *compiler,
                         "-shared",
                         "-fPIC",
                         "-Wall",

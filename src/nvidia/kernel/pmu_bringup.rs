@@ -109,6 +109,7 @@ unsafe extern "C" {
         total_dbe: u64,
         total_sbe: u64,
         active_ndiv: u32,
+        risen_subps: u32,
     );
     fn nv_rs_hbm_clock_outcome_log(
         outcome: u32,
@@ -3401,11 +3402,16 @@ fn run_runtime_engines(
                                     tick_aux.last_hbm_activity_epoch = cur_activity_epoch;
                                     // Poll live BAR0 GV100 FBPA DRAM ECC counters; any new DRAM
                                     // SBE/DBE queues adaptive HBM2 stability backoff.
-                                    let (ecc_sbe, ecc_dbe) = poll_and_publish_ecc(regs);
+                                    let (ecc_sbe, ecc_dbe, risen_subps) = poll_and_publish_ecc(
+                                        regs,
+                                        tick_aux.prev_ecc_dbe,
+                                        &mut tick_aux.known_subp_dbe,
+                                    );
                                     if ecc_dbe > tick_aux.prev_ecc_dbe {
                                         let delta_dbe = ecc_dbe - tick_aux.prev_ecc_dbe;
                                         tick_aux.prev_ecc_dbe = ecc_dbe;
                                         tick_aux.prev_ecc_sbe = tick_aux.prev_ecc_sbe.max(ecc_sbe);
+                                        // SAFETY: it takes plain numbers and only writes a log line.
                                         unsafe {
                                             nv_rs_ecc_dbe_xid_log(
                                                 this_gpu_id,
@@ -3413,6 +3419,7 @@ fn run_runtime_engines(
                                                 ecc_dbe,
                                                 ecc_sbe,
                                                 u32::from(tick_aux.hbm_session.backoff.active_ndiv),
+                                                risen_subps,
                                             );
                                         }
                                         crate::rmapi_node::signal_hbm_instability(
@@ -4849,6 +4856,7 @@ struct TickAux {
     last_clock_lock_epoch: u32,
     prev_ecc_sbe: u64,
     prev_ecc_dbe: u64,
+    known_subp_dbe: nv_rs_core::gpu::hbm_clock::SubpDbe,
     last_hw_util: Option<(u32, u32)>,
     hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep,
     saved_idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
@@ -4872,7 +4880,8 @@ fn runtime_init_tick_aux(
     live_volt_uv: Option<u32>,
 ) {
     let (hbm_session, hbm_write_tracker) = runtime_hbm_startup(io.registers);
-    let (init_ecc_sbe, init_ecc_dbe) = poll_and_publish_ecc(io.registers);
+    let mut known_subp_dbe = nv_rs_core::gpu::hbm_clock::SubpDbe::default();
+    let (init_ecc_sbe, init_ecc_dbe, _) = poll_and_publish_ecc(io.registers, 0, &mut known_subp_dbe);
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
@@ -4908,6 +4917,7 @@ fn runtime_init_tick_aux(
         last_clock_lock_epoch: crate::rmapi_node::gpu_locked_gpc_clocks(init_gpu_id).1,
         prev_ecc_sbe: init_ecc_sbe,
         prev_ecc_dbe: init_ecc_dbe,
+        known_subp_dbe,
         last_hw_util: None,
         hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep::new(),
         saved_idle_pcie_gen,
@@ -5490,14 +5500,21 @@ fn retry_pending_idle_volt_drop(
     !live_volt_uv.is_some_and(|v| v <= idle_v) && !field!(pio, transport).has_failed()
 }
 
+/// The single-bit and double-bit totals. When the double-bit total is above `prev_dbe`, also the subpartitions whose
+/// count rose since `known`, which then takes this poll's counts (`FbpaEccSnapshot::take_risen_dbe`).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters) -> (u64, u64) {
+fn poll_and_publish_ecc(
+    regs: &mut LockedGpuRegisters,
+    prev_dbe: u64,
+    known: &mut nv_rs_core::gpu::hbm_clock::SubpDbe,
+) -> (u64, u64, u32) {
     let ecc = nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(regs);
     unsafe {
         crate::rmapi_node::update_live_ecc(regs.pci_token(), &ecc);
     }
-    (ecc.total_sbe, ecc.total_dbe)
+    let risen = if ecc.total_dbe > prev_dbe { ecc.take_risen_dbe(known) } else { 0 };
+    (ecc.total_sbe, ecc.total_dbe, risen)
 }
 
 /// Restores GV100 P0 clocks and PMU LOGIC rail voltage in V/F-safe 3-phase order on teardown:

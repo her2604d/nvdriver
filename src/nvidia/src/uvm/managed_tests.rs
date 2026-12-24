@@ -1663,7 +1663,7 @@ fn s5_pool_empty_falls_back_to_sysmem_remote_map_and_refill_kick() {
             },
             PlanStep::MapGpuSysRemote {
                 pte_size: PteSize::Pte2M,
-                kind: 0x00,
+                kind: 0x06,
                 volatile: true,
                 prot: Protection::ReadWriteAtomic,
             },
@@ -2006,7 +2006,7 @@ fn s5_residency_policy_cpu_fallback_and_set_accessed_by() {
         &[
             PlanStep::MapGpuSysRemote {
                 pte_size: PteSize::Pte2M,
-                kind: 0x00,
+                kind: 0x06,
                 volatile: true,
                 prot: Protection::ReadWriteAtomic,
             },
@@ -2340,7 +2340,7 @@ fn s5_2m_merge_from_partial_4k_fills_full_mask_for_both_vid_and_sys() {
     assert!(fb_plan.steps().contains(&PlanStep::MergePrepare2M));
     assert!(fb_plan.steps().contains(&PlanStep::MapGpuSysRemote {
         pte_size: PteSize::Pte2M,
-        kind: 0x00,
+        kind: 0x06,
         volatile: true,
         prot: Protection::ReadWriteAtomic,
     }));
@@ -2486,7 +2486,7 @@ fn s5_second_empty_va_space_tree_maps_already_mapped_block() {
             PlanStep::KickVramPoolRefill,
             PlanStep::MapGpuSysRemote {
                 pte_size: PteSize::Pte2M,
-                kind: 0x00,
+                kind: 0x06,
                 volatile: true,
                 prot: Protection::ReadWriteAtomic,
             },
@@ -3547,7 +3547,7 @@ fn s5_table_slot_target_mapped_skips_redundant_4k_remap_and_maps_missing_tree_b(
             PlanStep::KickVramPoolRefill,
             PlanStep::MapGpuSysRemote {
                 pte_size: PteSize::Pte4K,
-                kind: 0x00,
+                kind: 0x06,
                 volatile: true,
                 prot: Protection::ReadWriteAtomic,
             },

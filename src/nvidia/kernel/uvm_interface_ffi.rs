@@ -3390,6 +3390,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_channel_resource_ptes(
                 let Some(phys) = i.checked_mul(page_size).and_then(|d| base.checked_add(d)) else {
                     return NvStatus::INVALID_ARGUMENT.0;
                 };
+                // pitch; integrated UVM writes GENERIC_MEMORY from Turing on (stock divergence SD-52)
                 let pte = mmu_v2::make_pte_4k(phys, true, Protection::ReadWriteAtomic, true);
                 *pte_buf.add(i as usize) = pte;
             }

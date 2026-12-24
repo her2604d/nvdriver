@@ -5,6 +5,11 @@ import os
 import subprocess
 import tempfile
 
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NO = "/nonexistent"
 
@@ -12,7 +17,8 @@ NO = "/nonexistent"
 def main():
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "smoke")
-        subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-DSMOKE_PARSE_ONLY", "-o", exe,
+        cc = cc_cmd()
+        subprocess.run([*cc, "-O0", "-Wall", "-Wextra", "-Werror", "-DSMOKE_PARSE_ONLY", "-o", exe,
                         os.path.join(ROOT, "tools/desktop_drm_smoke.c")], check=True)
 
         def run(*args):

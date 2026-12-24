@@ -809,8 +809,14 @@ pub struct FbpaEccSnapshot {
     pub total_dbe: u64,
     pub per_fbpa_sbe: [u16; FBPA_COUNT],
     pub per_fbpa_dbe: [u16; FBPA_COUNT],
+    pub per_subp_dbe: SubpDbe,
+    /// Bit `2 * i + s`: subpartition `s` of partition `i` was read. The partition number is physical, as in stock.
+    pub valid_subp_mask: u32,
     pub valid_partitions: u32,
 }
+
+/// Double-bit count of each subpartition, by partition.
+pub type SubpDbe = [[u16; FBPA_ECC_SUBPARTITIONS as usize]; FBPA_COUNT];
 
 impl FbpaEccSnapshot {
     pub const fn zero() -> Self {
@@ -819,8 +825,28 @@ impl FbpaEccSnapshot {
             total_dbe: 0,
             per_fbpa_sbe: [0; FBPA_COUNT],
             per_fbpa_dbe: [0; FBPA_COUNT],
+            per_subp_dbe: [[0; FBPA_ECC_SUBPARTITIONS as usize]; FBPA_COUNT],
+            valid_subp_mask: 0,
             valid_partitions: 0,
         }
+    }
+
+    /// The subpartitions (bits as in `valid_subp_mask`) whose double-bit count is above `known`, which then takes this
+    /// poll's counts, except for a subpartition that was not read. No address is known (stock divergence SD-112).
+    pub fn take_risen_dbe(&self, known: &mut SubpDbe) -> u32 {
+        let mut risen = 0;
+        for (i, (now, known)) in self.per_subp_dbe.iter().zip(known).enumerate() {
+            for (s, (now, known)) in now.iter().zip(known).enumerate() {
+                let bit = 1u32 << (2 * i + s);
+                if self.valid_subp_mask & bit != 0 {
+                    if *now > *known {
+                        risen |= bit;
+                    }
+                    *known = *now;
+                }
+            }
+        }
+        risen
     }
 }
 
@@ -838,6 +864,8 @@ pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
         total_dbe: 0,
         per_fbpa_sbe: [core::hint::black_box(0u16); FBPA_COUNT],
         per_fbpa_dbe: [core::hint::black_box(0u16); FBPA_COUNT],
+        per_subp_dbe: [[0; FBPA_ECC_SUBPARTITIONS as usize]; FBPA_COUNT],
+        valid_subp_mask: 0,
         valid_partitions: 0,
     };
     for i in 0..FBPA_COUNT {
@@ -866,6 +894,8 @@ pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
             // Lower 16 bits hold the saturated subpartition error counter on GV100 FBPA.
             part_sbe = part_sbe.saturating_add((sec & 0xffff) as u16);
             part_dbe = part_dbe.saturating_add((ded & 0xffff) as u16);
+            snap.per_subp_dbe[i][s as usize] = (ded & 0xffff) as u16;
+            snap.valid_subp_mask |= 1 << (2 * i + s as usize);
         }
         if part_valid {
             snap.per_fbpa_sbe[i] = part_sbe;
@@ -3904,6 +3934,37 @@ mod tests {
         assert_eq!(snap.per_fbpa_sbe[7], 5);
         assert_eq!(snap.per_fbpa_dbe[7], 1);
         assert_eq!(snap.per_fbpa_sbe[15], 0);
+        assert_eq!(snap.valid_subp_mask, 0x3fff_ffff);
+
+        let mut known = SubpDbe::default();
+        let mut risen = |ecc: &mut MockEcc| poll_gv100_fbpa_ecc(ecc).take_risen_dbe(&mut known);
+        mock_ecc.floorswept_mask = 1 << 5;
+        // The first poll finds counts above zero and stores them. Unchanged, they name nothing.
+        mock_ecc.dbe = [[4, 9]; FBPA_COUNT];
+        assert_eq!(risen(&mut mock_ecc), !(0b11 << 10));
+        assert_eq!(risen(&mut mock_ecc), 0);
+        // Several at once. Partition 5 is not named while it cannot be read, and once when it can.
+        mock_ecc.dbe[0][1] = 10;
+        mock_ecc.dbe[15] = [5, 10];
+        assert_eq!(risen(&mut mock_ecc), 0b10 | 0b11 << 30);
+        mock_ecc.floorswept_mask = 0;
+        assert_eq!(risen(&mut mock_ecc), 0b11 << 10);
+        mock_ecc.floorswept_mask = 1 << 5;
+        assert_eq!(risen(&mut mock_ecc), 0);
+        mock_ecc.floorswept_mask = 0;
+        assert_eq!(risen(&mut mock_ecc), 0);
+        // 5/1 alone cannot be read while 5/0 rises. It keeps its count, so it is not named when it can be read again.
+        mock_ecc.dbe[5] = [5, 0xbadf_5040];
+        assert_eq!(risen(&mut mock_ecc), 0b01 << 10);
+        mock_ecc.dbe[5][1] = 9;
+        assert_eq!(risen(&mut mock_ecc), 0);
+        // Each position alone. The other counts fall to 0, which names nothing and is the new base.
+        for subp in 0..32 {
+            mock_ecc.dbe = [[0; 2]; FBPA_COUNT];
+            assert_eq!(risen(&mut mock_ecc), 0);
+            mock_ecc.dbe[subp / 2][subp % 2] = 1;
+            assert_eq!(risen(&mut mock_ecc), 1 << subp);
+        }
     }
 
     #[test]

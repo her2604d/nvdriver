@@ -369,6 +369,7 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(len(ra["paths"]), 2)
         self.assertEqual((ra["prefix"], ra["file_kind"], ra["family_inferred"]), (0, "image-at-0", "GM107"))
         self.assertEqual((rb["prefix"], rb["file_kind"], rb["family_inferred"]), (0x600, "raw-ifr", "GM206"))
+        self.assertEqual((vcc.family(0x134d), vcc.family(0x174d), vcc.family(0x174e)), ("GM108", "GM108", "GM108"))
         self.assertEqual(vcc.manifest_hash(imgs), vcc.manifest_hash(again))
         lines = "".join(f"{s} {len(x)}\n" for s, x in sorted((hashlib.sha256(x).hexdigest(), x) for x in (a, b)))
         self.assertEqual(vcc.manifest_hash(imgs), hashlib.sha256(lines.encode()).hexdigest())

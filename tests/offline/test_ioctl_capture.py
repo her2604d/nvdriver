@@ -168,6 +168,109 @@ int main(void) {
                 block = first + "5a" * 23
                 self.assertEqual([row.get(field) for row in rows], [block, block, block[:8], None, None])
 
+    def test_nested_parameter_snapshot_requires_full_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "nested.c"
+            source.write_text("""
+#include "nv_ioctl_capture.c"
+#include <sys/mman.h>
+
+ssize_t readlink(const char *path, char *buf, size_t n) {
+    (void)path;
+    return snprintf(buf, n, "/dev/nvidiactl");
+}
+static unsigned char nested[16];
+static unsigned char *asym_page;
+static size_t asym_len;
+static int asym_mode;
+static int touch_nested;
+static int reply(int fd, unsigned long req, ...) {
+    (void)fd;
+    (void)req;
+    if (touch_nested) nested[0] = 0x22;
+    if (asym_mode == 1 && mprotect(asym_page, asym_len, PROT_NONE) != 0) return -1;
+    if (asym_mode == 2 && mprotect(asym_page, asym_len, PROT_READ | PROT_WRITE) != 0) return -1;
+    return 0;
+}
+static void run_list(uint32_t cmd, uint32_t count, uint64_t nested_ptr, uint32_t len) {
+    unsigned char top[32] = {0};
+    unsigned char params[24] = {0};
+    uint64_t ptr = (uintptr_t)params;
+    memcpy(top + 8, &cmd, 4);
+    memcpy(top + 16, &ptr, 8);
+    memcpy(top + 24, &len, 4);
+    memcpy(params + 0, &count, 4);
+    memcpy(params + 8, &nested_ptr, 8);
+    if (ioctl(7, (32U << 16) | ('F' << 8) | 0x2a, top) != 0) {
+        fputs("nested control ioctl failed", stderr);
+        exit(5);
+    }
+}
+static void run_control(uint64_t nested_ptr) {
+    run_list(0x801104, 2, nested_ptr, 16);
+}
+int main(void) {
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = reply;
+    memset(nested, 0x11, sizeof nested);
+    touch_nested = 1;
+    run_control((uintptr_t)nested);
+    touch_nested = 0;
+    run_control(0);
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return 1;
+    size_t page = (size_t)ps;
+    unsigned char *pages = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) return 1;
+    if (mprotect(pages + page, page, PROT_NONE) != 0) return 2;
+    memset(pages + page - 4, 0x33, 4);
+    run_control((uintptr_t)(pages + page - 4));
+    /* Readable before the ioctl, unreadable after (reply() seals the page). */
+    asym_len = page;
+    asym_page = mmap(NULL, page, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (asym_page == MAP_FAILED) return 3;
+    memset(asym_page, 0x11, 16);
+    asym_mode = 1;
+    run_control((uintptr_t)asym_page);
+    /* Unreadable before the ioctl, readable after (reply() unseals the page). */
+    if (mprotect(asym_page, page, PROT_NONE) != 0) return 4;
+    asym_mode = 2;
+    run_control((uintptr_t)asym_page);
+    asym_mode = 0;
+    unsigned char list[0x4a * 8] = {0};
+    run_list(0x801104, 1, (uintptr_t)list, 24);
+    run_list(0x801104, 0x3f, (uintptr_t)list, 16);
+    run_list(0x801104, 0x40, (uintptr_t)list, 16);
+    run_list(0x20800101, 0x49, (uintptr_t)list, 16);
+    run_list(0x20800101, 0x4a, (uintptr_t)list, 16);
+    return 0;
+}
+""")
+            probe = root / "nested"
+            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I",
+                            str(ROOT / "tools/ioctl_capture"), "-o", str(probe),
+                            str(source), "-ldl", "-pthread"], check=True)
+            for abi in ("", "580", "620"):
+                trace = root / f"nested-{abi}.jsonl"
+                env = dict(os.environ, NV_CAPTURE_OUT=str(trace), NV_CAPTURE_UVM_ABI=abi)
+                subprocess.run([str(probe)], env=env, check=True)
+                rows = [json.loads(line) for line in trace.read_text().splitlines()]
+                self.assertEqual(len(rows), 10)
+                full, null, partial, after, before, wrong_size, gr, gr_over, gpu, gpu_over = rows
+                self.assertEqual(full["pin2"], "11" * 16)
+                self.assertEqual(full["pout2"], "22" + "11" * 15)
+                for key in ("pin2", "pout2"):
+                    for row in (null, partial, after, before, wrong_size, gr_over, gpu_over):
+                        self.assertNotIn(key, row)
+                    for row, count in ((gr, 0x3f), (gpu, 0x49)):
+                        if abi == "620":
+                            self.assertEqual(row[key], "00" * (8 * count))
+                        else:
+                            self.assertNotIn(key, row)
+
     def test_multi_gpu_node_kind_and_step_decoding(self) -> None:
         self.assertEqual(replay_diff.node_kind("/dev/nvidiactl"), "ctl")
         self.assertEqual(replay_diff.node_kind("/dev/nvidia0"), "gpu")

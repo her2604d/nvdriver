@@ -2731,6 +2731,9 @@ pub struct GpuFacts {
     pub fb_geo: Option<FbGeometry>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
+    /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
+    /// `None` when unknown, mixed or with `disable_ecc=1`. Only `0x2080012f` uses it.
+    pub gv100_ecc_units: Option<bool>,
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
     /// bits `[7:0] == 3` ACTIVE). 0 on single-GPU VFIO / PCIe; 0x3f on 8-GPU SXM2 NVLink.
     pub active_nvlink_mask: u32,
@@ -2747,9 +2750,10 @@ pub struct GpuFacts {
     /// Marketing GPU name populated from GSP-RM static config (NUL-terminated ASCII).
     pub gpu_name: [u8; 64],
     /// The InfoROM that activation read out of the board's flash file system
-    /// (`gpu::gp100_inforom`), on the boards of [`Self::has_flash_inforom`] only; `None`
-    /// elsewhere or when no file system was found, which keeps the other InfoROM answers. The object
-    /// lives in a per-GPU static of the kernel crate; the facts only hold the reference.
+    /// (`gpu::gp100_inforom`): a Pascal board whose VBIOS `RI` record locates it, the Tesla P100
+    /// PCIe 16 GB and GV100, where a scan finds it. `None` elsewhere or when no file system was
+    /// found, which keeps the other InfoROM answers. The object lives in a per-GPU static of the
+    /// kernel crate; the facts only hold the reference.
     pub gp100_inforom: Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom>,
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
@@ -2854,7 +2858,8 @@ pub struct GpuFacts {
     pub live_ecc_dram_dbe: u64,
     pub live_ecc_per_fbpa_sbe: [u16; 16],
     pub live_ecc_per_fbpa_dbe: [u16; 16],
-    pub live_ecc_baseline_set: bool,
+    /// Subpartitions in the start value of their partition (bits as in `FbpaEccSnapshot::valid_subp_mask`).
+    pub live_ecc_base_subps: u32,
     pub live_ecc_base_sbe: [u16; 16],
     pub live_ecc_base_dbe: [u16; 16],
     /// Live PCIe Link Capabilities & Link Control/Status read from PCIe config space
@@ -3127,6 +3132,7 @@ impl GpuFacts {
             gv100_gr_static_info_loaded: false,
             fb_geo: None,
             ecc_enabled: false,
+            gv100_ecc_units: None,
             active_nvlink_mask: 0,
             nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo {
                 active: false,
@@ -3188,56 +3194,49 @@ impl GpuFacts {
             live_ecc_dram_dbe: 0,
             live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
             live_ecc_per_fbpa_dbe: [core::hint::black_box(0); 16],
-            live_ecc_baseline_set: false,
+            live_ecc_base_subps: 0,
             live_ecc_base_sbe: [core::hint::black_box(0); 16],
             live_ecc_base_dbe: [core::hint::black_box(0); 16],
             pcie_link_caps: None,
             props: GpuProps::new(),
         }
     }
-    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a raw hardware register
-    /// snapshot. The first snapshot after driver load establishes the baseline so sticky
-    /// FBPA hardware latches from prior loads start at zero; if a hardware counter drops
-    /// below its baseline (external reset), that partition's baseline resets to zero.
-    pub fn update_live_ecc_snapshot(&mut self, raw_sbe: &[u16; 16], raw_dbe: &[u16; 16]) {
-        if !self.live_ecc_baseline_set {
-            let mut i = 0usize;
-            while i < 16 {
-                // `black_box` prevents LLVM loop-idiom from turning these 16-element
-                // copies/zeroes into `memcpy`/`memset` GOT relocations in `nvidia_rs.ko`.
-                self.live_ecc_base_sbe[i] = core::hint::black_box(raw_sbe[i]);
-                self.live_ecc_base_dbe[i] = core::hint::black_box(raw_dbe[i]);
-                self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(0);
-                self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(0);
-                i += 1;
+    /// Updates the FBPA DRAM ECC counts since the driver start. The first stored sum of a partition is its start value,
+    /// so counts from before the start are left out. While a subpartition that is in it cannot be read, the partition
+    /// keeps its last counts and nothing is stored. When the other subpartition is added later, the sum of that poll
+    /// gives the new start value: errors of either one since the last stored poll are left out.
+    pub fn update_live_ecc_snapshot(&mut self, snap: &crate::gpu::hbm_clock::FbpaEccSnapshot) {
+        let update = |raw: u16, base: &mut u16, since: &mut u16, more: bool| {
+            // `base + since` is the sum of the last stored poll. When it falls, one subpartition alone may have been
+            // cleared while the other still holds errors from before the start, so a fall never raises the count.
+            if more || raw < *base + *since {
+                *base = raw.saturating_sub(*since);
             }
-            self.live_ecc_dram_sbe = 0;
-            self.live_ecc_dram_dbe = 0;
-            self.live_ecc_baseline_set = true;
-            return;
+            *since = raw - *base;
+        };
+        for i in 0..16 {
+            let read = snap.valid_subp_mask & (3 << (2 * i));
+            let known = self.live_ecc_base_subps & (3 << (2 * i));
+            if known & !read == 0 {
+                let more = read != known;
+                let (sbe, dbe) = (snap.per_fbpa_sbe[i], snap.per_fbpa_dbe[i]);
+                let base = &mut self.live_ecc_base_sbe[i];
+                update(sbe, base, &mut self.live_ecc_per_fbpa_sbe[i], more);
+                let base = &mut self.live_ecc_base_dbe[i];
+                update(dbe, base, &mut self.live_ecc_per_fbpa_dbe[i], more);
+                self.live_ecc_base_subps |= read;
+            }
         }
-        let mut total_sbe = 0u64;
-        let mut total_dbe = 0u64;
-        let mut i = 0usize;
-        while i < 16 {
-            let s = core::hint::black_box(raw_sbe[i]);
-            let d = core::hint::black_box(raw_dbe[i]);
-            if s < self.live_ecc_base_sbe[i] {
-                self.live_ecc_base_sbe[i] = 0;
-            }
-            if d < self.live_ecc_base_dbe[i] {
-                self.live_ecc_base_dbe[i] = 0;
-            }
-            let ds = s - self.live_ecc_base_sbe[i];
-            let dd = d - self.live_ecc_base_dbe[i];
-            self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(ds);
-            self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(dd);
-            total_sbe = total_sbe.saturating_add(u64::from(ds));
-            total_dbe = total_dbe.saturating_add(u64::from(dd));
-            i += 1;
-        }
-        self.live_ecc_dram_sbe = total_sbe;
-        self.live_ecc_dram_dbe = total_dbe;
+        self.live_ecc_dram_sbe = self
+            .live_ecc_per_fbpa_sbe
+            .iter()
+            .map(|&n| u64::from(n))
+            .sum();
+        self.live_ecc_dram_dbe = self
+            .live_ecc_per_fbpa_dbe
+            .iter()
+            .map(|&n| u64::from(n))
+            .sum();
     }
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
@@ -3384,6 +3383,27 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// 0x20801109 `NV2080_CTRL_CMD_FIFO_GET_INFO` (`_nv057711rm`) on a chip without GSP-RM.
+    /// `channels` is the number of channel ids of the GPU. The indices without a proven
+    /// value (0, 4, 6 to 9) give 0, as before.
+    fn fifo_info_value(&self, index: u32, channels: u32) -> u32 {
+        let gv100 = self.is_gv100();
+        match index {
+            1 => channels,
+            // Channels in one group: `_nv040313rm`, `_nv040314rm`.
+            2 if gv100 => channel::MAX_GROUP_CHANNELS as u32,
+            2 => 32,
+            // Subcontexts in one group. GV100 (`_nv040326rm`) reads 0x404030 bits 11:0, 0x40 on
+            // the traced V100, because `_nv005792rm` sets KernelFifo+0x44d there; `_nv040325rm` is
+            // GM107 and GM108, `_nv040327rm` GM200 to GP108.
+            3 | 10 if gv100 => channel::MAX_SUBCONTEXTS,
+            3 | 10 if self.arch()[0] == 0x110 => 1,
+            3 | 10 => 2,
+            // Default time slice in microseconds: `_nv040210rm`, `_nv040211rm`.
+            5 => channel::DEFAULT_TIMESLICE_US as u32,
+            _ => 0,
+        }
+    }
     /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
     /// live sample arrives, then the larger of that rating (or the architecture default) and
     /// the live clock. On Maxwell (`GM10x` / `GM20x`) the rating comes from P-state Table 4.0
@@ -3462,17 +3482,22 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
     }
-    /// Boards whose board-info, image and object-version queries are answered from the InfoROM
-    /// flash file system: the Tesla P100 PCIe 16 GB and GV100. Stock 580.178.04 runs the same
-    /// handlers for both chips (chip HAL 0x1d and 0x23: `_nv037280rm`, `_nv037086rm`,
-    /// `_nv037095rm`).
-    pub fn has_flash_inforom(&self) -> bool {
-        is_gp100_pcie_16gb(self) || self.is_gv100()
+    /// Shortest TSG timeslice in microseconds that 0xa06c0103 takes: 60 on GP102..GP108, no minimum
+    /// elsewhere. KernelFifo slot 0x130 of 580.178.04, which `_nv040216rm` compares the request
+    /// with (`_nv040409rm` returns 60, `_nv040408rm` 0).
+    pub fn min_timeslice_us(&self) -> u64 {
+        match self.arch() {
+            [0x130, 2 | 4 | 6 | 7 | 8, _] => 60,
+            _ => 0,
+        }
     }
-    /// The InfoROM read from the flash file system; `None` on a board without
-    /// [`Self::has_flash_inforom`], or when it was not found.
+    /// The InfoROM read from the flash file system, which answers the board-info, image and
+    /// object-version queries on Pascal and GV100; `None` on other architectures, or when it was
+    /// not found. Stock 580.178.04 runs the same handlers on GP100 and GV100 (chip HAL 0x1d and
+    /// 0x23: `_nv037280rm`, `_nv037086rm`, `_nv037095rm`).
     pub fn flash_inforom(&self) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
-        self.gp100_inforom.filter(|_| self.has_flash_inforom())
+        self.gp100_inforom
+            .filter(|ir| ir.found && (self.arch()[0] == 0x130 || self.is_gv100()))
     }
     /// Whether the board's product name is a Tesla-branded SKU. `0x20800102` index `0x11`
     /// (`TESLA_GRID_VWS_CAPABILITY`) is non-zero only on those boards, which is what lets
@@ -6016,6 +6041,7 @@ pub const P2P_LINKS: usize = 32;
 /// What a clean scrub grant does with a compressible PTE kind.
 /// Physical CE memset does not clear the compression bit cache. Until a virtual `0x09`
 /// scrub exists, `COMPR_REQUIRED` fails closed and `COMPR_ANY` downgrades without a VRAM write.
+/// Stock divergence SD-109.
 enum ComprPolicy {
     Reject,
     Downgrade,
@@ -10420,7 +10446,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let mut scrub_res =
                 channel::zero_granted_video(memory, engine, channels, gpu_id, &granted, pte_kind);
             // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
-            // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`),
+            // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`, stock divergence SD-109),
             // fall back to the matching uncompressed Turing+ kind, clear the granted compression
             // and ZBC flags in `reply`, and scrub with the uncompressed kind.
             // `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
@@ -11418,9 +11444,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .schedule(&mut *self.engine, &view, client, handle, params)
                 }
                 (Kind::ChannelGroup, channel::CMD_SET_TIMESLICE) => {
-                    classes
-                        .channels
-                        .set_timeslice(&mut *self.engine, client, handle, params)
+                    let minimum = device
+                        .and_then(|device| self.gpus.facts(device.gpu_id))
+                        .map_or(0, GpuFacts::min_timeslice_us);
+                    if params.len() >= 8 && quad(params, 0) < minimum {
+                        // Refused before anything changes: the group keeps its slice.
+                        status::NOT_SUPPORTED
+                    } else {
+                        classes
+                            .channels
+                            .set_timeslice(&mut *self.engine, client, handle, params)
+                    }
                 }
                 (Kind::ChannelGroup, channel::CMD_PREEMPT) => {
                     classes
@@ -13534,13 +13568,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .then_some((gpu.bios_version, gpu.bios_oem_version)),
                 params,
             ),
+            // Stock answers from the InfoROM and a VBIOS bit (stock divergence SD-113).
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
             }
-            // Tesla P100 PCIe 16 GB and GV100: board info, InfoROM image and object versions
-            // from the InfoROM flash file system [O], which the flat-object scan below does not
-            // read. Other chips and boards, and one whose file system was not found, keep the
-            // answers below.
+            // Pascal and GV100: board info, InfoROM image and object versions from the InfoROM
+            // flash file system [O], which the flat-object scan below does not read. Other chips,
+            // and a board whose file system was not found, keep the answers below.
             CMD_GPU_GET_OEM_BOARD_INFO if gpu.flash_inforom().is_some() => {
                 crate::rmapi::nvml_ctrl::gp100_oem_board_info(gpu.flash_inforom(), params)
             }
@@ -13922,18 +13956,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 //   (`jne +0x7ac`) [D];
                 // - before that (+0x767), when no unit record is enabled it returns
                 //   NV_ERR_NOT_SUPPORTED if GPU+0x22e0 is null or the InfoROM object 0xf
-                //   lookup (`_nv037256rm`) fails [D]. That path is not modelled here: a board
-                //   with ECC off and no gate still gets the all-zero OK reply below.
+                //   lookup (`_nv037256rm`) fails [D], and OK otherwise. Only GV100 has that OK
+                //   here; every other physical board with ECC off gets NOT_SUPPORTED.
                 // GSP-RM is asked first (gsp_route::pre). This local fallback
                 // runs only when GSP-RM itself returned NOT_SUPPORTED, so
                 // `ecc_enabled` here is the pre-GSP/fallback signal, not a
                 // default for a live GSP reply. A GSP reply carrying enabled
                 // units never reaches this branch.
-                if !gpu.props.is_virtual
-                    && !gpu.props.simulation[3]
-                    && !gpu.props.simulation[4]
-                    && (gpu.vbios_ecc_capable == Some(false) || !gpu.ecc_enabled)
-                {
+                let physical =
+                    !gpu.props.is_virtual && !gpu.props.simulation[3] && !gpu.props.simulation[4];
+                // On GV100 `ecc_enabled` only decides when the unit states are unknown or mixed, or
+                // off without a valid `EEN` (stock divergence SD-113).
+                let ecc_off = physical
+                    && gpu.is_gv100()
+                    && gpu.gv100_ecc_units == Some(false)
+                    && gpu.flash_inforom().is_some_and(|ir| ir.een_valid);
+                let ecc_on = gpu.ecc_enabled
+                    || (physical && gpu.is_gv100() && gpu.gv100_ecc_units == Some(true));
+                if physical && !ecc_off && (gpu.vbios_ecc_capable == Some(false) || !ecc_on) {
                     // No ECC unit record is enabled (or the VBIOS gate says the
                     // board is not ECC-capable): stock answers NOT_SUPPORTED
                     // before filling any unit status. This is the GA10x consumer
@@ -13941,7 +13981,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::NOT_SUPPORTED;
                 }
                 let p100_pcie_16gb = gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8;
-                if gpu.ecc_enabled && p100_pcie_16gb && params.len() >= 0x144 {
+                if ecc_off {
+                    // Units 3 to 6 are supported whatever the state (`_nv005783rm`, stored by
+                    // `_nv031926rm`, `_nv031920rm`, `_nv031922rm`, `_nv031915rm`). Units 0 and 1
+                    // get their supported byte only with ECC on (`_nv044610rm`) [D]; it is taken
+                    // to be 0 before that, as the object is assumed to start zeroed.
+                    for &off in &[0x78usize, 0xa0, 0xc8, 0xf0] {
+                        crate::le::set::u32(params, off, 0x0001_0000);
+                    }
+                } else if gpu.ecc_enabled && p100_pcie_16gb && params.len() >= 0x144 {
                     // Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 flags the unit
                     // records 0, 1, 3, 7 and 8 (offsets 0x00, 0x28, 0x78, 0x118, 0x140) and
                     // leaves every other record and all counts 0 [O]. Other GP100 boards
@@ -13949,7 +13997,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     for &off in &[0x00usize, 0x28, 0x78, 0x118, 0x140] {
                         put(params, off, 0x0001_0101);
                     }
-                } else if gpu.ecc_enabled && params.len() >= 0xf4 {
+                } else if ecc_on && params.len() >= 0xf4 {
                     // NV2080_CTRL_GPU_QUERY_ECC_UNIT_STATUS: enabled(1), scrubComplete(1), supported(1)
                     // for units 0 (FBPA), 1 (L2), 3 (L1), 4 (RF), 5 (CBU), 6 (TEX), matching 580.178.04.
                     for &off in &[0x00usize, 0x28, 0x78, 0xa0, 0xc8, 0xf0] {
@@ -14818,7 +14866,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
-            CMD_ENGINES => {
+            CMD_ENGINES | ctrl_ext3::CMD_GPU_0123 => {
                 let stage = gpu.engine_stage();
                 let arch = gpu.arch();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
@@ -14826,10 +14874,51 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
                 }
+                if method.id == ctrl_ext3::CMD_GPU_0123 {
+                    let refused = kernel_ce::engines_v1_request(params);
+                    if refused != status::OK {
+                        return refused;
+                    }
+                }
                 match stage {
-                    Some(stage) => kernel_ce::engines_for_arch(arch, stage, params),
+                    Some(stage) if method.id == CMD_ENGINES => {
+                        kernel_ce::engines_for_arch(arch, stage, params)
+                    }
+                    // Stock asks the V2 handler for the list.
+                    Some(stage) => {
+                        let types = kernel_ce::engine_types(arch, stage);
+                        kernel_ce::engines_v1(types, params, self.nested)
+                    }
                     // The copy-engine registers were never read from the GPU.
                     None => status::NOT_SUPPORTED,
+                }
+            }
+            // `_nv057795rm`. On later chips GSP-RM owns the engine list, not `class_db`.
+            ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {
+                let (capacity, list) = (get(params, 4), quad(params, 8));
+                if crate::rmapi::abi::embedded_words_refused(capacity, list) {
+                    return status::INVALID_ARGUMENT;
+                }
+                let Some(descriptor) = kernel_ce::engine_descriptor(get(params, 0)) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                // The stage of `CMD_ENGINES`, so both controls name the same engines.
+                let Some(stage) = gpu.engine_stage() else {
+                    return status::NOT_SUPPORTED;
+                };
+                let list = (list != 0).then_some(&mut *self.nested);
+                match class_db::engine_class_list_for_arch(
+                    gpu.arch(),
+                    stage,
+                    descriptor,
+                    capacity,
+                    list,
+                ) {
+                    Ok(count) => {
+                        put(params, 4, count);
+                        status::OK
+                    }
+                    Err(status) => status,
                 }
             }
             vaspace::CMD_VA_CAPS => self.va_caps(&entry, params),
@@ -15152,6 +15241,30 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             // `_nv057824rm` (`0x20800188`, u64): maximum GMMU page size exposed by the GPU.
             ctrl_ext5::CMD_GPU_0188 => {
                 max_supported_page_size_control(params, gpu.max_supported_page_size())
+            }
+            ctrl_ext6::CMD_FIFO_1109 if gpu.maxwell_pascal_chip().is_some() || gpu.is_gv100() => {
+                let channels = self.engine.kernel_ids(entry.gpu_id).channels;
+                ctrl_ext6::fifo_info(params, &|index| gpu.fifo_info_value(index, channels))
+            }
+            // `_nv057760rm`: channel ids of the GPU, then the group ids in use. Without channel ids
+            // (no running engine) it gives 0xffffffff and 0.
+            ctrl_ext7::CMD_SUBDEV_1108 if gpu.maxwell_pascal_chip().is_some() || gpu.is_gv100() => {
+                let kernel = self.engine.kernel_ids(entry.gpu_id);
+                let in_use = self
+                    .classes
+                    .channels
+                    .group_ids_in_use(entry.gpu_id, &kernel);
+                put(
+                    params,
+                    0,
+                    if kernel.channels == 0 {
+                        u32::MAX
+                    } else {
+                        kernel.channels
+                    },
+                );
+                put(params, 4, in_use);
+                status::OK
             }
             // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {

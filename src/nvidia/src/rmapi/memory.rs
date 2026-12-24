@@ -11107,6 +11107,50 @@ mod tests {
         assert_eq!(table.video_cache_len, 0);
     }
 
+    /// Pages that a client holds when a list names them stay with that client. After the free they
+    /// are not handed out again.
+    #[test]
+    fn held_pages_that_become_retired_are_not_handed_out_after_the_free() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x3f_ffff,
+        };
+        let whole = Extent {
+            base: 0,
+            last: region.last,
+        };
+        // The retired page is all of the client's memory, its first page, one inside or its last.
+        for (bytes, retired) in [
+            (0x1000, 0),
+            (0x20_0000, 0),
+            (0x20_0000, 0x1_2000),
+            (0x20_0000, 0x1f_f000),
+        ] {
+            let mut table: Table = Table::new();
+            table.set_retired_pfns(7, &[]).unwrap();
+            let object = video_object(7, 1, 0, bytes, 0);
+            table.insert(object).unwrap();
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, bytes);
+            table
+                .set_retired_pfns(7, &[(retired >> 12) as u32])
+                .unwrap();
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, bytes);
+            assert_eq!(table.remove(1, 1), Some(object));
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, 0x1000);
+            // Take everything that is left, in the 64 KiB blocks that a small request gets.
+            let mut handle = 2;
+            while let Ok(granted) =
+                table.video_alloc(7, &mut make_video_block(0x1000, 0, 0, 0), &region)
+            {
+                assert_ne!(granted.offset >> 16, retired >> 16);
+                let object = video_object(7, handle, granted.offset, granted.size, 0);
+                table.insert(object).unwrap();
+                handle += 1;
+            }
+            assert_eq!(handle, 2 + 63);
+        }
+    }
+
     #[test]
     fn maxwell_page_geometry_selects_chip_big_page_and_rejects_huge() {
         // GM10x (128 KiB big page, no 2 MiB huge pages): a default 64 MiB VRAM request

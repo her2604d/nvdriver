@@ -102,6 +102,23 @@ impl PromSelection {
         };
         Ok(Self { max_bytes })
     }
+    /// InfoROM's VBIOS descriptor walk may checksum the final Pascal image past
+    /// the initial 0x40000-byte capture bound (the observed P40 image reaches
+    /// 0x45000). Keep that walk inside the BAR0 PROM window, whose hard limit is
+    /// 1 MiB, without widening ordinary VBIOS callers.
+    pub fn select_for_inforom(
+        architecture: u32,
+        implementation: u32,
+        runtime: RuntimeVariant,
+    ) -> Result<Self, NvStatus> {
+        if architecture != 0x13 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        Self::select(architecture, implementation, runtime)?;
+        Ok(Self {
+            max_bytes: GV100_VBIOS_CAPACITY,
+        })
+    }
     pub const fn max_bytes(self) -> usize {
         self.max_bytes
     }
@@ -260,6 +277,17 @@ mod tests {
                 assert!(PromSelection::select(architecture, implementation, runtime).is_err());
             }
         }
+    }
+    #[test]
+    fn inforom_descriptor_walk_is_bounded_by_the_prom_window() {
+        let ordinary = PromSelection::select(0x13, 0, RuntimeVariant::PfMonolithic).unwrap();
+        let inforom =
+            PromSelection::select_for_inforom(0x13, 0, RuntimeVariant::PfMonolithic).unwrap();
+        assert!(ordinary.max_bytes() < GV100_VBIOS_CAPACITY);
+        assert!(ordinary.max_bytes() < 0x45000);
+        assert_eq!(inforom.max_bytes(), GV100_VBIOS_CAPACITY);
+        assert!(PromSelection::select_for_inforom(0x16, 2, RuntimeVariant::PfMonolithic).is_err());
+        assert!(PromSelection::select_for_inforom(0x14, 0, RuntimeVariant::PfMonolithic).is_err());
     }
     #[test]
     fn chips_outside_the_recorded_hal_indexes_are_not_admitted() {

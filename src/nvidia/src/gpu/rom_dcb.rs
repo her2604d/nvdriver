@@ -16,6 +16,43 @@ pub(crate) const fn dcb40_42_layout_len(declared_len: usize) -> Option<usize> {
     }
 }
 
+/// Stock `_nv000059rm` enters the InfoROM SPI setup path for header versions >= 0x40.
+pub const INFOROM_MIN_VERSION: u8 = 0x40;
+
+/// Whether stock's DCB version gate admits the InfoROM SPI setup path.
+pub const fn admits_inforom(version: u8) -> bool {
+    version >= INFOROM_MIN_VERSION
+}
+
+/// Reads the legacy DCB pointer and version through the caller's bounded image reader.
+///
+/// A pointer below `0x40` (including zero) is refused as nvdriver's fail-closed choice;
+/// stock behavior for that malformed or absent pointer is not established. A PRI-fault
+/// pointer or version word is refused too (stock divergence SD-97). Reader errors
+/// (including truncated images) propagate to the caller, which must fail closed.
+pub fn inforom_version<E>(
+    read: &mut impl FnMut(u32, u32) -> Result<u32, E>,
+) -> Result<Option<u8>, E> {
+    let pointer_word = read(0x34, 4)?;
+    if crate::gpu::bar0_poll::is_pri_fault_word(pointer_word) {
+        return Ok(None);
+    }
+    let dcb_offset = (pointer_word >> 16) as u16 as u32;
+    if dcb_offset < 0x40 {
+        return Ok(None);
+    }
+    // Read the containing MMIO word before extracting the byte: PROM reads can
+    // return successful PRI/bus-loss fault words that resemble a valid version
+    // after byte narrowing.
+    let word_offset = dcb_offset & !3;
+    let word = read(word_offset, 4)?;
+    if crate::gpu::bar0_poll::is_pri_fault_word(word) {
+        return Ok(None);
+    }
+    let version = (word >> ((dcb_offset & 3) * 8)) as u8;
+    Ok(admits_inforom(version).then_some(version))
+}
+
 fn put(output: &mut [u8; 60], index: usize, value: u32) {
     output[index..index + 4].copy_from_slice(&value.to_le_bytes());
 }
