@@ -89,6 +89,8 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_pci_upstream_bridge_key(pci: *mut core::ffi::c_void) -> u64;
     fn nv_rs_pci_upstream_bridge_locator(pci: *mut core::ffi::c_void) -> u64;
+    fn nv_rs_pci_upstream_bridge_dsn(pci: *mut core::ffi::c_void) -> u64;
+    fn nv_rs_pci_upstream_bridge_dsn_capable(pci: *mut core::ffi::c_void) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
@@ -2058,6 +2060,27 @@ fn apply_opt_in_pcie_gen2_unlock(
     } else {
         0
     };
+    // Classify the upstream bridge's PCIe DSN capability and checked read separately,
+    // mirroring the endpoint PciDsnState. A DSN-capable bridge whose checked read failed
+    // (zero) also produces a location-only key transiently; reject unreadable or
+    // inconsistent bridge identity before reservation, snapshot storage or any hardware
+    // mutation so a no-DSN card never captures an unstable bridge key. A genuinely
+    // DSN-absent bridge (no extended capability, e.g. 0000:00:1b.4) stays on the
+    // location-scoped path.
+    let bridge_dsn = if upstream_key != 0 {
+        // SAFETY: `pci` is the lease's live PCI token; the helpers only read the bridge's
+        // extended DSN capability and checked DSN config dwords.
+        let raw = unsafe { nv_rs_pci_upstream_bridge_dsn(pci) };
+        let capable = unsafe { nv_rs_pci_upstream_bridge_dsn_capable(pci) } != 0;
+        crate::gpu::BridgeDsnState::classify(capable, raw)
+    } else {
+        crate::gpu::BridgeDsnState::Absent
+    };
+    if upstream_key != 0 && !crate::gpu::bridge_dsn_identity_usable(upstream_key, bridge_dsn) {
+        // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN2_UNLOCK, 6) };
+        return false;
+    }
     // Independent capability check: a bridge that advertises only Gen1 must not get a
     // Gen2 request (the merge-base override clamps to the bridge's LnkCap; relaxing the
     // endpoint declaration does not relax the bridge). 0 from the helper means no bridge
@@ -2074,7 +2097,7 @@ fn apply_opt_in_pcie_gen2_unlock(
     // Reserve recovery storage and a module reference BEFORE any hardware read/write:
     // if the card has no recoverable identity, the table is full or the module cannot
     // be pinned, leave the link untouched.
-    if !guard.reserve_pcie_gen2_recovery(upstream_key) {
+    if !guard.reserve_pcie_gen2_recovery(upstream_key, bridge_dsn) {
         return false;
     }
     // Snapshot the original endpoint/bridge target speeds before touching hardware:

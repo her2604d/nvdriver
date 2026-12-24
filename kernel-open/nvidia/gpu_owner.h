@@ -170,6 +170,7 @@ int nv_rs_pci_link_restore_target_and_retrain(struct nv_rs_pci *pci, u32 gpu_tls
 u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *pci);
 u64 nv_rs_pci_upstream_bridge_locator(struct nv_rs_pci *pci);
 u64 nv_rs_pci_upstream_bridge_dsn(struct nv_rs_pci *pci);
+int nv_rs_pci_upstream_bridge_dsn_capable(struct nv_rs_pci *pci);
 u32 nv_rs_gddr5x_timing_profile(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
 void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);

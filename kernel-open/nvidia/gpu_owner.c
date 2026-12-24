@@ -951,6 +951,24 @@ u64 nv_rs_pci_upstream_bridge_dsn(struct nv_rs_pci *pci)
         return 0;
     return nv_rs_pci_dsn_checked(bridge);
 }
+
+/* Whether the upstream bridge exposes a PCIe Device Serial Number extended
+ * capability. Together with nv_rs_pci_dsn_checked(), this distinguishes a bridge
+ * without DSN capability from a DSN-capable bridge whose config read failed (both
+ * read back 0). Only a bridge with no DSN capability may be treated as
+ * location-only; a DSN-capable bridge with an unreadable DSN is refused before
+ * reservation so its key cannot change when the read recovers. */
+int nv_rs_pci_upstream_bridge_dsn_capable(struct nv_rs_pci *pci)
+{
+    struct pci_dev *bridge;
+    u64 bdf, ids;
+
+    if (!nv_rs_pci_upstream_bridge_ids(pci, &bridge, &bdf, &ids))
+        return 0;
+    if (!pci_is_pcie(bridge))
+        return 0;
+    return pci_find_ext_capability(bridge, PCI_EXT_CAP_ID_DSN) != 0;
+}
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);
 MODULE_PARM_DESC(idle_pstate, "Built-in headless idle P-state power governor (default 1; steps GPC & LOGIC rail to P8 low-power idle after idle_pstate_delay_s and wakes immediately on activity, #169/#397)");

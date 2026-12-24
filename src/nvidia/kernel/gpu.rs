@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn nv_rs_pci_upstream_bridge_key(pci: *mut c_void) -> u64;
     fn nv_rs_pci_upstream_bridge_locator(pci: *mut c_void) -> u64;
     fn nv_rs_pci_upstream_bridge_dsn(pci: *mut c_void) -> u64;
+    fn nv_rs_pci_upstream_bridge_dsn_capable(pci: *mut c_void) -> i32;
     fn nv_rs_pci_link_get_target_gen(pci: *mut c_void, gpu_tls: *mut u32, upstream_tls: *mut u32) -> i32;
     fn nv_rs_pci_link_set_target_and_retrain(pci: *mut c_void, gpu_tls: u32, upstream_tls: u32) -> i32;
     fn nv_rs_pci_link_restore_target_and_retrain(pci: *mut c_void, gpu_tls: u32, upstream_tls: u32) -> i32;
@@ -1058,9 +1059,14 @@ impl LockedGpuRegisters {
     /// a new unlock) and blocks bring-up until restoration is confirmed, so a failed
     /// teardown restore never discards the only snapshot. Returns false when the card
     /// has no PCI identity, or the table is full or the module cannot be pinned (or a
-    /// DSN-identified bridge key cannot be replayed); the caller must then leave the
+    /// DSN-identified bridge key cannot be replayed), or the bridge DSN state is
+    /// unreadable/inconsistent with the bridge key; the caller must then leave the
     /// link untouched.
-    pub(crate) fn reserve_pcie_gen2_recovery(&mut self, upstream_key: u64) -> bool {
+    pub(crate) fn reserve_pcie_gen2_recovery(
+        &mut self,
+        upstream_key: u64,
+        bridge_dsn: BridgeDsnState,
+    ) -> bool {
         // SAFETY: the locked register guard pins this instance's live `KernelGpu` storage;
         // the PCI helpers only read the DSN and bridge identity.
         unsafe {
@@ -1082,22 +1088,14 @@ impl LockedGpuRegisters {
                 nv_rs_pci_dsn_capable(gpu.pci.as_ptr()) != 0,
                 raw_dsn,
             );
-            // Read separately from the bridge key above; a verified key with an
-            // unreadable (zero) raw DSN is refused by the reservation helper below
-            // before any hardware mutation.
-            let upstream_dsn = if upstream_key != 0 {
-                nv_rs_pci_upstream_bridge_dsn(gpu.pci.as_ptr())
-            } else {
-                0
-            };
-            reserve_pcie_gen2_recovery_for_owner_dsn(
+            reserve_pcie_gen2_recovery_for_owner_bridge(
                 gpu.gv100_owner_gen,
                 gp100_bdf_key(id),
                 dsn,
                 gpu.boot.boot0,
                 gpu.device,
                 upstream_key,
-                upstream_dsn,
+                bridge_dsn,
                 real_gv100_module_get,
                 real_gv100_module_put,
             )
@@ -2423,6 +2421,57 @@ impl PciDsnState {
     }
 }
 
+/// PCIe Device Serial Number state of the upstream bridge, mirroring
+/// [`PciDsnState`]: capability absence (a genuinely no-DSN bridge, e.g. the
+/// P106-090 root port 0000:00:1b.4) is distinct from a DSN-capable bridge whose
+/// checked config read failed. Only [`Self::Absent`] may take the location-only
+/// key path; [`Self::Unreadable`] is refused before reservation so a transient
+/// read failure cannot capture a bridge key that later changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BridgeDsnState {
+    Absent,
+    Unreadable,
+    Readable(u64),
+}
+
+impl BridgeDsnState {
+    pub(crate) fn classify(capable: bool, value: u64) -> Self {
+        if value != 0 {
+            Self::Readable(value)
+        } else if capable {
+            Self::Unreadable
+        } else {
+            Self::Absent
+        }
+    }
+
+    pub(crate) fn value(self) -> u64 {
+        match self {
+            Self::Readable(value) => value,
+            Self::Absent | Self::Unreadable => 0,
+        }
+    }
+}
+
+/// Whether a classified bridge DSN state is consistent with `upstream_key` and
+/// safe to reserve: unreadable bridge DSNs and key/DSN mismatches are rejected,
+/// a genuinely absent bridge DSN must correspond to a location-only key (bit 62
+/// clear; also allowed when no bridge is present), and a readable bridge DSN
+/// must correspond to a DSN-verified key (bit 62 set).
+pub(crate) fn bridge_dsn_identity_usable(upstream_key: u64, bridge_dsn: BridgeDsnState) -> bool {
+    match bridge_dsn {
+        BridgeDsnState::Unreadable => false,
+        BridgeDsnState::Absent => {
+            upstream_key == 0 || (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0
+        }
+        BridgeDsnState::Readable(value) => {
+            value != 0
+                && upstream_key != 0
+                && (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) != 0
+        }
+    }
+}
+
 /// Bit 62 of `nv_rs_pci_upstream_bridge_key`: the bridge key carries the bridge's own
 /// PCIe DSN (bit 63 marks a present bridge). DSN-identified card records replay a
 /// bridge target across removal only for such a key; location-scoped no-DSN records
@@ -2485,12 +2534,10 @@ fn reserve_pcie_gen2_recovery_for_owner(
     )
 }
 
-/// State-carrying reservation helper. A DSN-capable card with an unreadable DSN is
-/// refused before any module pin or slot: its unlock is deferred until the DSN is
-/// readable, so the retained snapshot is never keyed as a no-DSN location record.
-/// A card with no DSN capability (PciDsnState::Absent) is location-scoped and may use a
-/// no-DSN upstream bridge (key without bit 62); its bridge target is then replayed only
-/// on that exact location-only bridge key.
+/// State-carrying reservation helper kept for callers/tests that only have the
+/// raw bridge DSN. A key carrying bit 62 with a zero raw DSN is classified as an
+/// unreadable bridge DSN; an unverified key with a zero raw DSN is a no-DSN
+/// bridge (the production caller passes the capability read explicitly).
 #[allow(clippy::too_many_arguments)]
 fn reserve_pcie_gen2_recovery_for_owner_dsn(
     owner_gen: u64,
@@ -2503,14 +2550,63 @@ fn reserve_pcie_gen2_recovery_for_owner_dsn(
     module_get: fn() -> bool,
     module_put: fn(),
 ) -> bool {
+    let bridge_dsn = if upstream_dsn != 0 {
+        BridgeDsnState::Readable(upstream_dsn)
+    } else if upstream_key != 0 && (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) != 0 {
+        BridgeDsnState::Unreadable
+    } else {
+        BridgeDsnState::Absent
+    };
+    reserve_pcie_gen2_recovery_for_owner_bridge(
+        owner_gen,
+        id_key,
+        dsn,
+        boot0,
+        device,
+        upstream_key,
+        bridge_dsn,
+        module_get,
+        module_put,
+    )
+}
+
+/// Bridge-DSN-aware reservation helper. A DSN-capable card with an unreadable DSN
+/// is refused before any module pin or slot: its unlock is deferred until the DSN
+/// is readable, so the retained snapshot is never keyed as a no-DSN location
+/// record. A card with no DSN capability (PciDsnState::Absent) is location-scoped
+/// and may use a genuinely no-DSN upstream bridge (capability absent, key without
+/// bit 62); a bridge whose DSN capability is present but whose checked read failed
+/// (BridgeDsnState::Unreadable), or whose key disagrees with its classified DSN
+/// state, is refused before any pin, slot or hardware mutation. A readable bridge
+/// DSN requires the existing DSN-verified key path.
+#[allow(clippy::too_many_arguments)]
+fn reserve_pcie_gen2_recovery_for_owner_bridge(
+    owner_gen: u64,
+    id_key: u64,
+    dsn: PciDsnState,
+    boot0: u32,
+    device: u16,
+    upstream_key: u64,
+    bridge_dsn: BridgeDsnState,
+    module_get: fn() -> bool,
+    module_put: fn(),
+) -> bool {
     if owner_gen == 0 || id_key == 0 || boot0 == 0 || device == 0 {
         return false;
     }
     if dsn == PciDsnState::Unreadable {
         return false;
     }
+    // Classify bridge DSN capability and readability separately before any pin,
+    // slot or hardware mutation: unreadable (capability present, zero read) or
+    // inconsistent (key/DSN state mismatch) bridge identities are refused, while a
+    // genuinely DSN-absent bridge keeps the location-scoped path.
+    if !bridge_dsn_identity_usable(upstream_key, bridge_dsn) {
+        return false;
+    }
     let no_dsn_card = dsn == PciDsnState::Absent;
     let dsn = dsn.value();
+    let upstream_dsn = bridge_dsn.value();
     // The known fields stored alongside the record identify the PCI location/model for
     // a no-DSN card and add the per-card DSN when present. A card without a DSN still
     // reserves capacity and a module pin before any hardware write so a failed restore
@@ -2519,20 +2615,11 @@ fn reserve_pcie_gen2_recovery_for_owner_dsn(
     // bridge target is replayed into a bridge whose key carries the bridge's own DSN.
     // A location-scoped no-DSN card (P106-090) cannot be identified across removal by
     // anything other than PCI location/model, and its real root port exposes no PCIe
-    // DSN either: its record keys the bridge by the same location-only key (BDF and
-    // IDs) and is restored only on that exact key, so requiring a DSN-verified bridge
-    // would refuse the unlock before any hardware write on that hardware.
+    // DSN capability either: its record keys the bridge by the same location-only key
+    // (BDF and IDs) and is restored only on that exact key, so requiring a
+    // DSN-verified bridge would refuse the unlock before any hardware write on that
+    // hardware.
     if !no_dsn_card && upstream_key != 0 && (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0 {
-        return false;
-    }
-    // The bridge key and the raw bridge DSN are read separately. A verified key with an
-    // unreadable (zero) raw DSN would reserve a record with `upstream_dsn == 0`: if the
-    // removal recovery then failed, a replacement bridge at the same BDF with the same
-    // IDs and a different readable DSN would compare as `Unverified` against that stored
-    // zero, failing every later open closed. Refuse the reservation before any hardware
-    // mutation instead. A genuinely no-DSN bridge (key without bit 62) has a zero raw
-    // DSN by definition and is not an inconsistent read.
-    if upstream_key != 0 && upstream_dsn == 0 && (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) != 0 {
         return false;
     }
     // A port that still owes a Gen2 recovery (a waiting record or a handed-off bridge
@@ -6705,6 +6792,142 @@ mod gen2_retention_tests {
         ));
         assert_eq!(GETS.load(Ordering::SeqCst), 1);
         assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bridge_dsn_capability_and_readability_are_classified_before_reservation() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x7666_5555_4444_3333u64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0x9e01;
+        let dsn = 0x1357_9bdf_2468_ace0u64;
+        let boot0 = 0x0240_0400u32;
+        // Location-only key of a bridge with no PCIe DSN capability (e.g. 0000:00:1b.4).
+        let bridge = 0x8000_0000_001b_0400u64;
+        let verified = bridge | GEN2_BRIDGE_KEY_DSN_VERIFIED;
+
+        // Bridge DSN capability/readability classification mirrors endpoint PciDsnState.
+        assert_eq!(BridgeDsnState::classify(false, 0), BridgeDsnState::Absent);
+        assert_eq!(BridgeDsnState::classify(true, 0), BridgeDsnState::Unreadable);
+        assert_eq!(
+            BridgeDsnState::classify(true, BRIDGE_DSN),
+            BridgeDsnState::Readable(BRIDGE_DSN)
+        );
+        assert_eq!(
+            BridgeDsnState::classify(false, BRIDGE_DSN),
+            BridgeDsnState::Readable(BRIDGE_DSN)
+        );
+        assert!(bridge_dsn_identity_usable(bridge, BridgeDsnState::Absent));
+        assert!(!bridge_dsn_identity_usable(verified, BridgeDsnState::Absent));
+        assert!(!bridge_dsn_identity_usable(
+            bridge,
+            BridgeDsnState::Unreadable
+        ));
+        assert!(bridge_dsn_identity_usable(
+            verified,
+            BridgeDsnState::Readable(BRIDGE_DSN)
+        ));
+        assert!(!bridge_dsn_identity_usable(
+            bridge,
+            BridgeDsnState::Readable(BRIDGE_DSN)
+        ));
+
+        // Capability absent: a genuinely no-DSN bridge keeps the location-scoped path
+        // for a no-DSN card and takes exactly one pin/slot.
+        assert!(reserve_pcie_gen2_recovery_for_owner_bridge(
+            owner,
+            id_key,
+            PciDsnState::Absent,
+            boot0,
+            DEVICE,
+            bridge,
+            BridgeDsnState::classify(false, 0),
+            hook_get,
+            hook_put
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &sample(bridge)));
+        assert!(release_pcie_gen2_recovery_for_owner(owner, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+
+        // Capability present + read failure/zero: an unreadable bridge DSN is refused
+        // before any pin, slot or hardware mutation, for both no-DSN and DSN cards.
+        let refused_owner = 0x7777_5555_4444_3333u64;
+        let refused_key = 0x8000_0000_0000_0000u64 | 0x9e02;
+        assert!(!reserve_pcie_gen2_recovery_for_owner_bridge(
+            refused_owner,
+            refused_key,
+            PciDsnState::Absent,
+            boot0,
+            DEVICE,
+            bridge,
+            BridgeDsnState::classify(true, 0),
+            hook_get,
+            hook_put
+        ));
+        assert!(!reserve_pcie_gen2_recovery_for_owner_bridge(
+            refused_owner,
+            refused_key,
+            PciDsnState::Readable(dsn),
+            boot0,
+            DEVICE,
+            bridge,
+            BridgeDsnState::classify(true, 0),
+            hook_get,
+            hook_put
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+        {
+            let _guard = Gv100RetentionGuard::lock();
+            // SAFETY: the retention spinlock is held for the whole access.
+            let slots = unsafe { &*RETAINED_GEN2_SNAPSHOTS.0.get() };
+            assert!(!slots
+                .iter()
+                .any(|slot| slot.occupied && slot.owner_gen == refused_owner));
+        }
+
+        // Readable bridge DSN: the existing DSN-verified path is unchanged and stores
+        // the verified raw bridge DSN.
+        let readable_owner = 0x7888_5555_4444_3333u64;
+        let readable_key = 0x8000_0000_0000_0000u64 | 0x9e03;
+        assert!(reserve_pcie_gen2_recovery_for_owner_bridge(
+            readable_owner,
+            readable_key,
+            PciDsnState::Readable(dsn),
+            boot0,
+            DEVICE,
+            verified,
+            BridgeDsnState::classify(true, BRIDGE_DSN),
+            hook_get,
+            hook_put
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 2);
+        assert!(store_pcie_gen2_recovery_for_owner(
+            readable_owner,
+            &sample(verified)
+        ));
+        assert!(handoff_pcie_gen2_recovery_for_owner(readable_owner, hook_put));
+        let candidate = waiting_gen2_at_other_address(readable_key, dsn, boot0, DEVICE)
+            .expect("waiting verified record");
+        assert_eq!(candidate.upstream_key, verified);
+        assert_eq!(candidate.upstream_dsn, BRIDGE_DSN);
+        let adopter = 0x7999_5555_4444_3333u64;
+        assert!(matches!(
+            adopt_retained_pcie_gen2_with_dsn(
+                adopter,
+                readable_key,
+                PciDsnState::Readable(dsn),
+                boot0,
+                DEVICE,
+                verified
+            ),
+            Gen2Adopt::Adopted(retained) if retained == sample(verified)
+        ));
+        assert!(release_pcie_gen2_recovery_for_owner(adopter, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 2);
     }
 
     fn seed_waiting_record(

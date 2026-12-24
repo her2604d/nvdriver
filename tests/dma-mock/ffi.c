@@ -185,6 +185,7 @@ int nv_rs_pci_dsn_capable(struct nv_rs_pci *p){(void)p;return 0;}
 u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *p){(void)p;return 0;}
 u64 nv_rs_pci_upstream_bridge_locator(struct nv_rs_pci *p){(void)p;return 0;}
 u64 nv_rs_pci_upstream_bridge_dsn(struct nv_rs_pci *p){(void)p;return 0;}
+int nv_rs_pci_upstream_bridge_dsn_capable(struct nv_rs_pci *p){(void)p;return 0;}
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p){(void)p;return false;}
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p){(void)p;return 0;}
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p,u64 generation)
