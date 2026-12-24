@@ -29563,15 +29563,15 @@ fn gr_1208_accepts_zcull_context_bind() {
 fn gp106_ce_caps_v2_and_engine_partnerlist() {
     use crate::rmapi::gpu::{ce_caps_v2_for_arch, pascal_engine_partnerlist};
 
-    // GP106 default kernel_ce topology: present=0x0f, shared GRCEs 0x03 (COPY0/COPY1),
-    // async CEs COPY2/COPY3.
+    // Stock 580.196.11 P106-090 CE topology (captured on 0000:04:00.0):
+    // present=0x0f, only LCE0 / engine 9 shares the GR runlist; COPY0..COPY3 present.
     let arch = [0x130, 6, 0xa1];
     let map = CeMapping::default_for_arch(arch).unwrap();
 
     // 0x20802a03 CE_GET_CAPS_V2: 8 bytes, in ceEngineType@0, out capsTbl[2]@4.
     for (eng, caps, st) in [
         (9u32, [0xe3u8, 0x03], status::OK),
-        (10, [0xe3, 0x03], status::OK),
+        (10, [0xe1, 0x03], status::OK),
         (11, [0xe0, 0x03], status::OK),
         (12, [0xe0, 0x03], status::OK),
         (13, [0, 0], status::NOT_SUPPORTED),
@@ -29604,12 +29604,11 @@ fn gp106_ce_caps_v2_and_engine_partnerlist() {
     p[..4].copy_from_slice(&1u32.to_le_bytes());
     p[4..8].copy_from_slice(&0xc197u32.to_le_bytes());
     assert_eq!(pascal_engine_partnerlist(0, &map, &mut p), status::OK);
-    assert_eq!(word(&p, 0xc), 2);
+    assert_eq!(word(&p, 0xc), 1);
     assert_eq!(word(&p, 0x10), 9);
-    assert_eq!(word(&p, 0x14), 10);
-    assert_eq!(word(&p, 0x18), 0);
-    // Each shared GRCE names GR back; async COPY2/COPY3 have no partner.
-    for (engine, partners) in [(9u32, &[1u32][..]), (10, &[1]), (11, &[]), (12, &[])] {
+    assert_eq!(word(&p, 0x14), 0);
+    // Only the shared GRCE (engine 9) names GR back; COPY1..COPY3 have no partner.
+    for (engine, partners) in [(9u32, &[1u32][..]), (10, &[]), (11, &[]), (12, &[])] {
         let mut p = [0u8; 144];
         p[..4].copy_from_slice(&engine.to_le_bytes());
         assert_eq!(pascal_engine_partnerlist(0, &map, &mut p), status::OK);
@@ -29699,9 +29698,8 @@ fn gp106_graphics_init_controls_through_subdevice_dispatch() {
         sub.control(ctrl_ext3::CMD_GPU_0147, &mut reply),
         status::OK.0
     );
-    assert_eq!(word(&reply, 0xc), 2);
+    assert_eq!(word(&reply, 0xc), 1);
     assert_eq!(word(&reply, 0x10), 9);
-    assert_eq!(word(&reply, 0x14), 10);
     let mut reply = std::vec![0u8; 144];
     reply[..4].copy_from_slice(&9u32.to_le_bytes());
     assert_eq!(
@@ -29743,6 +29741,71 @@ fn gp106_graphics_init_controls_through_subdevice_dispatch() {
         gv100.control(ctrl_ext3::CMD_GPU_0147, &mut reply),
         status::NOT_SUPPORTED.0
     );
+}
+
+#[test]
+fn gp106_vulkan_ce_get_caps_v1_and_perf_boost_stock_shapes() {
+    use crate::rmapi::ctrl_ext3;
+
+    let mut sub = Gp100Subdevice::with_chip(0x1360_00a1, 0x1c09_10de);
+
+    // Stock 580.196.11 P106-090 (0000:04:00.0) answers 0x20802a02 with 1/2/4 for
+    // engines 9/11/12 and status OK in every Vulkan/EGL capture.
+    for (engine, mask) in [(9u32, 1u32), (11, 2), (12, 4)] {
+        let mut reply = std::vec![0xa5u8; 8];
+        reply[..4].copy_from_slice(&engine.to_le_bytes());
+        assert_eq!(
+            sub.control(ctrl_ext3::CMD_CE_2A02, &mut reply),
+            status::OK.0,
+            "engine {engine}"
+        );
+        assert_eq!(word(&reply, 0), engine);
+        assert_eq!(word(&reply, 4), mask, "engine {engine}");
+    }
+    // The control is refused for engine types outside COPY0..COPY19 and for a
+    // stubbed LCE (engine 13 -> LCE 4, no PCE).
+    for engine in [0u32, 1, 8, 29] {
+        let mut reply = std::vec![0xa5u8; 8];
+        reply[..4].copy_from_slice(&engine.to_le_bytes());
+        assert_eq!(
+            sub.control(ctrl_ext3::CMD_CE_2A02, &mut reply),
+            status::INVALID_PARAM_STRUCT.0,
+            "engine {engine}"
+        );
+    }
+    let mut reply = std::vec![0u8; 8];
+    reply[..4].copy_from_slice(&13u32.to_le_bytes());
+    assert_eq!(
+        sub.control(ctrl_ext3::CMD_CE_2A02, &mut reply),
+        status::NOT_SUPPORTED.0
+    );
+
+    // Unknown CE topology (unreadable attach registers) uses the architecture default,
+    // matching the 0x20802a03 fallback; NotLoaded stays NOT_SUPPORTED.
+    sub.facts().ce = CeState::Unknown;
+    let mut reply = std::vec![0u8; 8];
+    reply[..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        sub.control(ctrl_ext3::CMD_CE_2A02, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(word(&reply, 4), 1);
+    sub.facts().ce = CeState::NotLoaded;
+    let mut reply = std::vec![0u8; 8];
+    reply[..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        sub.control(ctrl_ext3::CMD_CE_2A02, &mut reply),
+        status::NOT_SUPPORTED.0
+    );
+    sub.facts().ce = CeState::Loaded(CeMapping::default_for_arch([0x130, 6, 0xa1]).unwrap());
+
+    // Stock Vulkan PERF_BOOST shape: flags=2, duration=2, answered OK and echoed.
+    let mut boost = std::vec![2u8, 0, 0, 0, 2, 0, 0, 0];
+    assert_eq!(
+        sub.control(crate::rmapi::gpu::CMD_PERF_BOOST, &mut boost),
+        status::OK.0
+    );
+    assert_eq!(boost, [2, 0, 0, 0, 2, 0, 0, 0]);
 }
 
 #[test]

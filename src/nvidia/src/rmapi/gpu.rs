@@ -5806,6 +5806,28 @@ fn ce_caps_for_arch(
     }
 }
 
+/// `0x20802a02` (`_nv057488rm`, 8 bytes): in `ceEngineType` (`u32@0`, COPY0..COPY19 = 9..=29),
+/// out the PCE mask of that logical copy engine (`u32@4`). Stock returns
+/// `NV_ERR_INVALID_PARAM_STRUCT` (`0x1f`) for an engine type outside 9..=28 and
+/// `NV_ERR_NOT_SUPPORTED` when the LCE is stubbed (or has no PCE). Measured on stock
+/// 580.196.11 P106-090 (0000:04:00.0): engines 9/11/12 answer 1/2/4.
+pub fn ce_get_caps_v1(mapping: &CeMapping, params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let eng = get(params, 0);
+    if !(9..29).contains(&eng) {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let lce = (eng - 9) as usize;
+    let mask = mapping.pce_mask_for_lce(lce);
+    if mask == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    put(params, 4, mask);
+    status::OK
+}
+
 /// `0x20802a03` `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (8 bytes): in `ceEngineType` (`u32@0`,
 /// COPY0..COPY19 = 9..=29), out `capsTbl[2]` (`u8@4..6`). The two cap bytes are the
 /// little-endian word [`ce_all_caps_for_arch`] reports for that LCE; an LCE whose present bit
@@ -13982,6 +14004,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            // Stock 580.196.11 on Pascal/Vulkan receives PERF_BOOST flags=2, duration=2
+            // (all four card-04 captures) and answers OK with the parameters unchanged.
+            // The CUDA runtime boost state machine below only owns flags 0x12/0x10.
+            CMD_PERF_BOOST
+                if entry.kind == Kind::Subdevice
+                    && params.len() == 8
+                    && get(params, 0) == 2
+                    && get(params, 4) == 2 =>
+            {
+                status::OK
+            }
             CMD_PERF_BOOST
                 if entry.kind == Kind::Subdevice
                     && self.engine.supports_gp107_cuda_boost(entry.gpu_id) =>
@@ -14478,23 +14511,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 reply[0x80] = topology.present;
                 status::OK
             }
-            ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
-            ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
-                if params.len() < 8 {
-                    return status::INVALID_ARGUMENT;
-                }
-                let eng = get(params, 0);
-                if !(9..29).contains(&eng) {
-                    return status::INVALID_ARGUMENT;
-                }
-                let lce = (eng - 9) as usize;
-                let mask = mapping.pce_mask_for_lce(lce);
-                if mask == 0 {
-                    return status::NOT_SUPPORTED;
-                }
-                put(params, 4, mask);
-                status::OK
+            ctrl_ext3::CMD_CE_2A02 if matches!(gpu.ce, CeState::Invalidated) => {
+                status::INVALID_STATE
             }
+            ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
+                ce_get_caps_v1(&mapping, params)
+            }
+            ctrl_ext3::CMD_CE_2A02 if matches!(gpu.ce, CeState::Unknown) => {
+                match CeMapping::default_for_arch(gpu.arch()) {
+                    Some(mapping) => ce_get_caps_v1(&mapping, params),
+                    None => status::NOT_SUPPORTED,
+                }
+            }
+            ctrl_ext3::CMD_CE_2A02 => status::NOT_SUPPORTED,
             CMD_CE_ALL_CAPS => match gpu.ce {
                 CeState::Loaded(mapping) => {
                     ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)

@@ -199,10 +199,23 @@ impl CeMapping {
                 let mask = if arch[1] == 6 { 0x05 } else { 0x07 };
                 Some(Self::from_present_mask(mask, 0))
             }
-            // Pascal: GP100/GP102/GP104/GP106 default to 2 shared GRCEs + 2 async CEs (0x0f);
+            // Pascal: GP102/GP104 default to 2 shared GRCEs + 2 async CEs (0x0f).
+            // GP106 (arch[1] == 6) uses the topology measured on the stock 580.196.11
+            // P106-090 (0000:04:00.0) captures: COPY0..COPY3 are all present
+            // (0x20800170 answers [1, 9, 10, 11, 12, 34, 38]), only engine 9 shares
+            // the GR runlist (0x20800147: one partner, 9), and 0x20802a02 answers
+            // 1/2/4 for engines 9/11/12.  The only PCE-LCE assignment with those
+            // PCE masks, present mask 0x0f and one shared GRCE is
+            // PCE0->LCE0, PCE1->LCE2, PCE2->LCE3, PCE3->LCE1 (engine 10, which
+            // the Vulkan client does not query).
             // GP107/GP108 expose GRCE0 + async CE2 (0x05).
             0x130 => {
-                if arch[1] >= 7 {
+                if arch[1] == 6 {
+                    Some(Self {
+                        pce2lce: [0, 2, 3, 1, 15, 15, 15, 15, 15],
+                        grce: [GRCE_SHARED, 0],
+                    })
+                } else if arch[1] >= 7 {
                     Some(Self::from_present_mask(0x05, 0x01))
                 } else {
                     Some(Self::from_present_mask(0x0f, 0x03))
