@@ -6471,6 +6471,9 @@ unsafe fn rc_recover_fault_inner(
                 let rearm_err = crate::rmapi_engine::rearm_irq_for_gpu(gpu_id, irq_handle);
                 if rearm_err != 0 {
                     crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
+                    if eng_runtime_gen != 0 {
+                        crate::rmapi_engine::request_deferred_pfifo_poll(gpu_id, eng_runtime_gen);
+                    }
                 }
             }
         }
@@ -6636,9 +6639,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
 /// only after dropping the mutable borrow so polling and IRQ threads never alias.
 ///
 /// Services pending PFIFO/PGRAPH interrupts for `gpu_id`, returning the live engine's
-/// `runtime_gen` (non-zero) ONLY when quiescing an active Linux IRQ handle failed (so
-/// deferred workers bind any bounded retry to the exact activation on which quiesce was
-/// attempted, even for wildcard `expected_runtime_gen == 0` polls), and `0` otherwise.
+/// `runtime_gen` (non-zero) when quiescing an active Linux IRQ handle failed, servicing
+/// reported retryable/incomplete work, or rearming the quiesced IRQ handle failed (so
+/// deferred workers bind any bounded retry to the exact activation, even for wildcard
+/// `expected_runtime_gen == 0` polls), and `0` otherwise.
 /// When `expected_runtime_gen != 0`, validates under `nv_rs_rmapi_lock` that the live
 /// engine still belongs to that originating activation before touching any IRQ handle or
 /// hardware register.
@@ -6712,13 +6716,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(
             eng_runtime_gen,
             &mut follow_up_faults,
         );
+        let mut rearm_failed = false;
         if irq_quiesced {
             let rearm_err = crate::rmapi_engine::rearm_irq_for_gpu(gpu_id, irq_handle);
             if rearm_err != 0 {
+                rearm_failed = true;
                 crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
             }
         }
-        if poll_outcome.needs_retry() {
+        if poll_outcome.needs_retry() || rearm_failed {
             eng_runtime_gen
         } else {
             0

@@ -14646,7 +14646,34 @@ static bool nv_rs_pgraph_rc_gpu_idle_locked(const struct nv_rs_pgraph_rc_gpu_que
            q->dropped_count == 0 && !q->poll_retry_needed && !q->poll_inflight;
 }
 
-u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry)
+static void nv_rs_pgraph_rc_queue_poll_locked(struct nv_rs_pgraph_rc_gpu_queue *q,
+                                              u64 runtime_gen)
+{
+    if (!q->poll_retry_needed) {
+        q->poll_runtime_gen = runtime_gen;
+        q->poll_retries = 0;
+        q->poll_delayed = false;
+        q->poll_not_before = 0;
+    } else if (runtime_gen == 0 || q->poll_runtime_gen == 0) {
+        if (q->poll_runtime_gen != 0) {
+            q->poll_retries = 0;
+            q->poll_delayed = false;
+            q->poll_not_before = 0;
+        }
+        q->poll_runtime_gen = 0;
+    } else if (runtime_gen > q->poll_runtime_gen) {
+        q->poll_runtime_gen = runtime_gen;
+        q->poll_retries = 0;
+        q->poll_delayed = false;
+        q->poll_not_before = 0;
+    }
+    q->poll_retry_needed = true;
+    if (!(q->poll_inflight && READ_ONCE(nv_rs_pgraph_rc_poll_task) == current))
+        q->poll_external_queued = true;
+    queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
+}
+
+u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, u64 poll_runtime_gen)
 {
     unsigned long flags;
     struct nv_rs_pgraph_rc_gpu_queue *q;
@@ -14661,17 +14688,8 @@ u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry)
             if ((q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP) {
                 q->reserved++;
                 epoch = q->epoch;
-            } else if (mark_poll_retry) {
-                if (!q->poll_retry_needed || q->poll_runtime_gen != 0) {
-                    q->poll_retries = 0;
-                    q->poll_delayed = false;
-                    q->poll_not_before = 0;
-                }
-                q->poll_runtime_gen = 0;
-                q->poll_retry_needed = true;
-                if (!(q->poll_inflight && READ_ONCE(nv_rs_pgraph_rc_poll_task) == current))
-                    q->poll_external_queued = true;
-                queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
+            } else if (poll_runtime_gen != 0) {
+                nv_rs_pgraph_rc_queue_poll_locked(q, poll_runtime_gen);
             }
         }
     }
@@ -14713,30 +14731,8 @@ void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id, u64 runtime_gen)
     spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
     if (!nv_rs_pgraph_rc_stopping) {
         q = nv_rs_pgraph_rc_find_or_alloc_gpu_locked(gpu_id);
-        if (q) {
-            if (!q->poll_retry_needed) {
-                q->poll_runtime_gen = runtime_gen;
-                q->poll_retries = 0;
-                q->poll_delayed = false;
-                q->poll_not_before = 0;
-            } else if (runtime_gen == 0 || q->poll_runtime_gen == 0) {
-                if (q->poll_runtime_gen != 0) {
-                    q->poll_retries = 0;
-                    q->poll_delayed = false;
-                    q->poll_not_before = 0;
-                }
-                q->poll_runtime_gen = 0;
-            } else if (runtime_gen > q->poll_runtime_gen) {
-                q->poll_runtime_gen = runtime_gen;
-                q->poll_retries = 0;
-                q->poll_delayed = false;
-                q->poll_not_before = 0;
-            }
-            q->poll_retry_needed = true;
-            if (!(q->poll_inflight && READ_ONCE(nv_rs_pgraph_rc_poll_task) == current))
-                q->poll_external_queued = true;
-            queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
-        }
+        if (q)
+            nv_rs_pgraph_rc_queue_poll_locked(q, runtime_gen);
     }
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
 }
@@ -14998,11 +14994,29 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                 nv_rs_rmapi_pgraph_rc_release_slots(req.gpu_id, req_epoch, 1u);
         }
         if (poll_gpu_id != 0 && nv_rs_rmapi_state) {
+            bool poll_epoch_live = false;
+
             nv_rs_rmapi_lock_acquire();
-            WRITE_ONCE(nv_rs_pgraph_rc_poll_task, current);
-            poll_blocked_runtime_gen =
-                nv_rs_rmapi_service_interrupts_for_gpu(poll_gpu_id, poll_runtime_gen);
-            WRITE_ONCE(nv_rs_pgraph_rc_poll_task, NULL);
+            /* Re-verify the queue epoch under `nv_rs_rmapi_lock` before touching any IRQ handle
+             * or hardware register so a runtime deactivation + purge cannot leave a pre-selected
+             * predecessor poll (even wildcard gen 0) operating on a replacement runtime. */
+            spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+            if (!nv_rs_pgraph_rc_stopping) {
+                for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+                    struct nv_rs_pgraph_rc_gpu_queue *q = &nv_rs_pgraph_rc_gpus[i];
+                    if (q->gpu_id == poll_gpu_id && q->epoch == poll_epoch) {
+                        poll_epoch_live = true;
+                        break;
+                    }
+                }
+            }
+            spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+            if (poll_epoch_live) {
+                WRITE_ONCE(nv_rs_pgraph_rc_poll_task, current);
+                poll_blocked_runtime_gen =
+                    nv_rs_rmapi_service_interrupts_for_gpu(poll_gpu_id, poll_runtime_gen);
+                WRITE_ONCE(nv_rs_pgraph_rc_poll_task, NULL);
+            }
             mutex_unlock(&nv_rs_rmapi_lock);
             if (poll_blocked_runtime_gen != 0 &&
                 poll_retries >= NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {

@@ -96,7 +96,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_stop();
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id: u32, mark_poll_retry: bool) -> u64;
+    fn nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id: u32, poll_runtime_gen: u64) -> u64;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_pgraph_rc_release_slots(gpu_id: u32, reservation_epoch: u64, slots: u32);
     #[cfg(not(nv_rs_edu_guest))]
@@ -321,7 +321,7 @@ impl FatalFaultSink for FatalFaultBatch {
         }
         #[cfg(not(nv_rs_edu_guest))]
         if self.gpu_id != 0 && self.reserved <= self.count {
-            let epoch = unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, false) };
+            let epoch = unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, 0) };
             if epoch == 0 {
                 return false;
             }
@@ -4242,12 +4242,16 @@ impl LiveEngine {
         if !drained
             && outcome.error_source_mask == PMC_BIT_PFIFO
             && StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_ok()
-            && self.probe_pgraph_only_servicer(follow_up)
+            && let Some(mut probed) =
+                self.probe_pgraph_only_servicer(servicer.pascal_mmu_faults, false, follow_up)
         {
             // PFIFO failed initial drain while masking and an independent PGRAPH probe
-            // succeeded: bind PGRAPH-only and release the PFIFO claim below.
-            servicer.active_mask = PMC_BIT_PGRAPH;
-            servicer.stuck_mask = PMC_BIT_PFIFO;
+            // succeeded: publish the verified PGRAPH-only servicer state (preserving
+            // `pgraph_ex_deferred` and Pascal MMU configuration) and release PFIFO below.
+            probed.active_mask = PMC_BIT_PGRAPH;
+            probed.stuck_mask = PMC_BIT_PFIFO;
+            probed.total_serviced = servicer.total_serviced.saturating_add(probed.total_serviced);
+            servicer = probed;
             drained = true;
         }
         if !drained {
@@ -4497,9 +4501,17 @@ impl LiveEngine {
     }
 
     /// Runs an independent masked PGRAPH-only probe to verify PGRAPH and PMC remain
-    /// healthy when a combined `PFIFO | PGRAPH` probe fails on PFIFO alone.
-    fn probe_pgraph_only_servicer(&mut self, follow_up: Option<&mut FatalFaultBatch>) -> bool {
+    /// healthy when a combined `PFIFO | PGRAPH` probe fails on PFIFO alone, returning
+    /// the verified servicer state (including `pgraph_ex_deferred` and Pascal MMU config).
+    fn probe_pgraph_only_servicer(
+        &mut self,
+        pascal_mmu_faults: bool,
+        prev_pgraph_ex_deferred: bool,
+        follow_up: Option<&mut FatalFaultBatch>,
+    ) -> Option<StormGuardedServicer> {
         let mut pgraph_only = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        pgraph_only.pascal_mmu_faults = pascal_mmu_faults;
+        pgraph_only.pgraph_ex_deferred = prev_pgraph_ex_deferred;
         let mut pgraph_out = ServiceOutcome::default();
         let ok = if let Some(batch) = follow_up {
             pgraph_only
@@ -4511,8 +4523,14 @@ impl LiveEngine {
                 .drain_masked_into_with_sink(self, &mut pgraph_out, &mut noop)
                 .is_ok()
         };
-        ok && (pgraph_only.active_mask & PMC_BIT_PGRAPH) != 0
+        if ok
+            && (pgraph_only.active_mask & PMC_BIT_PGRAPH) != 0
             && (pgraph_only.stuck_mask & PMC_BIT_PGRAPH) == 0
+        {
+            Some(pgraph_only)
+        } else {
+            None
+        }
     }
 
     /// Rebuilds the storm-guarded PGRAPH servicer state while the Linux IRQ line is
@@ -4573,14 +4591,23 @@ impl LiveEngine {
                 // or only PFIFO failed, run an independent PGRAPH-only probe before giving up on
                 // PGRAPH delivery.
                 let can_probe_pgraph = prev_pgraph_healthy && (!mask_ok || pfifo_only_failure);
-                let pgraph_verified =
-                    can_probe_pgraph && self.probe_pgraph_only_servicer(Some(batch));
-                if pgraph_verified {
-                    // Preserve the verified PGRAPH-only configuration while
-                    // leaving PFIFO masked/quarantined and its claim released.
-                    self.irq_servicer.active_mask = PMC_BIT_PGRAPH;
-                    self.irq_servicer.stuck_mask =
+                if can_probe_pgraph
+                    && let Some(mut probed) = self.probe_pgraph_only_servicer(
+                        prev_servicer.pascal_mmu_faults,
+                        prev_servicer.pgraph_ex_deferred,
+                        Some(batch),
+                    )
+                {
+                    // Preserve the verified PGRAPH-only configuration (including
+                    // `pgraph_ex_deferred` and Pascal MMU config) while leaving
+                    // PFIFO masked/quarantined and its claim released.
+                    probed.active_mask = PMC_BIT_PGRAPH;
+                    probed.stuck_mask =
                         (prev_servicer.stuck_mask | PMC_BIT_PFIFO) & !PMC_BIT_PGRAPH;
+                    probed.total_serviced = prev_servicer
+                        .total_serviced
+                        .saturating_add(probed.total_serviced);
+                    self.irq_servicer = probed;
                 } else {
                     self.irq_servicer.active_mask = 0;
                     let fail_bits = if can_probe_pgraph {
@@ -11953,8 +11980,10 @@ impl LiveEngine {
             fn can_accept(&mut self) -> bool {
                 #[cfg(not(nv_rs_edu_guest))]
                 if self.gpu_id != 0 && self.reserved_epoch == 0 {
-                    // SAFETY: FFI reserves one RC recovery-ring slot (`from_poll = true`).
-                    let epoch = unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) };
+                    // SAFETY: FFI reserves one RC recovery-ring slot bound to `self.runtime_gen`.
+                    let epoch = unsafe {
+                        nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, self.runtime_gen)
+                    };
                     if epoch == 0 {
                         return false;
                     }
@@ -12139,7 +12168,7 @@ impl LiveEngine {
             if (gr_intr & 0x0020_0000) != 0 {
                 #[cfg(not(nv_rs_edu_guest))]
                 let res_epoch = if self.gpu_id != 0 {
-                    unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) }
+                    unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, self.runtime_gen) }
                 } else {
                     0
                 };
@@ -16958,8 +16987,11 @@ mod tests {
         TEST_UVM_FAULT_POLL_STOPS.fetch_add(1, Ordering::SeqCst);
     }
 
+    static TEST_RESERVE_SLOT_LAST_RGEN: AtomicU64 = AtomicU64::new(0);
+
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rmapi_pgraph_rc_reserve_slot(_gpu_id: u32, _mark_poll_retry: bool) -> u64 {
+    extern "C" fn nv_rs_rmapi_pgraph_rc_reserve_slot(_gpu_id: u32, poll_runtime_gen: u64) -> u64 {
+        TEST_RESERVE_SLOT_LAST_RGEN.store(poll_runtime_gen, Ordering::SeqCst);
         if RC_RING_FULL.with(Cell::get) {
             0
         } else {
@@ -31528,6 +31560,88 @@ mod tests {
             unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen) },
             0
         );
+
+        // (2b) Failed `rearm_irq_for_gpu` after a clean poll pass returns `rgen` for bounded
+        //      deferred retry, failed `rearm_irq_for_gpu` after RC recovery schedules a
+        //      generation-bound deferred poll, and capacity backpressure tags `rgen` (never 0).
+        mock.with(|m| {
+            m.drop_pmc_en_set_bits = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+            m.extra_regs.clear();
+        });
+        // SAFETY: `UvmFfiFixture` serializes exclusive access to `LIVE_ENGINES`.
+        assert_eq!(
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen) },
+            rgen,
+            "failed IRQ rearm on clean poll pass must return rgen for bounded deferred retry"
+        );
+        // Clean retry once hardware rearm recovers returns `0`.
+        mock.with(|m| {
+            m.drop_pmc_en_set_bits = 0;
+        });
+        // SAFETY: `UvmFfiFixture` serializes exclusive access to `LIVE_ENGINES`.
+        assert_eq!(
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id, rgen) },
+            0,
+            "poll pass must return 0 once IRQ rearm succeeds"
+        );
+        // Failed IRQ rearm in `rc_recover_fault_inner` outside GR-reset schedules a
+        // generation-bound deferred poll without repeating destructive recovery.
+        {
+            let _node = crate::rmapi_node::test_rmapi_node();
+            TEST_DEFERRED_POLL_COUNT.store(0, Ordering::SeqCst);
+            TEST_DEFERRED_POLL_LAST_GPU.store(0, Ordering::SeqCst);
+            TEST_DEFERRED_POLL_LAST_RGEN.store(0, Ordering::SeqCst);
+            mock.with(|m| {
+                m.drop_pmc_en_set_bits = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+            });
+            let (mut chid, mut tsg, mut diag) = (0u32, 0u32, [0u32; 3]);
+            let (mut stale, mut retry) = (false, false);
+            // SAFETY: host test fixture holds `UvmFfiFixture` + test node; out pointers valid.
+            let _ = unsafe {
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                    gpu_id,
+                    rgen,
+                    0x1000,
+                    13,
+                    &mut chid,
+                    &mut tsg,
+                    diag.as_mut_ptr(),
+                    &mut stale,
+                    &mut retry,
+                )
+            };
+            assert!(!stale && !retry);
+            assert!(
+                TEST_DEFERRED_POLL_COUNT.load(Ordering::SeqCst) >= 1,
+                "RC recovery rearm failure must schedule a generation-bound deferred poll"
+            );
+            assert_eq!(TEST_DEFERRED_POLL_LAST_GPU.load(Ordering::SeqCst), gpu_id);
+            assert_eq!(TEST_DEFERRED_POLL_LAST_RGEN.load(Ordering::SeqCst), rgen);
+            mock.with(|m| {
+                m.drop_pmc_en_set_bits = 0;
+            });
+            // SAFETY: restore armed IRQ line for the remaining checks in this test.
+            assert_eq!(unsafe { rearm_irq_for_gpu(gpu_id, cold_irq) }, 0);
+        }
+        // Capacity backpressure in `service_interrupts` passes `rgen` (non-zero, never 0).
+        TEST_RESERVE_SLOT_LAST_RGEN.store(0, Ordering::SeqCst);
+        RC_RING_FULL.with(|c| c.set(true));
+        mock.with(|m| {
+            m.pgraph_intr_val = 0x0020_0000;
+            m.extra_regs.clear();
+        });
+        let mut cap_batch = FatalFaultBatch::new(gpu_id);
+        let _ = pool.engines[0].service_interrupts(&mut cap_batch);
+        RC_RING_FULL.with(|c| c.set(false));
+        assert_eq!(
+            TEST_RESERVE_SLOT_LAST_RGEN.load(Ordering::SeqCst),
+            rgen,
+            "capacity-deferred poll reservation must tag originating runtime_gen (never wildcard 0)"
+        );
+        mock.with(|m| {
+            m.pgraph_intr_val = 0;
+            m.extra_regs.clear();
+        });
 
         // (3) Refresh when BOTH `PFIFO_INTR_0 == u32::MAX` AND `PGRAPH_INTR == u32::MAX`
         //     independently checks PGRAPH and refuses to preserve `PMC_BIT_PGRAPH`.
