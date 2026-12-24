@@ -135,6 +135,7 @@ class Config:
     command: List[str]
     dri: bool = False
     modify_device_files: int = 0
+    proc_full: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -447,6 +448,14 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
             for name, path in sorted(facts.dri_nodes.items()):
                 steps.extend(_bind_node(dri_stage, name, path, facts.nodes[path],
                                        "Rust DRM node"))
+            rend = sorted(n for n in facts.dri_nodes if n.startswith("renderD"))
+            if rend and "renderD128" not in facts.dri_nodes:
+                name, path = rend[0], facts.dri_nodes[rend[0]]
+                steps.append(_file(os.path.join(dri_stage, "renderD128"), "", 0o644,
+                                   "empty mount point for /dev/dri/renderD128 (alias of %s)" % name))
+                steps.append(_mount("bind %s (Rust DRM node; %s) as /dev/dri/renderD128"
+                                    % (path, facts.nodes[path].describe()), path,
+                                    os.path.join(dri_stage, "renderD128"), None, ["bind"]))
         else:
             steps.append(Step("note", "/dev/dri is not presented: no /dev/dri node is bound "
                                       "to nvidia_rs on the host", status=SKIPPED))
@@ -475,15 +484,21 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
     steps.append(_mkdir(proc_nvidia))
     host_note = "copied from the host" if facts.params_text is not None else \
         "host file missing: only the four keys libcuda reads"
+    if config.proc_full:
+        steps.append(Step("copy_tree", "copy the host /proc/driver/nvidia tree (params is "
+                          "written below with ModifyDeviceFiles: %d)" % config.modify_device_files,
+                          detail={"source": "/proc/driver/nvidia", "target": proc_nvidia,
+                                  "skip": ["params"], "max_bytes": 1048576}))
     steps.append(_file(os.path.join(proc_nvidia, "params"),
                        render_params(facts.params_text, config.modify_device_files),
-                       0o444, "params with ModifyDeviceFiles: 0 (key list %s)" % host_note))
-    steps.append(_mkdir(os.path.join(proc_nvidia, "gpus")))
-    for minor, bdf in sorted(config.bdfs.items()):
-        path = os.path.join(proc_nvidia, "gpus", bdf)
-        steps.append(Step("mkdir", "create empty directory %s for GPU %d: numa_status stays "
-                          "absent (ENOENT, as under the original); no information file"
-                          % (path, minor), detail={"path": path, "mode": 0o555}))
+                       0o444, "params with ModifyDeviceFiles: %d (key list %s)" % (config.modify_device_files, host_note)))
+    if not config.proc_full:
+        steps.append(_mkdir(os.path.join(proc_nvidia, "gpus")))
+        for minor, bdf in sorted(config.bdfs.items()):
+            path = os.path.join(proc_nvidia, "gpus", bdf)
+            steps.append(Step("mkdir", "create empty directory %s for GPU %d: numa_status stays "
+                              "absent (ENOENT, as under the original); no information file"
+                              % (path, minor), detail={"path": path, "mode": 0o555}))
 
     # --- /sys/module/<m>/initstate -------------------------------------------
     missing_modules = [m for m in MODULES if facts.module_initstate.get(m) is None]
@@ -555,6 +570,9 @@ def render_text(plan: Plan, dry_run: bool) -> str:
             lines.append("      mount(source=%s, target=%s, fstype=%s, flags=%s, data=%s)" % (
                 detail["source"], detail["target"], detail["fstype"],
                 "|".join(detail["flags"]), detail["data"]))
+        elif step.kind == "copy_tree":
+            lines.append("      copy_tree(%s -> %s, skip=%s)" % (
+                detail["source"], detail["target"], ",".join(detail.get("skip", []))))
         elif step.kind == "write_file":
             content = str(detail["content"])
             shown = repr(content) if len(content) <= 40 else "%d lines" % content.count("\n")
@@ -650,6 +668,43 @@ class Executor:
         check_stage_path(path, self.workdir)
         os.mkdir(path)
         os.chmod(path, int(detail["mode"]))
+
+    def do_copy_tree(self, detail: Dict[str, object]) -> None:
+        source = str(detail["source"])
+        target = str(detail["target"])
+        skip = set(str(name) for name in detail.get("skip", []))
+        max_bytes = int(detail.get("max_bytes", 1048576))
+        check_stage_path(target, self.workdir)
+        for dirpath, dirnames, filenames in os.walk(source):
+            rel = os.path.relpath(dirpath, source)
+            dest_dir = target if rel == "." else os.path.join(target, rel)
+            os.makedirs(dest_dir, mode=0o755, exist_ok=True)
+            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+            for name in filenames:
+                if rel == "." and name in skip:
+                    continue
+                src_file = os.path.join(dirpath, name)
+                if os.path.islink(src_file):
+                    continue
+                try:
+                    st = os.stat(src_file)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                        continue
+                    with open(src_file, "rb") as handle:
+                        data = handle.read(max_bytes + 1)
+                    if len(data) > max_bytes:
+                        continue
+                except OSError:
+                    continue
+                dst_file = os.path.join(dest_dir, name)
+                try:
+                    fd = os.open(dst_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                                 0o600)
+                    with os.fdopen(fd, "wb") as out:
+                        out.write(data)
+                        os.fchmod(out.fileno(), 0o444)
+                except OSError:
+                    continue
 
     def do_write_file(self, detail: Dict[str, object]) -> None:
         path = str(detail["path"])
@@ -773,7 +828,8 @@ def make_config(args: argparse.Namespace) -> Config:
                   workdir=workdir, user=parse_user(args.user), strace_out=args.strace_out,
                   command=list(args.command),
                   dri=bool(getattr(args, "dri", False)),
-                  modify_device_files=int(getattr(args, "modify_device_files", 0)))
+                  modify_device_files=int(getattr(args, "modify_device_files", 0)),
+                  proc_full=bool(getattr(args, "proc_full", False)))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -808,6 +864,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--modify-device-files", type=int, choices=(0, 1), default=0,
                         help="value staged into /proc/driver/nvidia/params "
                              "ModifyDeviceFiles (default 0)")
+    parser.add_argument("--proc-full", action="store_true",
+                        help="stage a copy of the host /proc/driver/nvidia tree instead of "
+                             "only params and gpus/<bdf>/ (Vulkan ICD reads more files)")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the plan and change nothing")
     parser.add_argument("--json", action="store_true", help="with --dry-run: print JSON")
