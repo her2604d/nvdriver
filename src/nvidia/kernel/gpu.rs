@@ -114,6 +114,11 @@ impl Gp104PmuI2cRecovery {
     /// WPR1 without this flag belongs to someone else (e.g. a pre-existing or
     /// foreign owner) and must never be torn down by this driver.
     const WPR_OWNED: u16 = 1 << 13;
+    /// The recovery work was recorded before this binding observed POST complete
+    /// (or with an unknown baseline). A later clear `REG_DEVINIT_COMPLETED` bit
+    /// alone is then not evidence that a reset occurred after the recorded
+    /// work, so verified-reset retirement must leave the record for cleanup.
+    const RESET_EVIDENCE_REQUIRED: u16 = 1 << 14;
 
     #[inline(always)]
     const fn flag(self, bit: u16) -> bool {
@@ -156,6 +161,16 @@ impl Gp104PmuI2cRecovery {
 
     pub(crate) fn set_wpr_owned(&mut self, value: bool) {
         self.set_flag(Self::WPR_OWNED, value);
+    }
+
+    /// True when the record was created without observing a completed POST, so
+    /// a clear Devinit word at the successor does not prove a new reset.
+    pub(crate) const fn requires_reset_evidence(self) -> bool {
+        self.flag(Self::RESET_EVIDENCE_REQUIRED)
+    }
+
+    pub(crate) fn set_reset_evidence_required(&mut self, value: bool) {
+        self.set_flag(Self::RESET_EVIDENCE_REQUIRED, value);
     }
 
     /// Records or clears the complete WPR1 ownership obligation together so
@@ -274,7 +289,8 @@ impl Gp104PmuI2cRecovery {
         self.flags |= extra.flags
             & (Self::WPR_UNRESOLVED
                 | Self::WPR_OWNED
-                | Self::PMU_UNRESOLVED);
+                | Self::PMU_UNRESOLVED
+                | Self::RESET_EVIDENCE_REQUIRED);
         if !self.flag(Self::PRAMIN_VALID) && extra.flag(Self::PRAMIN_VALID) {
             self.pramin_restore = extra.pramin_restore;
             self.set_flag(Self::PRAMIN_VALID, true);
@@ -314,6 +330,9 @@ pub struct KernelGpu {
     gp104_silicon_uuid: Cell<Option<[u8; 16]>>,
     gp104_slot_owned: Cell<bool>,
     gp104_reset_checked: Cell<bool>,
+    // Last valid Devinit POST bit observed by this binding, captured before any
+    // recovery state is created so retirement can require reset evidence.
+    gp104_devinit_posted: Cell<Option<bool>>,
     gp104_pmu_i2c_recovery: Cell<Gp104PmuI2cRecovery>,
     boot: BootRegisters,
     device: u16,
@@ -978,6 +997,9 @@ impl GpuLease {
                 )
             };
             rec.merge_from(extra);
+            if unsafe { (*gpu).gp104_devinit_posted.get() } != Some(true) {
+                rec.set_reset_evidence_required(true);
+            }
             // SAFETY: caller holds `RETAINED_GP104_LOCK` via `_guard` and `gpu` is live for `&self`.
             unsafe { (*gpu).gp104_pmu_i2c_recovery.set(rec) };
             if slot_owned {
@@ -1165,10 +1187,40 @@ impl LockedGpuRegisters {
         unsafe { (*self.registers.gpu.raw.as_ptr()).gp104_pmu_i2c_recovery.get() }
     }
     pub(crate) fn set_gp104_pmu_i2c_recovery(&self, rec: Gp104PmuI2cRecovery) {
+        let gpu = self.registers.gpu.raw.as_ptr();
+        // If this binding has not observed Devinit yet, capture its current
+        // POST state before latching any recovery obligation.
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
+        unsafe {
+            if (*gpu).gp104_devinit_posted.get().is_none() {
+                let mut devinit_word = 0u32;
+                if nv_rs_pci_read32(
+                    (*gpu).pci.as_ptr(),
+                    u64::from(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED),
+                    &mut devinit_word,
+                ) == 0
+                    && devinit_word != u32::MAX
+                    && (devinit_word >> 20) != 0xbad
+                {
+                    (*gpu).gp104_devinit_posted.set(Some(
+                        devinit_word
+                            & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT
+                            != 0,
+                    ));
+                }
+            }
+        }
         let _guard = Gp104RetentionGuard::lock();
         // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
         unsafe {
-            let gpu = self.registers.gpu.raw.as_ptr();
+            let mut rec = rec;
+            if rec.is_clean() {
+                rec.set_reset_evidence_required(false);
+            } else if (*gpu).gp104_devinit_posted.get() != Some(true) {
+                // Recording work without having observed POST complete cannot be
+                // retired later by the same clear Devinit level.
+                rec.set_reset_evidence_required(true);
+            }
             (*gpu).gp104_pmu_i2c_recovery.set(rec);
             if (*gpu).gp104_slot_owned.get() {
                 update_gp104_recovery_for_owner_locked((*gpu).gp104_owner_gen, rec);
@@ -1265,7 +1317,14 @@ impl LockedGpuRegisters {
                     return Err(-5);
                 }
                 // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
-                unsafe { (*gpu).gp104_reset_checked.set(true) };
+                unsafe {
+                    (*gpu).gp104_devinit_posted.set(Some(
+                        devinit_word
+                            & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT
+                            != 0,
+                    ));
+                    (*gpu).gp104_reset_checked.set(true);
+                }
             }
             return Ok(());
         }
@@ -1291,34 +1350,52 @@ impl LockedGpuRegisters {
             if !read_ok || devinit_word == u32::MAX || (devinit_word >> 20) == 0xbad {
                 return Err(-5);
             }
+            // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
+            unsafe {
+                (*gpu).gp104_devinit_posted.set(Some(
+                    devinit_word
+                        & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT
+                        != 0,
+                ));
+            }
             if is_verified_cold_reset_word(devinit_word) {
                 // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
                 let Some(uuid) = (unsafe { read_or_cached_gp104_silicon_uuid(gpu) }) else {
                     return Err(-5);
                 };
-                retire_waiting_gp104_recovery_after_verified_reset(Some(uuid), boot0, owner_gen);
+                let retired =
+                    retire_waiting_gp104_recovery_after_verified_reset(Some(uuid), boot0, owner_gen);
+                let unproven = !retired
+                    && waiting_gp104_recovery_requires_reset_evidence(Some(uuid), boot0, owner_gen);
                 // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
                 unsafe { (*gpu).gp104_reset_checked.set(true) };
-                let need_put = {
-                    let _guard = Gp104RetentionGuard::lock();
-                    // SAFETY: caller holds `RETAINED_GP104_LOCK` via `_guard` and `gpu` is live for `&mut self`.
-                    unsafe {
-                        (*gpu).gp104_pmu_i2c_recovery.set(Gp104PmuI2cRecovery::default());
-                        if (*gpu).gp104_slot_owned.replace(false) {
-                            release_clean_gp104_slot_locked(owner_gen)
-                        } else {
-                            false
+                if !unproven {
+                    let need_put = {
+                        let _guard = Gp104RetentionGuard::lock();
+                        // SAFETY: caller holds `RETAINED_GP104_LOCK` via `_guard` and `gpu` is live for `&mut self`.
+                        unsafe {
+                            (*gpu)
+                                .gp104_pmu_i2c_recovery
+                                .set(Gp104PmuI2cRecovery::default());
+                            if (*gpu).gp104_slot_owned.replace(false) {
+                                release_clean_gp104_slot_locked(owner_gen)
+                            } else {
+                                false
+                            }
                         }
+                    };
+                    if need_put {
+                        // SAFETY: balances the module refcount taken when the GP104 recovery slot was pinned.
+                        unsafe { nv_rs_gpu_module_put() };
                     }
-                };
-                if need_put {
-                    // SAFETY: balances the module refcount taken when the GP104 recovery slot was pinned.
-                    unsafe { nv_rs_gpu_module_put() };
+                    return Ok(());
                 }
-                return Ok(());
+                // Without reset evidence, keep the waiting record for cleanup by
+                // the claim below instead of retiring and dropping its module pin.
+            } else {
+                // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
+                unsafe { (*gpu).gp104_reset_checked.set(true) };
             }
-            // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
-            unsafe { (*gpu).gp104_reset_checked.set(true) };
         }
         if !owned && waiting {
             // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
@@ -1726,6 +1803,7 @@ impl KernelGpu {
                 gp104_silicon_uuid: Cell::new(None),
                 gp104_slot_owned: Cell::new(false),
                 gp104_reset_checked: Cell::new(false),
+                gp104_devinit_posted: Cell::new(None),
                 gp104_pmu_i2c_recovery: Cell::new(Gp104PmuI2cRecovery::default()),
                 boot: BootRegisters {
                     boot0: info.boot0,
@@ -1892,6 +1970,10 @@ impl KernelGpu {
                 self.gp104_reset_checked,
             );
             ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_devinit_posted),
+                self.gp104_devinit_posted,
+            );
+            ptr::write(
                 ptr::addr_of_mut!((*storage).gp104_pmu_i2c_recovery),
                 self.gp104_pmu_i2c_recovery,
             );
@@ -2038,14 +2120,31 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
                 &mut devinit_word,
             ) == 0;
             if read_ok && devinit_word != u32::MAX && (devinit_word >> 20) != 0xbad {
+                (*storage).gp104_devinit_posted.set(Some(
+                    devinit_word & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT != 0,
+                ));
                 if is_verified_cold_reset_word(devinit_word) {
                     if let Some(uuid) = silicon_uuid {
-                        retire_waiting_gp104_recovery_after_verified_reset(
+                        let retired = retire_waiting_gp104_recovery_after_verified_reset(
                             Some(uuid),
                             boot0,
                             (*storage).gp104_owner_gen,
                         );
-                        (*storage).gp104_reset_checked.set(true);
+                        let unproven = !retired
+                            && waiting_gp104_recovery_requires_reset_evidence(
+                                Some(uuid),
+                                boot0,
+                                (*storage).gp104_owner_gen,
+                            );
+                        if !unproven
+                            && !has_other_reserved_gp104_recovery(
+                                uuid,
+                                boot0,
+                                (*storage).gp104_owner_gen,
+                            )
+                        {
+                            (*storage).gp104_reset_checked.set(true);
+                        }
                     }
                 } else {
                     if !silicon_uuid.is_some_and(|u| {
@@ -3285,7 +3384,12 @@ fn retire_waiting_gp104_recovery_after_verified_reset_with_hooks(
         let slots = unsafe { &mut *RETAINED_GP104_RECOVERY.0.get() };
         let mut outcome = (false, false);
         for slot in slots.iter_mut() {
-            if slot.occupied && !slot.reserved && slot.silicon_uuid == uuid && slot.boot0 == boot0 {
+            if slot.occupied
+                && !slot.reserved
+                && slot.silicon_uuid == uuid
+                && slot.boot0 == boot0
+                && !slot.recovery.requires_reset_evidence()
+            {
                 if slot.owner_gen <= owner_gen {
                     let was_pinned = slot.module_pinned;
                     slot.clear();
@@ -3300,6 +3404,33 @@ fn retire_waiting_gp104_recovery_after_verified_reset_with_hooks(
         module_put();
     }
     retired
+}
+
+/// True when a matching waiting record cannot be retired by a clear Devinit
+/// word because it did not carry evidence that POST had completed before the
+/// recorded work.
+fn waiting_gp104_recovery_requires_reset_evidence(
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    owner_gen: u64,
+) -> bool {
+    if owner_gen == 0 || !is_gp10x_pmu_i2c_boot0(boot0) {
+        return false;
+    }
+    let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) else {
+        return false;
+    };
+    let _guard = Gp104RetentionGuard::lock();
+    // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
+    let slots = unsafe { &*RETAINED_GP104_RECOVERY.0.get() };
+    slots.iter().any(|slot| {
+        slot.occupied
+            && !slot.reserved
+            && slot.silicon_uuid == uuid
+            && slot.boot0 == boot0
+            && slot.owner_gen <= owner_gen
+            && slot.recovery.requires_reset_evidence()
+    })
 }
 
 fn retire_waiting_gp104_recovery_after_verified_reset(
