@@ -783,6 +783,24 @@ fn subdev_0125(params: &mut [u8]) -> NvStatus {
     }
 }
 
+/// `0x20800301` (`_nv057625rm`, 20 B: `event = u32@0`, `action = u32@4`):
+/// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION`. Legacy RM (580.178.04) accepts events
+/// `0x00..=0xc5` except `0x0b` and actions `0..=2` (0 reset, 1 single, 2 repeat), returning `OK`;
+/// `0x23` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`) has no per-event work beyond the action record.
+/// The Vulkan ICD enables event `0x23` with action 2 during `vkCreateDevice`.
+#[inline(never)]
+fn subdev_0301(params: &mut [u8]) -> NvStatus {
+    if params.len() < 20 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let event = get_u32(params, 0);
+    let action = get_u32(params, 4);
+    if event > 0xc5 || event == 0x0b || action > 2 {
+        return status::INVALID_ARGUMENT;
+    }
+    status::OK
+}
+
 /// `0x20800155` (`_nv057904rm`): `attr = u32@0 <= 1` -> `NOT_SUPPORTED`, else `INVALID_ARGUMENT`.
 #[inline(never)]
 fn subdev_0155(params: &mut [u8]) -> NvStatus {
@@ -1458,6 +1476,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_ROOT_0488 => root_0488(params),
         CMD_ROOT_0489 => root_0489(params),
         CMD_SUBDEV_130E => status::OK,
+        CMD_SUBDEV_0301 => subdev_0301(params),
         CMD_ROOT_0501 => root_0501(params),
         CMD_ROOT_0603 => root_0603(params),
         CMD_ROOT_0A01 => zero_and_return(params, 1, status::OK),
@@ -1514,8 +1533,8 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
             status::INVALID_ARGUMENT
         }
         CMD_ROOT_0130 | CMD_ROOT_0133 | CMD_ROOT_013B | CMD_ROOT_0140 => status::INVALID_REQUEST,
-        CMD_ROOT_0607 | CMD_SUBDEV_0301 | CMD_SUBDEV_1822 | CMD_SUBDEV_9040 | CMD_SUBDEV_A304
-        | CMD_SUBDEV_A625 | CMD_SUBDEV_A626 | CMD_SUBDEV_E627 => status::INVALID_STATE,
+        CMD_ROOT_0607 | CMD_SUBDEV_1822 | CMD_SUBDEV_9040 | CMD_SUBDEV_A304 | CMD_SUBDEV_A625
+        | CMD_SUBDEV_A626 | CMD_SUBDEV_E627 => status::INVALID_STATE,
         CMD_ROOT_0107 | CMD_ROOT_0109 | CMD_ROOT_011F | CMD_ROOT_0121 | CMD_ROOT_0142
         | CMD_ROOT_0143 | CMD_ROOT_0145 | CMD_ROOT_0275 | CMD_ROOT_0282 | CMD_ROOT_0285
         | CMD_ROOT_0502 | CMD_ROOT_0601 | CMD_ROOT_0602 | CMD_ROOT_0901 | CMD_ROOT_0902

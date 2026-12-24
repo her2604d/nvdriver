@@ -29116,3 +29116,330 @@ fn tesla_clock_scope_leaves_every_other_board_unchanged() {
     sub.facts().refresh_tesla_clocks(|_| Some(0), tesla_slot());
     assert!(sub.facts().tesla_clocks().is_none());
 }
+
+#[test]
+fn dev_fifo_1707_reports_graphics_zcull_context_properties() {
+    use crate::rmapi::ctrl_ext5;
+    // 0x801707: 12 bytes, in engineId@0, out alignment@4 and size@8.
+    for engine in [8u32, 0x28] {
+        let mut p = [0u8; 12];
+        p[..4].copy_from_slice(&engine.to_le_bytes());
+        assert_eq!(
+            ctrl_ext5::dispatch(ctrl_ext5::CMD_DEV_FIFO17_1707, &mut p),
+            Some(status::OK)
+        );
+        assert_eq!(word(&p, 4), 0x1000);
+        assert_eq!(word(&p, 8), 0x4000);
+    }
+    // Other engines keep the zero reply; the sentinel inputs keep their errors.
+    let mut p = [0xa5u8; 12];
+    p[..4].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext5::dispatch(ctrl_ext5::CMD_DEV_FIFO17_1707, &mut p),
+        Some(status::OK)
+    );
+    assert_eq!(&p[4..12], &[0u8; 8]);
+    let mut z = [0u8; 12];
+    assert_eq!(
+        ctrl_ext5::dispatch(ctrl_ext5::CMD_DEV_FIFO17_1707, &mut z),
+        Some(status::INVALID_ADDRESS)
+    );
+    let mut f = [0u8; 12];
+    f[..4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext5::dispatch(ctrl_ext5::CMD_DEV_FIFO17_1707, &mut f),
+        Some(status::INVALID_ARGUMENT)
+    );
+    let mut short = [0xa5u8; 11];
+    assert_eq!(
+        ctrl_ext5::dispatch(ctrl_ext5::CMD_DEV_FIFO17_1707, &mut short),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+    assert_eq!(short, [0xa5; 11]);
+}
+
+#[test]
+fn gr_1208_accepts_zcull_context_bind() {
+    use crate::rmapi::ctrl_ext6;
+    // 0x20801208 GR_CTXSW_ZCULL_BIND: 24 bytes, hClient@0, hChannel@4, vMemPtr@8,
+    // zcullMode@0x10; eglcore sends mode 2 (SEPARATE_BUFFER) after 0x801707.
+    let mut p = [0u8; 24];
+    p[..4].copy_from_slice(&0xc1d0_023eu32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xbeef_0100u32.to_le_bytes());
+    p[8..16].copy_from_slice(&0x0417_0000u64.to_le_bytes());
+    p[16..20].copy_from_slice(&2u32.to_le_bytes());
+    for mode in [0u32, 1, 2] {
+        p[16..20].copy_from_slice(&mode.to_le_bytes());
+        assert_eq!(
+            ctrl_ext6::dispatch(ctrl_ext6::CMD_GR_1208, &mut p),
+            Some(status::OK)
+        );
+        assert_eq!(word(&p, 0), 0xc1d0_023e);
+        assert_eq!(word(&p, 4), 0xbeef_0100);
+        assert_eq!(word(&p, 8), 0x0417_0000);
+        assert_eq!(word(&p, 16), mode);
+    }
+    p[16..20].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext6::dispatch(ctrl_ext6::CMD_GR_1208, &mut p),
+        Some(status::INVALID_ARGUMENT)
+    );
+    let mut short = [0xa5u8; 20];
+    assert_eq!(
+        ctrl_ext6::dispatch(ctrl_ext6::CMD_GR_1208, &mut short),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+    assert_eq!(short, [0xa5; 20]);
+}
+
+#[test]
+fn gp106_ce_caps_v2_and_engine_partnerlist() {
+    use crate::rmapi::gpu::{ce_caps_v2_for_arch, pascal_engine_partnerlist};
+
+    // GP106 default kernel_ce topology: present=0x0f, shared GRCEs 0x03 (COPY0/COPY1),
+    // async CEs COPY2/COPY3.
+    let arch = [0x130, 6, 0xa1];
+    let map = CeMapping::default_for_arch(arch).unwrap();
+
+    // 0x20802a03 CE_GET_CAPS_V2: 8 bytes, in ceEngineType@0, out capsTbl[2]@4.
+    for (eng, caps, st) in [
+        (9u32, [0xe3u8, 0x03], status::OK),
+        (10, [0xe3, 0x03], status::OK),
+        (11, [0xe0, 0x03], status::OK),
+        (12, [0xe0, 0x03], status::OK),
+        (13, [0, 0], status::NOT_SUPPORTED),
+        (28, [0, 0], status::NOT_SUPPORTED),
+    ] {
+        let mut p = [0xa5u8; 8];
+        p[..4].copy_from_slice(&eng.to_le_bytes());
+        assert_eq!(ce_caps_v2_for_arch(arch, 0, &map, &mut p), st);
+        if st == status::OK {
+            assert_eq!(&p[4..6], &caps);
+        }
+    }
+    for invalid_engine in [0u32, 8, 29, 30] {
+        let mut p = [0u8; 8];
+        p[..4].copy_from_slice(&invalid_engine.to_le_bytes());
+        assert_eq!(
+            ce_caps_v2_for_arch(arch, 0, &map, &mut p),
+            status::INVALID_ARGUMENT
+        );
+    }
+    let mut bad = [0xa5u8; 4];
+    assert_eq!(
+        ce_caps_v2_for_arch(arch, 0, &map, &mut bad),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(bad, [0xa5; 4]);
+
+    // 0x20800147 GPU_GET_ENGINE_PARTNERLIST: 144 bytes, in engineType@0, class@4, runqueue@8.
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    p[4..8].copy_from_slice(&0xc197u32.to_le_bytes());
+    assert_eq!(pascal_engine_partnerlist(0, &map, &mut p), status::OK);
+    assert_eq!(word(&p, 0xc), 2);
+    assert_eq!(word(&p, 0x10), 9);
+    assert_eq!(word(&p, 0x14), 10);
+    assert_eq!(word(&p, 0x18), 0);
+    // Each shared GRCE names GR back; async COPY2/COPY3 have no partner.
+    for (engine, partners) in [(9u32, &[1u32][..]), (10, &[1]), (11, &[]), (12, &[])] {
+        let mut p = [0u8; 144];
+        p[..4].copy_from_slice(&engine.to_le_bytes());
+        assert_eq!(pascal_engine_partnerlist(0, &map, &mut p), status::OK);
+        assert_eq!(word(&p, 0xc), partners.len() as u32);
+        for (i, &partner) in partners.iter().enumerate() {
+            assert_eq!(word(&p, 0x10 + 4 * i), partner);
+        }
+    }
+    // Missing (stubbed) or unknown engine returns NOT_SUPPORTED.
+    for engine in [2u32, 0, 13, 29] {
+        let mut p = [0u8; 144];
+        p[..4].copy_from_slice(&engine.to_le_bytes());
+        assert_eq!(
+            pascal_engine_partnerlist(0, &map, &mut p),
+            status::NOT_SUPPORTED
+        );
+    }
+    let mut p = [0u8; 144];
+    p[..4].copy_from_slice(&1u32.to_le_bytes());
+    p[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        pascal_engine_partnerlist(0, &map, &mut p),
+        status::INVALID_ARGUMENT
+    );
+    let mut short = [0xa5u8; 143];
+    assert_eq!(
+        pascal_engine_partnerlist(0, &map, &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short, [0xa5; 143]);
+    let mut nvlink = [0u8; 144];
+    nvlink[..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        pascal_engine_partnerlist(1, &map, &mut nvlink),
+        status::NOT_SUPPORTED
+    );
+}
+
+#[test]
+fn gp106_graphics_init_controls_through_subdevice_dispatch() {
+    use crate::rmapi::ctrl_ext3;
+    use crate::rmapi::ctrl_ext6;
+
+    let mut sub = Gp100Subdevice::with_chip(0x1360_00a1, 0x1c09_10de);
+
+    // 0x20802a03 CE_GET_CAPS_V2 through the subdevice path.
+    for (engine, caps, st) in [
+        (9u32, [0xe3u8, 0x03], status::OK),
+        (11, [0xe0, 0x03], status::OK),
+        (13, [0, 0], status::NOT_SUPPORTED),
+        (1, [0, 0], status::INVALID_ARGUMENT),
+    ] {
+        let mut reply = std::vec![0xa5u8; 8];
+        reply[..4].copy_from_slice(&engine.to_le_bytes());
+        assert_eq!(sub.control(ctrl_ext6::CMD_CE_2A03, &mut reply), st.0);
+        if st == status::OK {
+            assert_eq!(&reply[4..6], &caps);
+        }
+    }
+    sub.facts().ce = CeState::Unknown;
+    let mut reply = std::vec![0xa5u8; 8];
+    reply[..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        sub.control(ctrl_ext6::CMD_CE_2A03, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(&reply[4..6], &[0xe3, 0x03]);
+    sub.facts().ce = CeState::NotLoaded;
+    let mut reply = std::vec![0u8; 8];
+    reply[..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        sub.control(ctrl_ext6::CMD_CE_2A03, &mut reply),
+        status::NOT_SUPPORTED.0
+    );
+    sub.facts().ce = CeState::Invalidated;
+    assert_eq!(
+        sub.control(ctrl_ext6::CMD_CE_2A03, &mut reply),
+        status::INVALID_STATE.0
+    );
+    sub.facts().ce = CeState::Loaded(CeMapping::default_for_arch([0x130, 6, 0xa1]).unwrap());
+
+    // 0x20800147 GPU_GET_ENGINE_PARTNERLIST through the subdevice path.
+    let mut reply = std::vec![0u8; 144];
+    reply[..4].copy_from_slice(&1u32.to_le_bytes());
+    reply[4..8].copy_from_slice(&0xc197u32.to_le_bytes());
+    assert_eq!(
+        sub.control(ctrl_ext3::CMD_GPU_0147, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(word(&reply, 0xc), 2);
+    assert_eq!(word(&reply, 0x10), 9);
+    assert_eq!(word(&reply, 0x14), 10);
+    let mut reply = std::vec![0u8; 144];
+    reply[..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        sub.control(ctrl_ext3::CMD_GPU_0147, &mut reply),
+        status::OK.0
+    );
+    assert_eq!(word(&reply, 0xc), 1);
+    assert_eq!(word(&reply, 0x10), 1);
+    // Missing engine on a loaded subdevice: 14 is past the present LCE mask.
+    let mut reply = std::vec![0u8; 144];
+    reply[..4].copy_from_slice(&14u32.to_le_bytes());
+    assert_eq!(
+        sub.control(ctrl_ext3::CMD_GPU_0147, &mut reply),
+        status::NOT_SUPPORTED.0
+    );
+    sub.facts().ce = CeState::NotLoaded;
+    let mut reply = std::vec![0u8; 144];
+    reply[..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        sub.control(ctrl_ext3::CMD_GPU_0147, &mut reply),
+        status::NOT_SUPPORTED.0
+    );
+    sub.facts().ce = CeState::Unknown;
+    assert_eq!(
+        sub.control(ctrl_ext3::CMD_GPU_0147, &mut reply),
+        status::OK.0
+    );
+    sub.facts().ce = CeState::Invalidated;
+    assert_eq!(
+        sub.control(ctrl_ext3::CMD_GPU_0147, &mut reply),
+        status::INVALID_STATE.0
+    );
+
+    // Another chip keeps the REA-verified fallback (GV100: type 1 -> NOT_SUPPORTED).
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut reply = std::vec![0u8; 144];
+    reply[..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        gv100.control(ctrl_ext3::CMD_GPU_0147, &mut reply),
+        status::NOT_SUPPORTED.0
+    );
+}
+
+#[test]
+fn subdev_0301_event_set_notification_accepts_fifo_event() {
+    use crate::rmapi::ctrl_ext7;
+    // Vulkan ICD: event 0x23 (FIFO_EVENT_MTHD), action 2 (repeat), 20 B.
+    let mut p = [0u8; 20];
+    p[0..4].copy_from_slice(&0x23u32.to_le_bytes());
+    p[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext7::dispatch(ctrl_ext7::CMD_SUBDEV_0301, &mut p),
+        Some(status::OK)
+    );
+    // Reset (0) and single (1) are accepted at the event range boundaries.
+    for (event, action) in [(0u32, 0u32), (0xc5, 1), (0x23, 2)] {
+        p[0..4].copy_from_slice(&event.to_le_bytes());
+        p[4..8].copy_from_slice(&action.to_le_bytes());
+        assert_eq!(
+            ctrl_ext7::dispatch(ctrl_ext7::CMD_SUBDEV_0301, &mut p),
+            Some(status::OK)
+        );
+    }
+    p[4..8].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext7::dispatch(ctrl_ext7::CMD_SUBDEV_0301, &mut p),
+        Some(status::INVALID_ARGUMENT)
+    );
+    p[4..8].copy_from_slice(&2u32.to_le_bytes());
+    p[0..4].copy_from_slice(&0x0bu32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext7::dispatch(ctrl_ext7::CMD_SUBDEV_0301, &mut p),
+        Some(status::INVALID_ARGUMENT)
+    );
+    p[0..4].copy_from_slice(&0xc6u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext7::dispatch(ctrl_ext7::CMD_SUBDEV_0301, &mut p),
+        Some(status::INVALID_ARGUMENT)
+    );
+    let mut short = [0xa5u8; 8];
+    assert_eq!(
+        ctrl_ext7::dispatch(ctrl_ext7::CMD_SUBDEV_0301, &mut short),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+    assert_eq!(short, [0xa5; 8]);
+}
+
+#[test]
+fn cls_9096_0106_reports_zbc_clear_table_size() {
+    use crate::rmapi::ctrl_ext10;
+    for table_type in [0u32, 1, 2, 3, 0xffff_ffff] {
+        let mut zbc = [0xAAu8; 12];
+        zbc[8..12].copy_from_slice(&table_type.to_le_bytes());
+        assert_eq!(
+            ctrl_ext10::dispatch(ctrl_ext10::CMD_CLS_9096_0106, &mut zbc),
+            Some(status::OK)
+        );
+        assert_eq!(&zbc[0..4], &1u32.to_le_bytes());
+        assert_eq!(&zbc[4..8], &0xfu32.to_le_bytes());
+        assert_eq!(&zbc[8..12], &table_type.to_le_bytes());
+    }
+    let mut short = [0xAAu8; 8];
+    assert_eq!(
+        ctrl_ext10::dispatch(ctrl_ext10::CMD_CLS_9096_0106, &mut short),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+    assert_eq!(short, [0xAA; 8]);
+}

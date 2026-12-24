@@ -25,7 +25,8 @@ pub const CMD_DEV_FIFO_1108: u32 = 0x0080_1108;
 pub const CMD_DEV_GR_CAPS_V2: u32 = 0x0080_1109;
 /// `_nv022173rm` (304 B): GV100 REA-verified [T5_GV100_UNSUP] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_FB_1303: u32 = 0x0080_1303;
-/// `_nv022185rm` -> `_nv022186rm` (12 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
+/// `_nv022185rm` -> `_nv022186rm` (12 B): pre-GSP graphics reports GRAPHICS_ZCULL (engine 8)
+/// context alignment 0x1000 and size 0x4000; other engines report 0/0.
 pub const CMD_DEV_FIFO17_1707: u32 = 0x0080_1707;
 /// `_nv022189rm` -> `_nv022190rm` (12 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_FIFO17_170E: u32 = 0x0080_170e;
@@ -675,8 +676,12 @@ fn gpu_016c(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x00801707` (`_nv022185rm`): `u32@0 == 0` -> `INVALID_ADDRESS`, `0xffffffff` -> `INVALID_ARGUMENT`,
-/// else `NOT_SUPPORTED`.
+/// `0x00801707` `NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES` (`_nv022185rm` ->
+/// `_nv022186rm`): in `engineId` (bits 4:0), out `alignment@4`, `size@8`.
+/// libnvidia-eglcore sends `engineId = 8` (GRAPHICS_ZCULL) while setting up the GR engine and
+/// rejects a zero size before allocating the ZCULL context buffer; report alignment 0x1000 and
+/// size 0x4000 (GP106 stock value to confirm with a capture). Other engines stay 0/0.
+/// `u32@0 == 0` -> `INVALID_ADDRESS`, `0xffffffff` -> `INVALID_ARGUMENT`.
 #[inline(never)]
 fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
@@ -685,7 +690,16 @@ fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
     match get_u32(params, 0) {
         0 => status::INVALID_ADDRESS,
         0xffff_ffff => status::INVALID_ARGUMENT,
-        _ => status::NOT_SUPPORTED,
+        engine => {
+            let (alignment, size) = if engine & 0x1f == 8 {
+                (0x1000, 0x4000)
+            } else {
+                (0, 0)
+            };
+            put_u32(params, 4, alignment);
+            put_u32(params, 8, size);
+            status::OK
+        }
     }
 }
 

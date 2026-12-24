@@ -5508,15 +5508,9 @@ pub fn gr_global_sm_order_pascal(
 ///   `presentMask = 0xff` (CE0..CE7 -> 2 GRCE + 6 async CE -> `async_engine_count = 6`).
 pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
     clear(params);
-    const GV100_CE_CAPS: [u16; 8] = [
-        0x01e3, 0x01e3, 0x03e4, 0x03e8, 0x01f2, 0x01f2, 0x03f0, 0x03f0,
-    ];
-    let (ce_count, present_mask): (usize, u8) = if active_nvlink_mask != 0 {
-        (8, 0xff)
-    } else {
-        (4, 0x0f)
-    };
-    for (i, &cap) in GV100_CE_CAPS[..ce_count].iter().enumerate() {
+    let (present_mask, words) = ce_all_caps_words(active_nvlink_mask);
+    let ce_count = if active_nvlink_mask != 0 { 8 } else { 4 };
+    for (i, &cap) in words[..ce_count].iter().enumerate() {
         if 2 * i + 1 < params.len() {
             params[2 * i] = (cap & 0xff) as u8;
             params[2 * i + 1] = (cap >> 8) as u8;
@@ -5526,6 +5520,22 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
         params[0x80] = present_mask;
     }
     status::OK
+}
+
+fn ce_all_caps_words(active_nvlink_mask: u32) -> (u8, [u16; 8]) {
+    const GV100_CE_CAPS: [u16; 8] = [
+        0x01e3, 0x01e3, 0x03e4, 0x03e8, 0x01f2, 0x01f2, 0x03f0, 0x03f0,
+    ];
+    let (ce_count, present_mask) = if active_nvlink_mask != 0 {
+        (8, 0xff)
+    } else {
+        (4, 0x0f)
+    };
+    let mut words = [0u16; 8];
+    for (i, word) in words.iter_mut().enumerate().take(ce_count) {
+        *word = GV100_CE_CAPS[i];
+    }
+    (present_mask, words)
 }
 
 /// Architecture-aware `0x20802a0a` (`NV2080_CTRL_CMD_CE_GET_ALL_CAPS`, 136 bytes):
@@ -5554,9 +5564,29 @@ pub fn ce_all_caps_for_arch(
     mapping: &CeMapping,
     params: &mut [u8],
 ) -> NvStatus {
+    clear(params);
+    let (present, words) = ce_caps_for_arch(arch, active_nvlink_mask, mapping);
+    for (lce, &cap) in words.iter().enumerate() {
+        if (present >> lce) & 1 != 0 && 2 * lce + 1 < params.len() {
+            params[2 * lce] = (cap & 0xff) as u8;
+            params[2 * lce + 1] = (cap >> 8) as u8;
+        }
+    }
+    if params.len() >= 0x84 {
+        params[0x80] = present;
+    }
+    status::OK
+}
+
+/// One-word-per-LCE form of [`ce_all_caps_for_arch`]: `(present mask, cap words)` for LCE 0..8.
+fn ce_caps_for_arch(
+    arch: [u32; 3],
+    active_nvlink_mask: u32,
+    mapping: &CeMapping,
+) -> (u8, [u16; 8]) {
+    let mut words = [0u16; 8];
     match arch[0] {
         0x110 | 0x120 => {
-            clear(params);
             let mut present = (!mapping.stubbed()) & 0x07;
             if present == 0 {
                 present = if arch[0] == 0x110 || arch[1] == 6 {
@@ -5566,23 +5596,14 @@ pub fn ce_all_caps_for_arch(
                 };
             }
             // Maxwell: CE0 (and CE1 on GM200/GM204) are async CEs; CE2 is GRCE.
-            for lce in 0..3usize {
-                if (present >> lce) & 1 == 0 {
-                    continue;
-                }
-                let cap: u16 = if lce == 2 { 0x0361 } else { 0x0360 };
-                if 2 * lce + 1 < params.len() {
-                    params[2 * lce] = (cap & 0xff) as u8;
-                    params[2 * lce + 1] = (cap >> 8) as u8;
+            for (lce, word) in words.iter_mut().enumerate().take(3) {
+                if (present >> lce) & 1 != 0 {
+                    *word = if lce == 2 { 0x0361 } else { 0x0360 };
                 }
             }
-            if params.len() >= 0x84 {
-                params[0x80] = present as u8;
-            }
-            status::OK
+            (present as u8, words)
         }
         0x130 => {
-            clear(params);
             let max_lce: usize = if arch[1] == 0 {
                 6
             } else if arch[1] <= 6 {
@@ -5595,11 +5616,11 @@ pub fn ce_all_caps_for_arch(
             if present == 0 {
                 present = if arch[1] >= 7 { 0x05 } else { 0x0f };
             }
-            for lce in 0..max_lce {
+            for (lce, word) in words.iter_mut().enumerate().take(max_lce) {
                 if (present >> lce) & 1 == 0 {
                     continue;
                 }
-                let cap: u16 = if arch[1] == 0 && active_nvlink_mask == 0 {
+                *word = if arch[1] == 0 && active_nvlink_mask == 0 {
                     // GP100 PCIe (verified on 2x Tesla P100-PCIE-16GB stock 580.178.04, #286):
                     // CE0=0x0364 (SYSMEM_READ), CE1=0x0368 (SYSMEM_WRITE), CE2=0x0361 (GRCE),
                     // no BL_SIZE_GT_64K (0x80) bit.
@@ -5648,63 +5669,126 @@ pub fn ce_all_caps_for_arch(
                         }
                     }
                 };
-                if 2 * lce + 1 < params.len() {
-                    params[2 * lce] = (cap & 0xff) as u8;
-                    params[2 * lce + 1] = (cap >> 8) as u8;
-                }
             }
-            if params.len() >= 0x84 {
-                params[0x80] = present as u8;
-            }
-            status::OK
+            (present as u8, words)
         }
         0x150 => {
-            clear(params);
             let mut present = (!mapping.stubbed()) & 0x0f;
             if present == 0 {
                 present = 0x0f;
             }
-            for lce in 0..4usize {
-                if (present >> lce) & 1 == 0 {
-                    continue;
-                }
-                let cap: u16 = match lce {
-                    0 | 1 => {
-                        if mapping.grce_shared(lce) {
-                            0x01e3
-                        } else {
-                            0x01e1
+            for (lce, word) in words.iter_mut().enumerate().take(4) {
+                if (present >> lce) & 1 != 0 {
+                    *word = match lce {
+                        0 | 1 => {
+                            if mapping.grce_shared(lce) {
+                                0x01e3
+                            } else {
+                                0x01e1
+                            }
                         }
-                    }
-                    2 => 0x03e4,
-                    _ => 0x03e8,
-                };
-                if 2 * lce + 1 < params.len() {
-                    params[2 * lce] = (cap & 0xff) as u8;
-                    params[2 * lce + 1] = (cap >> 8) as u8;
+                        2 => 0x03e4,
+                        _ => 0x03e8,
+                    };
                 }
             }
-            if params.len() >= 0x84 {
-                params[0x80] = present as u8;
-            }
-            status::OK
+            (present as u8, words)
         }
-        0x140 => {
-            clear(params);
-            let (present, words) = gv100_ce_caps(active_nvlink_mask, mapping);
-            for (lce, &cap) in words.iter().enumerate() {
-                if (present >> lce) & 1 != 0 && 2 * lce + 1 < params.len() {
-                    params[2 * lce] = (cap & 0xff) as u8;
-                    params[2 * lce + 1] = (cap >> 8) as u8;
-                }
-            }
-            if params.len() >= 0x84 {
-                params[0x80] = present;
-            }
-            status::OK
-        }
-        _ => ce_all_caps(active_nvlink_mask, params),
+        0x140 => gv100_ce_caps(active_nvlink_mask, mapping),
+        _ => ce_all_caps_words(active_nvlink_mask),
     }
+}
+
+/// `0x20802a03` `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (8 bytes): in `ceEngineType` (`u32@0`,
+/// COPY0..COPY19 = 9..=29), out `capsTbl[2]` (`u8@4..6`). The two cap bytes are the
+/// little-endian word [`ce_all_caps_for_arch`] reports for that LCE; an LCE whose present bit
+/// is clear (stubbed or past the chip LCE count) is NOT_SUPPORTED, as stock skips stubbed CEs.
+pub fn ce_caps_v2_for_arch(
+    arch: [u32; 3],
+    active_nvlink_mask: u32,
+    mapping: &CeMapping,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let eng = get(params, 0);
+    if !(9..29).contains(&eng) {
+        return status::INVALID_ARGUMENT;
+    }
+    let lce = (eng - 9) as usize;
+    let (present, words) = ce_caps_for_arch(arch, active_nvlink_mask, mapping);
+    if lce >= 8 || present & (1u8 << lce) == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    let cap = words[lce].to_le_bytes();
+    params[4] = cap[0];
+    params[5] = cap[1];
+    status::OK
+}
+
+/// `0x20800147` `NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST` (144 bytes): in `engineType@0`,
+/// `partnershipClassId@4`, `runqueue@8`; out `numPartners@0xc`, `partnerList[32]@0x10`.
+/// Stock returns the engines sharing the input engine's runlist/PBDMA, excluding the input.
+/// For Pascal GP102..GP108 the GR engine (type 1) shares its runlist with the present shared
+/// GRCEs taken from the `kernel_ce` mapping (GP106 default: present `0x0f`, shared `0x03` ->
+/// COPY0/COPY1 = engine types 9 and 10), and each GRCE names GR back; async CEs have no partner.
+pub fn pascal_engine_partnerlist(
+    active_nvlink_mask: u32,
+    mapping: &CeMapping,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 144 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let engine = get(params, 0);
+    let runqueue = get(params, 8);
+    if runqueue != 0 {
+        return status::INVALID_ARGUMENT;
+    }
+    clear(&mut params[0xc..0x90]);
+    if active_nvlink_mask != 0 {
+        return status::NOT_SUPPORTED;
+    }
+    let lce_mask = (1u32 << kernel_ce::LCE_COUNT) - 1;
+    let present = !mapping.stubbed() & lce_mask;
+    let mut grce_mask = 0u32;
+    for lce in 0..kernel_ce::GRCE_COUNT {
+        if (present >> lce) & 1 != 0 && mapping.grce_shared(lce) {
+            grce_mask |= 1 << lce;
+        }
+    }
+    if grce_mask == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    let mut partners = [0u32; kernel_ce::GRCE_COUNT];
+    let mut count = 0usize;
+    match engine {
+        1 => {
+            for lce in 0..kernel_ce::GRCE_COUNT {
+                if (grce_mask >> lce) & 1 != 0 {
+                    partners[count] = 9 + lce as u32;
+                    count += 1;
+                }
+            }
+        }
+        9..=28 => {
+            let lce = (engine - 9) as usize;
+            if lce >= kernel_ce::LCE_COUNT || (present >> lce) & 1 == 0 {
+                return status::NOT_SUPPORTED;
+            }
+            if (grce_mask >> lce) & 1 != 0 {
+                partners[0] = 1;
+                count = 1;
+            }
+        }
+        _ => return status::NOT_SUPPORTED,
+    }
+    put(params, 0xc, count as u32);
+    for (i, &partner) in partners.iter().enumerate().take(count) {
+        put(params, 0x10 + 4 * i, partner);
+    }
+    status::OK
 }
 
 /// GV100 `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` facts: the present mask and the cap word of each
@@ -14249,6 +14333,32 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
                     Some(mapping) => {
                         ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+                    }
+                    None => status::NOT_SUPPORTED,
+                },
+                CeState::NotLoaded => status::NOT_SUPPORTED,
+                CeState::Invalidated => status::INVALID_STATE,
+            },
+            ctrl_ext6::CMD_CE_2A03 => match gpu.ce {
+                CeState::Loaded(mapping) => {
+                    ce_caps_v2_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+                }
+                CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
+                    Some(mapping) => {
+                        ce_caps_v2_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+                    }
+                    None => status::NOT_SUPPORTED,
+                },
+                CeState::NotLoaded => status::NOT_SUPPORTED,
+                CeState::Invalidated => status::INVALID_STATE,
+            },
+            ctrl_ext3::CMD_GPU_0147 if gpu.is_pascal() && gpu.arch()[1] != 0 => match gpu.ce {
+                CeState::Loaded(mapping) => {
+                    pascal_engine_partnerlist(gpu.active_nvlink_mask, &mapping, params)
+                }
+                CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
+                    Some(mapping) => {
+                        pascal_engine_partnerlist(gpu.active_nvlink_mask, &mapping, params)
                     }
                     None => status::NOT_SUPPORTED,
                 },
