@@ -7255,6 +7255,9 @@ pub(crate) fn check_uvm_kinds(
     });
 }
 
+/// Serializes host unit tests touching the global `LIVE_ENGINES` / RM test node.
+/// Global test lock order: acquire `lock_test_engine_pool()` before `test_quarantine_lock()`
+/// (including helpers such as `ga10x::with_test_control_gpu()` that take `test_quarantine_lock()`).
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 pub(crate) fn lock_test_engine_pool() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -28230,9 +28230,11 @@ mod tests {
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
 
+        // Acquire engine-pool lock before quarantine lock to match the global test lock
+        // order (`rmapi_node.rs` / `gsp_route.rs` / `ga10x::with_test_control_gpu`).
+        let fixture = UvmFfiFixture::new();
         let _qguard = crate::gsp_bringup::test_quarantine_lock();
         let mock = MockPraminGuard::install();
-        let fixture = UvmFfiFixture::new();
         let (pde3, pde0) = unsafe {
             let eng = &mut (*fixture.pool).engines[0];
             eng.active = true;
@@ -28375,6 +28377,7 @@ mod tests {
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert!(take_test_access_bits_calls().is_empty());
         set_test_access_bits_session(None);
+        drop(fixture);
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
