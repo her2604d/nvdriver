@@ -19,8 +19,7 @@ pub struct FanPolicyCurvePoint {
 
 impl FanPolicyCurvePoint {
     fn pwm_q16(self) -> u32 {
-        // _nv013030rm increments the quotient when the remainder exceeds 50.
-        (u32::from(self.pwm_percent) * 65_536 + 49) / 100
+        super::rom_percent_q16(self.pwm_percent)
     }
 
     fn slopes_to(self, next: Self) -> Option<(i32, i32)> {

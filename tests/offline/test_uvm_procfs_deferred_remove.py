@@ -122,6 +122,7 @@ static void nv_rs_rmapi_node_lock(void)
     pthread_mutex_lock(&rm_node_lock);
     rm_locked = true;
 }
+static int nv_rs_rmapi_node_lock_interruptible(void) { nv_rs_rmapi_node_lock(); return 0; }
 static void nv_rs_rmapi_node_unlock(void)
 {
     assert(rm_locked);
@@ -267,6 +268,9 @@ static void misc_deregister(struct miscdevice *dev) { assert(dev == &nv_rs_uvm_d
 static struct work_struct nv_rs_uvm_drain_work;
 static void nv_rs_uvm_drain_cpu_dma_ht(void) {}
 static void nv_rs_uvm_hmm_orphans_free(void) { }
+/* H4's device-private ranges go at the end of nv_rs_uvm_node_exit, with no driver lock held */
+static void nv_rs_uvm_hmm_devmem_release(void) { assert(!locked && !rm_locked); }
+static void nv_rs_hmm_devmem_exit(void) { assert(!locked && !rm_locked); }
 /* nv_rs_uvm_node_cleanup releases the GPU in this slot (its last retain). */
 static u32 exit_release_slot = NV_RS_UVM_PROCFS_SLOTS;
 static void nv_rs_uvm_node_cleanup(void)
@@ -631,6 +635,7 @@ int main(void)
 def procfs_program(source):
     return (
         FIXTURE,
+        function(source, "nv_rs_uvm_take_node_lock"),
         function(source, "nv_rs_uvm_lock_with_node"),
         define(source, "NV_RS_UVM_PROCFS_SLOTS"),
         definition(source, r"(?m)^static u32 nv_rs_uvm_proc_deferred_from = .*;$",
@@ -681,6 +686,7 @@ class DeferredRemoveTest(unittest.TestCase):
                 define(source, "NV_RS_UVM_INITIALIZE"),
                 define(source, "NV_RS_UVM_MM_INITIALIZE"),
                 define(source, "NV_RS_UVM_EXPORT_DMABUF"),
+                define(source, "NV_RS_UVM_MIGRATE"),
                 "struct rw_semaphore { int unused; };",
                 "struct list_head { struct list_head *next, *prev; };",
                 "typedef struct { int unused; } spinlock_t;",
@@ -690,6 +696,7 @@ class DeferredRemoveTest(unittest.TestCase):
                 struct(source, "nv_rs_uvm_handle"),
                 IOCTL_FIXTURE,
                 function(source, "nv_rs_uvm_cmd_needs_rm_lock"),
+                function(source, "nv_rs_uvm_lock_ioctl_interruptible"),
                 function(source, "nv_rs_uvm_ioctl"),
                 IOCTL_CHECKS,
             ),

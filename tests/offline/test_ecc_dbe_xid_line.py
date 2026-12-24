@@ -40,8 +40,8 @@ class EccDbeXidLine(unittest.TestCase):
         rust = " ".join((ROOT / "src/nvidia/kernel/pmu_bringup.rs").read_text(encoding="utf-8").split())
         for code in ("total_sbe: u64, active_ndiv: u32, risen_subps: u32, );",
                      "ecc_sbe, u32::from(tick_aux.hbm_session.backoff.active_ndiv), risen_subps, );",
-                     "init_ecc_dbe, _) = poll_and_publish_ecc(io.registers, 0, &mut known_subp_dbe);",
-                     "prev_ecc_dbe: init_ecc_dbe, known_subp_dbe,",
+                     "(aux.prev_ecc_sbe, aux.prev_ecc_dbe, _) = "
+                     "poll_and_publish_ecc(io.registers, 0, &mut aux.known_subp_dbe);",
                      "poll_and_publish_ecc( regs, tick_aux.prev_ecc_dbe, &mut tick_aux.known_subp_dbe, );",
                      "if ecc.total_dbe > prev_dbe { ecc.take_risen_dbe(known) } else { 0 }"):
             self.assertIn(code, rust)

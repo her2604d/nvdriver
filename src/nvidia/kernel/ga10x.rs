@@ -1117,6 +1117,9 @@ pub(crate) struct Ga10xGpu {
     /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
     pub compute_mode_rules: u32,
     pub compute_mode_res_client: u32,
+    /// GSP-RM's `NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST` (`0x2080_0147`) answer for GR engine `i` (GR0..GR7)
+    /// and runqueue `j`: its one partner copy engine (`NV2080_ENGINE_TYPE`), 0 when not asked yet.
+    pub gr_partner_ce: [[u32; 2]; 8],
     /// Cached default `NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER` (`0x2080_121b`) reply.
     pub gr_sm_order_cached: bool,
     pub gr_sm_order_len: u16,
@@ -6017,6 +6020,47 @@ pub(crate) fn first_gpu_id() -> Option<u32> {
         .min()
 }
 
+/// The GPU whose slot is `ENDING` while `nv_rs_uvm_vid_area_ending` moves its HMM device pages back (bit 32 set,
+/// its `gpu_id` below), else 0. Written under the RM API node lock, by the teardown that holds it.
+static HMM_AREA_ENDING: AtomicU64 = AtomicU64::new(0);
+
+/// `nv_rs_uvm_vid_area_ending(gpu_id)` for a slot just marked `ENDING`, with [`get_hmm`] still returning its GPU, so
+/// the HMM eviction it runs copies the device pages back and invalidates their translations while the GPU can.
+/// Caller holds the RM API node lock, and the slot still holds its `Ga10xGpu`.
+fn vid_area_ending(gpu_id: u32) {
+    HMM_AREA_ENDING.store((1 << 32) | u64::from(gpu_id), Ordering::Release);
+    // SAFETY: under the RM API node lock, as the caller holds.
+    unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
+    HMM_AREA_ENDING.store(0, Ordering::Release);
+}
+
+/// The GA10x GPU `gpu_id` for HMM's copies and TLB invalidates (`hmm_push`, `nv_rs_uvm_hmm_tlb_invalidate`): as
+/// [`get`], and also while its teardown evicts its device pages ([`vid_area_ending`]), as stock's
+/// `uvm_hmm_unregister_gpu` copies them back before the GPU goes. Its `Ga10xGpu` is dropped only after that, and an
+/// invalidation that got it is waited for first (`nv_rs_uvm_gpu_unpublished`). Not a GPU whose hardware is gone
+/// (`hw_gone`: removed, or its DMA revoked by a lost suspend or AER, whose teardown is skipped): no register access or
+/// copy is made on it, and its device pages cannot be copied back.
+pub(crate) fn get_hmm(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
+    if let Some(g) = get(gpu_id) {
+        return Some(g);
+    }
+    if HMM_AREA_ENDING.load(Ordering::Acquire) != (1 << 32) | u64::from(gpu_id) {
+        return None;
+    }
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) == ENDING && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
+            let p = s.gpu.load(Ordering::Relaxed);
+            if !p.is_null() {
+                // SAFETY: the slot's `Ga10xGpu`, which teardown drops only after `vid_area_ending` returned and
+                // `nv_rs_uvm_gpu_unpublished` waited for the invalidations that got it.
+                let g = unsafe { &mut *p };
+                return (!g.mem.hw_gone()).then_some(g);
+            }
+        }
+    }
+    None
+}
+
 /// The GA10x GPU `gpu_id`, once published.
 pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     for s in SLOTS.iter() {
@@ -6028,6 +6072,17 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
         }
     }
     None
+}
+
+/// Whether `gpu_id` is published, as [`get`] finds it: false from the moment its end begins (`ENDING`, before its
+/// video memory and its record go), so a caller learns that without taking a reference to the record.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn published(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|s| {
+        s.state.load(Ordering::Acquire) == ACTIVE
+            && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+            && !s.gpu.load(Ordering::Relaxed).is_null()
+    })
 }
 
 /// A new RUSD session for `gpu_id`: its buffer was just linked to a GSP-RM, whose values replace any earlier ones.
@@ -6688,9 +6743,29 @@ fn publish_heap_locked(
             g.mem.has_display
                 && GspFirmwareChipFamily::from_boot_id(&g.boot_id()) == GspFirmwareChipFamily::Gb20y
         });
+        // The static 1:1 BAR1 window covers `[0, bar1_mapped)`; when it is smaller than the
+        // framebuffer, client allocations below it are CPU-mappable through BAR1 and those
+        // above it are not. With dynamic BAR1 active the whole heap is remappable, so no
+        // placement limit is published (see `Table::set_bar1_mappable_end`).
+        let bar1_mappable_end = if !g.dyn_bar1.is_active()
+            && g.mem.bar1_mapped != 0
+            && g.mem.bar1_mapped < g.mem.info.fb_length
+        {
+            g.mem.bar1_mapped
+        } else {
+            0
+        };
         unsafe {
             crate::rmapi_node::ga10x_facts(
-                gpu_id, base, last, uuid, mobile, display, gcx, vbios,
+                gpu_id,
+                base,
+                last,
+                uuid,
+                mobile,
+                display,
+                gcx,
+                vbios,
+                bar1_mappable_end,
             )
         };
         start_client_heap_scrub(gpu_id, g, base, last);
@@ -6855,7 +6930,7 @@ fn end_with_restore(
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
+            vid_area_ending(gpu_id);
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
             // an HMM invalidation that got `p` before is done with it before it goes
             unsafe { nv_rs_uvm_gpu_unpublished(gpu_id) };
@@ -6978,7 +7053,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
+            vid_area_ending(gpu_id);
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
             // an HMM invalidation that got `p` before is done with it before it goes
             unsafe { nv_rs_uvm_gpu_unpublished(gpu_id) };
@@ -7162,6 +7237,14 @@ pub(crate) fn set_gsp_slot_for_test(gpu_id: u32, clean_stop: bool) {
     slot.pending_hbm_baseline.store(0, Ordering::Relaxed);
     slot.state
         .store(if clean_stop { FREE } else { ENDING }, Ordering::Release);
+}
+
+/// A slot whose teardown did not confirm that the GPU's DMA stopped.
+#[cfg(test)]
+pub(crate) fn set_leaked_slot_for_test(gpu_id: u32) {
+    set_gsp_slot_for_test(gpu_id, false);
+    SLOTS[0].dma_leaked.store(true, Ordering::Relaxed);
+    SLOTS[0].state.store(QUARANTINED, Ordering::Release);
 }
 
 #[cfg(test)]

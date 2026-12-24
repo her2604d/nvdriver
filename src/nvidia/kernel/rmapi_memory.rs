@@ -102,6 +102,8 @@ unsafe extern "C" {
     ) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_revoke_bar1_cookie(gpu_id: u32, bar1_cookie: u64);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_current_euid() -> u32;
     fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, length: u64, address: *mut u64)
         -> u32;
     fn nv_rs_rmapi_os_kernel_map_register(
@@ -544,6 +546,18 @@ fn map_video_user_hybrid(
 }
 
 impl OsMemory for KernelOs {
+    fn current_euid(&self) -> u32 {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            // SAFETY: takes no arguments and only reads the current task's credentials.
+            unsafe { nv_rs_current_euid() }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            nv_rs_core::rmapi::server::NO_EUID
+        }
+    }
+
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)

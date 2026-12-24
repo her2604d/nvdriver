@@ -29,6 +29,8 @@ FUNCTIONS = [
     "pmu_exec_unit_grp_rpc",
     "pmu_exec_volt_grp_rpc",
     "runtime_pmu_therm_load",
+    "pmu_fan_session_open",
+    "pmu_fan_group_set",
     "pmu_surface_at",
     "pmu_read_claimed_surface",
     "runtime_pmu_volt_rail_status",
@@ -52,6 +54,7 @@ def extract_production(bringup_path: Path) -> str:
         body = source[start:end]
         body = body.replace("io.parts.fixed.surface_bytes", "io.surface.len() as u64")
         body = body.replace("crate::clock::", "clock::")
+        body = body.replace("fan_cooler_words(io.registers)", "fan_cooler_words(&mut io.registers)")
         if name == "pmu_read_vid_pwm":
             # The host fixture owns its registers. The kernel PmuIo borrows them.
             body = body.replace("read_vid0_pwm_pair(io.registers)", "read_vid0_pwm_pair(&mut io.registers)")
@@ -70,6 +73,15 @@ def extract_production(bringup_path: Path) -> str:
     start = source.index("    let mut io = PmuIo { registers, parts };\n", start)
     entry = source[source.index("\n", start):source.index("    let state =", start)]
     chunks.append("fn unload_entry(io: &mut PmuIo<'_, '_>) {" + entry + "}")
+    start = source.index("impl fan_cooler::PmuFanIo for PmuIo")
+    identity = "#[allow(unused_unsafe)]\n" + source[start:source.index("\n}", start) + 2]
+    own = "unsafe { &raw const (*self.parts.persist.as_ptr()).transport }"
+    chunks.append(identity.replace(own, "self.state.transport.as_ptr()"))
+    assert "(&raw mut (*place).fan).write(None);" in source
+    start = source.index("struct FanSession {")
+    chunks.append(source[start:source.index("\n}", start) + 2])
+    start = source.index("    if field!(io, fan).is_none() {")
+    chunks.append("fn startup_end(io: &mut PmuIo<'_, '_>) {\n" + source[start:source.index("    if let Some((mask", start)] + "}")
 
     # Reuse the core's BAR2 model to exercise real map/release/claim state.
     bar2 = (bringup_path.parent.parent / "src/gpu/pmu_bar2_tests.rs").read_text(encoding="utf-8")

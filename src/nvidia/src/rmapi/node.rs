@@ -560,15 +560,64 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return false;
         }
         match escape {
-            0x2a => !(top.len() >= 12 && server::gsp_forwarder_keeps_host_side(word(top, 8))),
+            0x2a => {
+                top.len() < 12
+                    || !(server::gsp_forwarder_keeps_host_side(word(top, 8))
+                        || self.refuses_rc_error_info(
+                            caller.admin || caller.is_kernel(),
+                            word(top, 0),
+                            word(top, 8),
+                            // not known on this route
+                            || false,
+                        ))
+            }
             0x34 => {
-                top.len() >= 20
-                    && self
-                        .server
-                        .may_dup_from(caller, word(top, 0), word(top, 12), word(top, 16))
+                top.len() >= 20 && {
+                    let (dst, parent) = (word(top, 0), word(top, 4));
+                    let (src, object) = (word(top, 12), word(top, 16));
+                    let same_device = self.dup_same_device(dst, parent, src, object);
+                    self.server
+                        .may_dup_from_device(caller, dst, src, object, same_device)
+                }
             }
             _ => true,
         }
+    }
+
+    /// Whether stock refuses `cmd` to this caller before it asks GSP-RM: a read of the RC error list
+    /// (`kernel_rc::is_error_info_control`) by neither an administrator nor, with MIG on, a client with the MIG
+    /// monitor capability. `mig_on` is asked only for such a client.
+    pub fn refuses_rc_error_info(
+        &self,
+        admin: bool,
+        client: u32,
+        cmd: u32,
+        mig_on: impl FnOnce() -> bool,
+    ) -> bool {
+        crate::rmapi::providers::kernel_rc::is_error_info_control(cmd)
+            && !admin
+            && !(self.classes.client_has_smc_monitor(client) && mig_on())
+    }
+
+    /// The RS_SHARE_TYPE_GPU test of a dup (`gpuresShareCallback_IMPL`, gpu_resource.c:285-321): the destination
+    /// parent is a device or under one, the source is under a device (the source itself is not its own ancestor,
+    /// `refFindAncestorOfType`), and both are the same device instance, which is one GPU here.
+    fn dup_same_device(
+        &self,
+        dst_client: u32,
+        dst_parent: u32,
+        src_client: u32,
+        src_handle: u32,
+    ) -> bool {
+        let Some(parent_device) = self.classes.ancestor_device(dst_client, dst_parent) else {
+            return false;
+        };
+        let Some(src) = self.classes.find(src_client, src_handle) else {
+            return false;
+        };
+        self.classes
+            .ancestor_device(src_client, src.parent)
+            .is_some_and(|device| device.gpu_id != 0 && device.gpu_id == parent_device.gpu_id)
     }
 
     /// The UVM bridge for stock `nvidia-uvm.ko` names an RM object by handle only: stock passes no control file
@@ -1471,11 +1520,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // failures preserve stock `serverCopyResource` status ordering even when tables
         // are full (`rs_server.c:1701-1729`).
         let dst_parent_in_classes = self.classes.find(dst_client, dst_parent).is_some();
+        let same_device = self.dup_same_device(dst_client, dst_parent, src_client, src_handle);
         let validated = match self.server.validate_dup(
             caller,
             dst_client,
             dst_parent,
             dst_parent_in_classes,
+            same_device,
             src_client,
             src_handle,
         ) {
@@ -1592,9 +1643,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         )
     }
 
+    /// `NV_ESC_RM_MAP_MEMORY` for a caller of any userspace version: the 580 answer, and for an R620+
+    /// caller the reply flags without the 580 caching-type field (`memory::map_flags_returned_r620`).
+    ///
+    /// The reply layout follows the issuing file's explicit negotiation (`file_owner` first, then a
+    /// registered target's); an unnegotiated caller keeps the 580 answer, whatever another file of the
+    /// same process negotiated.
+    fn map_memory(
+        &mut self,
+        os: &mut dyn OsMemory,
+        caller: &Caller,
+        file_owner: u64,
+        top: &mut [u8],
+    ) -> NvStatus {
+        let sent = word(top, 44);
+        let result = self.map_memory_580(os, caller, top);
+        if self.userspace_from_r620_for(file_owner, caller.owner) {
+            set_word(
+                top,
+                44,
+                memory::map_flags_returned_r620(word(top, 44), sent),
+            );
+        }
+        result
+    }
+
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then
     /// `rm_create_mmap_context` `_nv054155rm`. The reply holds the address and the flags.
-    fn map_memory(&mut self, os: &mut dyn OsMemory, caller: &Caller, top: &mut [u8]) -> NvStatus {
+    fn map_memory_580(
+        &mut self,
+        os: &mut dyn OsMemory,
+        caller: &Caller,
+        top: &mut [u8],
+    ) -> NvStatus {
         let (client, device, handle) = (word(top, 0), word(top, 4), word(top, 8));
         let (mut offset, mut length) = (quad(top, 16), quad(top, 24));
         let is_kernel = caller.is_kernel();
@@ -5010,7 +5091,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             escape::RM_DUP_OBJECT => self.dup_object(os, engine, caller, top),
             escape::RM_SHARE => self.share_object(caller, top),
-            escape::RM_MAP_MEMORY => self.map_memory(os, caller, top),
+            escape::RM_MAP_MEMORY => self.map_memory(os, caller, file_owner, top),
             escape::RM_UNMAP_MEMORY => self.unmap_memory(os, caller, top),
             0x57 => self.map_memory_dma(os, engine, caller, top),
             0x58 => self.unmap_memory_dma(os, engine, caller, top),
@@ -5250,7 +5331,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         if request.object != request.client
             && (server::gsp_host_side_control(request.cmd)
-                || crate::rmapi::providers::kernel_rc::is_host_watchdog_control(request.cmd))
+                || crate::rmapi::providers::kernel_rc::is_host_watchdog_control(request.cmd)
+                || crate::rmapi::providers::kernel_rc::is_error_info_control(request.cmd))
             && matches!(
                 self.server.control_plan(caller, request),
                 ControlPlan::Copy(size) if params.len() == size
@@ -7469,6 +7551,32 @@ mod version_negotiation_tests {
         assert!(!node.userspace_from_r620_for_caller(fd3, fd3, 4242, None));
     }
 
+    /// The selection the R620 reply translations rely on (`gsp_route::r620_reply_on_580`, `map_memory`): the issuing
+    /// file's own negotiation decides across a registration to a file of the other version, and a file that never
+    /// negotiated is not R620 even though the driver advertises R620 (`negotiated_major` would say 620).
+    #[test]
+    fn userspace_from_r620_follows_the_issuing_file_never_the_advertised_version() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.85.02");
+        let (r620_fd, r580_fd, quiet_fd) = (0x9201u64, 0x9202u64, 0x9203u64);
+        assert_eq!(
+            run_version_ioctl(&mut node, r620_fd, true, 0, b"620.85.02").0,
+            0
+        );
+        assert_eq!(
+            run_version_ioctl(&mut node, r580_fd, true, 0, b"580.178.04").0,
+            0
+        );
+        assert!(node.userspace_from_r620_for(r620_fd, r580_fd));
+        assert!(!node.userspace_from_r620_for(r580_fd, r620_fd));
+        // an issuing fd that never negotiated takes its registered target's version
+        assert!(node.userspace_from_r620_for(quiet_fd, r620_fd));
+        assert!(!node.userspace_from_r620_for(quiet_fd, r580_fd));
+        // and with no negotiation anywhere it is not R620, while the advertised version is
+        assert_eq!(node.negotiated_major(quiet_fd), Some(620));
+        assert!(!node.userspace_from_r620_for(quiet_fd, quiet_fd));
+    }
+
     #[test]
     fn build_version_0x101_reply_selects_r620_after_probe_fd_close() {
         let mut node: ControlNode<0, 0> = ControlNode::new();
@@ -9152,8 +9260,8 @@ mod version_negotiation_tests {
     #[test]
     fn legacy_gsp_subdevice_watchdog_controls_mirror_into_server_and_release_on_free() {
         use crate::rmapi::gpu::{
-            CMD_RC_DISABLE_WATCHDOG, CMD_RC_ENABLE_WATCHDOG, CMD_RC_GET_WATCHDOG_INFO,
-            CMD_RC_GET_WATCHDOG_TIMEOUT, CMD_RC_RELEASE_WATCHDOG_REQUESTS,
+            CMD_RC_DISABLE_WATCHDOG, CMD_RC_ENABLE_WATCHDOG, CMD_RC_GET_ERROR_COUNT,
+            CMD_RC_GET_ERROR_V2, CMD_RC_GET_WATCHDOG_INFO, CMD_RC_RELEASE_WATCHDOG_REQUESTS,
             CMD_RC_SOFT_DISABLE_WATCHDOG,
         };
 
@@ -9321,18 +9429,34 @@ mod version_negotiation_tests {
         assert!(node.server.resource_meta(client, dev).is_some());
         assert!(node.server.resource_meta(client, sub).is_some());
 
-        let mut timeout = [0u8; 4];
+        // The RC error list is for administrators, also on an object known only from the GSP-RM session. When the
+        // request did not get to GSP-RM, nobody read the list: an administrator gets an error, not an empty list.
+        let mut count = [0xaau8; 4];
         assert_eq!(
-            run_wd_ctrl(
-                &mut node,
-                caller,
-                sub,
-                CMD_RC_GET_WATCHDOG_TIMEOUT,
-                &mut timeout
-            ),
-            status::OK.0
+            run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_ERROR_COUNT, &mut count),
+            status::INSUFFICIENT_PERMISSIONS.0
         );
-        assert_eq!(word(&timeout, 0), 1);
+        assert_eq!(count, [0xaa; 4]);
+        let mut record = [0xaau8; 0x2008];
+        assert_eq!(
+            run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_ERROR_V2, &mut record),
+            status::INSUFFICIENT_PERMISSIONS.0
+        );
+        assert!(record.iter().all(|b| *b == 0xaa));
+        let admin = Caller {
+            admin: true,
+            ..caller
+        };
+        assert_eq!(
+            run_wd_ctrl(&mut node, admin, sub, CMD_RC_GET_ERROR_COUNT, &mut count),
+            status::INVALID_STATE.0
+        );
+        assert_eq!(count, [0xaa; 4]);
+        assert_eq!(
+            run_wd_ctrl(&mut node, admin, sub, CMD_RC_GET_ERROR_V2, &mut record),
+            status::INVALID_STATE.0
+        );
+        assert!(record.iter().all(|b| *b == 0xaa));
 
         assert_eq!(
             run_wd_ctrl(&mut node, caller, sub, CMD_RC_DISABLE_WATCHDOG, &mut []),

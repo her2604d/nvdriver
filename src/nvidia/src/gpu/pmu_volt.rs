@@ -115,6 +115,20 @@ pub const fn clamp_safe_volt_uv(uv: u32) -> u32 {
     }
 }
 
+/// The voltage the card applies for an explicit `v100_p0_volt_uv`: the next multiple of
+/// [`VOLT_STEP_UV`]. The PMU rounds a requested voltage up to a whole PWM count (measured on a
+/// Tesla V100: 808,000 and 812,000 uV both give duty `0x52` = 812,500 uV), so the PWM
+/// can never show a target between two counts. `0` (automatic) stays `0`.
+#[inline]
+pub const fn override_volt_uv(uv: u32) -> u32 {
+    let capped = if uv > MAX_SAFE_VOLT_UV {
+        MAX_SAFE_VOLT_UV
+    } else {
+        uv
+    };
+    capped.next_multiple_of(VOLT_STEP_UV)
+}
+
 /// Calibrated GV100 (Tesla V100-SXM2) target LOGIC rail voltage (uV) for a given GPC NDIV
 /// under rigid open-loop `SW_OVERRIDE_NDIV` (no hardware NAFLL ADC/LUT `di/dt` droop
 /// scaling), anchored to live stock `580.196.07` (`0x2080b202`) V/F telemetry and validated
@@ -2259,6 +2273,24 @@ mod verified_readback_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn override_is_rounded_up_to_a_whole_pwm_count() {
+        for (requested, applied) in [
+            (0, 0),
+            (800_000, 800_000),
+            (800_001, 806_250),
+            (806_250, 806_250),
+            (808_000, 812_500),
+            (812_000, 812_500),
+            (812_500, 812_500),
+            (1_049_999, MAX_SAFE_VOLT_UV),
+            (MAX_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV),
+            (u32::MAX, MAX_SAFE_VOLT_UV),
+        ] {
+            assert_eq!(override_volt_uv(requested), applied, "{requested}");
+        }
+    }
 
     #[test]
     fn voltage_clamps_and_vf_curve_are_safe() {

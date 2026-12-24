@@ -622,6 +622,13 @@ fn gsp_forwarding_needs_the_callers_own_client() {
         ..CALLER
     };
     assert!(!node.gsp_forward_allowed(&admin, 0x2a, &control(theirs)));
+    // Stock's CPU-RM asks GSP-RM for its RC error list only for an administrator or, with MIG in use, a client with
+    // the MIG monitor capability. This route does not know the MIG state, so only an administrator passes here.
+    for cmd in [0x2080_2205, 0x2080_2213] {
+        let top = escape_top(&[mine, 0xcaf0_0001, cmd, 0, 0, 0, 0, 0]);
+        assert!(!node.gsp_forward_allowed(&CALLER, 0x2a, &top));
+        assert!(node.gsp_forward_allowed(&admin, 0x2a, &top));
+    }
     for escape in [0x29, 0x2b, 0x57] {
         let top = escape_top(&[theirs, theirs, 0x1000, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(!node.gsp_forward_allowed(&CALLER, escape, &top));
@@ -1031,7 +1038,8 @@ fn may_share_follows_the_dup_share_policy() {
         status::OK
     );
     assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x201));
-    // RS_SHARE_TYPE_SMC_PARTITION (5) is not a PID share: nvidia_rs does not evaluate the type, so it grants nothing
+    // RS_SHARE_TYPE_SMC_PARTITION (5) is not a PID share: without MIG it grants what a GPU policy does, a dup under
+    // the source's device (gpu_resource.c:190-198), and `may_share` has no destination parent
     assert_eq!(
         server.share_resource(&CALLER, root, 0x200, 7, 5, 0, ACCESS_DUP_OBJECT),
         status::OK
@@ -1150,7 +1158,11 @@ fn internal_client_handles_are_reserved() {
         let st = server.alloc(&CALLER, &mut request, false, &mut [], objects);
         (st, request.new)
     };
-    for reserved in [INTERNAL_CLIENT_GOLDEN, INTERNAL_CLIENT_MODESET_VRAM] {
+    for reserved in [
+        INTERNAL_CLIENT_GOLDEN,
+        INTERNAL_CLIENT_MODESET_VRAM,
+        INTERNAL_CLIENT_HMM_VRAM,
+    ] {
         assert_eq!(
             alloc(&mut server, &mut objects, reserved).0,
             status::INSERT_DUPLICATE_NAME,
@@ -1844,9 +1856,11 @@ fn an_inherited_require_withholds_the_rights_of_the_inherited_grants() {
     assert_eq!(inherit(&mut server, &mut objects, 0, 1, 0), status::OK);
     assert!(server.may_dup_from(&stranger, allowed, root, 0x101));
     assert!(server.may_dup_from(&stranger, other, root, 0x101));
-    // a REQUIRE of a type this server does not evaluate (RS_SHARE_TYPE_GPU) admits no one through the list
+    // a RS_SHARE_TYPE_GPU REQUIRE on a GpuResource (the subdevice) is met only by a dup under its device
+    // (gpu_resource.c:285-321), and `may_dup_from` names no destination parent
     assert_eq!(inherit(&mut server, &mut objects, 0, 6, 6), status::OK);
     assert!(!server.may_dup_from(&stranger, allowed, root, 0x101));
+    assert!(server.may_dup_from_device(&stranger, allowed, root, 0x101, true));
     // the owner's own right does not come from the list
     assert!(server.may_dup_from(&owner, other, root, 0x101));
     // a plain allow starts the list over; a composed REQUIRE naming one client keeps the dup right from every other
@@ -2825,6 +2839,27 @@ fn a_share_list_stops_at_sixteen_policies_and_a_refusal_changes_nothing() {
     assert!(!server.may_dup_from(&stranger, clients[1], root, 0x200));
 }
 
+/// A plain share clears the resource's own list before it inserts (`clientShareResource_IMPL`: `listClear`, then
+/// `rsShareListInsert`), so replacing a policy reuses its slot and allocates nothing more.
+#[test]
+fn a_replacing_share_reuses_the_slot_of_the_list_it_clears() {
+    let (mut server, _objects, owner, root, b, c, stranger) = share_fixture();
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, b, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    let slots = server.share_policy_slots();
+    for dst in [c, b, c] {
+        assert_eq!(
+            server.share_resource(&owner, root, 0x101, dst, 3, 0, ACCESS_DUP_OBJECT),
+            status::OK
+        );
+        assert_eq!(server.share_policy_slots(), slots);
+        assert!(server.may_dup_from(&stranger, dst, root, 0x101));
+        assert!(!server.may_dup_from(&stranger, if dst == b { c } else { b }, root, 0x101));
+    }
+}
+
 /// The share list of a freed resource goes with it: an object that later takes its handle (and slot) is not shared.
 #[test]
 fn a_freed_resource_takes_its_share_list_along() {
@@ -2951,4 +2986,200 @@ fn an_object_uses_one_active_share_list() {
     assert!(server
         .share_list(root)
         .is_some_and(|l| l.entries().count() == 1));
+}
+
+/// Objects that give every client they create the OS security token of effective uid `.1` (`osGetSecurityToken`).
+struct WithEuid(AnyClass, u32);
+impl Objects for WithEuid {
+    fn construct(
+        &mut self,
+        object: &ObjectRef,
+        descriptor: &'static ResourceDescriptor,
+        params: &mut [u8],
+        scope: &Scope,
+    ) -> NvStatus {
+        self.0.construct(object, descriptor, params, scope)
+    }
+    fn destruct(&mut self, object: &ObjectRef) {
+        self.0.destruct(object);
+    }
+    fn control(
+        &mut self,
+        object: &ObjectRef,
+        method: &ControlMethod,
+        params: &mut [u8],
+    ) -> NvStatus {
+        self.0.control(object, method, params)
+    }
+    fn caller_euid(&self) -> u32 {
+        self.1
+    }
+}
+
+fn with_euid(euid: u32) -> WithEuid {
+    WithEuid(
+        AnyClass {
+            destroyed: Vec::new(),
+        },
+        euid,
+    )
+}
+
+fn client_of<O: Objects>(server: &mut Server<4, 64>, objects: &mut O, who: &Caller) -> u32 {
+    let (st, root) = alloc_as(server, objects, who, (0, 0, 0, 0x41), &mut []);
+    assert_eq!(st, status::OK);
+    root
+}
+
+// RS_SHARE_TYPE_PID compares the processes that created the source and the destination client
+// (`cliresShareCallback_IMPL`, client_resource.c:217-231), not the calling one: a file passed to another process
+// keeps the client it created, and with it the client's process. With no destination client (a kernel one) the
+// calling process counts.
+#[test]
+fn a_pid_policy_compares_the_processes_that_created_the_two_clients() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let creator = Caller {
+        owner: 7,
+        pid: 200,
+        ..CALLER
+    };
+    let src = subdevice_tree(&mut server, &mut objects, &creator);
+    let passed = Caller {
+        owner: 8,
+        pid: 200,
+        ..CALLER
+    };
+    let dst = client_of(&mut server, &mut objects, &passed);
+    let receiver = Caller { pid: 300, ..passed };
+    let own = client_of(&mut server, &mut objects, &receiver);
+    // the server's default list: one PID policy of the dup right (sharing.c:346-353)
+    assert!(server.may_dup_from(&receiver, dst, src, 0x101));
+    assert!(!server.may_dup_from(&receiver, own, src, 0x101));
+    assert_eq!(
+        server.may_share(&receiver, src, 0x101),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+}
+
+// RS_SHARE_TYPE_OS_SECURITY_TOKEN matches a destination client whose token has the source token's effective uid or
+// process (`osValidateClientTokens`, os.c:3907-3931); a client with no token matches nothing.
+#[test]
+fn an_os_security_token_policy_matches_the_uid_or_the_process_of_the_token() {
+    let mut server = Server::<4, 64>::new();
+    let creator = Caller {
+        owner: 7,
+        pid: 200,
+        ..CALLER
+    };
+    let src = subdevice_tree(&mut server, &mut with_euid(1000), &creator);
+    let stranger = Caller {
+        owner: 9,
+        pid: 300,
+        ..CALLER
+    };
+    let same_user = client_of(&mut server, &mut with_euid(1000), &stranger);
+    let other_user = client_of(&mut server, &mut with_euid(1001), &stranger);
+    let no_token = client_of(&mut server, &mut with_euid(NO_EUID), &stranger);
+    // a plain share leaves the token policy alone on the subdevice
+    assert_eq!(
+        server.share_resource(&creator, src, 0x101, 0, 2, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, same_user, src, 0x101));
+    assert!(!server.may_dup_from(&stranger, other_user, src, 0x101));
+    assert!(!server.may_dup_from(&stranger, no_token, src, 0x101));
+    // a kernel destination compares with the calling process's token: its process, here
+    assert_eq!(
+        server.may_share(&stranger, src, 0x101),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // the creator's process, from another file: matched by the process, for a kernel destination too
+    let same_process = Caller {
+        owner: 9,
+        pid: 200,
+        ..CALLER
+    };
+    assert!(server.may_share(&same_process, src, 0x101).is_ok());
+    // and with another known euid
+    let mut server = Server::<4, 64>::new();
+    let src = subdevice_tree(&mut server, &mut with_euid(1000), &creator);
+    assert_eq!(
+        server.share_resource(&creator, src, 0x101, 0, 2, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    let same_process_client = client_of(&mut server, &mut with_euid(1001), &same_process);
+    assert!(server.may_dup_from(&stranger, same_process_client, src, 0x101));
+}
+
+// SMC_PARTITION and GPU policies follow the class of the shared object: a REQUIRE is met by one that is no
+// GpuResource (resource.c:116-129); on a GpuResource, GPU matches a dup under the source's device, and with MIG not in
+// use a SMC_PARTITION REQUIRE is met while any other SMC_PARTITION policy is a GPU one (gpu_resource.c:190-321).
+#[test]
+fn gpu_and_smc_partition_policies_follow_the_class_of_the_object() {
+    let (mut server, mut objects, owner, root, b, _c, stranger) = share_fixture();
+    // a context DMA (0x2) is an RmResource and no GpuResource; the subdevice (0x101) is a GpuResource
+    let size = resources::parameter_size(0x2, true).unwrap() as usize;
+    let mut params = std::vec![0u8; size];
+    assert_eq!(
+        alloc_as(
+            &mut server,
+            &mut objects,
+            &owner,
+            (root, 0x100, 0x200, 0x2),
+            &mut params
+        )
+        .0,
+        status::OK
+    );
+    let on_client = |server: &mut Server<4, 64>, kind: u16, action: u16| {
+        server.share_resource(&owner, root, root, 0, kind, action, ACCESS_DUP_OBJECT)
+    };
+    let dup = |server: &Server<4, 64>, object: u32, same_device: bool| {
+        server.may_dup_from_device(&stranger, b, root, object, same_device)
+    };
+    for kind in [5, 6] {
+        // an ALL grant with a REQUIRE of the type composed on
+        assert_eq!(on_client(&mut server, 1, 0), status::OK);
+        assert_eq!(on_client(&mut server, kind, 6), status::OK);
+        assert!(dup(&server, 0x200, false), "{kind}");
+        assert_eq!(dup(&server, 0x101, false), kind == 5, "{kind}");
+        assert!(dup(&server, 0x101, true), "{kind}");
+        // the type as a grant
+        assert_eq!(on_client(&mut server, kind, 0), status::OK);
+        assert!(!dup(&server, 0x200, true), "{kind}");
+        assert!(!dup(&server, 0x101, false), "{kind}");
+        assert!(dup(&server, 0x101, true), "{kind}");
+    }
+}
+
+// The NVOC id of an object is stored from the R580 descriptors under every interface, so its class is read from the
+// R580 ancestry with a driver profile active too: 0x85b6 (0x11fe08), a GpuResource the profile's table does not name.
+#[test]
+fn a_gpu_policy_reads_the_class_of_the_object_from_the_stored_descriptor_under_a_profile() {
+    use crate::rmapi::abi;
+    let (mut server, mut objects, owner, root, b, _c, stranger) = share_fixture();
+    assert_eq!(
+        alloc_as(
+            &mut server,
+            &mut objects,
+            &owner,
+            (root, 0x101, 0x300, 0x85b6),
+            &mut []
+        )
+        .0,
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, root, 0, 6, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    abi::set_thread_override(Some(abi::Abi::Gmc));
+    let same = server.may_dup_from_device(&stranger, b, root, 0x300, true);
+    let other = server.may_dup_from_device(&stranger, b, root, 0x300, false);
+    abi::set_thread_override(None);
+    assert!(same);
+    assert!(!other);
 }

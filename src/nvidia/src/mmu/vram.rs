@@ -3,6 +3,8 @@
 //! Owning an arena does not initialize DRAM, scrub VPR, stop engines, or remove
 //! OS framebuffer users. A kernel supplier must prove those before admission.
 use super::pramin::Registers;
+use crate::gpu::legacy_hal::chip::ChipId;
+use crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES;
 use core::{
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
@@ -515,9 +517,60 @@ pub const fn gv100_vram_window_with_reserve(vram_usable: u64, reserve_mb: u32) -
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// The retired 4 KiB pages of one GPU, which the runtime window goes around (stock divergence SD-125).
+pub struct RetiredPages {
+    count: usize,
+    pages: [u64; INFOROM_PBL_MAX_ENTRIES],
+}
+
+impl RetiredPages {
+    pub const EMPTY: Self = Self {
+        count: 0,
+        pages: [0; INFOROM_PBL_MAX_ENTRIES],
+    };
+
+    /// Takes the pages of `gpu` from the `(gpu, address)` list of the client heap
+    /// (`rmapi::memory::Table::retired_pages`), which holds at most as many per GPU as fit here.
+    pub fn load(&mut self, gpu: u32, list: &[(u32, u64)]) {
+        self.count = 0;
+        for &(_, page) in list.iter().filter(|entry| entry.0 == gpu) {
+            if let Some(slot) = self.pages.get_mut(self.count) {
+                *slot = page;
+                self.count += 1;
+            }
+        }
+    }
+
+    /// The highest `align`ed block of `bytes` below `cursor` without a retired page, or `None` if
+    /// it would start below `floor`. `align` is a power of two.
+    pub fn block_below(&self, cursor: u64, bytes: u64, align: u64, floor: u64) -> Option<u64> {
+        let mut top = cursor;
+        loop {
+            let base = top.checked_sub(bytes)? & !(align - 1);
+            if base < floor {
+                return None;
+            }
+            let hit = |&&page: &&u64| page < base + bytes && base < page + 0x1000;
+            match self.pages[..self.count].iter().find(hit) {
+                // The page starts below `top`, so every round goes further down.
+                Some(&page) => top = page,
+                None => return Some(base),
+            }
+        }
+    }
+}
+
 /// Top-of-VRAM reservation stock 580.196.11 takes on a 6 GiB GP106 P106-090: stock CUDA
 /// `total_mem` / RM `FB_GET_INFO_V2` `HEAP_SIZE` is 6,362,824,704 B = 6 GiB - 0x04bf_0000 [O].
 pub const STOCK_GP106_6G_RESERVED_BYTES: u64 = 0x04bf_0000;
+
+/// The same on an 8 GiB GM107: stock 580.178.04 CUDA `total_mem` is 8,515,158,016 B on all four
+/// dies of a Tesla M10 [O].
+pub const STOCK_GM107_8G_RESERVED_BYTES: u64 = 0x0475_0000;
+
+/// The same on a 4 GiB GM107: stock CUDA `total_mem` is 4,231,266,304 B on a Quadro K1200
+/// (580.178.04) and on a Quadro M2000M (580.196.07, #1381) [O].
+pub const STOCK_GM107_4G_RESERVED_BYTES: u64 = 0x03cc_0000;
 
 /// Legacy top guard: the topmost bytes below `vram_bytes` that the internal downward
 /// allocator never uses (placement/PMU/WPR surfaces).
@@ -534,13 +587,21 @@ pub const LEGACY_INTERNAL_WINDOW_MIN_BYTES: u64 = 48 * 1024 * 1024;
 
 /// Top-of-VRAM internal reserve for [`legacy_vram_window`] on boards at or above 512 MiB.
 ///
-/// A 6 GiB framebuffer uses the stock-observed GP106 reserve ([`STOCK_GP106_6G_RESERVED_BYTES`])
-/// so `total_mem` matches stock instead of losing the 512 MiB heuristic cap. Other sizes keep
-/// the `min(total / 8, 512 MiB)` heuristic until stock measurements exist for them.
+/// Uses the stock figure where one was measured, so `total_mem` matches stock instead of losing the
+/// 512 MiB heuristic cap: a 6 GiB framebuffer ([`STOCK_GP106_6G_RESERVED_BYTES`]) and a GM107 with
+/// 8 or 4 GiB ([`STOCK_GM107_8G_RESERVED_BYTES`], [`STOCK_GM107_4G_RESERVED_BYTES`]). The rest keep
+/// `min(total / 8, 512 MiB)` until stock measurements exist for them. Stock's figure follows the
+/// chip as well as the size, so a size measured on one chip says nothing about another.
 #[inline]
-pub const fn legacy_internal_reserve_bytes(vram_bytes: u64) -> u64 {
-    if vram_bytes == 6 * 1024 * 1024 * 1024 {
+pub const fn legacy_internal_reserve_bytes(chip: ChipId, vram_bytes: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    let gm107 = matches!(chip, ChipId::Gm107);
+    if vram_bytes == 6 * GIB {
         STOCK_GP106_6G_RESERVED_BYTES
+    } else if gm107 && vram_bytes == 8 * GIB {
+        STOCK_GM107_8G_RESERVED_BYTES
+    } else if gm107 && vram_bytes == 4 * GIB {
+        STOCK_GM107_4G_RESERVED_BYTES
     } else if vram_bytes / 8 < 512 * 1024 * 1024 {
         (vram_bytes / 8) & !0xfff
     } else {
@@ -551,16 +612,16 @@ pub const fn legacy_internal_reserve_bytes(vram_bytes: u64) -> u64 {
 /// Computes `(vram_cursor, vram_floor, video_last)` for Maxwell/Pascal legacy pre-GSP GPUs:
 /// - `vram_bytes == 0` (unprobed fallback): assumes 16 GiB (`0x4_0000_0000`).
 /// - `vram_bytes >= 512 MiB`: reserves [`legacy_internal_reserve_bytes`] at top (the stock
-///   `0x04bf_0000` on 6 GiB GP106, otherwise `min(total / 8, 512 MiB)`), with a top guard
+///   figure where measured, otherwise `min(total / 8, 512 MiB)`), with a top guard
 ///   capped at [`LEGACY_TOP_GUARD_BYTES`] so `[vram_floor, vram_cursor)` is at least
-///   [`LEGACY_INTERNAL_WINDOW_MIN_BYTES`] wide. The stock 6 GiB reserve is smaller than a
+///   [`LEGACY_INTERNAL_WINDOW_MIN_BYTES`] wide. The stock figures are smaller than a
 ///   48 MiB guard plus that window, so the guard shrinks inside the published reserve instead
 ///   of starving internal allocations; `vram_floor` (the reported heap end) is unchanged.
 /// - `0 < vram_bytes < 512 MiB` (small `vram_limit_mb` / `vram_limit_map` clamp): scales the
 ///   reserved region (`total / 8`) and top guard (`reserved / 4`) strictly inside `[0, vram_bytes)`
 ///   so `video_last < vram_floor <= vram_cursor <= vram_bytes` always holds.
 #[inline]
-pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
+pub const fn legacy_vram_window(chip: ChipId, vram_bytes: u64) -> (u64, u64, u64) {
     if vram_bytes == 0 {
         let top = 16 * 1024 * 1024 * 1024u64;
         let floor = top - 512 * 1024 * 1024;
@@ -568,7 +629,7 @@ pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
         return (cursor, floor, floor - 1);
     }
     if vram_bytes >= 512 * 1024 * 1024 {
-        let reserved = legacy_internal_reserve_bytes(vram_bytes);
+        let reserved = legacy_internal_reserve_bytes(chip, vram_bytes);
         let floor = vram_bytes.saturating_sub(reserved);
         let mut guard = reserved.saturating_sub(LEGACY_INTERNAL_WINDOW_MIN_BYTES);
         if guard > LEGACY_TOP_GUARD_BYTES {
@@ -617,10 +678,8 @@ pub const TESLA_M60_PCI_DEVICE: u16 = 0x13f2;
 /// PCI device ID of the Tesla P40 (GP102GL, 24576 MiB raw; [O] stock `memory.total` 23040 MiB with ECC on).
 pub const TESLA_P40_PCI_DEVICE: u16 = 0x1b38;
 
-/// Boards whose physical framebuffer differs from the synthetic 16 GiB fallback and therefore must
-/// never be admitted on that fallback: GP100 (cold CSTATUS), Tesla M60 (8 GiB: the fallback would
-/// publish 2x the physical DRAM, so the allocator would hand out addresses with nothing behind them)
-/// and Tesla P40 (24 GiB: the fallback would silently drop a third of the board).
+/// Boards that are refused without a measured size in the diagnostic mode (`runtime_engines=0`)
+/// too. The runtime refuses every legacy board without one ([`legacy_runtime_capacity`]).
 pub const fn legacy_requires_physical_probe(
     chip: crate::gpu::legacy_hal::chip::ChipId,
     pci_device: u16,
@@ -632,154 +691,155 @@ pub const fn legacy_requires_physical_probe(
         || (matches!(chip, ChipId::Gp102) && pci_device == TESLA_P40_PCI_DEVICE)
 }
 
-/// Admit a measured legacy capacity before applying an administrative limit.
+/// The framebuffer size a legacy board starts with, or `-EIO` when no usable size was measured.
 ///
-/// A cold GP100 (CSTATUS not yet established by DEVINIT) must never have the
-/// synthetic 16 GiB fallback published as its framebuffer size, so GP100 is
-/// admitted only with a physical probe of at least 256 MiB. The same gate applies
-/// to the Tesla M60 and Tesla P40 ([`legacy_requires_physical_probe`]). The configured
-/// `vram_limit_mb`/`vram_limit_map` clamp is applied after admission, so a
-/// probed 16 GiB board with a small administrative limit stays admitted and
-/// is clamped, never rejected. Other chips keep the historical fallback.
+/// A board that nothing POSTed has no size to read (Pascal `0x100ce0` is 0). The runtime then does
+/// not start (stock divergence SD-130: stock initializes the board itself), because any size chosen
+/// here would hand out memory that does not exist (#1139). No supported legacy board has less than
+/// 256 MiB, so a smaller reading is not a size either. The `vram_limit_mb`/`vram_limit_map` clamp
+/// comes after this check: it never refuses a board.
+///
+/// `Ok(None)` comes only with `runtime` false: the diagnostic stages use no size, and a cold board
+/// may go through them, except the boards of [`legacy_requires_physical_probe`].
 pub fn legacy_runtime_capacity(
     chip: crate::gpu::legacy_hal::chip::ChipId,
     pci_device: u16,
-    probed: bool,
-    bytes: u64,
+    measured: Option<u64>,
     limit_mb: u32,
-) -> Option<u64> {
-    if legacy_requires_physical_probe(chip, pci_device) && (!probed || bytes < 256 << 20) {
-        return None;
+    runtime: bool,
+) -> Result<Option<u64>, i32> {
+    match measured.filter(|&bytes| bytes >= 256 << 20) {
+        Some(bytes) => Ok(Some(clamp_vram_bytes(bytes, limit_mb))),
+        None if runtime || legacy_requires_physical_probe(chip, pci_device) => Err(-5),
+        None => Ok(None),
     }
-    let raw = if bytes < 256 << 20 { 16 << 30 } else { bytes };
-    Some(clamp_vram_bytes(raw, limit_mb))
 }
 
+/// NUL-terminated `dev_err` text for a board that [`legacy_runtime_capacity`] refuses.
+/// `cold_post_option` is the state of `pascal_cold_post_unverified`: the text names the option
+/// only where it can help.
+pub const fn no_vram_size_log(
+    chip: crate::gpu::legacy_hal::chip::ChipId,
+    pci_device: u16,
+    cold_post_option: bool,
+) -> &'static [u8] {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    if matches!(
+        chip,
+        ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108
+    ) && !cold_post_option
+        && !crate::gpu::vbios_devinit::is_gtx_1080(pci_device)
+    {
+        b"GPU not started: its memory size cannot be measured; if the system firmware did not initialize this card, see pascal_cold_post_unverified in docs/MODULE_PARAMETERS.md\0"
+    } else {
+        b"GPU not started: its memory size cannot be measured; the system firmware may not have initialized this card\0"
+    }
+}
+
+/// Register values read on hardware: a GTX 1050 with `0x100ce0` = 0 (#1833) and a cold GP106M
+/// (#1139) are the boards that `nvidia-smi` showed with 16384 MiB.
 #[test]
-fn legacy_runtime_requires_physical_gp100_capacity_before_clamping() {
+fn a_legacy_board_without_a_measured_size_does_not_start() {
+    use crate::gpu::chip_arch::ArchFamily::{Maxwell1, Maxwell2, Pascal};
     use crate::gpu::legacy_hal::chip::ChipId::*;
-    assert_eq!(
-        legacy_runtime_capacity(Gp100, 0x15f8, false, 16 << 30, 0),
-        None
-    );
-    assert_eq!(legacy_runtime_capacity(Gp100, 0x15f8, true, 0, 0), None);
-    assert_eq!(
-        legacy_runtime_capacity(Gp100, 0x15f8, true, 128 << 20, 0),
-        None
-    );
-    assert_eq!(
-        legacy_runtime_capacity(Gp100, 0x15f8, true, 16 << 30, 128),
-        Some(128 << 20)
-    );
-    for chip in [Gm200, Gp102, Gp106] {
-        assert_eq!(
-            legacy_runtime_capacity(chip, 0, false, 0, 0),
-            Some(16 << 30)
-        );
-        assert_eq!(
-            legacy_runtime_capacity(chip, 0, true, 8 << 30, 0),
-            Some(8 << 30)
-        );
+    let start = |chip, family, limit_mb, raw: u32| {
+        let read = |reg| (reg == LOCAL_MEMORY_RANGE).then_some(raw);
+        let measured = read_vram_bytes_for_family(family, read);
+        legacy_runtime_capacity(chip, 0, measured, limit_mb, true)
+    };
+    for raw in [0, 0xbadf_1201, u32::MAX] {
+        for chip in [Gm107, Gm108] {
+            assert_eq!(start(chip, Maxwell1, 0, raw), Err(-5), "{raw:#x}");
+        }
+        for chip in [Gm200, Gm204, Gm206] {
+            assert_eq!(start(chip, Maxwell2, 0, raw), Err(-5), "{raw:#x}");
+        }
+        for chip in [Gp100, Gp102, Gp104, Gp106, Gp107, Gp108] {
+            assert_eq!(start(chip, Pascal, 4096, raw), Err(-5), "{raw:#x}");
+        }
+    }
+    for small in [0, 128 << 20] {
+        let started = legacy_runtime_capacity(Gp107, 0x1c81, Some(small), 0, true);
+        assert_eq!(started, Err(-5));
+    }
+    // Initialized boards: the raw register and the size of the board in MiB.
+    for (chip, raw, mib) in [
+        (Gp100, 0x209, 16384),       // Tesla P100
+        (Gp102, 0x2c8, 11264),       // GTX 1080 Ti
+        (Gp102, 0x288, 10240),       // P102-100
+        (Gp102, 0x4000_0309, 23040), // Tesla P40, ECC on
+        (Gp104, 0x208, 8192),        // GTX 1080
+        (Gp106, 0x306, 3072),        // GTX 1060 3GB
+        (Gp107, 0x206, 2048),        // GTX 1050, after its cold POST
+        (Gp107, 0x207, 4096),        // GTX 1050 Ti Mobile
+    ] {
+        let size = |limit_mb| start(chip, Pascal, limit_mb, raw);
+        assert_eq!(size(0), Ok(Some(mib << 20)), "{chip:?} {raw:#x}");
+        // An administrative limit clamps a measured board and never refuses it.
+        assert_eq!(size(128), Ok(Some(128 << 20)), "{chip:?} {raw:#x}");
     }
 }
 
 #[test]
-fn legacy_runtime_never_admits_unprobed_tesla_m60_or_p40_on_the_16_gib_fallback() {
+fn the_diagnostic_mode_goes_on_without_a_size_except_on_the_gated_boards() {
     use crate::gpu::legacy_hal::chip::ChipId::*;
     let (m60, p40) = (TESLA_M60_PCI_DEVICE, TESLA_P40_PCI_DEVICE);
-    // Unprobed or implausibly small probe: refused (the 16 GiB fallback is 2x an M60, 2/3 of a P40).
-    for (chip, dev) in [(Gm204, m60), (Gp102, p40)] {
-        assert_eq!(
-            legacy_runtime_capacity(chip, dev, false, 0, 0),
-            None,
-            "{dev:#x}"
-        );
-        assert_eq!(
-            legacy_runtime_capacity(chip, dev, false, 16 << 30, 0),
-            None,
-            "{dev:#x}"
-        );
-        assert_eq!(
-            legacy_runtime_capacity(chip, dev, true, 0, 0),
-            None,
-            "{dev:#x}"
-        );
-        assert_eq!(
-            legacy_runtime_capacity(chip, dev, true, 128 << 20, 0),
-            None,
-            "{dev:#x}"
-        );
-        assert!(legacy_requires_physical_probe(chip, dev));
+    for measured in [None, Some(0), Some(128 << 20)] {
+        let stages = |chip, dev| legacy_runtime_capacity(chip, dev, measured, 0, false);
+        for (chip, dev) in [(Gk107, 0x0ffd), (Gp100, 0x15f8), (Gm204, m60), (Gp102, p40)] {
+            assert_eq!(stages(chip, dev), Err(-5), "{chip:?}");
+        }
+        for (chip, dev) in [(Gm204, 0x13c2), (Gp102, 0x1b06), (Gp107, 0x1c81)] {
+            assert_eq!(stages(chip, dev), Ok(None), "{chip:?}");
+        }
     }
-    // Probed: admitted at the measured size ([O] stock memory.total), limit clamps after admission.
-    assert_eq!(
-        legacy_runtime_capacity(Gm204, m60, true, 8192 << 20, 0),
-        Some(8192 << 20)
-    );
-    assert_eq!(
-        legacy_runtime_capacity(Gp102, p40, true, 23040 << 20, 0),
-        Some(23040 << 20)
-    );
-    assert_eq!(
-        legacy_runtime_capacity(Gp102, p40, true, 23040 << 20, 4096),
-        Some(4096 << 20)
-    );
-    // Same chips with other device IDs (GTX 970/980, TITAN X Pascal / 1080 Ti) keep the historical fallback.
-    assert_eq!(
-        legacy_runtime_capacity(Gm204, 0x13c2, false, 0, 0),
-        Some(16 << 30)
-    );
-    assert_eq!(
-        legacy_runtime_capacity(Gp102, 0x1b06, false, 0, 0),
-        Some(16 << 30)
-    );
-    // The device match is tied to the chip: a mismatched pair is not gated.
-    assert!(!legacy_requires_physical_probe(Gp104, m60));
-    assert!(!legacy_requires_physical_probe(Gm200, p40));
+    let measured = legacy_runtime_capacity(Gp102, p40, Some(23040 << 20), 4096, false);
+    assert_eq!(measured, Ok(Some(4096 << 20)));
 }
 
-/// Select the raw framebuffer size published to the RM node and UVM.
-///
-/// GP100 sizes arrive already admitted and clamped by the caller and are
-/// passed through unchanged - the synthetic 16 GiB fallback must never
-/// re-promote them. Every other legacy chip keeps the historical fallback
-/// for sizes below 256 MiB.
-pub fn legacy_raw_vram(chip: crate::gpu::legacy_hal::chip::ChipId, bytes: u64) -> u64 {
-    use crate::gpu::legacy_hal::chip::ChipId;
-    if chip == ChipId::Gp100 || chip.is_kepler() || bytes >= 256 << 20 {
-        bytes
-    } else {
-        16 << 30
+/// `adapter_start.rs` is not built for host tests: check in its source that a refused start first
+/// restores the memory clock and the timings that an earlier session changed.
+#[test]
+fn a_refused_start_restores_the_retained_memory_settings() {
+    let code = include_str!("../../kernel/adapter_start.rs");
+    let part = |from: &str, to: &str| {
+        let rest = &code[code.find(from).unwrap()..];
+        &rest[..rest.find(to).unwrap()]
+    };
+    let refusal = part("vram::legacy_runtime_capacity(", "return Err(errno);");
+    assert!(refusal
+        .contains("            restore_retained_memory_baselines(lease, pci, &mut guard);\n"));
+    let restore = part("\nfn restore_retained_memory_baselines(", "\n}\n");
+    for kind in ["gp100_hbm_baseline()", "load_retained_gddr5x_baseline(pci)"] {
+        assert!(restore.contains(kind), "{kind}");
     }
+}
+
+#[test]
+fn the_refusal_names_the_cold_post_option_only_where_it_can_help() {
+    use crate::gpu::legacy_hal::chip::ChipId::*;
+    let names = |chip, device, option| {
+        let text = no_vram_size_log(chip, device, option);
+        assert_eq!(text.iter().position(|&b| b == 0), Some(text.len() - 1));
+        let option = b"pascal_cold_post_unverified";
+        text.windows(option.len()).any(|part| part == option)
+    };
+    assert!(names(Gp107, 0x1c81, false));
+    assert!(names(Gp106, 0x1c20, false));
+    assert!(!names(Gp107, 0x1c81, true)); // already on
+    assert!(!names(Gp104, 0x1b80, false)); // GTX 1080: refused with the option too
+    assert!(!names(Gp102, 0x1b06, false));
+    assert!(!names(Gp100, 0x15f8, false));
+    assert!(!names(Gm204, 0x13c2, false));
 }
 
 /// Legacy USERD-BAR1 initialization eligibility (base semantics).
 ///
 /// The Pascal USERD array is placed in BAR1 only when the size was
-/// physically probed and the clamped size is at least 256 MiB. GP100
-/// capacity admission is a separate gate (see legacy_runtime_capacity);
-/// this predicate is unchanged from the base driver for every legacy chip.
+/// physically probed and the clamped size is at least 256 MiB. Capacity
+/// admission is a separate gate (see legacy_runtime_capacity).
 pub const fn legacy_userd_eligible(probed: bool, clamped_bytes: u64) -> bool {
     probed && clamped_bytes >= 256 << 20
-}
-
-#[test]
-fn legacy_raw_vram_never_re_promotes_an_admitted_gp100_size() {
-    use crate::gpu::legacy_hal::chip::ChipId::*;
-    assert_eq!(legacy_raw_vram(Gp100, 128 << 20), 128 << 20);
-    assert_eq!(legacy_raw_vram(Gp100, 16 << 30), 16 << 30);
-    assert_eq!(legacy_raw_vram(Gp104, 128 << 20), 16 << 30);
-    assert_eq!(legacy_raw_vram(Gp104, 8 << 30), 8 << 30);
-    assert_eq!(legacy_raw_vram(Gm200, 0), 16 << 30);
-    // Kepler is admitted only from a real probe and is never re-promoted.
-    assert_eq!(legacy_raw_vram(Gk107, 128 << 20), 128 << 20);
-    assert_eq!(legacy_raw_vram(Gk107, 0), 0);
-    assert!(legacy_requires_physical_probe(Gk107, 0x0ffd));
-    assert_eq!(legacy_runtime_capacity(Gk107, 0x0ffd, false, 0, 0), None);
-    assert_eq!(
-        legacy_runtime_capacity(Gk107, 0x0ffd, true, 2048 << 20, 0),
-        Some(2048 << 20)
-    );
 }
 
 #[test]
@@ -1065,20 +1125,50 @@ mod tests {
     extern crate std;
     use super::*;
     #[test]
+    fn blocks_go_around_the_retired_pages_and_are_unchanged_without_any() {
+        let mut retired = RetiredPages::EMPTY;
+        // In pages. GPU 7 has 0x9e, 0x98 and 0x97; that of GPU 8 does not count.
+        let at = |page: u64| page << 12;
+        let pages = [(7, 0x9e), (8, 0x9c), (7, 0x98), (7, 0x97)].map(|(gpu, page)| (gpu, at(page)));
+        for (cursor, bytes, align, floor, without, with) in [
+            (0xa0, 1, 1, 0, Some(0x9f), Some(0x9f)),
+            (0x9f, 1, 1, 0, Some(0x9e), Some(0x9d)),
+            (0xa0, 2, 1, 0, Some(0x9e), Some(0x9c)),
+            (0xa0, 6, 1, 0, Some(0x9a), Some(0x91)),
+            (0x9e, 5, 1, 0, Some(0x99), Some(0x99)),
+            (0xa0, 1, 8, 0, Some(0x98), Some(0x90)),
+            (0x99, 1, 1, 0x96, Some(0x98), Some(0x96)),
+            (0x99, 1, 1, 0x97, Some(0x98), None),
+            (0x99, 3, 1, 0x97, None, None),
+            (1, 2, 1, 0, None, None),
+        ] {
+            let (top, floor) = (at(cursor) + 8, at(floor));
+            for (list, expected) in [(&pages[..], with), (&[], without)] {
+                retired.load(7, list);
+                let block = retired.block_below(top, at(bytes), at(align), floor);
+                assert_eq!(block, expected.map(at), "{cursor:#x} {bytes} {align}");
+            }
+        }
+    }
+
+    #[test]
     fn uvm_pma_window_is_disjoint_from_rm_heap_and_internal_pool() {
         const M: u64 = 1 << 20;
         for vram in [
             0u64,
             256 * M,
             1 << 30,
+            4 << 30,
             6 << 30,
+            8 << 30,
             16 << 30,
             32 << 30,
             (32 << 30) - 300 * M,
         ] {
             for (name, (_, floor, video_last)) in [
                 ("gv100", gv100_vram_window(vram)),
-                ("legacy", legacy_vram_window(vram)),
+                ("gp100", legacy_vram_window(ChipId::Gp100, vram)),
+                ("gm107", legacy_vram_window(ChipId::Gm107, vram)),
             ] {
                 let (rm_last, base, limit) = uvm_pma_split(floor, video_last);
                 assert!(rm_last <= video_last, "{name} {vram:#x}: RM heap grew");
@@ -1114,10 +1204,20 @@ mod tests {
     #[test]
     fn uvm_pma_window_off_keeps_the_full_rm_heap_and_no_pma_frames() {
         const M: u64 = 1 << 20;
-        for vram in [0u64, 256 * M, 1 << 30, 6 << 30, 16 << 30, 32 << 30] {
+        for vram in [
+            0u64,
+            256 * M,
+            1 << 30,
+            4 << 30,
+            6 << 30,
+            8 << 30,
+            16 << 30,
+            32 << 30,
+        ] {
             for (name, (_, floor, last)) in [
                 ("gv100", gv100_vram_window(vram)),
-                ("legacy", legacy_vram_window(vram)),
+                ("gp100", legacy_vram_window(ChipId::Gp100, vram)),
+                ("gm107", legacy_vram_window(ChipId::Gm107, vram)),
             ] {
                 assert_eq!(
                     uvm_pma_layout(false, floor, last),
@@ -1473,32 +1573,77 @@ mod tests {
         // legacy_vram_window preserves small clamped limits (< 256 MiB / < 512 MiB) instead of
         // jumping up to 16 GiB, keeping video_last < floor < cursor < limit.
         assert_eq!(
-            legacy_vram_window(0),
+            legacy_vram_window(ChipId::Gm107, 0),
             (
                 (16u64 << 30) - (48 << 20),
                 (16u64 << 30) - (512 << 20),
                 (16u64 << 30) - (512 << 20) - 1,
             )
         );
-        for mb in [16u64, 64, 128, 256, 512, 4096, 6144] {
-            let limit = mb << 20;
-            let (cursor, floor, video_last) = legacy_vram_window(limit);
-            assert!(video_last < floor, "legacy mb={mb}");
-            assert!(floor < cursor, "legacy mb={mb}");
-            assert!(cursor < limit, "legacy mb={mb}");
-            if limit >= 512 << 20 {
-                assert!(
-                    cursor - floor >= LEGACY_INTERNAL_WINDOW_MIN_BYTES,
-                    "legacy mb={mb}: internal window {} below minimum",
-                    cursor - floor
-                );
+        for chip in [ChipId::Gm107, ChipId::Gp106] {
+            for mb in [16u64, 64, 128, 256, 512, 4096, 6144, 8192] {
+                let limit = mb << 20;
+                let (cursor, floor, video_last) = legacy_vram_window(chip, limit);
+                assert!(video_last < floor, "{chip:?} mb={mb}");
+                assert!(floor < cursor, "{chip:?} mb={mb}");
+                assert!(cursor < limit, "{chip:?} mb={mb}");
+                if limit >= 512 << 20 {
+                    assert!(
+                        cursor - floor >= LEGACY_INTERNAL_WINDOW_MIN_BYTES,
+                        "{chip:?} mb={mb}: internal window {} below minimum",
+                        cursor - floor
+                    );
+                }
             }
         }
     }
 
     #[test]
+    fn legacy_window_matches_stock_gm107_total_mem() {
+        for (bytes, total_mem, reserved) in [
+            // Tesla M10, every die, stock 580.178.04
+            (8u64 << 30, 8_515_158_016u64, STOCK_GM107_8G_RESERVED_BYTES),
+            // Quadro K1200 (580.178.04) and Quadro M2000M (580.196.07)
+            (4u64 << 30, 4_231_266_304, STOCK_GM107_4G_RESERVED_BYTES),
+        ] {
+            let (cursor, floor, video_last) = legacy_vram_window(ChipId::Gm107, bytes);
+            assert_eq!(floor, total_mem);
+            assert_eq!(video_last + 1, floor);
+            assert_eq!(bytes - floor, reserved);
+            // The guard gives way, not the internal window.
+            assert_eq!(cursor, floor + LEGACY_INTERNAL_WINDOW_MIN_BYTES);
+            assert!(cursor < bytes);
+            // Measured on GM107 only: every other chip of that size keeps the heuristic.
+            for chip in [
+                ChipId::Gm108,
+                ChipId::Gm200,
+                ChipId::Gm204,
+                ChipId::Gm206,
+                ChipId::Gp104,
+                ChipId::Gp106,
+                ChipId::Gp107,
+            ] {
+                assert_eq!(
+                    legacy_internal_reserve_bytes(chip, bytes),
+                    512 << 20,
+                    "{chip:?} {bytes:#x}"
+                );
+            }
+        }
+        // Sizes nobody has measured on GM107 keep it too.
+        assert_eq!(
+            legacy_internal_reserve_bytes(ChipId::Gm107, 2 << 30),
+            256 << 20
+        );
+        assert_eq!(
+            legacy_internal_reserve_bytes(ChipId::Gm107, (8 << 30) - 0x1000),
+            512 << 20
+        );
+    }
+
+    #[test]
     fn legacy_window_matches_stock_p106_090_total_mem() {
-        let (cursor, floor, video_last) = legacy_vram_window(6u64 << 30);
+        let (cursor, floor, video_last) = legacy_vram_window(ChipId::Gp106, 6u64 << 30);
         // Stock 580.196.11 on 10de:1c09: total_mem = 6,362,824,704 B = 6 GiB - 0x04bf_0000.
         assert_eq!(floor, 6_362_824_704);
         assert_eq!(video_last, 0x1_7b40_ffff);
@@ -1514,7 +1659,10 @@ mod tests {
         assert_eq!(cursor, 6_413_156_352);
         assert_eq!(6u64 << 30, cursor + 0x01bf_0000);
         // Only the 6 GiB board uses the stock GP106 reserve; other sizes keep the old heuristic.
-        assert_eq!(legacy_internal_reserve_bytes(6u64 << 30), 0x04bf_0000);
+        assert_eq!(
+            legacy_internal_reserve_bytes(ChipId::Gp106, 6u64 << 30),
+            0x04bf_0000
+        );
         for (bytes, expected) in [
             (512u64 << 20, 64 << 20),
             (2u64 << 30, 256 << 20),
@@ -1522,12 +1670,16 @@ mod tests {
             (8u64 << 30, 512 << 20),
             (16u64 << 30, 512 << 20),
         ] {
-            assert_eq!(legacy_internal_reserve_bytes(bytes), expected, "{bytes:#x}");
+            assert_eq!(
+                legacy_internal_reserve_bytes(ChipId::Gp106, bytes),
+                expected,
+                "{bytes:#x}"
+            );
         }
     }
 
     #[test]
-    fn legacy_6g_internal_window_fits_runlists_and_fifteen_gr_group_contexts() {
+    fn legacy_stock_internal_windows_fit_runlists_and_fifteen_gr_group_contexts() {
         // Model the engine's downward internal bump allocator (`alloc_vram`): it returns
         // `None` (caller maps it to NV_ERR_NO_MEMORY) once the cursor would pass `vram_floor`.
         fn try_alloc(cursor: &mut u64, floor: u64, bytes: u64) -> bool {
@@ -1539,24 +1691,30 @@ mod tests {
                 _ => false,
             }
         }
-        let (mut cursor, floor, _) = legacy_vram_window(6u64 << 30);
-        // Activation: dummy page, 16 runlist pairs, golden context at the 1.5 MiB fallback size.
-        assert!(try_alloc(&mut cursor, floor, 0x1000));
-        for _ in 0..32 {
-            assert!(try_alloc(&mut cursor, floor, 0x2_0000));
+        for (chip, bytes) in [
+            (ChipId::Gp106, 6u64 << 30),
+            (ChipId::Gm107, 8u64 << 30),
+            (ChipId::Gm107, 4u64 << 30),
+        ] {
+            let (mut cursor, floor, _) = legacy_vram_window(chip, bytes);
+            // Activation: dummy page, 16 runlist pairs, golden context at the 1.5 MiB fallback size.
+            assert!(try_alloc(&mut cursor, floor, 0x1000));
+            for _ in 0..32 {
+                assert!(try_alloc(&mut cursor, floor, 0x2_0000));
+            }
+            assert!(try_alloc(&mut cursor, floor, 0x18_0000));
+            // Fifteen distinct GR group contexts at the fallback size must all fit.
+            for group in 0..15 {
+                assert!(
+                    try_alloc(&mut cursor, floor, 0x18_0000),
+                    "{chip:?} {bytes:#x}: GR group context {group} did not fit"
+                );
+            }
+            // Genuine exhaustion still fails (the 16 MiB explicit-PDB reserve stays untouched).
+            let remaining = cursor - floor;
+            assert!(!try_alloc(&mut cursor, floor, remaining + 1));
+            assert!(remaining >= 0x100_0000);
         }
-        assert!(try_alloc(&mut cursor, floor, 0x18_0000));
-        // Fifteen distinct GR group contexts at the fallback size must all fit.
-        for group in 0..15 {
-            assert!(
-                try_alloc(&mut cursor, floor, 0x18_0000),
-                "GR group context {group} did not fit"
-            );
-        }
-        // Genuine exhaustion still fails (the 16 MiB explicit-PDB reserve stays untouched).
-        let remaining = cursor - floor;
-        assert!(!try_alloc(&mut cursor, floor, remaining + 1));
-        assert!(remaining >= 0x100_0000);
     }
 
     /// Register file of a GM20x/GM10x board for the Maxwell FB-size tests. Unlisted offsets

@@ -649,6 +649,101 @@ fn sort_extents_by_base(extents: &mut [Extent]) {
     heapsort_by_key(extents, |extent| extent.base);
 }
 
+/// Sorts `extents` by `base` for [`merge_sorted_extents`], whose result does not depend on the order of extents with
+/// the same base (any sort gives it the same extents). A natural merge sort through `buf`: O(n) when the extents come
+/// in a few ascending or descending runs, as the extents of one VA space do (each index yields its own in insertion
+/// order), and O(n log n) at worst. [`sort_extents_by_base`]'s heapsort is O(n log n) on every input, and running it
+/// on each allocation of an address space made every allocation cost O(n log n) in the live ones. When `buf` cannot
+/// grow to `extents.len()` the heapsort runs instead, with the same merged result.
+fn sort_extents_for_merge<A: RmAlloc>(extents: &mut [Extent], buf: &mut DynVec<Extent, A>) {
+    let n = extents.len();
+    // Descending runs become ascending ones; one run left is sorted.
+    let mut runs = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let start = i;
+        i += 1;
+        if i < n && extents[i].base < extents[i - 1].base {
+            while i < n && extents[i].base < extents[i - 1].base {
+                i += 1;
+            }
+            extents[start..i].reverse();
+        } else {
+            while i < n && extents[i].base >= extents[i - 1].base {
+                i += 1;
+            }
+        }
+        runs += 1;
+    }
+    if runs <= 1 {
+        return;
+    }
+    if !buf.reserve_total(n) {
+        sort_extents_by_base(extents);
+        return;
+    }
+    while buf.len() < n {
+        if !buf.try_push(Extent { base: 0, last: 0 }) {
+            sort_extents_by_base(extents);
+            return;
+        }
+    }
+    let buf = &mut buf.as_mut_slice()[..n];
+    let mut in_extents = true;
+    loop {
+        runs = if in_extents {
+            merge_extent_runs(extents, buf)
+        } else {
+            merge_extent_runs(buf, extents)
+        };
+        in_extents = !in_extents;
+        if runs <= 1 {
+            break;
+        }
+    }
+    if !in_extents {
+        // Per-element copy so LLVM does not emit memcpy (same as the video-cache fill).
+        for k in 0..n {
+            extents[k] = core::hint::black_box(buf[k]);
+        }
+    }
+}
+
+/// One pass of [`sort_extents_for_merge`]: merges each pair of adjacent ascending runs of `src` into `dst` (same
+/// length) and returns how many runs `dst` holds.
+fn merge_extent_runs(src: &[Extent], dst: &mut [Extent]) -> usize {
+    let n = src.len();
+    let mut runs = 0usize;
+    let mut a = 0usize;
+    while a < n {
+        let mut mid = a + 1;
+        while mid < n && src[mid].base >= src[mid - 1].base {
+            mid += 1;
+        }
+        let mut end = mid;
+        if end < n {
+            end += 1;
+            while end < n && src[end].base >= src[end - 1].base {
+                end += 1;
+            }
+        }
+        let (mut x, mut y) = (a, mid);
+        for out in &mut dst[a..end] {
+            // One loop with the choice in it (no tail copies) so LLVM does not emit memcpy.
+            if y >= end || (x < mid && src[x].base <= src[y].base) {
+                *out = src[x];
+                x += 1;
+            } else {
+                *out = src[y];
+                y += 1;
+            }
+        }
+        runs += 1;
+        a = end;
+    }
+    runs
+}
+
 /// In-place O(N) merge of adjacent, overlapping, or duplicate sorted `Extent`s.
 /// Guarantees the returned prefix is strictly disjoint and monotonically ordered by both
 /// `base` and `last`, which is required by descending (`FLAG_REVERSE`) walks in `free_blocks_sorted`.
@@ -1420,6 +1515,7 @@ pub fn video(
         None,
         false,
         PageGeometry::V2_DEFAULT,
+        0,
     );
     if result.is_ok() {
         params.write(block);
@@ -1470,6 +1566,7 @@ pub fn video_sorted_for_geom(
         None,
         turing_plus,
         geom,
+        0,
     );
     if result.is_ok() {
         params.write(block);
@@ -1507,11 +1604,88 @@ pub fn gtt_request(
         return Err(status::NO_MEMORY);
     }
     let grant =
-        video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus, geom)?;
+        video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus, geom, 0)?;
     // The spilled pages are mapped GPU-uncached: GPU_CACHEABLE (attr2 3:2) answers NO.
     params.attr2 = params.attr2 & !(3 << 2) | 2 << 2;
     params.write(block);
     Ok(grant)
+}
+
+/// Largest user VRAM allocation that is kept inside the static BAR1 identity window when one
+/// is smaller than the heap (see [`Table::set_bar1_mappable_end`]): CUDA context buffers, channel
+/// USERDs and other RAM objects it CPU-maps through `RM_MAP_MEMORY` are a few MiB; larger
+/// buffers are placed above the window first so they do not consume its limited VA.
+pub const BAR1_MAPPABLE_SMALL_MAX: u64 = 16 << 20;
+
+/// First/last fit of `bytes` (aligned to `align`) inside the inclusive `[first, last]`.
+fn place_contig(
+    first: u64,
+    last: u64,
+    bytes: u64,
+    align: u64,
+    reverse: bool,
+    sorted_used: Option<&[Extent]>,
+    used: Option<&dyn Fn(usize) -> Option<Extent>>,
+) -> Option<u64> {
+    if first > last {
+        return None;
+    }
+    if let Some(sorted) = sorted_used {
+        free_blocks_sorted(first, last, sorted, reverse, |low, high| {
+            if reverse {
+                let start = (high - low).checked_sub(bytes - 1)?.checked_add(low)? / align * align;
+                (start >= low).then_some(start)
+            } else {
+                let start = low.checked_add(align - 1)? / align * align;
+                let end = start.checked_add(bytes - 1)?;
+                (end <= high).then_some(start)
+            }
+        })
+    } else if let Some(used_fn) = used {
+        if reverse {
+            last_fit(first, last, bytes, align, used_fn)
+        } else {
+            first_fit(first, last, bytes, align, used_fn)
+        }
+    } else {
+        None
+    }
+}
+
+/// A single contiguous span for a NONCONTIGUOUS(1) request inside the inclusive `[first, last]`.
+fn place_single_span(
+    first: u64,
+    last: u64,
+    bytes: u64,
+    frame_page: u64,
+    reverse: bool,
+    sorted_used: Option<&[Extent]>,
+    used: Option<&dyn Fn(usize) -> Option<Extent>>,
+) -> Option<u64> {
+    if first > last {
+        return None;
+    }
+    if let Some(sorted) = sorted_used {
+        free_blocks_sorted(first, last, sorted, reverse, |low, high| {
+            let (start_min, span) = aligned_free_span(low, high, frame_page)?;
+            if span < bytes {
+                return None;
+            }
+            Some(if reverse {
+                start_min + (span - bytes)
+            } else {
+                start_min
+            })
+        })
+    } else if let Some(used_fn) = used {
+        if reverse {
+            last_fit(first, last, bytes, frame_page, used_fn)
+        } else {
+            first_fit(first, last, bytes, frame_page, used_fn)
+        }
+    } else {
+        None
+    }
 }
 
 fn video_request<A: RmAlloc>(
@@ -1522,6 +1696,7 @@ fn video_request<A: RmAlloc>(
     mut scatters: Option<&mut Slab<ScatterSegment, 0, A>>,
     turing_plus: bool,
     geom: PageGeometry,
+    mappable_end: u64,
 ) -> Result<Video, NvStatus> {
     validate(params)?;
     if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1615,27 +1790,29 @@ fn video_request<A: RmAlloc>(
     let (first, last) = (first.max(region.base), last.min(region.last));
     let reverse = params.flags & FLAG_REVERSE != 0;
     let want_contig = req_physicality != 1;
+    // A static BAR1 identity window smaller than the heap splits the range: allocate small
+    // (CPU-mappable) objects in the low window first, and large ones above it first.
+    let split_window = mappable_end != 0
+        && !fixed
+        && params.flags & FLAG_USE_BEGIN_END == 0
+        && !reverse
+        && first < mappable_end
+        && mappable_end <= last;
+    let (win_last, upper_first) = if split_window {
+        (mappable_end - 1, mappable_end)
+    } else {
+        (last, first)
+    };
     let placed = if !want_contig || first > last {
         None
-    } else if let Some(sorted) = sorted_used {
-        free_blocks_sorted(first, last, sorted, reverse, |low, high| {
-            if reverse {
-                let start = (high - low).checked_sub(bytes - 1)?.checked_add(low)? / align * align;
-                (start >= low).then_some(start)
-            } else {
-                let start = low.checked_add(align - 1)? / align * align;
-                let end = start.checked_add(bytes - 1)?;
-                (end <= high).then_some(start)
-            }
-        })
-    } else if let Some(used_fn) = used {
-        if reverse {
-            last_fit(first, last, bytes, align, used_fn)
-        } else {
-            first_fit(first, last, bytes, align, used_fn)
-        }
+    } else if !split_window {
+        place_contig(first, last, bytes, align, reverse, sorted_used, used)
+    } else if bytes <= BAR1_MAPPABLE_SMALL_MAX {
+        place_contig(first, win_last, bytes, align, reverse, sorted_used, used)
+            .or_else(|| place_contig(first, last, bytes, align, reverse, sorted_used, used))
     } else {
-        None
+        place_contig(upper_first, last, bytes, align, reverse, sorted_used, used)
+            .or_else(|| place_contig(first, last, bytes, align, reverse, sorted_used, used))
     };
 
     let spill = sorted_used.is_none() && used.is_none();
@@ -1659,26 +1836,15 @@ fn video_request<A: RmAlloc>(
         // PMA's contiguous fast-path and allowing 1:1 BAR1 `RM_MAP_MEMORY` without dynamic
         // scatter remapping). Fall back to multi-segment scatter only if fragmented.
         let single_span = if !want_contig && first <= last {
-            if let Some(sorted) = sorted_used {
-                free_blocks_sorted(first, last, sorted, reverse, |low, high| {
-                    let (start_min, span) = aligned_free_span(low, high, frame_page)?;
-                    if span < bytes {
-                        return None;
-                    }
-                    Some(if reverse {
-                        start_min + (span - bytes)
-                    } else {
-                        start_min
-                    })
-                })
-            } else if let Some(used_fn) = used {
-                if reverse {
-                    last_fit(first, last, bytes, frame_page, used_fn)
-                } else {
-                    first_fit(first, last, bytes, frame_page, used_fn)
-                }
+            let place = |lo: u64, hi: u64| {
+                place_single_span(lo, hi, bytes, frame_page, reverse, sorted_used, used)
+            };
+            if !split_window {
+                place(first, last)
+            } else if bytes <= BAR1_MAPPABLE_SMALL_MAX {
+                place(first, win_last).or_else(|| place(first, last))
             } else {
-                None
+                place(upper_first, last).or_else(|| place(first, last))
             }
         } else {
             None
@@ -1715,7 +1881,7 @@ fn video_request<A: RmAlloc>(
             let mut tail_idx: Option<usize> = None;
             let mut next_slot_hint = 0usize;
             let mut alloc_err: Option<NvStatus> = None;
-            free_blocks_sorted(first, last, sorted, reverse, |low, high| -> Option<()> {
+            let mut take_free = |low: u64, high: u64| -> Option<()> {
                 let (start_min, span) = aligned_free_span(low, high, frame_page)?;
                 let take = span.min(remaining);
                 let seg_base = if reverse {
@@ -1760,7 +1926,19 @@ fn video_request<A: RmAlloc>(
                 logical_off += take;
                 remaining -= take;
                 (remaining == 0).then_some(())
-            });
+            };
+            // A large request takes the free space above the static BAR1 window before any
+            // inside it. The split is rounded up to the page, so the two walks together hold
+            // the same whole pages as one walk of the range.
+            let split = if split_window && bytes > BAR1_MAPPABLE_SMALL_MAX {
+                upper_first.next_multiple_of(frame_page)
+            } else {
+                first
+            };
+            let done = free_blocks_sorted(split, last, sorted, reverse, &mut take_free);
+            if done.is_none() && split > first {
+                free_blocks_sorted(first, split - 1, sorted, reverse, &mut take_free);
+            }
             if let Some(err) = alloc_err {
                 free_scatter_chain(scatters_ref, head_id);
                 return Err(err);
@@ -2357,6 +2535,11 @@ pub const CAP_MINOR_MIG_MONITOR: u32 = 2;
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// The effective uid of the calling process (`os_get_euid`), [`crate::rmapi::server::NO_EUID`] when not known.
+    fn current_euid(&self) -> u32 {
+        crate::rmapi::server::NO_EUID
+    }
+
     /// Reserve the shared spill budget and DMA-map all pages before publication.
     fn alloc_gtt_pages(&mut self, _gpu: u32, _count: u64) -> Result<OsToken, NvStatus> {
         Err(status::NO_MEMORY)
@@ -3287,6 +3470,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
+    /// Merge buffer of [`sort_extents_for_merge`] (as long as the longest `scratch` it sorted).
+    sort_buf: DynVec<Extent, A>,
     scatter_id_scratch: DynVec<u32, A>,
     /// Per-GPU retired 4 KiB physical VRAM page byte addresses (from InfoROM `PBL`, #1683).
     retired_pages: DynVec<(u32, u64), A>,
@@ -3341,6 +3526,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// every placement on that gpu, Clean or Fallback, until the next load replaces them.
     bar1_pins: DynVec<Extent, A>,
     bar1_pins_gpu: u32,
+    /// Per-GPU exclusive end of the static 1:1 BAR1 identity window when it is smaller than
+    /// the client video heap (0: no restriction). See [`Table::set_bar1_mappable_end`].
+    bar1_mappable: DynVec<(u32, u64), A>,
     /// nvidia_rs: the last handle [`Table::pin_object`] gave (low 28 bits).
     next_pin: u32,
     #[cfg(test)]
@@ -3463,6 +3651,7 @@ impl<A: RmAlloc> Table<A> {
             export_pins_live: 0,
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
+            sort_buf: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
             retired_pages: DynVec::new(),
             video_cache_gpu: 0,
@@ -3492,6 +3681,7 @@ impl<A: RmAlloc> Table<A> {
             scrub_hide: None,
             bar1_pins: DynVec::new(),
             bar1_pins_gpu: 0,
+            bar1_mappable: DynVec::new(),
             next_pin: 0,
             #[cfg(test)]
             pin_export_calls: 0,
@@ -4023,6 +4213,11 @@ impl<A: RmAlloc> Table<A> {
         Ok(())
     }
 
+    /// The retired pages of all GPUs as `(gpu, byte address)`.
+    pub fn retired_pages(&self) -> &[(u32, u64)] {
+        self.retired_pages.as_slice()
+    }
+
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
     /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
     /// Returns `Ok(true)` if any `scatter_id` was referenced more than once (aliased scatter).
@@ -4164,7 +4359,7 @@ impl<A: RmAlloc> Table<A> {
         }) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
     }
 
@@ -4179,6 +4374,33 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Video, NvStatus> {
         self.video_alloc_for_arch(gpu, block, region, false)
     }
+    /// Records the exclusive end of `gpu`'s static 1:1 BAR1 identity window when it is
+    /// smaller than the client video heap (`end == 0`: no restriction, the whole heap is
+    /// mappable or the GPU uses its own dynamic BAR1). While set, video placement keeps
+    /// allocations up to [`BAR1_MAPPABLE_SMALL_MAX`] inside `[region.base, end)` first so
+    /// they stay CPU-mappable through BAR1, and places larger ones above `end` first so they
+    /// do not consume that window.
+    pub fn set_bar1_mappable_end(&mut self, gpu: u32, end: u64) {
+        for entry in self.bar1_mappable.iter_mut() {
+            if entry.0 == gpu {
+                entry.1 = end;
+                return;
+            }
+        }
+        if end != 0 {
+            // Allocation failure only drops the placement preference; placement still works.
+            let _ = self.bar1_mappable.try_push((gpu, end));
+        }
+    }
+
+    #[inline]
+    fn bar1_mappable_end(&self, gpu: u32) -> u64 {
+        self.bar1_mappable
+            .iter()
+            .find(|entry| entry.0 == gpu)
+            .map_or(0, |entry| entry.1)
+    }
+
     /// Allocates a video-memory extent or scatter chain using the architecture's PTE kinds.
     pub fn video_alloc_for_arch(
         &mut self,
@@ -4204,6 +4426,7 @@ impl<A: RmAlloc> Table<A> {
         self.ensure_video_cache(gpu)?;
         let merged = self.rebuild_scrub_occupied(gpu)?;
         let mut params = Params::read(block);
+        let mappable_end = self.bar1_mappable_end(gpu);
         let result = if merged {
             video_request(
                 &mut params,
@@ -4213,6 +4436,7 @@ impl<A: RmAlloc> Table<A> {
                 Some(&mut self.scatter_segments),
                 turing_plus,
                 geom,
+                mappable_end,
             )
         } else {
             video_request(
@@ -4223,6 +4447,7 @@ impl<A: RmAlloc> Table<A> {
                 Some(&mut self.scatter_segments),
                 turing_plus,
                 geom,
+                mappable_end,
             )
         };
         if result.is_ok() {
@@ -4973,7 +5198,7 @@ impl<A: RmAlloc> Table<A> {
             }
             i += 1;
         }
-        sort_extents_by_base(self.scrub_block.as_mut_slice());
+        sort_extents_for_merge(self.scrub_block.as_mut_slice(), &mut self.sort_buf);
         self.scrub_block_len = merge_sorted_extents(self.scrub_block.as_mut_slice());
         Ok(true)
     }
@@ -5670,7 +5895,8 @@ impl<A: RmAlloc> Table<A> {
         } = self;
 
         let push_obj = |slot: usize, scratch: &mut DynVec<Extent, A>| -> bool {
-            let Some(obj) = objects[slot] else {
+            // By reference, not a copy of the whole object for each extent of the space.
+            let Some(obj) = &objects[slot] else {
                 return true;
             };
             let ext = match obj.backing {
@@ -6194,7 +6420,7 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         virtual_memory_sorted_for_geom(
             block,
@@ -6282,7 +6508,7 @@ impl<A: RmAlloc> Table<A> {
         ) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         virtual_memory_sorted_for_geom(
             block,
@@ -6405,7 +6631,7 @@ impl<A: RmAlloc> Table<A> {
                 return None;
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
             DYN_VA_BASE,
@@ -6487,7 +6713,7 @@ impl<A: RmAlloc> Table<A> {
                 return None;
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
             DYN_VA_BASE,
@@ -7658,6 +7884,23 @@ pub fn map_flags_sent(flags: u32) -> u32 {
     flags & 0xfc7f_ffff | 0x300_0000
 }
 
+/// `NVOS33_FLAGS_CACHING_TYPE` (bits 25:23) of the 580 `nvos.h`.
+pub const MAP_FLAGS_CACHING_TYPE: u32 = 7 << 23;
+
+/// The NVOS33 flags `NV_ESC_RM_MAP_MEMORY` returns to an R620 or later caller, from the 580 flags
+/// this module returns (`returned`) and what the caller sent (`sent`).
+///
+/// 580.178.04 has `NVOS33_FLAGS_CACHING_TYPE` at 25:23 (`nvos.h:1823`); its dispatcher forces it to
+/// DEFAULT (`escape.c:529-530`) and a BAR1 map stores the caching type it used (`mapping_cpu.c:588`), so
+/// the caller reads them back. 620.85.02 removed the field (`nvos.h` defines nothing at 25:23), its
+/// dispatcher passes the flags through untouched (`escape.c:583-616`) and `mapping_cpu.c` no longer
+/// sets a caching type: those three bits come back as sent. Every other bit is the 580 answer (the
+/// MAPPING and ACCESS changes are the same in both). The caching type still selects the CPU mapping
+/// here; only the reply changes.
+pub const fn map_flags_returned_r620(returned: u32, sent: u32) -> u32 {
+    returned & !MAP_FLAGS_CACHING_TYPE | sent & MAP_FLAGS_CACHING_TYPE
+}
+
 /// Offset and length of a mapping against the object: an offset at or past the end is
 /// INVALID_BASE, an empty range or one past the end INVALID_LIMIT.
 pub fn map_range(size: u64, offset: u64, length: u64) -> Result<(), NvStatus> {
@@ -7974,6 +8217,87 @@ mod tests {
     use super::*;
     use crate::rmapi::channel::NoEngine;
     extern crate std;
+
+    /// Extents of `n` 64 KiB ranges in the orders the VA-space indexes yield them, and some others.
+    fn extent_orders(n: u64) -> std::vec::Vec<(&'static str, std::vec::Vec<Extent>)> {
+        let at = |i: u64| Extent {
+            base: 0x400_0000 + i * 0x1_0000,
+            last: 0x400_0000 + i * 0x1_0000 + 0xffff,
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut orders = std::vec::Vec::new();
+        orders.push(("ascending", (0..n).map(at).collect()));
+        orders.push(("descending", (0..n).rev().map(at).collect()));
+        // two reserved ranges, then one index's extents newest first, then another's oldest first
+        let mut runs = std::vec![at(n * 4), at(n * 4 + 7)];
+        runs.extend((0..n).rev().map(|i| at(2 * i)));
+        runs.extend((0..n).map(|i| at(2 * i + 1)));
+        orders.push(("runs", runs));
+        orders.push(("random", (0..n).map(|_| at(random() % (n + 1))).collect()));
+        // equal bases with different ends, overlaps and duplicates
+        orders.push((
+            "overlapping",
+            (0..n)
+                .map(|_| {
+                    let base = 0x1000 * (random() % 64);
+                    Extent {
+                        base,
+                        last: base + 0xfff + 0x1000 * (random() % 8),
+                    }
+                })
+                .collect(),
+        ));
+        orders
+    }
+
+    fn merged_by(extents: &[Extent], sort: impl FnOnce(&mut [Extent])) -> std::vec::Vec<Extent> {
+        let mut v = extents.to_vec();
+        sort(&mut v);
+        let len = merge_sorted_extents(&mut v);
+        v.truncate(len);
+        v
+    }
+
+    #[test]
+    fn the_run_merge_sort_merges_to_what_the_heapsort_does() {
+        for n in [0u64, 1, 2, 3, 7, 64, 1000] {
+            for (name, extents) in extent_orders(n) {
+                let expected = merged_by(&extents, sort_extents_by_base);
+                let mut buf: DynVec<Extent> = DynVec::new();
+                let got = merged_by(&extents, |v| sort_extents_for_merge(v, &mut buf));
+                assert_eq!(got, expected, "{name}, {n} extents");
+                let mut v = extents.clone();
+                sort_extents_for_merge(&mut v, &mut buf);
+                assert!(
+                    v.windows(2).all(|w| w[0].base <= w[1].base),
+                    "{name}, {n}: sorted"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_run_merge_sort_falls_back_to_the_heapsort_without_a_buffer() {
+        for (name, extents) in extent_orders(300) {
+            let expected = merged_by(&extents, sort_extents_by_base);
+            let mut buf: DynVec<Extent> = DynVec::new();
+            crate::rmapi::slab::fail::set(Some("Extent"));
+            let got = merged_by(&extents, |v| sort_extents_for_merge(v, &mut buf));
+            let refused = crate::rmapi::slab::fail::hits();
+            crate::rmapi::slab::fail::set(None);
+            assert_eq!(got, expected, "{name}");
+            if name != "ascending" && name != "descending" {
+                assert!(refused > 0, "{name}: the buffer was asked for");
+            }
+            assert_eq!(buf.len(), 0, "{name}");
+        }
+    }
 
     #[test]
     fn sysmem_mapping_takes_the_kind_a_depth_or_stencil_surface_resolves_to() {
@@ -8339,6 +8663,196 @@ mod tests {
             table.video_heap_stats(7, region),
             Ok((0x2400_0000, 0x0c00_0000))
         );
+    }
+
+    #[test]
+    fn bar1_mappable_window_keeps_small_allocations_below_and_large_above() {
+        let region = VideoRegion {
+            base: 0x8f4_0000,
+            last: 0x5ec3_ffff,
+        };
+        let request = |size: u64| {
+            let mut block = [0u8; PARAMS];
+            put(&mut block, 0, 0xc1d0_0001);
+            put(&mut block, 8, 0x1_c101);
+            put(&mut block, 24, 0x1800_0000);
+            put_quad(&mut block, 64, size);
+            put_quad(&mut block, 72, 0x20_0000);
+            block
+        };
+        let mut handle = 0x100u32;
+        let mut insert = |table: &mut Table, granted: &Video| {
+            handle += 1;
+            table
+                .insert(Object {
+                    client: 0xc1d0_0001,
+                    handle,
+                    gpu: 5,
+                    size: granted.size,
+                    backing: Backing::Video {
+                        offset: granted.offset,
+                        bytes: granted.size,
+                        page: granted.page,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                })
+                .unwrap();
+        };
+
+        // Without a BAR1 window limit the first 64 MiB request takes the bottom of the heap.
+        let mut plain: Table = Table::new();
+        let mut block = request(0x400_0000);
+        let g = plain
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x400_0000));
+
+        // With the 256 MiB static BAR1 identity window active: a large request goes above it,
+        // small (CPU-mappable) requests stay inside it.
+        let mut table: Table = Table::new();
+        table.set_bar1_mappable_end(5, 0x1000_0000);
+        let mut block = request(0x400_0000);
+        let g = table
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x1000_0000, 0x400_0000));
+        insert(&mut table, &g);
+        let mut block = request(0x20_0000);
+        let g = table
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x20_0000));
+        insert(&mut table, &g);
+
+        // Fill the remaining low window with 2 MiB requests; once it is full, small requests
+        // fall back above the window instead of failing.
+        let low_slots = (0x1000_0000u64 - 0x920_0000) / 0x20_0000;
+        for _ in 0..low_slots {
+            let mut block = request(0x20_0000);
+            let g = table
+                .video_alloc_for_arch(5, &mut block, &region, true)
+                .unwrap();
+            assert!(g.offset >= 0x920_0000 && g.offset + g.size <= 0x1000_0000);
+            insert(&mut table, &g);
+        }
+        let mut block = request(0x20_0000);
+        let g = table
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!(g.offset, 0x1400_0000);
+
+        // Clearing the limit restores plain first-fit placement: on an empty heap a large
+        // request takes the bottom again (with the window still set it would go above it).
+        let mut cleared: Table = Table::new();
+        cleared.set_bar1_mappable_end(5, 0x1000_0000);
+        cleared.set_bar1_mappable_end(5, 0);
+        let mut block = request(0x400_0000);
+        let g = cleared
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x400_0000));
+    }
+
+    #[test]
+    fn bar1_mappable_window_scatter_takes_free_space_above_the_window_first() {
+        let region = VideoRegion {
+            base: 0x8f4_0000,
+            last: 0x5ec3_ffff,
+        };
+        // A heap whose only free space is `holes` (ascending `[base, end)`).
+        let heap = |window_end: u64, holes: &[(u64, u64)]| {
+            let mut table: Table = Table::new();
+            table.set_bar1_mappable_end(5, window_end);
+            let mut cursor = region.base;
+            let end = region.last + 1;
+            for (handle, &(base, limit)) in (0x100u32..).zip(holes.iter().chain(&[(end, end)])) {
+                table
+                    .insert(Object {
+                        client: 0xc1d0_0001,
+                        handle,
+                        gpu: 5,
+                        size: base - cursor,
+                        backing: Backing::Video {
+                            offset: cursor,
+                            bytes: base - cursor,
+                            page: PAGE_4K,
+                            pte_kind: 0,
+                            scatter_id: 0,
+                        },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .unwrap();
+                cursor = limit;
+            }
+            table
+        };
+        let alloc = |table: &mut Table, size: u64| {
+            let mut block = make_video_block(size, 3, 0, 0);
+            table
+                .video_alloc_for_arch(5, &mut block, &region, true)
+                .unwrap()
+        };
+        let phys = |table: &Table, granted: &Video, off: u64| {
+            let object = Object {
+                client: 0xc1d0_0001,
+                handle: 1,
+                gpu: 5,
+                size: granted.size,
+                backing: Backing::Video {
+                    offset: granted.offset,
+                    bytes: granted.size,
+                    page: granted.page,
+                    pte_kind: 0,
+                    scatter_id: granted.scatter_id,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            table.video_phys_at(&object, off)
+        };
+
+        // 32 MiB free inside the window and two 32 MiB holes above it: 64 MiB fits no single
+        // hole and takes both upper ones, leaving the window free.
+        let holes = [
+            (0x0900_0000, 0x0b00_0000),
+            (0x1000_0000, 0x1200_0000),
+            (0x1400_0000, 0x1600_0000),
+        ];
+        let mut table = heap(0x1000_0000, &holes);
+        let g = alloc(&mut table, 0x400_0000);
+        assert_eq!(phys(&table, &g, 0), Some((0x1000_0000, 0x200_0000)));
+        assert_eq!(
+            phys(&table, &g, 0x200_0000),
+            Some((0x1400_0000, 0x200_0000))
+        );
+
+        // What the upper holes cannot hold still comes from inside the window.
+        let mut table = heap(0x1000_0000, &holes);
+        let g = alloc(&mut table, 0x600_0000);
+        assert_eq!(phys(&table, &g, 0), Some((0x1000_0000, 0x200_0000)));
+        assert_eq!(
+            phys(&table, &g, 0x200_0000),
+            Some((0x1400_0000, 0x200_0000))
+        );
+        assert_eq!(
+            phys(&table, &g, 0x400_0000),
+            Some((0x0900_0000, 0x200_0000))
+        );
+
+        // A window end inside a 2 MiB page must not lose the free page that holds it: the
+        // request needs every free page.
+        let holes = [(0x0f00_0000, 0x1100_0000), (0x1400_0000, 0x1600_0000)];
+        let mut table = heap(0x1000_1000, &holes);
+        let g = alloc(&mut table, 0x400_0000);
+        assert_eq!(g.size, 0x400_0000);
+        assert_eq!(table.scatter_segment_count(), 3);
     }
 
     #[test]

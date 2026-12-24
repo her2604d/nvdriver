@@ -137,6 +137,23 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
         0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
         0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
+        // Classes of later chips that stock GM107 does not list: access counters, the UVM
+        // software object, SEC2, P2P and the Volta display. NVKMS takes its display code from
+        // this list. SD-117 names what else differs from stock.
+        0xc365
+        | 0xc076
+        | 0xb6b9
+        | 0x503b
+        | 0x503c
+        | 0xc370..=0xc373
+        | 0xc37a
+        | 0xc37b
+        | 0xc37d
+        | 0xc37e
+            if arch[0] == 0x110 && arch[1] == 7 =>
+        {
+            None
+        }
         // Only map the media classes through the chip profile for families whose channel
         // allocation path accepts those IDs (Turing and later). On Kepler/Maxwell/Pascal,
         // keep the previous pass-through IDs: GM204/GP100 advertise 0xb6b0/0xd0b7 or
@@ -638,6 +655,37 @@ mod tests {
         assert_eq!(engines(0xc0b7), [0xe97b_6c00]);
         assert!(engines(0xc3b0).is_empty());
         assert!(engines(0xc3b7).is_empty());
+    }
+
+    /// The differences are those of SD-117.
+    #[test]
+    fn gm107_class_list_differs_from_stock_only_as_recorded() {
+        let fixture = include_str!("../../../../../tests/oracles/gm107-class-list.txt");
+        let mut stock: Vec<u32> = fixture
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .flat_map(str::split_whitespace)
+            .map(|word| u32::from_str_radix(word, 16).unwrap())
+            .collect();
+        assert_eq!(stock.len(), 99);
+        let mut listed: Vec<u32> = records_for_arch([0x110, 7, 0xa2], Stage::Constructed)
+            .map(|(class, _)| class)
+            .collect();
+        for list in [&mut stock, &mut listed] {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let only = |a: &[u32], b: &[u32]| -> Vec<u32> {
+            a.iter()
+                .copied()
+                .filter(|class| !b.contains(class))
+                .collect()
+        };
+        assert_eq!(only(&listed, &stock), [0xb06f, 0xc3e0, 0xc3e1]);
+        assert_eq!(
+            only(&stock, &listed),
+            [0x917a, 0x917b, 0x917e, 0x927c, 0x9470, 0x9471, 0x947d, 0xa06f, 0xa16f]
+        );
     }
 
     #[test]

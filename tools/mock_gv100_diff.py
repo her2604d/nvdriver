@@ -1336,6 +1336,7 @@ def check_rm_controls_unicorn_oracle() -> dict:
         ("0x20800ade", "_nv057602rm", b"\xaa" * 16, None, 0x56, b"\xaa" * 16),
         ("0x20800ae7", "_nv057989rm", b"\xaa" * 1, None, 0x56, b"\xaa" * 1),
         ("0x20801353", "_nv057767rm", b"\xaa" * 8, None, 0x56, b"\xaa" * 8),
+        # 0x40: this harness gives RM no call context; with one, an empty error list is OK and outputRecordSize 0.
         ("0x20802213", "_nv058614rm", b"\xaa" * 32, None, 0x40, b"\xaa" * 32),
         ("0x2080270e", "_nv057748rm", b"\xaa" * 8, None, 0x0, b"\xaa" * 8),
         ("0x20802802", "_nv058213rm", b"\xaa" * 4, None, 0x3f, b"\xaa" * 4),
@@ -2678,7 +2679,7 @@ def check_rm_controls_unicorn_oracle() -> dict:
         0x20800809: (0x0, {0: 0, 7: 0}),
         0x2080110d: (0x0, {0: 0, 4: 2}),
         0x2080130c: (0x0, {4: 0, 11: 0}),
-        0x2080205a: (0x0, {0: 1}),
+        0x2080205a: (0x0, {0: 1}),  # the mock's Perf is not started; a started desktop GPU answers 0 (AC)
         0x20802093: (0x16, {}),
         0x20802609: (0x0, {0: 0, 4: 2}),
         0x20803010: (0x0, {0: 0, 83: 0}),

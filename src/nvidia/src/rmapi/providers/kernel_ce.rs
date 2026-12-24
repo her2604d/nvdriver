@@ -475,23 +475,18 @@ pub fn engines_v1_request(params: &[u8]) -> NvStatus {
 
 /// 0x20800123 `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`_nv057801rm`): a count and a pointer to a list.
 /// `types` are the engines of 0x20800170 and `nested` is the list. Without a list it answers the
-/// count. With one it needs room for every engine, and writes no more than those. A refusal, also
-/// one of [`engines_v1_request`], changes nothing.
+/// count. With one it needs room for every engine, and writes no more than those. A refusal changes
+/// nothing. The caller has made the check of [`engines_v1_request`], which stock skips for the kernel.
 pub fn engines_v1(
     types: impl Iterator<Item = u32> + Clone,
     params: &mut [u8],
     nested: &mut [u8],
 ) -> NvStatus {
-    use crate::le::idx::{put_u32, u32 as get_u32};
+    use crate::le::idx::{put_u32, u32 as get_u32, u64 as get_u64};
 
-    let refused = engines_v1_request(params);
-    if refused != status::OK {
-        return refused;
-    }
-    let count = get_u32(params, 0) as usize;
     let total = types.clone().count();
-    if count != 0 {
-        if count < total {
+    if get_u64(params, 8) != 0 {
+        if (get_u32(params, 0) as usize) < total {
             return status::BUFFER_TOO_SMALL;
         }
         if nested.len() < 4 * total {

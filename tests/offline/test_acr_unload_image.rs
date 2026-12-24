@@ -75,15 +75,18 @@ impl providers::Diagnostics for Notes {
     fn assert_status(&mut self, _: NvStatus, _: u32) -> Result<(), NvStatus> { Ok(()) }
 }
 
-/// A context with room for the image alone. Its end is logged: closed, closed by force, or kept.
-struct LinuxDma { live: bool, open: bool }
+/// A context with room for the image. `pmu`: it also holds a buffer of a PMU level.
+/// Its end is logged: closed, closed by force, or kept.
+struct LinuxDma { live: bool, pmu: bool, open: bool }
 type Dma<T = ()> = Result<T, BackendError>;
 impl LinuxDma {
     fn end(&mut self, event: &'static str) {
         self.open = false;
         host(|host| host.events.push(event));
     }
-    fn close_in_place(&mut self) -> Dma { if self.live { Err(BackendError(-16)) } else { Ok(self.end("close")) } }
+    fn close_in_place(&mut self) -> Dma {
+        if self.live || self.pmu { Err(BackendError(-16)) } else { Ok(self.end("close")) }
+    }
     unsafe fn force_close(&mut self) -> Dma<u32> { self.end("force"); Ok(1) }
     fn allocate(&mut self, bytes: u64, alignment: u64) -> Dma<Backing> {
         assert!(!std::mem::replace(&mut self.live, true));
@@ -152,7 +155,12 @@ fn image_is_freed_only_unpublished_or_after_a_confirmed_stop() {
         ("error after the first word", 0x10, 0x10_a1c0, None, kept),
         ("error after the image address", 0x10, 0x10_a1c4, None, kept),
     ] {
-        for command in [0, PCI_BUS_MASTER] {
+        // Bus mastering as found. `held`: the context still holds a PMU buffer. `retained`: its mapping
+        // was retained, after an unconfirmed stop or a failed unmap; else only its release failed.
+        for (command, held, retained) in [
+            (0, false, false), (0, true, true), (0, true, false),
+            (PCI_BUS_MASTER, false, false), (PCI_BUS_MASTER, true, true), (PCI_BUS_MASTER, true, false),
+        ] {
             // A running PMU that accepts the halt request and the reset.
             let mailbox = u32::from(case == "halted with an error");
             let registers = [(PMU_CPUCTL, 0x20), (0x8_7040, mailbox), (0x10_a108, 0x400e_0100), (0x10_a3c4, 0x77)].into();
@@ -168,17 +176,25 @@ fn image_is_freed_only_unpublished_or_after_a_confirmed_stop() {
                 gpu_cac: 0x20, records: &[], words, record: Default::default(), gpu_e00: 1,
                 check: inputs::GpuCheck { byte_915: true, word_69e4: 1, ..Default::default() }, service: 0,
                 heap: placement::InternalHeap::empty(), placed: Placed, granted: Default::default(), flush_saved: None,
-                dma: Some(LinuxDma { live: false, open: true }), image: None, flush: None, flush_address: None,
+                dma: Some(LinuxDma { live: false, pmu: held, open: true }), image: None, flush: None, flush_address: None,
             };
             let mut falcon = acr_unload::PmuFalcon { byte_3aa: true, ..Default::default() };
             let (result, stopped) = unload_step(&mut io, &prepared, &unload, &mut falcon);
             assert_eq!(result.as_ref().ok().map(|status| status.0), status, "{case}: {result:?}");
             assert_eq!(stopped, case == "confirmed stop", "{case}");
-            // No PMU level ran, so no retained mapping protects the context.
-            let done = cleanup(&mut io, command, false);
+            let done = cleanup(&mut io, command, retained);
+            // The context is closed by force only with bus mastering off and nothing the PMU may use.
+            let (events, notes): (&[_], _) = if expected == kept {
+                (kept, (3, 5))
+            } else if !held {
+                (freed, (7, 0))
+            } else if retained || command != 0 {
+                (&["free", "keep"], (3, 4))
+            } else {
+                (&["free", "force"], (3, 0))
+            };
             host(|host| {
-                assert_eq!(host.events, expected, "{case}, command {command}");
-                let notes = if expected == kept { (3, 5) } else { (7, 0) };
+                assert_eq!(host.events, events, "{case}, command {command}, held {held}, retained {retained}");
                 assert_eq!((done, host.leaked, host.mastering), (notes.0, notes.1, command != 0));
             });
         }

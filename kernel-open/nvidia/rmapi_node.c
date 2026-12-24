@@ -370,6 +370,11 @@ void nv_rs_rmapi_node_lock(void)
 {
     nv_rs_rmapi_lock_acquire();
 }
+int nv_rs_rmapi_node_lock_interruptible(void);
+int nv_rs_rmapi_node_lock_interruptible(void)
+{
+    return nv_rs_rmapi_lock_acquire_interruptible();
+}
 int nv_rs_rmapi_node_trylock(void);
 int nv_rs_rmapi_node_trylock(void)
 {
@@ -11245,6 +11250,16 @@ u32 nv_rs_current_uid(void)
     return uid;
 }
 
+/*
+ * The effective uid of the calling task as os_get_euid() takes it (NV_CURRENT_EUID, nv-linux.h:156) for the
+ * OS security token of a new RM client (osGetSecurityToken, os.c:3850-3870).
+ */
+u32 nv_rs_current_euid(void);
+u32 nv_rs_current_euid(void)
+{
+    return __kuid_val(current_euid());
+}
+
 void nv_rs_current_comm(u8 *out, size_t len);
 void nv_rs_current_comm(u8 *out, size_t len)
 {
@@ -11566,13 +11581,13 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     had_map = nv_rs_file_map_take(context->owner, &removed);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    mutex_unlock(&nv_rs_rmapi_lock);
     if (had_map && removed.alloc_ptr) {
         if (removed.is_io)
             kvfree(removed.alloc_ptr);
         else
             nv_rs_rmapi_alloc_put(removed.alloc_ptr);
     }
-    mutex_unlock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_dyn_bar1_release_file(context);
     nv_rs_rmapi_plat_io_release_file(file);
     nv_rs_rmapi_fast_nonstall_purge_owner(context->owner);

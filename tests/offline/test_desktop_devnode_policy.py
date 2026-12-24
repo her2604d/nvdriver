@@ -940,7 +940,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
             install_src.index('nv_rs_check_entry_devfile_compat "${STAGE}/nvidia_rs.ko"'),
             sign_pos,
         )
-        install_pos = reload_src.index('install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"')
+        install_pos = reload_src.index('install -m 0644 "${RS_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")"')
         self.assertLess(reload_src.index('nv_rs_filter_saved_devfile_args "${RS_KO}"'), install_pos)
         self.assertLess(
             reload_src.index('nv_rs_check_entry_devfile_compat "${RS_KO}" "${NV_RS_ENTRY_CMDLINES[@]}"'),

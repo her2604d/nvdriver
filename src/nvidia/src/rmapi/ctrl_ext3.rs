@@ -6,8 +6,8 @@
 //! cross-checked bit-for-bit against the original GV100 `OBJGPU` in Unicorn. All handlers
 //! and [`dispatch`] are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and
 //! buffer clears use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
-use crate::le::idx::{put_u32, put_u64, u32 as get_u32, u64 as get_u64};
-use crate::rmapi::ctrl_common::{zero_and_return, zero_slice};
+use crate::le::idx::{put_u16, put_u32, put_u64, u32 as get_u32, u64 as get_u64};
+use crate::rmapi::ctrl_common::{fill_slice, zero_and_return, zero_slice};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -492,6 +492,36 @@ fn zero_u32_0_unsup(params: &mut [u8]) -> NvStatus {
     }
     put_u32(params, 0, 0);
     status::NOT_SUPPORTED
+}
+
+/// `0x20801320` (`_nv057663rm`) on a GPU with one framebuffer region: the count, then 16 entries of
+/// 0x38 bytes from +8. An entry has the first and the last address, the reserved size (0), the
+/// performance (the number of L2 partitions), then the flags for compression, display and
+/// protection, and one byte for each of 18 surface types that the region refuses. Stock marks all
+/// 18 in an entry without a region. It does not write the last 7 bytes of an entry, nor the 4 bytes
+/// after the count.
+#[inline(never)]
+pub fn one_fb_region(params: &mut [u8], first: u64, last: u64, performance: u32) -> NvStatus {
+    if params.len() < 0x388 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put_u32(params, 0, 1);
+    for (index, entry) in params[8..0x388]
+        .as_chunks_mut::<0x38>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let used = index == 0;
+        put_u64(entry, 0, if used { first } else { 0 });
+        put_u64(entry, 8, if used { last } else { 0 });
+        put_u64(entry, 0x10, 0);
+        put_u32(entry, 0x18, if used { performance } else { 0 });
+        put_u16(entry, 0x1c, if used { 0x0101 } else { 0 });
+        entry[0x1e] = 0;
+        fill_slice(&mut entry[0x1f..0x31], u8::from(!used));
+    }
+    status::OK
 }
 
 /// `0x20802503` (`_nv057605rm`): `u32@0 > 0x100` -> `INVALID_PARAM_STRUCT`, `0` -> `OK`,

@@ -71,6 +71,50 @@ class TestArchGate(unittest.TestCase):
         data = json.loads(proc.stdout)
         self.assertFalse(data["passed"])
 
+    def test_boot42_kepler_arch_decodes_to_kepler(self):
+        # PMC_BOOT_42 = 0x10800000: the GK208 word the 470 dispatcher
+        # `_nv026030rm` selects chip-table row 22 for.
+        res = self.mod.from_inventory({"000a00": "10800000"}, expect_arch=0x10)
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["family"], "Kepler")
+        self.assertEqual(res["implementation"], 8)
+
+    def test_boot0_kepler_chipset_identifies_gk208(self):
+        # This host's card: nouveau logs `NVIDIA GK208 (108120a1)`; register word
+        # `000000` is PMC_BOOT_0 = 0x108120a1, whose bits 20-28 are chipset 0x108.
+        res = self.mod.from_boot0_inventory({"000000": "108120a1"}, expect_chip=0x108)
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["family"], "Kepler")
+        self.assertEqual(res["chipset"], "GK208")
+        self.assertEqual(res["chip"], 0x108)
+        self.assertEqual(res["revision"], 0xa1)
+
+    def test_boot0_chipset_gate_rejects_other_chips_and_bad_words(self):
+        self.assertFalse(self.mod.from_boot0_inventory({"000000": "117120a1"}, 0x108)["passed"])
+        self.assertFalse(self.mod.from_boot0_inventory({"000000": "badf1234"}, 0x1ad)["passed"])
+        for bad in ({}, {"000000": "zzzz"}, {"000000": "00000000"}, {"000000": 123}):
+            self.assertFalse(self.mod.from_boot0_inventory(bad, 0x108)["passed"])
+
+    def test_boot0_cli_gates_a_gk208_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            report = Path(td) / "hardware-first-open-gk208.json"
+            report.write_text(json.dumps({"inventory": {"000000": "108120a1"}}))
+            proc = subprocess.run(
+                [sys.executable, str(REPO / "tools/arch_gate.py"), str(report),
+                 "--expect-boot0-chip", "0x108"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertEqual(json.loads(proc.stdout)["chipset"], "GK208")
+            for flag in ("--expect-arch", "--expect-impl", "--forbid-impl"):
+                proc = subprocess.run(
+                    [sys.executable, str(REPO / "tools/arch_gate.py"), str(report),
+                     "--expect-boot0-chip", "0x108", flag, "0"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 2, flag)
+
 
 class TestLlamaAndPerfBench(unittest.TestCase):
     def perf_tool(self):
@@ -105,6 +149,17 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                     self.assertFalse(report["passed"])
                     self.assertEqual(report["error"], str(error))
                     self.assertEqual("copy" in report, stage is pytorch or stage is llama)
+
+    def test_perf_bench_requests_evidence_and_queued_copies_together(self):
+        mod, _ = self.perf_tool()
+        with (
+            mock.patch.object(mod, "bench_pcie_and_d2d", return_value={}) as copy,
+            mock.patch.object(mod, "bench_pytorch", return_value={}),
+            mock.patch.object(mod, "bench_llama_cpp", return_value={}),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(mod.main(["--queued-transfers", "--transfer-evidence"]), 0)
+            copy.assert_called_once_with(include_queued=True, include_evidence=True)
 
     def test_perf_bench_rejects_unusable_cuda_event_times(self):
         mod, torch = self.perf_tool()

@@ -4,6 +4,7 @@ use core::{
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
+    fan_cooler,
     gv100_p0_boost::{VID0_PWM_0, VID0_PWM_1},
     gv100_pmu_tables, pmu_bar2, pmu_events,
     pmu_fbq::{
@@ -11,6 +12,7 @@ use nv_rs_core::gpu::{
         LPQ_OFFSET, MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET, MSGQ_TAIL, REQUEST_OFFSET,
     },
     pmu_irq_service as irq, pmu_volt,
+    registers::RegisterIo,
 };
 use nv_rs_core::mmu::bar2_setup::{self, Inputs, Plan, Wait};
 use pmu_volt::{
@@ -39,6 +41,54 @@ struct State {
     volt_pacing: RefCell<pmu_volt::VoltAskPacing>,
     status_shape: RefCell<Option<(u32, u16)>>,
     power_req_buf: RefCell<Vec<u8>>,
+    pmu_vbios: RefCell<Option<PmuVbios>>,
+    fan_channel_row: RefCell<Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>>,
+    fan: RefCell<Option<FanSession>>,
+}
+
+struct PmuVbios(Vec<u8>);
+
+impl PmuVbios {
+    fn tables(&self) -> Option<gv100_pmu_tables::Vbios<'_>> {
+        gv100_pmu_tables::Vbios::new(&self.0, 0, 0x400, 0)
+    }
+
+    /// One type-1 fan policy names `channel`, which is provider 5 of GPU device 0.
+    fn with_fan_policy(channel: u8) -> Self {
+        let mut rom = vec![0u8; 0x400];
+        rom[..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+        rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+        rom[12..18].copy_from_slice(&[b'P', 2, 0x60, 0, 0x40, 0]);
+        // Thermal devices, thermal channels, fan policies.
+        rom[0x54..0x56].copy_from_slice(&[0x00, 0x01]);
+        rom[0x88..0x8a].copy_from_slice(&[0x10, 0x01]);
+        rom[0x9c..0x9e].copy_from_slice(&[0x00, 0x02]);
+        rom[0x100..0x105].copy_from_slice(&[0x10, 4, 3, 1, 1]);
+        rom[0x110..0x114].copy_from_slice(&[0x10, 9, 5, 16]);
+        for row in rom[0x119..0x169].chunks_exact_mut(5) {
+            row.copy_from_slice(&[1, 0, 5, 0, 0]);
+        }
+        rom[0x200..0x209].copy_from_slice(&[0x10, 4, 54, 1, 1, 0, 0, 200, 0]);
+        rom[0x204 + 53] = channel;
+        Self(rom)
+    }
+
+    /// The policy of `with_fan_policy(0)` with a curve, and the cooler that it names.
+    fn with_fan() -> Self {
+        let Self(mut rom) = Self::with_fan_policy(0);
+        rom[0x209..0x218].copy_from_slice(&[0x42, 0, 0xbe, 0xff, 0x23, 0x2b, 10, 1, 0, 2, 0x80, 0, 50, 50, 50]);
+        rom[0x219..0x225].copy_from_slice(&[1, 0, 0x4c, 4, 2, 0, 0x4c, 4, 3, 0, 0x4c, 4]);
+        rom[0x204 + 49] = 0xff;
+        rom[0x98..0x9a].copy_from_slice(&[0x00, 0x03]);
+        rom[0x300..0x304].copy_from_slice(&[0x10, 4, 26, 1]);
+        rom[0x304..0x311].copy_from_slice(&[2, 1, 10, 90, 0x3d, 3, 0, 0x10, 0, 0, 9, 0xa8, 0x61]);
+        rom[0x311..0x31e].copy_from_slice(&[0, 0xa0, 0x0b, 0xa0, 0x0f, 0, 0x12, 0xb8, 0x0b, 0, 80, 0, 0]);
+        // DCB 4.1 and its GPIO table: tach and PWM.
+        rom[0x36..0x38].copy_from_slice(&[0x40, 0x03]);
+        rom[0x340..0x34c].copy_from_slice(&[0x41, 35, 0, 0, 0, 0, 0xcb, 0xbd, 0xdc, 0x4e, 0x70, 0x03]);
+        rom[0x370..0x380].copy_from_slice(&[0x41, 6, 2, 5, 0, 0, 21, 0x3d, 0, 0, 0, 16, 9, 0, 0, 0xa0]);
+        Self(rom)
+    }
 }
 
 struct Reg {
@@ -49,6 +99,22 @@ struct Reg {
     fail_read: Option<u32>,
     icd_sel: Cell<u32>,
     icd_writes: RefCell<Vec<u32>>,
+    fan_source: u32,
+    fan_reads: usize,
+}
+
+impl RegisterIo for Reg {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.fan_reads += 1;
+        Ok(match offset {
+            0x11_8f10 => self.fan_source,
+            0x2_04b0 => 0x60,
+            other => panic!("unexpected register read {other:#x}"),
+        })
+    }
+    fn write32(&mut self, offset: u32, _: u32) -> Result<(), NvStatus> {
+        panic!("unexpected register write {offset:#x}")
+    }
 }
 
 impl Default for Reg {
@@ -61,6 +127,8 @@ impl Default for Reg {
             fail_read: None,
             icd_sel: Cell::new(0),
             icd_writes: RefCell::new(Vec::new()),
+            fan_source: 0x0800_0000,
+            fan_reads: 0,
         }
     }
 }
@@ -257,6 +325,8 @@ enum Mode {
     Fw(u8),
     AutoReply,
     ReplyWithClass(u8),
+    /// An OK reply with these flags and this change to its checksum.
+    Unclean(u8, u8),
 }
 
 /// How the claim is lost once the reply is queued.
@@ -289,6 +359,8 @@ struct PmuIo<'a, 'b> {
     posts: Vec<Post>,
     rail_set_posts: Vec<u8>,
     rail_set_mode: Option<(usize, Mode)>,
+    /// The reply mode of one THERM or FAN command, by class. FAN_LOAD has its load byte there.
+    therm_set_mode: Option<(u8, Mode)>,
     interrupt_passes: usize,
     pwm_on_message: Option<(u32, u32)>,
     auto_replied: usize,
@@ -379,6 +451,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             posts: Vec::new(),
             rail_set_posts: Vec::new(),
             rail_set_mode: None,
+            therm_set_mode: None,
             interrupt_passes: 0,
             pwm_on_message: None,
             auto_replied: 0,
@@ -502,6 +575,11 @@ impl<'a, 'b> PmuIo<'a, 'b> {
     }
 
     fn posted_reply_mode(&self) -> Mode {
+        if let Some((class, mode)) = self.therm_set_mode
+            && self.posts.last().is_some_and(|post| matches!(post.command, [0x12 | 0x14, _, of, 0] if of == class))
+        {
+            return mode;
+        }
         self.rail_set_mode
             .filter(|(ordinal, _)| {
                 self.rail_set_posts.len() == *ordinal && self.rail_set_posts.last() == self.posts.last().map(|post| &post.seq)
@@ -643,7 +721,14 @@ impl Io for PmuIo<'_, '_> {
             self.surface[at + 0x10] = reply_class;
         }
         let seq = self.posts.last().unwrap().seq;
-        self.enqueue_reply(seq);
+        if let Mode::Unclean(flags, bad_checksum) = self.posted_reply_mode() {
+            let mut frame = custom_msg(0x0f, 24, 20, 0x0f, 4, seq, flags, self.number);
+            frame[0xe] ^= bad_checksum;
+            self.number += 1;
+            self.enqueue_raw(&frame);
+        } else {
+            self.enqueue_reply(seq);
+        }
         match self.claim_loss_on_reply {
             Some(ClaimLoss::Revoked) => self.space.revoke_surface_claims(),
             Some(ClaimLoss::Remapped) => self.remap_surface(),
@@ -922,6 +1007,192 @@ fn volt_load_uses_shared_encoder_and_checks_halt_on_error() {
             "halt latch case {name}"
         );
     }
+}
+
+#[test]
+fn therm_channel_group_takes_only_the_fan_policy_row_from_the_rom() {
+    const SIZE: usize = pmu_volt::SS_SIZE_THERM_CHANNEL_SET as usize;
+    // Header and sixteen startup rows: device 0, provider 0, no range, 125 C.
+    let mut startup = [0u8; SIZE];
+    startup[..12].copy_from_slice(&[2, 0xff, 0x23, 0, 16, 0, 0, 0, 0xff, 0xff, 0, 0]);
+    for row in startup[0x30..0x330].chunks_exact_mut(0x30) {
+        (row[0], row[0x11]) = (1, 0x7d);
+    }
+    let with_rom_row = |slot: usize| {
+        let mut group = startup;
+        let row = &mut group[0x30 + slot * 0x30..][..0x30];
+        // Unity scaling, range valid, -40 to 150 C, provider 5.
+        (row[0x07], row[0x0a], row[0x0d], row[0x0e], row[0x0f]) = (1, 1, 0xd8, 0xff, 0xff);
+        (row[0x11], row[0x25]) = (0x96, 5);
+        group
+    };
+    let mut broken = PmuVbios::with_fan_policy(0);
+    broken.0[0x110] = 0x20;
+    for (name, image, rom_slot) in [
+        ("no image", None, None),
+        ("no policy names a channel", Some(PmuVbios::with_fan_policy(0xff)), None),
+        ("bad channel table", Some(broken), None),
+        ("no BIT header", Some(PmuVbios(vec![0; 0x400])), None),
+        ("channel 0", Some(PmuVbios::with_fan_policy(0)), Some(0)),
+        ("channel 15", Some(PmuVbios::with_fan_policy(15)), Some(15)),
+    ] {
+        reset_logs();
+        let want = rom_slot.map_or(startup, with_rom_row);
+        let state = State::default();
+        let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let io = &mut PmuIo::started(&state, &rpc);
+        state.pmu_vbios.replace(image);
+        // The second load is the one at teardown, after the image is dropped.
+        for (sends, load) in [(1, "startup"), (2, "teardown")] {
+            let at = pmu_volt::SS_OFF_THERM_CHANNEL_SET as usize;
+            io.surface[at..at + SIZE].fill(0xa5);
+            assert_eq!(runtime_pmu_volt_load(io, None), (0, 0), "{name}, {load}");
+            assert!(io.surface[at..at + SIZE] == want, "{name}, {load}");
+            let sent = io.posts.iter().filter(|p| p.command == [0x14, 0, 0x23, 0]);
+            assert_eq!(sent.count(), sends, "{name}, {load}");
+            state.pmu_vbios.replace(None);
+        }
+        let logged = POWER_LOGS.with(|v| v.borrow().clone());
+        let line = rom_slot.map(|slot| (11, slot as u32, 5, 0));
+        assert_eq!(logged, line.map_or(vec![], |line| vec![line; 2]), "{name}");
+    }
+}
+
+#[test]
+fn therm_channel_row_is_logged_only_after_two_clean_replies() {
+    let modes = [
+        (Mode::Fw(1), 0x56),
+        (Mode::Silent, 0x65),
+        // The load goes on after these two, as before.
+        (Mode::Unclean(2, 0), 0),
+        (Mode::Unclean(0, 1), 0),
+    ];
+    for (class, (mode, want)) in [pmu_volt::CLASS_THERM_DEVICE, pmu_volt::CLASS_THERM_CHANNEL]
+        .into_iter()
+        .flat_map(|class| modes.map(|case| (class, case)))
+    {
+        reset_logs();
+        let state = State::default();
+        let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let io = &mut PmuIo::started(&state, &rpc);
+        state.pmu_vbios.replace(Some(PmuVbios::with_fan_policy(0)));
+        io.therm_set_mode = Some((class, mode));
+        let diag = if want == 0 { 0 } else { 0x0800_0000 | want };
+        assert_eq!(runtime_pmu_volt_load(io, None), (want, diag), "{class:#x} {mode:?}");
+        assert!(POWER_LOGS.with(|v| v.borrow().is_empty()), "{class:#x} {mode:?}");
+    }
+}
+
+#[test]
+fn silent_therm_set_refuses_the_next_load_before_staging_until_a_clean_late_reply() {
+    for (class, surface, posts) in [
+        (pmu_volt::CLASS_THERM_DEVICE, FixedSurface::ThermDeviceSet, 1),
+        (pmu_volt::CLASS_THERM_CHANNEL, FixedSurface::ThermChannelSet, 2),
+    ] {
+        reset_logs();
+        let state = State::default();
+        let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let io = &mut PmuIo::started(&state, &rpc);
+        let load = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_load(io, None);
+        io.therm_set_mode = Some((class, Mode::Silent));
+        assert_eq!(load(io), (0x65, 0x0800_0065));
+        assert_eq!(io.posts.len(), posts);
+        assert!(io.surface_held(surface));
+        let owner = io.posts[posts - 1].seq;
+        io.therm_set_mode = None;
+
+        assert_without_bar2_or_posts(io, load, (0x63, 0x0800_0063), 1);
+        let mut corrupt = io.reply_frame(owner);
+        corrupt[0xe] ^= 0xff;
+        io.enqueue_raw(&corrupt);
+        assert_without_bar2_or_posts(io, load, (0xc0, 0x0800_00c0), 1);
+        assert!(io.surface_held(surface));
+
+        io.enqueue_reply(owner);
+        assert_eq!(load(io), (0, 0));
+        assert_eq!(io.posts.len(), posts + 7);
+        assert!(!io.surface_held(surface));
+    }
+}
+
+const COOLERS: [u8; 4] = [0x12, 0, 0x16, 0];
+const POLICIES: [u8; 4] = [0x12, 0, 0x17, 0];
+
+fn with_fan_image(image: Option<PmuVbios>, test: impl FnOnce(&mut PmuIo<'_, '_>)) {
+    let state = State::default();
+    state.pmu_vbios.replace(image);
+    let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    test(&mut PmuIo::started(&state, &rpc));
+}
+
+#[test]
+fn only_a_board_with_a_usable_fan_gets_a_fan_session() {
+    let mut passive = PmuVbios::with_fan();
+    // Empty tables, and no fan pin in the DCB (SD-144).
+    (passive.0[0x204], passive.0[0x304], passive.0[0x37c]) = (0, 0, 0xff);
+    let mut unknown = PmuVbios::with_fan();
+    unknown.0[0x204] = 2;
+    for (name, image, source, opens, reads) in [
+        ("no image", None, 0x0800_0000, false, 0),
+        ("passive", Some(passive), 0x0800_0000, false, 0),
+        ("unknown policy", Some(unknown), 0x0800_0000, false, 0),
+        ("fan source off", Some(PmuVbios::with_fan()), 0, false, 2),
+        ("fan", Some(PmuVbios::with_fan()), 0x0800_0000, true, 2),
+    ] {
+        with_fan_image(image, |io| {
+            io.registers.fan_source = source;
+            assert_eq!(pmu_fan_session_open(io).is_some(), opens, "{name}");
+            assert_eq!((io.registers.fan_reads, io.posts.len()), (reads, 0), "{name}");
+            let class = io.state.fan.borrow().as_ref().map(|fan| fan.cooling.vbios(&io.state.transport.borrow(), io));
+            assert_eq!(class, opens.then_some(fan_cooler::VbiosCoolingConfig::Active { sci_fan: true }), "{name}");
+            // The image outlives start-up only for the close of a fan session.
+            startup_end(io);
+            assert_eq!(io.state.pmu_vbios.borrow().is_some(), opens, "{name}");
+        });
+    }
+}
+
+#[test]
+fn fan_group_set_stages_the_whole_group_and_records_that_it_was_posted() {
+    use gv100_pmu_tables::{Gv100FanPolicyGroupMode::*, GV100_FAN_COOLER_GROUP, GV100_FAN_POLICY_GROUP};
+    use pmu_fbq::PmuFanLoadReply::*;
+    with_fan_image(Some(PmuVbios::with_fan()), |io| {
+        pmu_fan_session_open(io).unwrap();
+        assert!(fan_cooler::PmuFanIo::pmu_fan_identity(io, &Transport::default()).is_none());
+        let mut fan = io.state.fan.take().unwrap();
+        for (mode, command, group, row, rom_v1) in [
+            (None, COOLERS, GV100_FAN_COOLER_GROUP, 0x50, 0),
+            (Some(InitialRomV1), POLICIES, GV100_FAN_POLICY_GROUP, 0x70, 1),
+            (Some(RestoreRomV1), POLICIES, GV100_FAN_POLICY_GROUP, 0x70, 0),
+        ] {
+            let (at, size) = (group.surface as usize, group.region as usize);
+            io.surface[at - 1..at + size + 1].fill(0xa5);
+            fan.posted = false;
+            assert_eq!(pmu_fan_group_set(io, 0, &mut fan, mode), AckOk);
+            assert_eq!((fan.posted, io.posts.last().unwrap().command), (true, command));
+            // Stock asks for one row of scratch memory.
+            let element = LPQ_OFFSET + (io.regs[&LPQ_HEAD] - 1) * COMMAND_ELEMENT;
+            assert_eq!(usize::from(io.surface[element as usize + 4]), (0x14 + row + 0x17) & !3);
+            // One object in slot 0, 31 empty rows, nothing outside the group.
+            let image = &io.surface[at..at + size];
+            assert_eq!(image[..0x10], [1, 0xff, group.class, 0, 1, 0, 0, 0, 1, 0, 0, 0, rom_v1, 0, 0, 0]);
+            assert!(image[0x10] != 0 && image[0x10 + row..].iter().all(|byte| *byte == 0));
+            assert_eq!((io.surface[at - 1], io.surface[at + size]), (0xa5, 0xa5));
+        }
+        // An unanswered SET counts as posted and keeps its area, not the other one.
+        fan.posted = false;
+        io.therm_set_mode = Some((COOLERS[2], Mode::Silent));
+        assert_eq!(pmu_fan_group_set(io, 0, &mut fan, None), Uncertain(0x8000_0065));
+        assert!(fan.posted);
+        let again = |io: &mut PmuIo<'_, '_>| pmu_fan_group_set(io, 0, &mut fan, None);
+        assert_without_bar2_or_posts(io, again, Rejected(0x63), 1);
+        // Without the image there is nothing to stage.
+        io.state.pmu_vbios.take();
+        fan.posted = false;
+        let policies = |io: &mut PmuIo<'_, '_>| pmu_fan_group_set(io, 0, &mut fan, Some(RestoreRomV1));
+        assert_without_bar2_or_posts(io, policies, Rejected(0x84), 0);
+        assert!(!fan.posted);
+    });
 }
 
 #[test]

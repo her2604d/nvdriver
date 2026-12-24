@@ -1576,9 +1576,15 @@ pub fn build_version_with_version(
 
 /// `RS_SHARE_TYPE_ALL` (rs_access.h).
 pub const SHARE_TYPE_ALL: u16 = 1;
+/// `RS_SHARE_TYPE_OS_SECURITY_TOKEN` (rs_access.h).
+pub const SHARE_TYPE_OS_SECURITY_TOKEN: u16 = 2;
 pub const SHARE_TYPE_CLIENT: u16 = 3;
 /// `RS_SHARE_TYPE_PID` (rs_access.h).
 pub const SHARE_TYPE_PID: u16 = 4;
+/// `RS_SHARE_TYPE_SMC_PARTITION` (rs_access.h).
+pub const SHARE_TYPE_SMC_PARTITION: u16 = 5;
+/// `RS_SHARE_TYPE_GPU` (rs_access.h).
+pub const SHARE_TYPE_GPU: u16 = 6;
 pub const SHARE_TYPE_MAX: u16 = 8;
 /// `RS_ACCESS_MASK` bit of `RS_ACCESS_DUP_OBJECT` (0, `rs_access.h`): duplicate the object into another client.
 pub const ACCESS_DUP_OBJECT: u32 = 1 << 0;
