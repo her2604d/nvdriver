@@ -37,10 +37,13 @@ static void pr_warn(const char *fmt, ...) { (void)fmt; }
 #define msleep(ms) (sleep_calls++, last_sleep_ms = (ms))
 #define ktime_get_boottime_ns() 0ULL
 #define NV_RS_KMS_ABI_FLAG_GMC (1U << 0)
-static int nv_rs_kms_lock;
-static int nv_rs_dp_sink_lock;
-static void mutex_lock(int *m) { (void)m; }
-static void mutex_unlock(int *m) { (void)m; }
+struct mutex { bool held; };
+static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+#define lockdep_assert_held(m) assert((m)->held)
+#define __ffs(x) ((u32)__builtin_ctz(x))
+static struct mutex nv_rs_kms_lock;
+static struct mutex nv_rs_dp_sink_lock;
 static bool dp_notify_lt;
 static bool dp_manual_at_init;
 
@@ -83,7 +86,7 @@ struct nv_rs_kms_device {
     } caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
-    int conn_probe_lock;
+    struct mutex conn_probe_lock, commit_lock, dp_aux_lock[32];
     struct nv_rs_modeset_dma_buf core_pb;
     u32 core_put;
     u32 dsc_teardown_sink_mask;
@@ -624,6 +627,7 @@ int c_test_main(void) {
     memset(&dev, 0, sizeof(dev));
     dev.h_client = 0xc1d00000U;
     dev.caps.core_channel_class = 0xc77dU;
+    dev.commit_lock.held = true; /* training runs inside kms_commit_head() */
 
     /* 1. Pure uncompressed bypass (<= 25,764 Mbps on 4L HBR3 with 0.6% downspread):
      * 27GL850 1440p144 leaves dp_manual_enabled=false and uses RM automatic watermarks. */
@@ -705,6 +709,7 @@ int c_test_main(void) {
     mock_aux_retry_st = NV_ERR_TIMEOUT_RETRY;
     mock_aux_retry_ms = 9U;
     u8 aux_buf[16];
+    mutex_lock(&dev.dp_aux_lock[13]); /* the transfers below run inside one sequence */
     assert(kms_dp_aux_transfer_gsp(&dev, 0x2000U, 0x00060U, aux_buf, 16U, false));
     assert(sleep_calls == 1U && last_sleep_ms == 9U && log_n == 2U);
 
@@ -776,6 +781,7 @@ int c_test_main(void) {
         assert(log_ev[1].arg1 == 0x302U && log_ev[1].arg2 == 1U);
         assert(memcmp(mock_aux_write_buf, wr_data, 4U) == 0);
     }
+    mutex_unlock(&dev.dp_aux_lock[13]);
 
     /* Verify Core DSC push on Ada head 1 (hbase=0x2400): 35 push1 calls = 280 bytes. */
     pb_n = 0;
@@ -2321,6 +2327,7 @@ class ModesetDpDscTests(unittest.TestCase):
         )
         funcs = [
             kms_fail_macro(source),
+            extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             extract_function(source, "static bool kms_set_sor_flush_mode_gsp("),
             extract_function(source, "static bool kms_train_dp2x_uhbr_gsp("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
@@ -2345,14 +2352,16 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked("),
             extract_function(source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"),
             extract_function(source, "static void kms_dp_clear_disconnected("),
-            extract_function(source, "static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)\n{"),
+            extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
             extract_function(source, "static bool kms_dp_notify_lt_send("),
             extract_function(source, "static u32 kms_dp_ornament_cmd("),
             extract_function(source, "static u32 kms_dp_ctrl_train("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
+            extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
+            extract_function(source, "static bool kms_train_dp_link_locked("),
             extract_function(source, "static bool kms_train_dp_link_gsp("),
             extract_function(source, "static void kms_hw_push_dsc_core("),
         ]
@@ -2829,11 +2838,11 @@ struct nv_rs_kms_device {{
     u32 dsc_disconnected_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_retained_session *session_retention;
-    int hotplug_irq_slot;
+    int hotplug_irq_slot, hotplug_work;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     int fb_slot_ida;
-    int scanout_bind_lock, commit_lock, retained_mem_lock;
+    int scanout_bind_lock, commit_lock, retained_mem_lock, dp_aux_lock[32];
     struct list_head retained_mem_list;
 }};
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
@@ -2878,6 +2887,7 @@ static u64 atomic64_inc_return(u64 *v) {{ return ++(*v); }}
 static void mutex_lock(int *m) {{ (void)m; }}
 static void mutex_unlock(int *m) {{ (void)m; }}
 static void mutex_destroy(int *m) {{ (void)m; }}
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 static void ida_destroy(int *i) {{ (void)i; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
 #define spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)
@@ -2885,6 +2895,7 @@ static void wake_up_all(int *wq) {{ (void)wq; }}
 static void atomic_set(int *v, int val) {{ *v = val; }}
 static void nv_rs_modeset_unregister_irq_callback(u32 slot) {{ (void)slot; }}
 static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
+static void cancel_work_sync(int *w) {{ (void)w; }}
 #define kms_virtual_timer_fini(hs) ((void)(hs))
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{
     (void)d; (void)f; (void)h; (void)a;
@@ -3476,6 +3487,7 @@ static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
          &pos->member != (head); \\
          pos = n, n = (typeof(pos))((char *)(pos->member.next) - ((char *)&((typeof(pos))0)->member - (char *)0)))
 
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 typedef pthread_mutex_t mutex_t;
 typedef pthread_mutex_t spinlock_t;
 typedef struct {{ pthread_mutex_t m; pthread_cond_t c; }} wq_t;
@@ -3532,7 +3544,9 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_kms_device *dev;
     u32 head;
     int vblank_enabled, vblank_waiters_count, hw_vblank_seq, vblank_irq_slot;
+    bool vblank_irq_armed;
     u32 vblank_seq;
+    u64 virt_vblank_seq, sem_hw_seq;
     spinlock_t vblank_work_lock;
     mutex_t vblank_deliver_lock;
     int vblank_work;
@@ -3554,13 +3568,14 @@ struct nv_rs_kms_device {{
     u64 dsc_teardown_gen;
     mutex_t conn_probe_lock;
     struct nv_rs_kms_retained_session *session_retention;
-    int hotplug_irq_slot;
+    int hotplug_irq_slot, hotplug_work;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     int fb_slot_ida;
-    mutex_t scanout_bind_lock, commit_lock;
+    mutex_t scanout_bind_lock, commit_lock, dp_aux_lock[32];
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
+    struct list_head vblank_sem_list;
 }};
 
 static mutex_t nv_rs_kms_open_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3585,6 +3600,8 @@ static u64 atomic64_inc_return(atomic_uint_fast64_t *v) {{ return (u64)atomic_fe
 #define INIT_DELAYED_WORK(w, fn) ((void)(w), (void)(fn))
 #define kms_virtual_timer_init(hs) ((void)(hs))
 #define kms_vblank_work_fn NULL
+#define INIT_WORK(w, fn) ((void)(w), (void)(fn))
+#define kms_hotplug_work_fn NULL
 #define kms_hotplug_irq_trampoline NULL
 #define kms_vblank_irq_trampoline NULL
 static bool rm_open_fails;
@@ -3629,13 +3646,16 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
         d->win_ready[h] = true;
     }}
 }}
-static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{ (void)t;(void)g;(void)h;(void)z;(void)f;(void)a;
+static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a, bool *armed) {{ (void)t;(void)g;(void)z;(void)f;(void)a;
     if (probe_channels)
         ++irq_calls;
+    if (armed)
+        *armed = h == 1U;
     return -1;
 }}
 static void nv_rs_modeset_unregister_irq_callback(u32 s) {{ (void)s; }}
 static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
+static void cancel_work_sync(int *w) {{ (void)w; }}
 #define kms_virtual_timer_fini(hs) ((void)(hs))
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{ (void)d;(void)f;(void)h;(void)a; }}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
@@ -3804,6 +3824,8 @@ static void test_partial_window_open(void) {{
         detached_windows = freed_windows = core_frees = client_frees = 0;
         assert(kms_open_device(0x10U, &dev) == 0 && dev && dev->win_ready[missing]);
         assert(irq_calls == 1 + dev->num_heads);
+        /* A head whose vblank IRQ cannot be armed is recorded and does not fail the open. */
+        assert(!dev->heads[0].vblank_irq_armed && dev->heads[1].vblank_irq_armed);
         kms_close_device(dev);
         assert(gpu_closes == 2 && core_frees == 1 && client_frees == 1);
         assert(freed_windows == (1U << NV_RS_KMS_MAX_HEADS) - 1);
@@ -4414,6 +4436,7 @@ static bool ca_multi, ca_rgb8;
 {commit_fn}
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
+static void kms_vblank_sem_start(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
 {extract_function(source, "static int kms_commit_head(")}
 
 int main(void) {{
@@ -4853,6 +4876,7 @@ int main(void) {{
         )
         funcs = [
             kms_fail_macro(source),
+            extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             extract_function(source, "static void kms_dp_log_connect_state("),
             extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static int kms_dp_sink_index("),
@@ -4863,6 +4887,7 @@ int main(void) {{
             extract_function(source, "static void kms_dp_sink_load("),
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
+            extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
             extract_function(source, "static bool kms_dp2x_uhbr_has_rate("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
@@ -4890,9 +4915,12 @@ static void pr_info(const char *fmt, ...) {{ (void)fmt; }}
 static void pr_warn(const char *fmt, ...) {{ (void)fmt; }}
 #define pr_warn_ratelimited pr_info
 #define ktime_get_boottime_ns() 0ULL
-static int nv_rs_dp_sink_lock;
-static void mutex_lock(int *m) {{ (void)m; }}
-static void mutex_unlock(int *m) {{ (void)m; }}
+struct mutex {{ bool held; }};
+static void mutex_lock(struct mutex *m) {{ assert(!m->held); m->held = true; }}
+static void mutex_unlock(struct mutex *m) {{ assert(m->held); m->held = false; }}
+#define lockdep_assert_held(m) assert((m)->held)
+#define __ffs(x) ((u32)__builtin_ctz(x))
+static struct mutex nv_rs_dp_sink_lock;
 #define GFP_KERNEL 0
 /* Production KAPI connector values from nv_rs_kms_abi.h (DP=1, eDP=3). */
 #define NV_RS_KMS_CONN_DP    1U
@@ -4916,7 +4944,7 @@ struct nv_rs_kms_device {{
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
-    int conn_probe_lock;
+    struct mutex conn_probe_lock, dp_aux_lock[32];
 }};
 
 static u32 mock_cap_rate = 4U; /* HBR3 */
@@ -5274,6 +5302,8 @@ int main(void) {{
         self.assertIn("nv_rs_kms_closing_lock", has_retiring)
 
         open_for_rm = extract_function(src, "static int kms_open_for_rm_device(")
+        reply_failed = extract_function(src, "static void kms_alloc_reply_failed_locked(")
+        broadcast = extract_function(src, "static void nv_rs_modeset_broadcast_hotplug_event(")
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
         alloc_abi = "\n".join(
             line for line in src.splitlines()
@@ -5307,12 +5337,21 @@ typedef uint64_t u64;
 #define NV_RS_KMS_MAX_CONNECTORS 16U
 #define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
 {alloc_abi}
+#define WRITE_ONCE(x, v) ((x) = (v))
 
 static void *kcalloc(size_t n, size_t sz, int gfp) {{ (void)gfp; return calloc(n, sz); }}
 static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
 static void kfree(void *p) {{ free(p); }}
 static int copy_from_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
-static int copy_to_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
+static int fail_copy_to_user;
+static void (*during_copy_to_user)(void);
+static int copy_to_user(void *dst, const void *src, size_t n) {{
+    void (*hook)(void) = during_copy_to_user;
+    during_copy_to_user = NULL;
+    if (hook) hook();
+    if (fail_copy_to_user) return 1;
+    memcpy(dst, src, n); return 0;
+}}
 static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock, nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
@@ -5333,11 +5372,25 @@ struct nv_rs_kms_device_slot {{
     struct nv_rs_kms_device *kms_dev;
     struct nv_rs_kms_connector_info conns[NV_RS_KMS_MAX_CONNECTORS];
 }};
+#define NV_RS_KMS_EVENT_QUEUE_CAP 8U
+struct nv_rs_kms_event_item {{ u32 type, device_handle, disp_handle, head; u64 seq, reserved; }};
 struct nv_rs_modeset_file {{
     int lock;
     u32 next_handle;
+    bool abi_620;
+    bool abi_committed;
+    u32 abi_replies;
+    struct nv_rs_modeset_file *open_link;
+    int event_wq;
+    u32 event_interest_mask, ev_head, ev_tail;
+    struct nv_rs_kms_event_item events[NV_RS_KMS_EVENT_QUEUE_CAP];
     struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
 }};
+static struct nv_rs_modeset_file *nv_rs_modeset_open_files;
+#define READ_ONCE(x) (x)
+#define smp_store_release(p, v) (*(p) = (v))
+#define wake_up_interruptible(q) ((void)(q))
+#define list_for_each_entry(f, head, m) for (f = *(head); f; f = f->m)
 
 static bool virtual_display = true;
 static u32 mock_gpu_count = 1U;
@@ -5377,7 +5430,38 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, struct nv_rs_m
 }}
 
 {open_for_rm}
+{reply_failed}
 {alloc_dev}
+{broadcast}
+
+static struct nv_rs_modeset_file *race_file;
+static const char *race_version;
+static bool race_copy_fails;
+static long race_rc;
+/* While an ALLOC_DEVICE copies its reply: FREE_DEVICE of its device, then a second ALLOC_DEVICE. */
+static void race_free_and_alloc(void) {{
+    u8 buf[1024] = {{0}};
+    struct nv_rs_kms_ioctl_params p = {{ .address = (u64)(uintptr_t)buf, .size = sizeof(buf) }};
+    struct nv_rs_kms_alloc_device_req_head *req = (void *)buf;
+    int outer = fail_copy_to_user;
+
+    race_file->devices[0].in_use = false;
+    race_file->devices[0].kms_dev = NULL;
+    memcpy(req->version_string, race_version, strlen(race_version));
+    fail_copy_to_user = race_copy_fails;
+    race_rc = nv_rs_modeset_alloc_device(race_file, &p);
+    fail_copy_to_user = outer;
+}}
+/* A failed 620 call, then a 580 one, while the first 620 reply is still being copied. */
+static void race_failed_620_then_580(void) {{
+    race_version = "620.73.04";
+    race_copy_fails = true;
+    race_free_and_alloc();
+    assert(race_rc == -EFAULT);
+    race_version = "580.178.04";
+    race_copy_fails = false;
+    race_free_and_alloc();
+}}
 
 int main(void) {{
     struct nv_rs_modeset_file f;
@@ -5424,6 +5508,91 @@ int main(void) {{
     req->rm_device_id = 2U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && rep->num_disps == 0U);
+
+    /* Failed first 620 allocation unlatches; a later 580 allocation may proceed. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "620.73.04", 9);
+    req->rm_device_id = 0U;
+    fail_copy_to_user = 1;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT);
+    fail_copy_to_user = 0;
+    assert(!f.devices[0].in_use);
+    assert(!f.abi_replies && !f.abi_620);
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(!f.abi_replies && f.abi_committed && !f.abi_620);
+
+    /* A committed 620 latch survives last FREE_DEVICE and a later failed allocation. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "620.73.04", 9);
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+    f.devices[0].in_use = false;
+    f.devices[0].kms_dev = NULL;
+    fail_copy_to_user = 1;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT);
+    fail_copy_to_user = 0;
+    assert(!f.devices[0].in_use);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EINVAL);
+
+    /* A reply being copied holds its ABI, whatever happens to its device meanwhile: a failed
+     * allocation does not drop it and one of the other ABI is refused. */
+    race_file = &f;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "620.73.04", 9);
+    during_copy_to_user = race_failed_620_then_580;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(race_rc == -EINVAL);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+
+    /* The first call fails, the one inside it succeeded: the ABI stays. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    race_version = "620.73.04";
+    race_copy_fails = false;
+    during_copy_to_user = race_free_and_alloc;
+    fail_copy_to_user = 1;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT && race_rc == 0);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+
+    /* Both fail: the last one out drops it. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    race_copy_fails = true;
+    during_copy_to_user = race_free_and_alloc;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT && race_rc == -EFAULT);
+    assert(!f.abi_replies && !f.abi_committed && !f.abi_620);
+    fail_copy_to_user = 0;
+
+    /* Event interest declared before the first ALLOC_DEVICE: a hotplug is queued for a 580
+     * client, and never for a 620 one, which could not drain it. Leftovers are dropped. */
+    nv_rs_modeset_open_files = &f;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    f.event_interest_mask = 1U;
+    memset(buf, 0, sizeof(buf));
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    nv_rs_modeset_broadcast_hotplug_event(0x10U, 1U);
+    assert(f.ev_head != f.ev_tail);
+    f.devices[0].in_use = false;
+    f.abi_committed = false; /* as after a 580 allocation whose reply failed */
+    memcpy(req->version_string, "620.73.04", 9);
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.ev_head == f.ev_tail);
+    f.devices[0].dynamic_dpy_interest_mask = 1U;
+    nv_rs_modeset_broadcast_hotplug_event(0x10U, 1U);
+    assert(f.ev_head == f.ev_tail);
     return 0;
 }}
 """

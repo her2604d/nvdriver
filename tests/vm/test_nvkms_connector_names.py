@@ -19,6 +19,7 @@ typedef uint16_t u16;
 typedef uint8_t u8;
 #define U32_MAX UINT32_MAX
 #define __user
+#define READ_ONCE(x) (x)
 /* No user copy may run while the query holds a KMS reference: the GPU's removal waits for every one of them. */
 static int kms_refs;
 #define copy_from_user(d, s, n) (assert(kms_refs == 0), memcpy(d, s, n), 0)
@@ -45,11 +46,46 @@ FIXTURE = r'''
 struct nv_rs_kms_device { int unused; };
 static struct nv_rs_kms_device mock_kms;
 struct nv_rs_kms_device_slot { u32 num_disps, num_conns; struct nv_rs_kms_device *kms_dev; struct nv_rs_kms_connector_info conns[8]; };
-struct nv_rs_modeset_file { struct nv_rs_kms_device_slot dev; };
+struct nv_rs_modeset_file { struct nv_rs_kms_device_slot dev; bool abi_620; };
 struct nv_rs_kms_ioctl_params { uintptr_t address; u32 size; };
 #define nv_rs_modeset_find_device_locked(f, h) ((h) == 1 ? &(f)->dev : NULL)
 '''
 CASES = r'''
+/* offsetof() in struct NvKmsQueryDpyDynamicDataReply, compiled from nvkms-api.h of 580.178.04 and of 620.73.04
+ * (620.85.02 is identical). The two layouts agree up to physicalDimensions. */
+struct reply_layout { u32 size, edid_size, edid_valid, edid_native_did, edid_buffer; };
+static const struct reply_layout layout_580 = {0x8910, 0xce, 0xd0, 0, 0xd1};
+static const struct reply_layout layout_620 = {0x8918, 0xd6, 0xd8, 0xd9, 0xda};
+
+static void check_reply_layout(struct nv_rs_modeset_file *file, bool abi_620) {
+    const struct reply_layout *l = abi_620 ? &layout_620 : &layout_580;
+    static u8 buf[0x818 + 0x8918];
+    u8 *reply = buf + 0x818, *edid = buf + 22;
+    struct nv_rs_kms_ioctl_params p = {(uintptr_t)buf, 0x818 + l->size};
+    u16 size;
+    u32 pclk;
+
+    memset(buf, 0, sizeof(buf));
+    file->abi_620 = abi_620;
+    buf[0] = 1; buf[4] = 1; buf[8] = 1; buf[14] = 1; buf[20] = 128;
+    memset(edid + 1, 0xff, 6); edid[21] = 60; edid[22] = 34;
+    for (u32 j = 0; j < 127; j++) edid[127] -= edid[j];
+    memset(reply, 0xaa, l->size);
+    assert(nv_rs_modeset_query_dpy_dynamic_data(file, &p) == 0);
+    memcpy(&pclk, reply + 0x80, sizeof(pclk));
+    assert(pclk != 0 && reply[0x84] == 1 && reply[0x85] == 0 && reply[0x86] == 34 && reply[0x87] == 60);
+    memcpy(&size, reply + l->edid_size, sizeof(size));
+    assert(size == 128 && reply[l->edid_valid] == 1);
+    assert(!abi_620 || reply[l->edid_native_did] == 0);
+    assert(memcmp(reply + l->edid_buffer, edid, 128) == 0);
+    /* every other field after physicalDimensions is reported as 0 */
+    for (u32 j = 0x88; j < l->size; j++)
+        assert((j >= l->edid_size && j < l->edid_buffer + 128) || reply[j] == 0);
+    p.size = 0x818 + (abi_620 ? layout_580.size : layout_620.size);
+    assert(nv_rs_modeset_query_dpy_dynamic_data(file, &p) == -EINVAL);
+    file->abi_620 = false;
+}
+
 int main(void) {
     struct nv_rs_modeset_file file = { .dev = { .num_disps = 1, .num_conns = 8, .kms_dev = &mock_kms } };
     const u32 types[] = {NV_RS_KMS_CONN_HDMI, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_VGA,
@@ -82,6 +118,8 @@ int main(void) {
         assert(strcmp(name, expected) == 0);
         assert(kms_refs == 0);
     }
+    check_reply_layout(&file, false);
+    check_reply_layout(&file, true);
 }
 '''
 

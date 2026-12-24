@@ -321,7 +321,9 @@ struct nv_rs_kms_ops {
 						    u64 size);
 	void (*semsurf_destroy)(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_semsurf *ss);
-	u64 (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index);
+	/* 0 and *value, or a negative errno when the value could not be read.
+	 * RM-backed surfaces return -EBUSY when the RM locks are held. */
+	int (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index, u64 *value);
 	int (*semsurf_signal)(struct nv_rs_kms_semsurf *ss, u64 index, u64 value);
 	int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *ss,
 				       u64 index, u64 wait_value,
@@ -343,7 +345,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      4U
+#define NV_RS_KMS_ABI_VERSION      5U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);
