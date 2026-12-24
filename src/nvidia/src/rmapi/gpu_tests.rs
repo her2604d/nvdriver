@@ -29735,3 +29735,153 @@ fn cls_9096_0106_reports_zbc_clear_table_size() {
     );
     assert_eq!(short, [0xAA; 8]);
 }
+
+const STOCK_1320_904: &str = concat!(
+    "01000000000000000000000000000000ffff407b0100000000000000000000000600000001010000",
+    "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "00000000000000000000000000000001010101010101010101010101010101010100000000000000",
+    "00000000000000000000000000000000000000000000000000000000000000010101010101010101",
+    "01010101010101010100000000000000000000000000000000000000000000000000000000000000",
+    "00000000000000010101010101010101010101010101010101000000000000000000000000000000",
+    "00000000000000000000000000000000000000000000000101010101010101010101010101010101",
+    "01000000000000000000000000000000000000000000000000000000000000000000000000000001",
+    "01010101010101010101010101010101010000000000000000000000000000000000000000000000",
+    "00000000000000000000000000000001010101010101010101010101010101010100000000000000",
+    "00000000000000000000000000000000000000000000000000000000000000010101010101010101",
+    "01010101010101010100000000000000000000000000000000000000000000000000000000000000",
+    "00000000000000010101010101010101010101010101010101000000000000000000000000000000",
+    "00000000000000000000000000000000000000000000000101010101010101010101010101010101",
+    "01000000000000000000000000000000000000000000000000000000000000000000000000000001",
+    "01010101010101010101010101010101010000000000000000000000000000000000000000000000",
+    "00000000000000000000000000000001010101010101010101010101010101010100000000000000",
+    "00000000000000000000000000000000000000000000000000000000000000010101010101010101",
+    "01010101010101010100000000000000000000000000000000000000000000000000000000000000",
+    "00000000000000010101010101010101010101010101010101000000000000000000000000000000",
+    "00000000000000000000000000000000000000000000000101010101010101010101010101010101",
+    "01000000000000000000000000000000000000000000000000000000000000000000000000000001",
+    "010101010101010101010101010101010100000000000000",
+);
+
+const STOCK_1806_192: &str = concat!(
+    "31000000150000000100000000000100000001000100000000000100000100000000200000100000",
+    "00002000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000010000000000000000000000000000010210000000000",
+);
+
+#[test]
+fn gp106_vulkan_init_controls_match_stock_580_196_11() {
+    use super::channel::NoEngine;
+
+    let (mut node, call, owner, device, subdevice) = pre_gsp_caps_node(0x1360_00a1, 0x1c09_10de);
+    {
+        let facts = node.gpus.facts_mut(0xb300).unwrap();
+        facts.gr_fs = Some(GrFloorsweeping {
+            gpc_mask: 0b1,
+            tpc_masks: [0b11111, 0, 0, 0, 0, 0, 0, 0],
+        });
+        facts.vram_total_bytes = 0x1_8000_0000;
+    }
+    let mut engine = NoEngine;
+
+    // 0x801104 GR_GET_INFO on the device: one nested {id, value} entry.
+    let mut legacy = [0u8; 16];
+    legacy[0..4].copy_from_slice(&1u32.to_le_bytes());
+    legacy[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+    let mut entries = [0u8; 8];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, device],
+            0x80_1104,
+            &mut legacy,
+            &mut entries,
+        ),
+        status::OK.0
+    );
+    assert_eq!(&entries[..], &hex("0000000001000000")[..]);
+    assert_eq!(&legacy[..], &hex("01000000000000000020000000000000")[..]);
+
+    // 0x20801206 GR_GET_ZCULL_INFO on the subdevice.
+    let mut zcull = [0u8; 40];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, subdevice],
+            0x2080_1206,
+            &mut zcull,
+            &mut [],
+        ),
+        status::OK.0
+    );
+    assert_eq!(
+        &zcull[..],
+        &hex("5000000020000000000400000014000020000000c000000080040000100000005000000040000000")[..]
+    );
+
+    // 0x20801320 FB_GET_FB_REGION_INFO on the subdevice: one region + stock table fill.
+    let mut regions = std::vec![0xa5u8; 904];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, subdevice],
+            0x2080_1320,
+            &mut regions,
+            &mut [],
+        ),
+        status::OK.0
+    );
+    assert_eq!(&regions[..], &hex(STOCK_1320_904)[..]);
+
+    // 0x801806 VA caps for a Vulkan-style device (own share, RETRY flag, stale range
+    // fields without VASPACE_SIZE/RESTRICT_RANGE): stock default-space reply.
+    let mut vk = device_block(owner);
+    vk[16..20].copy_from_slice(&0x4u32.to_le_bytes());
+    vk[24..32].copy_from_slice(&0x8000u64.to_le_bytes());
+    vk[32..40].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    vk[40..48].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    vk[48] = 0;
+    let (rc, vk_device) = alloc(&mut node, &call.caller, owner, CLASS_DEVICE, &vk);
+    assert_eq!(rc, 0);
+    let mut caps = std::vec![0u8; 192];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, vk_device],
+            0x80_1806,
+            &mut caps,
+            &mut [],
+        ),
+        status::OK.0
+    );
+    assert_eq!(&caps[..], &hex(STOCK_1806_192)[..]);
+    // A device that actually requests a VA size keeps its own geometry and is refused.
+    let mut explicit = device_block(owner);
+    explicit[16..20].copy_from_slice(&0xcu32.to_le_bytes());
+    explicit[24..32].copy_from_slice(&0x8000u64.to_le_bytes());
+    explicit[48] = 0;
+    let (rc, explicit_device) = alloc(&mut node, &call.caller, owner, CLASS_DEVICE, &explicit);
+    assert_eq!(rc, 0);
+    let mut caps = std::vec![0u8; 192];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, explicit_device],
+            0x80_1806,
+            &mut caps,
+            &mut [],
+        ),
+        status::NOT_SUPPORTED.0
+    );
+}
