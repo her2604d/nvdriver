@@ -29421,7 +29421,7 @@ fn dev_fifo_1707_reports_graphics_zcull_context_properties() {
             Some(status::OK)
         );
         assert_eq!(word(&p, 4), 0x1000);
-        assert_eq!(word(&p, 8), 0x4000);
+        assert_eq!(word(&p, 8), 0x28200);
     }
     // Other engines keep the zero reply; the sentinel inputs keep their errors.
     let mut p = [0xa5u8; 12];
@@ -29529,9 +29529,10 @@ fn gp106_ce_caps_v2_and_engine_partnerlist() {
     p[..4].copy_from_slice(&1u32.to_le_bytes());
     p[4..8].copy_from_slice(&0xc197u32.to_le_bytes());
     assert_eq!(pascal_engine_partnerlist(0, &map, &mut p), status::OK);
-    assert_eq!(word(&p, 0xc), 2);
+    // Stock 580.196.11 P106-090 capture 0x20800147 (engine 1, class 0xc06f): only COPY0.
+    assert_eq!(word(&p, 0xc), 1);
     assert_eq!(word(&p, 0x10), 9);
-    assert_eq!(word(&p, 0x14), 10);
+    assert_eq!(word(&p, 0x14), 0);
     assert_eq!(word(&p, 0x18), 0);
     // Each shared GRCE names GR back; async COPY2/COPY3 have no partner.
     for (engine, partners) in [(9u32, &[1u32][..]), (10, &[1]), (11, &[]), (12, &[])] {
@@ -29624,9 +29625,9 @@ fn gp106_graphics_init_controls_through_subdevice_dispatch() {
         sub.control(ctrl_ext3::CMD_GPU_0147, &mut reply),
         status::OK.0
     );
-    assert_eq!(word(&reply, 0xc), 2);
+    assert_eq!(word(&reply, 0xc), 1);
     assert_eq!(word(&reply, 0x10), 9);
-    assert_eq!(word(&reply, 0x14), 10);
+    assert_eq!(word(&reply, 0x14), 0);
     let mut reply = std::vec![0u8; 144];
     reply[..4].copy_from_slice(&9u32.to_le_bytes());
     assert_eq!(

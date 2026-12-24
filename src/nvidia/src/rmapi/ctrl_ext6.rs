@@ -721,7 +721,7 @@ fn ecc_3405_ms(params: &mut [u8]) -> NvStatus {
 
 /// `0x20801208` `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND` (24 B): `hClient@0`,
 /// `hChannel@4`, `vMemPtr@8` (u64), `zcullMode@0x10` (0 GLOBAL, 1 NO_CTXSW,
-/// 2 SEPARATE_BUFFER). eglcore allocates the 0x4000-byte ZCULL context after
+/// 2 SEPARATE_BUFFER). eglcore allocates the 0x28200-byte ZCULL context after
 /// 0x801707 and binds it here; accepting the legal modes lets GR setup complete
 /// (no ctxsw save/restore state is kept yet).
 #[inline(never)]
