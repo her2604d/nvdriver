@@ -10037,11 +10037,16 @@ u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descript
  * Volta USERD) are rounded to enclosing pages for remap_pfn_range while returning the exact
  * BAR1 physical offset to the caller. *owner is the owner token of the file that holds the
  * context, from the same fget: Rust keeps the frames until that file is released. */
-/* Admits a non-revocable BAR1 identity mapping/export on a Pascal USERD GPU only
- * while degraded admission is live, holding an in-flight refcount until completion
- * so concurrent activation cannot reprogram BAR1_BLOCK before the latch is set.
+/* Admits a non-revocable BAR1 identity mapping/export on a Pascal USERD GPU.
+ * Export callers pass allow_takeover=false and stay closed while the dedicated
+ * BAR1 USERD root is live. Framebuffer mappings pass true: with the full-VRAM
+ * identity root (P0-3m) only the USERD span at Bar1VramSpan::VA differs from
+ * VRAM, and bar1_window_offset (Rust) rejects that overlap before this call.
+ * Holds an in-flight refcount until completion so concurrent activation cannot
+ * reprogram BAR1_BLOCK before exposure is resolved.
  * Returns 0 (not tracked), 1 (admitted; caller must call end()), or -1 (blocked). */
-static int nv_rs_pascal_begin_bar1_identity(int gpu, unsigned int *generation_out)
+static int nv_rs_pascal_begin_bar1_identity(int gpu, unsigned int *generation_out,
+                                            bool allow_takeover)
 {
     unsigned long flags;
     int tok = 0;
@@ -10053,7 +10058,8 @@ static int nv_rs_pascal_begin_bar1_identity(int gpu, unsigned int *generation_ou
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     if (nv_rs_rmapi_gpu_nodes[gpu].pascal_userd_gpu) {
         if (!nv_rs_rmapi_gpu_nodes[gpu].live ||
-            !nv_rs_rmapi_gpu_nodes[gpu].userd_degraded_live ||
+            (!nv_rs_rmapi_gpu_nodes[gpu].userd_degraded_live &&
+             !(allow_takeover && nv_rs_rmapi_gpu_nodes[gpu].userd_runtime_live)) ||
             nv_rs_rmapi_gpu_nodes[gpu].pascal_bar1_identity_inflight == U32_MAX) {
             tok = -1;
         } else {
@@ -10075,7 +10081,10 @@ void nv_rs_pascal_end_bar1_identity(int gpu, unsigned int generation, bool succe
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     if (nv_rs_rmapi_gpu_nodes[gpu].live &&
         nv_rs_rmapi_gpu_nodes[gpu].generation == generation) {
-        if (succeeded)
+        /* Only degraded-mode exposure (any offset, including the USERD span) must
+         * veto a later BAR1 takeover. With the full-VRAM identity root a non-USERD
+         * framebuffer map stays valid if the root is reprogrammed. */
+        if (succeeded && !nv_rs_rmapi_gpu_nodes[gpu].userd_runtime_live)
             nv_rs_rmapi_gpu_nodes[gpu].pascal_bar1_identity_exposed = true;
         if (nv_rs_rmapi_gpu_nodes[gpu].pascal_bar1_identity_inflight)
             nv_rs_rmapi_gpu_nodes[gpu].pascal_bar1_identity_inflight--;
@@ -10126,8 +10135,10 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if ((bar1_id_tok = nv_rs_pascal_begin_bar1_identity(context->gpu, &bar1_id_gen)) < 0) {
-        /* Do not create an identity-window mapping unless BAR1 takeover is safely inactive. */
+    } else if ((bar1_id_tok = nv_rs_pascal_begin_bar1_identity(context->gpu, &bar1_id_gen,
+                                                              true)) < 0) {
+        /* Framebuffer identity mappings outside the PFIFO USERD span are accepted;
+         * bar1_window_offset (Rust) rejects the USERD span itself. */
         status = 0x56; /* NV_ERR_NOT_SUPPORTED */
     } else if (nv_rs_dyn_bar1_file_busy(context)) {
         status = NV_RS_STATUS_STATE_IN_USE;
@@ -10264,7 +10275,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
-    bar1_id_tok = nv_rs_pascal_begin_bar1_identity(context->gpu, &bar1_id_gen);
+    bar1_id_tok = nv_rs_pascal_begin_bar1_identity(context->gpu, &bar1_id_gen, true);
     if (bar1_id_tok < 0) {
         fput(target);
         return 0x56; /* NV_ERR_NOT_SUPPORTED */
@@ -11702,7 +11713,7 @@ static u32 nv_rs_dmabuf_resolve_one(u64 owner, u64 control_owner, bool admin, u3
         goto unpin;
     st = 0x00000056u; /* NV_ERR_NOT_SUPPORTED: BAR1 may be reprogrammed under the export */
     if (*bar1_id_tok == 0) {
-        int tok = nv_rs_pascal_begin_bar1_identity(res->gpu_minor, bar1_id_gen);
+        int tok = nv_rs_pascal_begin_bar1_identity(res->gpu_minor, bar1_id_gen, false);
         if (tok < 0)
             goto unpin;
         if (tok > 0) {
@@ -11922,7 +11933,7 @@ static noinline int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t
         if (pdev && nv_rs_rmapi_gpu_nodes[gpu].pascal_userd_gpu && nv_rs_runtime_engines())
             pdev = NULL;
         if (pdev && export_size > 0) {
-            bar1_id_tok = nv_rs_pascal_begin_bar1_identity(gpu, &bar1_id_gen);
+            bar1_id_tok = nv_rs_pascal_begin_bar1_identity(gpu, &bar1_id_gen, false);
             if (bar1_id_tok < 0)
                 pdev = NULL;
             else if (bar1_id_tok > 0)
@@ -12986,10 +12997,9 @@ u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents,
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
-    if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
-        fput(target);
-        return 0x56; /* NV_ERR_NOT_SUPPORTED */
-    }
+    /* Pascal framebuffer identity mappings outside the PFIFO USERD span are accepted
+     * here; the static map paths reject the USERD span in Rust (bar1_window_offset).
+     * Dynamic BAR1 admission below still gates this path. */
     if (nv_rs_userd_file_busy(context) || nv_rs_dyn_bar1_file_busy(context)) {
         fput(target);
         return NV_RS_STATUS_STATE_IN_USE;

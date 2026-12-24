@@ -3605,6 +3605,9 @@ pub struct LiveEngine {
     /// Initial `vram_cursor` at `activate` / `activate_legacy` (top of the internal allocator window).
     pub vram_cursor_init: u64,
     pub vram_floor: u64,
+    /// End of the GPU's video memory (`vram_bytes`, or the synthetic 16 GiB fallback), used
+    /// as the Pascal BAR1 identity-map ceiling.
+    pub vram_end: u64,
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
@@ -3902,6 +3905,7 @@ impl LiveEngine {
             vram_cursor: 0x7_fd00_0000,
             vram_cursor_init: 0x7_fd00_0000,
             vram_floor: 0x7_eec0_0000,
+            vram_end: 0x8_0000_0000,
             dummy_page: 0,
             rm_default_pdb: 0,
             native_space_pdbs: KernelVec::new(),
@@ -11570,11 +11574,12 @@ impl LiveEngine {
         {
             return Err(-22);
         }
+        let table_bytes = Span::table_bytes_for(self.vram_end).ok_or(-22)?;
         let table = self
-            .alloc_vram(Span::TABLE_BYTES + Span::PAGE, Span::PAGE)
+            .alloc_vram(table_bytes + Span::PAGE, Span::PAGE)
             .ok_or(-12)?;
-        let layout = Span::new(table, data, bytes).ok_or(-22)?;
-        let instance = table + Span::TABLE_BYTES;
+        let layout = Span::new(table, data, bytes, self.vram_end).ok_or(-22)?;
+        let instance = table + table_bytes;
         let pdb = ramin::encode_pdb(
             Some(ramin::RootDescriptor {
                 dma_address: table,
@@ -11589,17 +11594,32 @@ impl LiveEngine {
             },
         )
         .map_err(|_| -22)?;
-        self.pramin_zero_pascal_checked(table, Span::TABLE_BYTES + Span::PAGE)?;
-        for (offset, word) in layout.directories() {
+        self.pramin_zero_pascal_checked(table, table_bytes + Span::PAGE)?;
+        for (offset, word) in layout.upper_directories() {
             self.pramin_write64(table + offset, word);
         }
-        for page in 0..(bytes / Span::PAGE) as u16 {
+        for index in 0..layout.directory_count() {
+            let (offset, word) = layout.directory_ptr(index).ok_or(-22)?;
+            self.pramin_write64(table + offset, word);
+        }
+        for directory in 0..layout.directory_count() {
+            for slot in 0..Span::SLOTS {
+                let (offset, low, high) = layout.pd0_entry(directory, slot).ok_or(-22)?;
+                if low != 0 {
+                    self.pramin_write64(table + offset, low);
+                }
+                if high != 0 {
+                    self.pramin_write64(table + offset + 8, high);
+                }
+            }
+        }
+        for page in 0..Span::SMALL_PTES {
             let (offset, word) = layout.pte(page).ok_or(-22)?;
             self.pramin_write64(table + offset, word);
         }
         self.pramin_write32(instance + u64::from(pdb.low.offset), pdb.low.value);
         self.pramin_write32(instance + u64::from(pdb.high.offset), pdb.high.value);
-        let limit = Span::VA + bytes - 1;
+        let limit = layout.limit();
         self.pramin_write64(instance + 0x208, limit);
         let samples = [(0x400, 0x73c1_0001), (bytes - 4, 0x73c1_0002)];
         for (off, value) in samples {
@@ -11613,7 +11633,7 @@ impl LiveEngine {
                 == Some(pdb.high.value)
             && self.pramin_read32_checked(instance + 0x208) == Some(limit as u32)
             && self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32)
-            && self.pascal_bar1_tables_match(&layout, table, bytes)
+            && self.pascal_bar1_tables_match(&layout, table)
             && samples
                 .iter()
                 .all(|&(off, expected)| self.pramin_read32_checked(data + off) == Some(expected));
@@ -11701,27 +11721,72 @@ impl LiveEngine {
         &self,
         layout: &mmu_v2_pascal::Bar1VramSpan,
         table: u64,
-        bytes: u64,
     ) -> bool {
         use mmu_v2_pascal::Bar1VramSpan as Span;
 
-        let matches = |offset, word: u64| {
+        let matches = |offset: u64, word: u64| {
             self.pramin_read32_checked(table + offset) == Some(word as u32)
                 && self.pramin_read32_checked(table + offset + 4) == Some((word >> 32) as u32)
         };
-        layout
-            .directories()
+        if !layout
+            .upper_directories()
             .into_iter()
             .all(|(offset, word)| matches(offset, word))
-            && (0..(bytes / Span::PAGE) as u16).all(|page| {
-                layout
-                    .pte(page)
-                    .is_some_and(|(offset, word)| matches(offset, word))
-            })
+        {
+            return false;
+        }
+        for index in 0..layout.directory_count() {
+            let Some((offset, word)) = layout.directory_ptr(index) else {
+                return false;
+            };
+            if !matches(offset, word) {
+                return false;
+            }
+        }
+        for directory in 0..layout.directory_count() {
+            for slot in 0..Span::SLOTS {
+                let Some((offset, low, high)) = layout.pd0_entry(directory, slot) else {
+                    return false;
+                };
+                if !matches(offset, low) || !matches(offset + 8, high) {
+                    return false;
+                }
+            }
+        }
+        for page in 0..Span::SMALL_PTES {
+            let Some((offset, word)) = layout.pte(page) else {
+                return false;
+            };
+            if !matches(offset, word) {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) fn has_pascal_userd_bar1(&self) -> bool {
         self.pascal_userd_bar1.is_some()
+    }
+
+    /// BAR1 range (`[va, va + bytes)`) that PFIFO's Pascal USERD root redirects to the
+    /// driver-owned USERD pool instead of VRAM, once that root is bound.
+    pub(crate) fn pascal_userd_bar1_span(&self) -> Option<(u64, u64)> {
+        use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
+        self.pascal_userd_bar1
+            .map(|binding| (Span::VA, binding.bytes))
+    }
+
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    pub(crate) fn set_test_pascal_userd_bar1_span(&mut self, data: u64, bytes: u64) {
+        self.pascal_userd_bar1 = Some(PascalUserdBar1 {
+            data,
+            bytes,
+            previous_block: 0,
+            previous_userd: 0,
+            programmed_block: 0,
+            programmed_userd: 0,
+            ready: true,
+        });
     }
 
     #[allow(dead_code)]
@@ -11859,6 +11924,11 @@ impl LiveEngine {
         self.num_channels = profile.max_channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
+        self.vram_end = if vram_bytes == 0 {
+            16 * 1024 * 1024 * 1024
+        } else {
+            vram_bytes
+        };
         self.vram_cursor = graphics.map_or(cursor, |saved| cursor.min(saved.vram_limit));
         if graphics.is_some() && self.vram_cursor <= floor {
             self.pci = core::ptr::null_mut();
