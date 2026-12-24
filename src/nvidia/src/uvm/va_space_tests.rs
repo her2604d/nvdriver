@@ -46,6 +46,12 @@ struct Mock {
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
     /// Optional `NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` override (0 = Volta default).
     arch: u32,
+    /// GPUs (by UUID) that do not service pageable faults (`GpuProperties::pageable_faults`).
+    no_pageable: Vec<[u8; 16]>,
+    /// The ranges `pageable_range_taken` was told about (kept apart from `log`, which the call-order tests compare).
+    taken: Vec<(u64, u64)>,
+    /// Fault injection for `pageable_range_taken`: the takeover is not confirmed.
+    takeover_fails: Option<NvStatus>,
     /// `PMC_BOOT_0` implementation for `GpuProperties::for_arch_impl`. `0` matches `for_arch`.
     implementation: u32,
     /// Fault injection for `stop_channel`: the answers GSP-RM gives STOP_CHANNEL and the
@@ -72,6 +78,8 @@ struct Mock {
     release_replace_calls: Vec<String>,
     /// Every `flush_pending_external_rollback` call observed.
     rollback_flush_calls: Vec<String>,
+    /// GPU VA space whose `flush_pending_external_rollback` refuses with this status.
+    not_ready: Option<(u64, NvStatus)>,
     /// Every `external_alloc_access` call observed.
     external_access_calls: Vec<String>,
     /// When true, `external_alloc_access` models a `device_read_only` backing (rejecting
@@ -199,17 +207,18 @@ impl Backend for Mock {
         if self.gpu_slots.retain(uuid).is_none() {
             return Ok(Err(status::INSUFFICIENT_RESOURCES));
         }
-        Ok(Ok(GpuProperties::for_arch_impl(
-            minor,
-            *uuid,
-            self.arch,
-            self.implementation,
-        )))
+        let mut properties =
+            GpuProperties::for_arch_impl(minor, *uuid, self.arch, self.implementation);
+        properties.pageable_faults = !self.no_pageable.contains(uuid);
+        Ok(Ok(properties))
     }
     fn release_gpu(&mut self, gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable> {
         self.log.push(format!("release_gpu {gpu}"));
         self.gpu_slots.release(uuid);
         Ok(())
+    }
+    fn gpu_pageable_faults(&mut self, gpu: &GpuProperties) -> bool {
+        !self.no_pageable.contains(&gpu.uuid)
     }
     fn create_gpu_va_space(
         &mut self,
@@ -253,6 +262,10 @@ impl Backend for Mock {
             self.complete_deferred_destroy(token);
         }
         Ok(())
+    }
+    fn pageable_range_taken(&mut self, start: u64, end: u64) -> Result<(), NvStatus> {
+        self.taken.push((start, end));
+        self.takeover_fails.map_or(Ok(()), Err)
     }
     fn hold_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("hold_gpu_va_space {token:x}"));
@@ -529,9 +542,12 @@ impl Backend for Mock {
     }
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
+        // the bind names the GPU VA space that `add_user_channel` entered the channel in
+        assert!(self.instance_table.contains(&(gpu_va_space, channel)));
         let pairs: Vec<String> = bindings
             .iter()
             .map(|(id, va)| format!("{id}@{va:x}"))
@@ -719,7 +735,10 @@ impl Backend for Mock {
     fn flush_pending_external_rollback(&mut self, token: u64) -> Result<NvStatus, Unavailable> {
         self.rollback_flush_calls
             .push(format!("flush_pending_external_rollback {token:x}"));
-        Ok(status::OK)
+        Ok(match self.not_ready {
+            Some((refused, st)) if refused == token => st,
+            _ => status::OK,
+        })
     }
     fn quarantine_uninvalidated_va_space(
         &mut self,
@@ -1277,6 +1296,176 @@ fn kernel_mm_initialize_uses_the_target_files_environment() {
     );
     assert_eq!(ioctl::get32(&block2, 4), status::WARN_NOTHING_TO_DO.0);
     assert!(!second.is_mm());
+}
+
+/// HMM H3b: a GPU fault goes to HMM only outside every VA range of a VA space whose mm is bound and that has pageable
+/// access (`service_fault_batch_dispatch`, [OGKM 615] uvm_gpu_replayable_faults.c:1961-1974).
+#[test]
+fn a_pageable_fault_needs_the_mm_pageable_access_and_no_range() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    const OUT: u64 = 0x5500_0000_0000;
+    // no mm bound yet
+    assert!(!target.pageable_fault(&MM_ENV, OUT));
+    let mut caller = KernelFile::<16, 4>::new();
+    let mut block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut block,
+            false,
+            Some(&mut target),
+            Some(&MM_ENV),
+            true
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&block, 4), 0);
+    assert!(target.pageable_fault(&MM_ENV, OUT));
+    // without pageable access (the 580 environment), and never for the mm file itself
+    assert!(!target.pageable_fault(&ENV, OUT));
+    assert!(!caller.pageable_fault(&MM_ENV, OUT));
+    // inside a range: the VA range's block service, not HMM
+    let mut range = [0u8; 0x18];
+    range[..8].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    range[8..16].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), 0);
+    assert!(!target.pageable_fault(&MM_ENV, 0x20_0000));
+    assert!(!target.pageable_fault(&MM_ENV, 0x5f_ffff));
+    assert!(target.pageable_fault(&MM_ENV, 0x60_0000));
+    // the mm released: no HMM any more
+    target.mm_shutdown(&mut mock).unwrap();
+    assert!(!target.pageable_fault(&MM_ENV, OUT));
+}
+
+/// nvidia_rs (HMM H3): a page deferred to the pageable-fault service, then covered by a 2 MiB external range before the
+/// worker commits it. The commit's recheck sees the address owned by the range (no pageable fault any more), and the
+/// range creation hands the addresses over first (`Backend::pageable_range_taken`), so a page HMM had already mapped
+/// gives its PTE up before the range maps its own.
+#[test]
+fn an_external_range_over_a_deferred_pageable_page_takes_the_page_over() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    let mut caller = KernelFile::<16, 4>::new();
+    let mut block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut block,
+            false,
+            Some(&mut target),
+            Some(&MM_ENV),
+            true
+        ),
+        Ok(0)
+    );
+    const PAGE: u64 = 0x4012_3000;
+    // the GPU fault was deferred: the page is pageable when the fault is taken
+    assert!(target.pageable_fault(&MM_ENV, PAGE));
+    let mut range = [0u8; 0x18];
+    range[..8].copy_from_slice(&0x4000_0000u64.to_le_bytes());
+    range[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), 0);
+    assert_eq!(mock.taken, [(0x4000_0000, 0x401f_ffff)]);
+    // the worker's commit: no longer a pageable page, so it writes no PTE
+    assert!(!target.pageable_fault(&MM_ENV, PAGE));
+    // past the range it still is one
+    assert!(target.pageable_fault(&MM_ENV, 0x4020_0000));
+}
+
+/// HMM (H3): when the backend cannot confirm that the pageable pages in a new range's span gave up their GPU PTEs
+/// (a PTE clear or TLB invalidate unanswered), the range is not created: a live pageable translation would otherwise
+/// share the address with it. The address stays a pageable one.
+#[test]
+fn an_unconfirmed_pageable_takeover_refuses_the_external_range() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    let mut caller = KernelFile::<16, 4>::new();
+    let mut block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut block,
+            false,
+            Some(&mut target),
+            Some(&MM_ENV),
+            true
+        ),
+        Ok(0)
+    );
+    const PAGE: u64 = 0x4012_3000;
+    mock.takeover_fails = Some(crate::rmapi::status::TIMEOUT);
+    let mut range = [0u8; 0x18];
+    range[..8].copy_from_slice(&0x4000_0000u64.to_le_bytes());
+    range[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), crate::rmapi::status::TIMEOUT.0);
+    assert_eq!(mock.taken, [(0x4000_0000, 0x401f_ffff)]);
+    assert!(target.pageable_fault(&MM_ENV, PAGE), "no range was created");
+    // once the retirement is confirmed, the same range is created
+    mock.takeover_fails = None;
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), 0);
+    assert!(!target.pageable_fault(&MM_ENV, PAGE));
 }
 
 /// `uvm_va_space_mm_shutdown` ([OGKM 615] `uvm_va_space_mm.c:328-427`): channels stopped, then detached; no
@@ -7077,6 +7266,144 @@ fn r610_disable_pageable_access_turns_pageable_mem_access_off() {
     }
 }
 
+/// nvidia_rs: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` also needs the GPU to service pageable faults itself
+/// (`GpuProperties::pageable_faults`, false for a GPU whose flush is a GSP-RM control). Stock answers from the VA space
+/// alone, as every GPU it serves faults on can.
+#[test]
+fn pageable_mem_access_on_gpu_follows_the_gpu_that_services_the_faults() {
+    let mut mock = Mock {
+        no_pageable: vec![UUID_B],
+        ..Mock::default()
+    };
+    let mut file = TestFile::open();
+    file.set_r615_uvm_free(true);
+    file.latch_init_flags_mask(Some(620));
+    assert_eq!(
+        call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &[(0, &[0; 8])]
+        )
+        .0,
+        0
+    );
+    for uuid in [UUID_A, UUID_B] {
+        assert_eq!(register_gpu(&mut file, &mut mock, &uuid).0, 0);
+    }
+    for (uuid, expected) in [(UUID_A, 1u8), (UUID_B, 0)] {
+        let (result, block) = call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU,
+            &[(0, &uuid), (16, &[0xff])],
+        );
+        assert_eq!((result, block[16]), (0, expected));
+    }
+}
+
+/// nvidia_rs HMM H3: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` asks the backend's live per-GPU capability, so revoking one
+/// GPU's pageable-fault service while another GPU stays ready turns only the revoked GPU's answer off.
+#[test]
+fn pageable_mem_access_on_gpu_reflects_a_revocation_while_another_gpu_stays_ready() {
+    let mut mock = Mock::default();
+    let mut file = TestFile::open();
+    file.set_r615_uvm_free(true);
+    file.latch_init_flags_mask(Some(620));
+    assert_eq!(
+        call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &[(0, &[0; 8])]
+        )
+        .0,
+        0
+    );
+    for uuid in [UUID_A, UUID_C] {
+        assert_eq!(register_gpu(&mut file, &mut mock, &uuid).0, 0);
+    }
+    for uuid in [UUID_A, UUID_C] {
+        let (result, block) = call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU,
+            &[(0, &uuid), (16, &[0xff])],
+        );
+        assert_eq!((result, block[16]), (0, 1));
+    }
+    mock.no_pageable.push(UUID_A);
+    for (uuid, expected) in [(UUID_A, 0u8), (UUID_C, 1)] {
+        let (result, block) = call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU,
+            &[(0, &uuid), (16, &[0xff])],
+        );
+        assert_eq!((result, block[16]), (0, expected));
+    }
+}
+
+/// A VA space whose mm notifier the kernel side could not register (`KernelFile::refuse_pageable`) advertises and
+/// services no pageable access from then on.
+#[test]
+fn a_refused_notifier_registration_turns_pageable_access_off() {
+    let mut mock = Mock::default();
+    let mut file = KernelFile::<16, 4>::new();
+    let mut block = [0u8; 0x10];
+    let returned = file.ioctl(
+        &MM_ENV,
+        &mut mock,
+        ioctl::UVM_INITIALIZE,
+        &mut block,
+        false,
+        None,
+        None,
+        false,
+    );
+    assert_eq!((returned, ioctl::get32(&block, 8)), (Ok(0), 0));
+    // the mm is bound (UVM_MM_INITIALIZE from an mm file, mm live), so the address below is a pageable fault until
+    // the refusal: the last assertion depends on the refusal alone
+    let mut caller = KernelFile::<16, 4>::new();
+    let mut mm_block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut mm_block,
+            false,
+            Some(&mut file),
+            Some(&MM_ENV),
+            true
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&mm_block, 4), 0);
+    assert!(file.pageable_access(&MM_ENV));
+    assert!(file.pageable_fault(&MM_ENV, 0x7f00_0000_0000));
+    file.refuse_pageable();
+    assert!(!file.pageable_access(&MM_ENV));
+    let mut query = [0xffu8; 8];
+    let returned = file.ioctl(
+        &MM_ENV,
+        &mut mock,
+        ioctl::UVM_PAGEABLE_MEM_ACCESS,
+        &mut query,
+        false,
+        None,
+        None,
+        false,
+    );
+    assert_eq!((returned, query[0]), (Ok(0), 0));
+    assert!(!file.pageable_fault(&MM_ENV, 0x7f00_0000_0000));
+}
+
 /// `KernelFile::mmap` uses the same VMA rules as `File::mmap`; only the
 /// "is this a VA space" check differs.
 #[test]
@@ -7243,6 +7570,64 @@ fn failed_map_external_rollback_stops_channels_and_quarantines_va_space() {
     assert_eq!(quarantine_positions2[0].1, "quarantine_va_space 101 false");
     assert!(stop_idx2 < hold_idx2);
     assert!(hold_idx2 < quarantine_positions2[0].0);
+}
+
+/// The pin of a mapping whose removal was not confirmed, by the rollback of a failed map or by an unmap, stays while
+/// the GPU VA space exists and is released with its page tree, not before and not twice.
+#[test]
+fn an_unconfirmed_external_pin_is_released_with_the_page_tree() {
+    let uuid = [7u8; 16];
+    let (base, length) = (0x20_0000, 0x1_0000);
+    let entry = [attributes(&uuid, [1, 1, 0, 0, 0])];
+    for unmap in [false, true] {
+        let mut file = TestFile::open();
+        let mut mock = Mock {
+            known: vec![uuid],
+            defer_destroy: true,
+            ..Mock::default()
+        };
+        assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+        assert_eq!(register_gpu(&mut file, &mut mock, &uuid).0, 0);
+        assert_eq!(register_va_space(&mut file, &mut mock, &uuid), 0);
+        let create = range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            length,
+        );
+        assert_eq!(create, 0);
+        if unmap {
+            assert_eq!(map(&mut file, &mut mock, base, length, &entry, 1), 0);
+            mock.fail = Some(("unmap_external", NvStatus(0x65)));
+            assert_eq!(
+                range(&mut file, &mut mock, ioctl::UVM_FREE, base, length),
+                0
+            );
+        } else {
+            mock.rollback_pending = true;
+            mock.fail = Some(("map_external", NvStatus(0x65)));
+            assert_eq!(map(&mut file, &mut mock, base, length, &entry, 1), 0x65);
+        }
+        mock.fail = None;
+        assert_eq!(mock.pins.len(), 1, "unmap {unmap}");
+        assert_eq!(mock.trees[0].deferred_pins, mock.pins, "unmap {unmap}");
+
+        let token = mock.trees[0].token;
+        assert_eq!(
+            call(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_UNREGISTER_GPU_VASPACE,
+                &[(0, &uuid)]
+            )
+            .0,
+            0
+        );
+        assert_eq!(mock.pins.len(), 1, "the tree is still being retired");
+        mock.complete_deferred_destroy(token);
+        assert!(mock.pins.is_empty(), "unmap {unmap}");
+    }
 }
 
 #[test]
@@ -7453,6 +7838,7 @@ mod policy_tests {
                 page_sizes: 0x20_1000,
                 scoped_atomics_supported: true,
                 replayable_faults_supported: true,
+                pageable_faults: true,
             }))
         }
         fn release_gpu(&mut self, _gpu: u8, _uuid: &[u8; 16]) -> Result<(), Unavailable> {
@@ -7534,6 +7920,7 @@ mod policy_tests {
         }
         fn bind_channel(
             &mut self,
+            _gpu_va_space: u64,
             _channel: u64,
             _bindings: &[(u32, u64)],
         ) -> Result<NvStatus, Unavailable> {
@@ -8103,6 +8490,57 @@ fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
         RangeKind::Managed { policy, .. } => assert_eq!(policy.last_prefetch, None),
         other => panic!("expected Managed range covering page2, got {other:?}"),
     }
+}
+
+/// A GPU VA space that takes no new mapping (`ensure_ready` refuses it) must refuse a replacement before any old
+/// mapping is removed, on the refusing GPU and on the others of the same call.
+#[test]
+fn external_replace_on_a_gpu_va_space_that_is_not_ready_keeps_all_old_maps() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    let (base, len) = (0x2_0000_0000u64, 0x20_0000u64);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            len
+        ),
+        0
+    );
+    let gpus = [attributes(&UUID_A, [0; 5]), attributes(&UUID_B, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, len, &gpus, 2), 0);
+    let old = checked_maps(&file);
+    mock.taken();
+
+    mock.not_ready = Some((0x102, status::INVALID_STATE));
+    for (first, count) in [(1, 1), (0, 2)] {
+        mock.prepare_replace_calls.clear();
+        assert_eq!(
+            map(&mut file, &mut mock, base, len, &gpus[first..], count),
+            status::INVALID_STATE.0
+        );
+        assert_eq!(checked_maps(&file), old);
+        assert_eq!(mock.mapped(0x101), vec![(base, base + len)]);
+        assert_eq!(mock.mapped(0x102), vec![(base, base + len)]);
+        assert!(
+            mock.prepare_replace_calls.is_empty(),
+            "a refused replacement must not prepare any GPU: {:?}",
+            mock.prepare_replace_calls
+        );
+        let log = mock.taken();
+        assert!(
+            !log.iter()
+                .any(|m| m.starts_with("unmap_external") || m.starts_with("map_external")),
+            "a refused replacement must not touch a mapping: {log:?}"
+        );
+    }
+
+    mock.not_ready = None;
+    assert_eq!(map(&mut file, &mut mock, base, len, &gpus, 2), 0);
+    assert_eq!(checked_maps(&file), old);
 }
 
 /// Multi-GPU external replacement must prepare required splits and small tables across ALL

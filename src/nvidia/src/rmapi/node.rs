@@ -565,7 +565,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 top.len() >= 20
                     && self
                         .server
-                        .may_dup_from(caller, word(top, 12), word(top, 16))
+                        .may_dup_from(caller, word(top, 0), word(top, 12), word(top, 16))
             }
             _ => true,
         }
@@ -1573,11 +1573,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // RS_SHARE_POLICY at offset +8: target (u32 @ +8), accessMask (u32 @ +12),
         // type (u16 @ +16), action (u8 @ +18; +19 is padding).
         let target = word(top, 8);
+        let access_mask = word(top, 12);
         let type_action = word(top, 16);
         let share_type = (type_action & 0xffff) as u16;
         let action = ((type_action >> 16) & 0xff) as u16;
-        self.server
-            .share_resource(caller, client, handle, target, share_type, action)
+        self.server.share_resource(
+            caller,
+            client,
+            handle,
+            target,
+            share_type,
+            action,
+            access_mask,
+        )
     }
 
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then
@@ -4473,14 +4481,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(bars) = gpu.bars else {
             return status::NOT_SUPPORTED;
         };
-        let usable_vram = gpu.usable_vram_bytes();
+        // The reported heap follows the published video region (`[base, last]`, already
+        // PMA-adjusted when the window is on), so the LOCAL_USER limit agrees with
+        // `FB_GET_INFO_V2` instead of a fixed `0x4_4780` KiB deduction.
+        let (usable_vram, explicit_heap) = crate::rmapi::gpu::fb_info_usable_and_heap(gpu);
         let mut fb_params = [0u8; 12];
         set_word(&mut fb_params, 0, 1);
         set_word(&mut fb_params, 4, 0x09); // heap size in KiB
-        let st = crate::rmapi::gpu::fb_info_v2_for_gpu(
+        let st = crate::rmapi::gpu::fb_info_v2_for_gpu_with_explicit_heap(
             gpu,
             &bars,
             usable_vram,
+            explicit_heap,
             alloc_bytes,
             &mut fb_params,
         );
@@ -6202,6 +6214,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    /// Imports export slot 0 of `fd_owner` into `(client, h_parent, h_object)`, the body of
+    /// `0x00003d06` after the export fd has been resolved. Kernel callers that already hold
+    /// the export `struct file *` use this instead of installing a temporary userspace fd.
+    pub fn import_object_from_export_owner(
+        &mut self,
+        caller: &Caller,
+        fd_owner: u64,
+        client: u32,
+        h_parent: u32,
+        h_object: &mut u32,
+    ) -> NvStatus {
+        if self.server.client_owner(client) != Some(caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        let Some(fd_idx) = self.exports.find_fd(fd_owner) else {
+            return status::INVALID_PARAMETER;
+        };
+        if self.exports.fds[fd_idx].is_none_or(|f| f.max_objects == 0) {
+            return status::INVALID_PARAMETER;
+        }
+        match self.import_slot(caller, fd_owner, 0, client, h_parent, h_object) {
+            Ok(_) => status::OK,
+            Err(st) => st,
+        }
+    }
+
     /// Imports exported slot `(fd_owner, index)` into `(client, h_parent, h_object)` (`_nv000783rm`).
     #[inline(never)]
     fn import_slot(
@@ -6384,20 +6422,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let Some(fd_owner) = os.ctl_fd_owner(fd) else {
                     return status::INVALID_PARAMETER;
                 };
-                let Some(fd_idx) = self.exports.find_fd(fd_owner) else {
-                    return status::INVALID_PARAMETER;
-                };
-                if self.exports.fds[fd_idx].is_none_or(|f| f.max_objects == 0) {
-                    return status::INVALID_PARAMETER;
+                let st = self.import_object_from_export_owner(
+                    caller,
+                    fd_owner,
+                    request.client,
+                    h_parent,
+                    &mut h_object,
+                );
+                if st == status::OK {
+                    set_word(params, 16, h_object);
                 }
-                match self.import_slot(caller, fd_owner, 0, request.client, h_parent, &mut h_object)
-                {
-                    Ok(_) => {
-                        set_word(params, 16, h_object);
-                        status::OK
-                    }
-                    Err(st) => st,
-                }
+                st
             }
             CMD_OS_UNIX_GET_EXPORT_OBJECT_INFO => {
                 if params.len() != 80 {

@@ -279,6 +279,17 @@ pub(crate) struct PciInfo {
     pub pad3: u32,
     pub pcie_atomics_op_mask: u64,
 }
+
+impl PciInfo {
+    fn address(&self) -> nv_rs_core::gpu::gv100::load::access::PciAddress {
+        nv_rs_core::gpu::gv100::load::access::PciAddress {
+            domain: self.domain,
+            bus: ((self.dev_id >> 8) & 0xff) as u8,
+            slot: ((self.dev_id >> 3) & 0x1f) as u8,
+            function: (self.dev_id & 0x7) as u8,
+        }
+    }
+}
 const _: () = assert!(core::mem::size_of::<PciInfo>() == 200);
 
 // ---- logging: a static message and up to four values ----
@@ -291,13 +302,13 @@ pub(crate) fn error(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u6
     unsafe { nv_rs_ga10x_error(pci, what.as_ptr(), a, b, c, d) };
 }
 
-/// A GMCAPI driver profile boots AD10x only: any other family is refused with `EOPNOTSUPP` and logged with
+/// A GMCAPI driver profile boots AD10x and GB20x: any other family is refused with `EOPNOTSUPP` and logged with
 /// `PMC_BOOT_0`. `boot` checks it before the DMA context and bus mastering, `init` again on its own reading.
 fn gmc_family_check(pci: *mut c_void, gmc: bool, family: GspFirmwareChipFamily, boot0: u32) -> Result<(), i32> {
-    if !gmc || family == GspFirmwareChipFamily::Ad10x {
+    if !gmc || matches!(family, GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Gb20x) {
         return Ok(());
     }
-    error(pci, b"gmc: a GMCAPI driver profile is for AD10x only (PMC_BOOT_0)\0", u64::from(boot0), 0, 0, 0);
+    error(pci, b"gmc: a GMCAPI driver profile is for AD10x/GB20x only (PMC_BOOT_0)\0", u64::from(boot0), 0, 0, 0);
     Err(EOPNOTSUPP)
 }
 
@@ -1119,6 +1130,30 @@ pub(crate) struct Ga10xGsp {
     rc_notify_head: usize,
     /// How long the Xid lines have waited for a busy head of `rc_notify`.
     rc_xid_hold: RcXidHold,
+}
+
+/// Whether Booter is told to start GSP-RM of the GPU behind `pci` with boost clocks
+/// (`gsp_boot::boots_with_boost_clocks`).
+#[inline(never)]
+pub(crate) fn boost_clocks(pci: *mut c_void) -> Result<bool, i32> {
+    use nv_rs_core::gpu::{gsp_boot, registry_options::device_dword};
+
+    let mut info = PciInfo::default();
+    // SAFETY: `pci` is the live adapter handle of the GPU being booted; `info` is written during the call only.
+    if unsafe { nv_rs_ga10x_pci_info(pci, &mut info) } != 0 {
+        return Err(ENODEV);
+    }
+    let (_, global, per_device) = crate::irq::module_registry_options();
+    Ok(gsp_boot::boots_with_boost_clocks(
+        device_dword(
+            global,
+            per_device,
+            info.address(),
+            gsp_boot::BOOST_CLOCKS_REGKEY,
+        ),
+        u32::from(info.device) << 16 | u32::from(info.vendor),
+        u32::from(info.subsystem_device) << 16 | u32::from(info.subsystem_vendor),
+    ))
 }
 
 impl Ga10xGsp {
@@ -4717,7 +4752,6 @@ impl Ga10xGsp {
         boot_opts: Option<&fw::BootRegistryOptions>,
         gmc_relaxed_ordering: bool,
     ) -> Result<Heap<nv_rs_core::gpu::registry_options::MergedDwordTable>, i32> {
-        use nv_rs_core::gpu::gv100::load::access::PciAddress;
         use nv_rs_core::gpu::registry_options::MergedDwordTable;
 
         // SAFETY: `MergedDwordTable` consists solely of integer primitives and byte arrays,
@@ -4730,13 +4764,9 @@ impl Ga10xGsp {
         }
         let (_, global, per_device) = crate::irq::module_registry_options();
         if !global.is_empty() || !per_device.is_empty() {
-            let device = PciAddress {
-                domain: info.domain,
-                bus: ((info.dev_id >> 8) & 0xff) as u8,
-                slot: ((info.dev_id >> 3) & 0x1f) as u8,
-                function: (info.dev_id & 0x7) as u8,
-            };
-            table.get().apply_user_options(global, per_device, device);
+            table
+                .get()
+                .apply_user_options(global, per_device, info.address());
             if boot_opts.is_some_and(|opts| opts.disable_ecc) {
                 if let Some(requested) = table.get().enforce_builtin(b"RMEnableEcc\0", 0) {
                     self.note(
@@ -4767,6 +4797,7 @@ impl Ga10xGsp {
         }
         Ok(table)
     }
+
     #[inline]
     fn is_fmc_boot(&self) -> bool {
         self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
@@ -4890,8 +4921,11 @@ impl Ga10xGsp {
             return Err(ETIMEDOUT);
         }
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
-        let pmu =
-            nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size;
+        let pmu = if self.gmc {
+            nv_rs_core::gpu::gsp_boot::wpr_params_for_profile_gmc(&profile, false).pmu_reserved_size
+        } else {
+            nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size
+        };
         let mut packet = Bytes::zeroed(fsp::COT_PACKET_BYTES)?;
         let path = nv_rs_core::gpu::gsp_ucode::fmc_firmware_name(self.fw_family).ok_or(EOPNOTSUPP)?;
         let (data, size, handle) = self.request_fw_path(path)?;
@@ -4970,16 +5004,27 @@ impl Ga10xGsp {
         self.fmc.alloc_into(&mut self.dma, fmc.image.len() as u64)?;
         self.fmc.write(&mut self.dma, 0, fmc.image)?;
         self.fmc_args.alloc_into(&mut self.dma, GSP_PAGE)?;
-        fsp::write_fmc_args(packet, wpr_meta_dma, self.libos.addr()).map_err(fw_errno)?;
+        let args_bytes = if self.gmc {
+            fsp::write_fmc_args_gmc(packet, wpr_meta_dma, self.libos.addr()).map_err(fw_errno)?;
+            fsp::FMC_ARGS_GMC_BYTES
+        } else {
+            fsp::write_fmc_args(packet, wpr_meta_dma, self.libos.addr()).map_err(fw_errno)?;
+            fsp::FMC_ARGS_BYTES
+        };
         self.fmc_args
-            .write(&mut self.dma, 0, &packet[..fsp::FMC_ARGS_BYTES])?;
+            .write(&mut self.dma, 0, &packet[..args_bytes])?;
+        let frts_off = if self.gmc {
+            fsp::frts_offset_from_fb_end_gmc(pmu_reserved)
+        } else {
+            fsp::frts_offset_from_fb_end(pmu_reserved)
+        };
         fsp::write_cot_packet_for_family(
             packet,
             self.fw_family,
             &fmc,
             self.fmc.addr(),
             self.fmc_args.addr(),
-            fsp::frts_offset_from_fb_end(pmu_reserved),
+            frts_off,
         )
         .map_err(fw_errno)
     }
@@ -5066,10 +5111,14 @@ impl Ga10xGsp {
         if self.is_fmc_boot() {
             use nv_rs_core::gpu::gsp_boot::{
                 calculate_wpr_heap_size, init_wpr_meta_gb10b, init_wpr_meta_gh100,
-                wpr_params_for_profile, Gh100WprInputs,
+                wpr_params_for_profile, wpr_params_for_profile_gmc, Gh100WprInputs,
             };
             let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
-            let wp = wpr_params_for_profile(&profile, false);
+            let wp = if self.gmc {
+                wpr_params_for_profile_gmc(&profile, false)
+            } else {
+                wpr_params_for_profile(&profile, false)
+            };
             let heap_size = if fw::is_zero_fb_family(self.fw_family) {
                 ZERO_FB_GSP_HEAP_BYTES
             } else {
@@ -5114,6 +5163,7 @@ impl Ga10xGsp {
                 init_wpr_meta_gh100(&inp)
             };
         } else {
+            let boost_clocks = boost_clocks(self.pci)?;
             let layout = &self.layout;
             layout.fill_wpr_meta(
                 &mut self.wpr,
@@ -5126,6 +5176,7 @@ impl Ga10xGsp {
                 manifest,
                 sig,
                 sig_len,
+                boost_clocks,
             );
         }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };

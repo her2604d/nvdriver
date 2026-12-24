@@ -22,7 +22,11 @@
 //!   splits the mapping across maximal 64 KiB-aligned free blocks (keeping all
 //!   internal segment boundaries 4 KiB-page-aligned for contiguous `remap_pfn_range`
 //!   with `pgprot_writecombine`).
-//! - Exhaustion returns `NV_ERR_NO_MEMORY` (`0x51`) with full transactional rollback.
+//! - Window exhaustion returns `NV_ERR_INSUFFICIENT_RESOURCES` (`0x1a`) with full
+//!   transactional rollback. Host allocation failure still returns `NV_ERR_NO_MEMORY`
+//!   (`0x51`). RM/CPU BAR1 maps remap window exhaustion back to `0x51` (stock
+//!   `gvaspaceAlloc_IMPL` / `eheapAllocInRange`); the dma-buf map path keeps `0x1a`
+//!   so a full window becomes `-ENOSPC`.
 
 use crate::mmu::bar1_setup::{dual_entry_words, MAILBOX_BYTES};
 use crate::mmu::bar2_setup::SPARSE_PTE;
@@ -443,8 +447,9 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
     ///
     /// On success, writes the ordered BAR1 chunks to `out_chunks`, writes any newly created
     /// hardware PTE install ops to `out_new_spans`, and returns the non-zero `bar1_cookie`.
-    /// On failure (`NO_MEMORY` `0x51` on exhaustion, `INVALID_ARGUMENT`, or `NOT_SUPPORTED`),
-    /// rolls back every span/VA/refcount change and leaves `out_chunks` and `out_new_spans` empty.
+    /// On failure (`INSUFFICIENT_RESOURCES` `0x1a` on window exhaustion, `NO_MEMORY` `0x51`
+    /// on host allocation failure, `INVALID_ARGUMENT`, or `NOT_SUPPORTED`), rolls back every
+    /// span/VA/refcount change and leaves `out_chunks` and `out_new_spans` empty.
     #[inline(never)]
     pub fn reserve(
         &mut self,
@@ -686,7 +691,8 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
 
         // If a 2 MiB-aligned huge-page VA fit failed only because available contiguous free
         // space is 64 KiB-aligned (e.g. starting at the 512 KiB mailbox end), retry contiguously
-        // with 64 KiB pages before falling back to discontiguous chunks or returning NO_MEMORY.
+        // with 64 KiB pages before falling back to discontiguous chunks or returning
+        // INSUFFICIENT_RESOURCES.
         if ps == Bar1PageSize::M2 {
             if let Some(bar1_va) = self.alloc_va_first_fit(mapped_bytes, BAR1_VA_GRANULE) {
                 return self.commit_new_span(
@@ -706,7 +712,7 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
         }
 
         if !allow_discontig {
-            return Err(status::NO_MEMORY);
+            return Err(status::INSUFFICIENT_RESOURCES);
         }
 
         // 3) Discontiguous fallback: greedily split across largest 64 KiB-aligned free blocks,
@@ -736,7 +742,7 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
 
             // Pick the largest free range with at least one 64 KiB block available.
             let Some((range_idx, avail_aligned)) = self.largest_free_64k_range() else {
-                return Err(status::NO_MEMORY);
+                return Err(status::INSUFFICIENT_RESOURCES);
             };
             let use_va = full_va.min(avail_aligned);
             // If the chosen block covers the whole remaining extent, take it all; otherwise
@@ -747,7 +753,7 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
             } else {
                 let end_in_span = align_down(use_va, BAR1_PAGE_4K);
                 if end_in_span <= off {
-                    return Err(status::NO_MEMORY);
+                    return Err(status::INSUFFICIENT_RESOURCES);
                 }
                 end_in_span - off
             };
@@ -777,7 +783,7 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
             let bar1_va = self
                 .take_va_from_index(range_idx, final_va, final_va_align)
                 .or_else(|| self.alloc_va_first_fit(eff_va_bytes, BAR1_VA_GRANULE))
-                .ok_or(status::NO_MEMORY)?;
+                .ok_or(status::INSUFFICIENT_RESOURCES)?;
             let actual_ps = if (bar1_va & (final_va_align - 1)) == 0 && final_va == eff_va_bytes {
                 final_ps
             } else if final_ps == Bar1PageSize::M2 {
@@ -1267,7 +1273,8 @@ mod tests {
         assert_eq!(alloc.max_contiguous_avail_bytes(), 0x40_0000);
         assert_eq!(alloc.avail_bytes(), 0x87_0000);
 
-        // Contiguous-only 6 MiB request fails with NV_ERR_NO_MEMORY (0x51) without mutating state.
+        // Contiguous-only 6 MiB request fails with NV_ERR_INSUFFICIENT_RESOURCES (0x1a)
+        // without mutating state.
         assert_eq!(
             alloc.reserve(
                 &[(0x2_0000_0000, 0x60_0000)],
@@ -1276,7 +1283,7 @@ mod tests {
                 &mut chunks,
                 &mut ops
             ),
-            Err(status::NO_MEMORY)
+            Err(status::INSUFFICIENT_RESOURCES)
         );
         assert_eq!(alloc.avail_bytes(), 0x87_0000);
 
@@ -1338,7 +1345,7 @@ mod tests {
             .unwrap();
         assert_eq!(alloc.avail_bytes(), 0x27_0000);
 
-        // Exhaustion (requesting 4 MiB when only 2.4375 MiB free) fails cleanly with 0x51
+        // Exhaustion (requesting 4 MiB when only 2.4375 MiB free) fails cleanly with 0x1a
         // and rolls back partial discontiguous slices completely!
         assert_eq!(
             alloc.reserve(
@@ -1348,7 +1355,7 @@ mod tests {
                 &mut chunks,
                 &mut ops
             ),
-            Err(status::NO_MEMORY)
+            Err(status::INSUFFICIENT_RESOURCES)
         );
         assert_eq!(alloc.avail_bytes(), 0x27_0000);
         assert!(chunks.is_empty());
@@ -1422,7 +1429,7 @@ mod tests {
                 &mut chunks,
                 &mut ops,
             ),
-            Err(status::NO_MEMORY)
+            Err(status::INSUFFICIENT_RESOURCES)
         );
         assert_eq!(alloc.avail_bytes(), avail_before);
         // Unmapping `c_m2` MUST drop refcount to 0 (proving failed reuse didn't leak a refcount).

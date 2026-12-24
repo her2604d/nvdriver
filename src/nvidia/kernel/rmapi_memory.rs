@@ -183,7 +183,6 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_page_structs(token: u64, out: *mut *mut c_void, count: *mut u32) -> u32;
-    fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
     fn nv_rs_rmapi_os_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
@@ -515,7 +514,7 @@ fn map_video_user_hybrid(
     }
     let mut bar1_extents = AutoKernelVec::new();
     let cookie = super::map_hybrid_bar1_pieces(
-        gpu,
+        &mut super::GpuHybridBar1Ops(gpu),
         pieces.0.as_slice(),
         dyn_pairs.0.as_slice(),
         false,
@@ -685,19 +684,24 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// The node mutex keeps the published GPU alive until eviction completes.
+    /// `memdescFlushGpuCaches` for a GPU-cacheable system-memory free: GB20x evicts through
+    /// `gb20x_evict_sysmem`; a GSP GPU before Hopper does the sysmembar then the L2 writeback and sysmem
+    /// invalidate of `kmemsysCacheOp_GM200`. Hopper and GB10x do nothing (stock divergence SD-25); the
+    /// native families evict in `Engine::evict_sysmem_from_l2` (SD-70). The node mutex keeps the published GPU alive until eviction completes.
     fn flush_gpu_cache(&mut self, _gpu: u32) {
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(_gpu).filter(|g| g.is_gb20x()) {
-            use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
-            let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
-            nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
-                |reg| g.mem.regs.try_rd(reg).ok(),
-                || now_ns() >= deadline,
-            );
+        if let Some(g) = crate::ga10x::get(_gpu) {
+            if g.is_gb20x() {
+                use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
+                let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
+                nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
+                    |reg| g.mem.regs.try_rd(reg).ok(),
+                    || now_ns() >= deadline,
+                );
+            } else {
+                g.evict_sysmem_from_l2();
+            }
         }
-        // SAFETY: no arguments; node mutex held.
-        unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.
@@ -1226,7 +1230,8 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pool_claim() -> u64 {
     ledger.pool_claim()
 }
 
-/// Pages admitted and reserved whose record does not exist yet (0 while the driver is idle).
+/// Pages admitted and reserved whose record does not exist yet (while the driver is idle: those failed allocations
+/// leaked, normally 0).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_reserved_pages() -> u64 {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
@@ -2692,7 +2697,9 @@ mod tests {
             assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 4096);
 
             // 2. Pop all transient dev_a entries leaving 2 persistent dev_b entries (e.g. uvmch staging).
-            //    Slab must compact down to UVM_DMA_SHRINK_FLOOR_CAP (256) with both entries intact!
+            //    Slab must compact from 4,096 down to 1,024 (the target at live_count 512) and then
+            //    stop: compaction is suppressed below UVM_DMA_SHRINK_MIN_CAP (2,048), keeping the
+            //    1,024-slot slab warm so a later burst does not grow and rehash it again.
             let mut rec = UvmCpuDmaRecord::default();
             for i in 3..=4096usize {
                 let cpu = (i * 0x1000) as *mut c_void;
@@ -2700,10 +2707,7 @@ mod tests {
                 assert_eq!(rec.dma, (i as u64) * 0x1000);
             }
             assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 2);
-            assert_eq!(
-                (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
-                UVM_DMA_SHRINK_FLOOR_CAP
-            );
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 1_024);
             for i in 1..=2usize {
                 let mut dma = 0u64;
                 assert!(nv_rs_uvm_dma_find((i * 0x1000) as *mut c_void, 1, &mut dma));
@@ -2711,34 +2715,32 @@ mod tests {
             }
 
             // 3. Detach remaining dev_b entries: slab MUST NOT free while dead_head is in flight,
-            //    and MUST free completely to 0 once the final detached batch completes.
+            //    and once drained it stays warm at 1,024 slots (not above UVM_DMA_EMPTY_KEEP_CAP).
             let mut dead_head = nv_rs_uvm_dma_detach_dev(dev_b);
             assert_ne!(dead_head, 0);
             assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 0);
             assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).detached_count(), 2);
-            assert_eq!(
-                (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
-                UVM_DMA_SHRINK_FLOOR_CAP
-            );
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 1_024);
             let mut batch = [UvmCpuDmaRecord::default(); 1];
             assert_eq!(
                 nv_rs_uvm_dma_pop_detached_batch(&mut dead_head, batch.as_mut_ptr(), 1),
                 1
             );
             assert_ne!(dead_head, 0);
-            assert_eq!(
-                (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
-                UVM_DMA_SHRINK_FLOOR_CAP
-            );
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 1_024);
             assert_eq!(
                 nv_rs_uvm_dma_pop_detached_batch(&mut dead_head, batch.as_mut_ptr(), 1),
                 1
             );
             assert_eq!(dead_head, 0);
             assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).detached_count(), 0);
-            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 0);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 1_024);
 
             // 4. Tiny burst (<= UVM_DMA_EMPTY_KEEP_CAP) stays warm without churning allocator.
+            //    Step 3 now leaves a warm 1,024-slot slab, so release storage explicitly to
+            //    exercise growth from an empty slab like before.
+            nv_rs_uvm_dma_release_storage();
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 0);
             for i in 1..=8usize {
                 let cpu = (i * 0x1000) as *mut c_void;
                 let page = (0x9000_0000 + i * 0x40) as *mut c_void;
@@ -2866,12 +2868,17 @@ mod tests {
             ));
             assert_eq!(persistent_dma, 0x1000);
             assert!(nv_rs_uvm_dma_pop_cpu(0x1000usize as *mut c_void, &mut rec));
-            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 0);
+            // Empty at the floor stays warm now (<= UVM_DMA_EMPTY_KEEP_CAP).
+            assert_eq!(
+                (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                UVM_DMA_SHRINK_FLOOR_CAP
+            );
 
             // 6. Bounded multi-batch `nv_rs_uvm_dma_pop_batch()` teardown retains slab capacity
             //    without allocating on intermediate batches, frees to 0 on the final batch, and
-            //    returns every record exactly once.
-            const BATCH_TOTAL: usize = 600;
+            //    returns every record exactly once. The peak slab must exceed the 1,024-slot
+            //    keep cap to reach the release path, hence 1,025 records.
+            const BATCH_TOTAL: usize = 1_025;
             for i in 1..=BATCH_TOTAL {
                 let cpu = (i * 0x1000) as *mut c_void;
                 let page = (0xb000_0000 + i * 0x40) as *mut c_void;

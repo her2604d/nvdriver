@@ -164,12 +164,16 @@ pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item 
     } else {
         &DESCRIPTORS
     };
-    // GM107 has a single NVENC; the GV100 list has three.
+    // GM107 has a single NVENC (`0xe97b_6c00`), GP102 has two (`0xe97b_6c00..=1`,
+    // matching stock 580.178.04 `_nv046387rm` / `_nv046358rm`), and GV100 has three.
+    // Drop absent encoder descriptors so GP102 never advertises a phantom NVENC2.
     let gm107 = matches!(arch, [0x110, 7, _]);
+    let gp102 = matches!(arch, [0x130, 2, _]);
     descriptors.iter().copied().filter(move |(class, engine)| {
         *class != u32::MAX
             && *engine != ENGINE_INVALID
             && !(gm107 && matches!(*engine, 0xe97b_6c01 | 0xe97b_6c02))
+            && !(gp102 && *engine == 0xe97b_6c02)
             && !stage.removed(*engine)
     })
 }
@@ -597,6 +601,46 @@ mod tests {
         assert_eq!(engines(0xc0b7), [0xe97b_6c00]);
         assert!(engines(0xc3b0).is_empty());
         assert!(engines(0xc3b7).is_empty());
+    }
+
+    #[test]
+    fn gp102_advertises_dual_nvenc_instances_and_drops_nvenc2() {
+        let nvenc_records = |arch: [u32; 3], stage: Stage| -> Vec<(u32, u32)> {
+            records_for_arch(arch, stage)
+                .filter(|&(_, engine)| (engine & 0xffff_ff00) == 0xe97b_6c00)
+                .collect()
+        };
+
+        // GP102 exposes NVENC0 and NVENC1 (keeping legacy Pascal media class 0xc3b7 per #2156)
+        // and drops GV100's phantom NVENC2 descriptor across all stages.
+        assert_eq!(
+            nvenc_records([0x130, 2, 0xa1], Stage::Swept(ABSENT)),
+            [(0xc3b7, 0xe97b_6c00), (0xc3b7, 0xe97b_6c01)]
+        );
+        assert_eq!(
+            nvenc_records([0x130, 2, 0xa1], Stage::Swept(PRESENT)),
+            [(0xc3b7, 0xe97b_6c00), (0xc3b7, 0xe97b_6c01)]
+        );
+        assert_eq!(
+            nvenc_records([0x130, 2, 0xa1], Stage::Constructed),
+            [(0xc3b7, 0xe97b_6c00), (0xc3b7, 0xe97b_6c01)]
+        );
+        // GV100 retains all three Volta NVENC descriptors.
+        assert_eq!(
+            nvenc_records([0x140, 0, 0xa1], Stage::Swept(ABSENT)),
+            [
+                (0xc3b7, 0xe97b_6c00),
+                (0xc3b7, 0xe97b_6c01),
+                (0xc3b7, 0xe97b_6c02),
+            ]
+        );
+        let mut list = [0u8; 200 * 4];
+        let count = class_list_for_arch([0x130, 2, 0xa1], Stage::Swept(ABSENT), 200, &mut list)
+            .expect("GP102 class list must succeed");
+        let classes: Vec<u32> = (0..count as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert!(classes.contains(&0xc3b7));
     }
 
     #[test]

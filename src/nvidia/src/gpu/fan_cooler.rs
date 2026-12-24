@@ -9,6 +9,8 @@ use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
 mod ownership;
+#[cfg(not(target_os = "none"))]
+pub mod policy_curve;
 pub use ownership::PmuFanOwnership;
 
 /// `NV_THERM_PWM0` shared/active thermal fan PWM period register (`0x200d8`;
