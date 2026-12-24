@@ -469,6 +469,12 @@ pub trait Backend {
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable>;
     /// `uvm_gpu_release`.
     fn release_gpu(&mut self, gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable>;
+    /// Whether the GPU still services faults on pageable addresses now: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` asks this
+    /// rather than the boolean cached in `GpuProperties` at registration, so a backend can withdraw the capability
+    /// at runtime (HMM H3: a broken UVM kernel channel) without disturbing another GPU's readiness.
+    fn gpu_pageable_faults(&mut self, gpu: &GpuProperties) -> bool {
+        gpu.pageable_faults
+    }
     /// `create_gpu_va_space`: `DupAddressSpace`, the checks of the returned information
     /// and the page tree with its directory.
     fn create_gpu_va_space(
@@ -5047,10 +5053,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU => {
                 // uvm_api_pageable_mem_access_on_gpu (uvm_gpu.c:3848; 620.73.04 uvm_gpu.c:4241).
                 if let Some(gpu) = self.gpu_by_uuid(&uuid(block, 0)) {
-                    // the GPU must service the faults itself ([`GpuProperties::pageable_faults`])
-                    block[16] = u8::from(
-                        self.pageable_access(environment) && gpu.properties.pageable_faults,
-                    );
+                    // the GPU must still service the faults itself now ([`GpuProperties::pageable_faults`] cached at
+                    // registration, re-checked by the backend: HMM H3 readiness can be revoked at runtime)
+                    let gpu_pageable = backend.gpu_pageable_faults(&gpu.properties);
+                    block[16] = u8::from(self.pageable_access(environment) && gpu_pageable);
                     status::OK
                 } else {
                     status::INVALID_DEVICE

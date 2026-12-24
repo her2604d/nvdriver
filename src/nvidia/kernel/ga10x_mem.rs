@@ -25,8 +25,8 @@ use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_mmu_invalidate_lock(pci: *mut c_void) -> usize;
-    fn nv_rs_pci_mmu_invalidate_unlock(pci: *mut c_void, flags: usize);
+    fn nv_rs_pci_mmu_invalidate_lock(pci: *mut c_void);
+    fn nv_rs_pci_mmu_invalidate_unlock(pci: *mut c_void);
     fn nv_rs_pci_context_wc_flush();
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_ga10x_bar0_write_vram_ptes(
@@ -1674,14 +1674,16 @@ impl Ga10xMem {
 
     /// `f`, one command sequence on the VF invalidate registers, with no other issuer on the host interleaving it
     /// (`nv_rs_pci_mmu_invalidate_lock`): CPU-RM serializes `kgmmuCommitTlbInvalidate` under its GPU lock, and
-    /// nvidia_rs's HMM invalidation callback issues one without the RM API lock.
+    /// nvidia_rs's HMM invalidation callback issues one without the RM API lock. The host lock is a mutex (not an
+    /// IRQ-saving spinlock) so the up-to-200-ms busy poll does not keep local interrupts masked; every caller is in
+    /// process context.
     fn invalidate_locked<T>(&self, f: impl FnOnce() -> T) -> T {
         // SAFETY: `self.regs.0` is this GPU's PCI adapter (or null in a host fixture, where the stub takes nothing);
-        // the lock is a raw spinlock held only for `f`'s register writes and busy poll, which sleep never.
-        let flags = unsafe { nv_rs_pci_mmu_invalidate_lock(self.regs.0) };
+        // the lock sleeps if contended, which the callers' process context allows.
+        unsafe { nv_rs_pci_mmu_invalidate_lock(self.regs.0) };
         let result = f();
-        // SAFETY: the same adapter and the flags its lock returned.
-        unsafe { nv_rs_pci_mmu_invalidate_unlock(self.regs.0, flags) };
+        // SAFETY: the same adapter the lock was taken on.
+        unsafe { nv_rs_pci_mmu_invalidate_unlock(self.regs.0) };
         result
     }
 

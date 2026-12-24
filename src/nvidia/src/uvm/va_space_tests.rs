@@ -217,6 +217,9 @@ impl Backend for Mock {
         self.gpu_slots.release(uuid);
         Ok(())
     }
+    fn gpu_pageable_faults(&mut self, gpu: &GpuProperties) -> bool {
+        !self.no_pageable.contains(&gpu.uuid)
+    }
     fn create_gpu_va_space(
         &mut self,
         gpu: u8,
@@ -7290,6 +7293,51 @@ fn pageable_mem_access_on_gpu_follows_the_gpu_that_services_the_faults() {
         assert_eq!(register_gpu(&mut file, &mut mock, &uuid).0, 0);
     }
     for (uuid, expected) in [(UUID_A, 1u8), (UUID_B, 0)] {
+        let (result, block) = call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU,
+            &[(0, &uuid), (16, &[0xff])],
+        );
+        assert_eq!((result, block[16]), (0, expected));
+    }
+}
+
+/// nvidia_rs HMM H3: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` asks the backend's live per-GPU capability, so revoking one
+/// GPU's pageable-fault service while another GPU stays ready turns only the revoked GPU's answer off.
+#[test]
+fn pageable_mem_access_on_gpu_reflects_a_revocation_while_another_gpu_stays_ready() {
+    let mut mock = Mock::default();
+    let mut file = TestFile::open();
+    file.set_r615_uvm_free(true);
+    file.latch_init_flags_mask(Some(620));
+    assert_eq!(
+        call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &[(0, &[0; 8])]
+        )
+        .0,
+        0
+    );
+    for uuid in [UUID_A, UUID_C] {
+        assert_eq!(register_gpu(&mut file, &mut mock, &uuid).0, 0);
+    }
+    for uuid in [UUID_A, UUID_C] {
+        let (result, block) = call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU,
+            &[(0, &uuid), (16, &[0xff])],
+        );
+        assert_eq!((result, block[16]), (0, 1));
+    }
+    mock.no_pageable.push(UUID_A);
+    for (uuid, expected) in [(UUID_A, 0u8), (UUID_C, 1)] {
         let (result, block) = call_in(
             &MM_ENV,
             &mut file,

@@ -4802,6 +4802,10 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
+    fn gpu_pageable_faults(&mut self, gpu: &GpuProperties) -> bool {
+        gpu_services_pageable_faults(&gpu.uuid)
+    }
+
     fn create_gpu_va_space(
         &mut self,
         gpu: u8,
@@ -4908,8 +4912,9 @@ impl Backend for KernelUvmBackend {
         // UNSET, unmap or free, as for a failed UNSET above. Token 0 (no RM client handle is 0) keeps any later
         // lookup or `alloc_tree` from finding it again; `Kept` prevents changes to its mappings.
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            // its HMM pages stay as they are too: an invalidation holds them instead of clearing their PTEs. A tree
-            // that lost its video memory has no HMM slots left (`nv_rs_uvm_hmm_tree_lost` forgot them), and its root
+            // its HMM pages are held (not unmapped) by normal teardown/range paths; a CPU invalidation still clears
+            // their PTE and confirms the TLB invalidate first (nv_rs_uvm_hmm_retire_sync in uvm_node.c). A tree that
+            // lost its video memory has no HMM slots left (`nv_rs_uvm_hmm_tree_lost` forgot them), and its root
             // address may be a newer tree's: it marks nothing
             if !tree.vid_lost {
                 // SAFETY: the caller holds `nv_rs_uvm_lock`, as `nv_rs_uvm_hmm_tree_held` requires.

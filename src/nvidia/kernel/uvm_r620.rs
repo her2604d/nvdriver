@@ -81,6 +81,18 @@ pub(crate) fn gpu_hmm(gpu_id: u32) -> bool {
     crate::ga10x::get(gpu_id).is_some_and(|g| g.uvm_r620.hmm)
 }
 
+/// The GPU's UVM kernel channel can no longer push (`uvm_kchan::push_wait` set `broken`): withdraw its pageable-fault
+/// service from HMM at once. Without this `hmm_ready()` and the GPU's cached `GpuProperties::pageable_faults` would
+/// keep saying pageable access is enabled while `poll_all` skips the GPU and no fault is served. Pages the HMM blocks
+/// retain stay referenced and DMA-mapped until their trees go or the GPU's teardown confirms its DMA stopped; no
+/// mapping is released here. Idempotent (the flag is cleared once, as are `unlink` / `abandon`'s decrements).
+pub(crate) fn kchan_broken(g: &mut Ga10xGpu) {
+    if g.uvm_r620.hmm {
+        g.uvm_r620.hmm = false;
+        HMM_SERVICERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Whether a GPU services faults on pageable addresses ([`HMM_SERVICERS`]).
 pub(crate) fn hmm_ready() -> bool {
     HMM_SERVICERS.load(Ordering::Acquire) != 0
@@ -471,6 +483,11 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
 pub(crate) fn poll_all() -> u32 {
     let mut fetched = 0u32;
     crate::ga10x::each_active(|g| {
+        // defensive: `push_wait` revokes at once when it breaks the channel; a GPU disabled another way must not
+        // keep advertising pageable faults
+        if g.uvm_r620.hmm && !crate::uvm_kchan::ready(g) {
+            kchan_broken(g);
+        }
         let svc = g.uvm_r620.svc;
         if svc.is_null() || !g.uvm_r620.gsp_holds || !crate::uvm_kchan::ready(g) {
             return;

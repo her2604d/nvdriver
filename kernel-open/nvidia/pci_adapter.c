@@ -242,10 +242,11 @@ struct nv_rs_pci {
     raw_spinlock_t fifo_context_irq;
     raw_spinlock_t pmu_mutex_irq;
     raw_spinlock_t pmu_dmem_irq;
-    /* One issuer of the GPU's NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE(_PDB) sequence at a time. CPU-RM runs
-     * kgmmuCommitTlbInvalidate under its GPU lock; nvidia_rs's HMM invalidation callback issues it without the RM
-     * API lock (HMM H3c), so every issuer takes this. Held for the register writes and the busy poll only. */
-    raw_spinlock_t mmu_invalidate_irq;
+    /* Serializes the NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE(_PDB) command issuer (CPU-RM's
+     * kgmmuCommitTlbInvalidate under its GPU lock, and the HMM invalidation callback without the RM API lock).
+     * A mutex, not an IRQ-saving spinlock: the wait for the busy bit can last the 200 ms hardware timeout, and
+     * local interrupts must not stay masked that long. All callers run in process context. */
+    struct mutex mmu_invalidate_lock;
     struct kref refs;
     bool removed;
     bool suspend_dma_revoked;
@@ -1570,7 +1571,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     raw_spin_lock_init(&p->fifo_context_irq);
     raw_spin_lock_init(&p->pmu_mutex_irq);
     raw_spin_lock_init(&p->pmu_dmem_irq);
-    raw_spin_lock_init(&p->mmu_invalidate_irq);
+    mutex_init(&p->mmu_invalidate_lock);
     kref_init(&p->refs);
 #ifndef NV_RS_PCI_HOST_FIXTURE
     {
@@ -2795,15 +2796,12 @@ void nv_rs_pci_pmu_dmem_unlock(struct nv_rs_pci *p, unsigned long flags)
     raw_spin_unlock_irqrestore(&p->pmu_dmem_irq, flags);
 }
 
-unsigned long nv_rs_pci_mmu_invalidate_lock(struct nv_rs_pci *p)
+void nv_rs_pci_mmu_invalidate_lock(struct nv_rs_pci *p)
 {
-    unsigned long flags;
-
-    raw_spin_lock_irqsave(&p->mmu_invalidate_irq, flags);
-    return flags;
+    mutex_lock(&p->mmu_invalidate_lock);
 }
 
-void nv_rs_pci_mmu_invalidate_unlock(struct nv_rs_pci *p, unsigned long flags)
+void nv_rs_pci_mmu_invalidate_unlock(struct nv_rs_pci *p)
 {
-    raw_spin_unlock_irqrestore(&p->mmu_invalidate_irq, flags);
+    mutex_unlock(&p->mmu_invalidate_lock);
 }

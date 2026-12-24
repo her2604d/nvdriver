@@ -1051,8 +1051,9 @@ struct nv_rs_hmm_block {
      * mapped until the page's next confirmed retirement or the tree's end drops them with the page */
     u64 stale_dma[NV_RS_HMM_BLOCK_PAGES];
     u64 stale_pfn[NV_RS_HMM_BLOCK_PAGES];
-    /* the tree's GPU VA space is kept whole or held (an unconfirmed channel stop): its PTEs are not changed, so its
-     * pages are held instead of unmapped (nv_rs_uvm_hmm_tree_held) */
+    /* the tree's GPU VA space is kept whole or held (an unconfirmed channel stop): its pages are held instead of
+     * unmapped by the normal retire/teardown paths (nv_rs_uvm_hmm_tree_held); a CPU invalidation still clears the
+     * page's PTE and confirms the TLB invalidate before returning (nv_rs_uvm_hmm_retire_sync) */
     bool kept;
     /* the tree lost its video memory before its GPU's DMA was confirmed stopped: its pages are held until
      * nv_rs_uvm_hmm_gpu_quiesced */
@@ -1119,7 +1120,9 @@ static void nv_rs_uvm_hmm_page_hold(struct nv_rs_hmm_block *block, u64 i)
 }
 
 /* The first half of retiring pages [first, last] of block: the recorded PTEs cleared into `cleared`, and a page whose
- * PTE could not be cleared, or a page of a kept tree, held. True when a TLB invalidate must follow. */
+ * PTE could not be cleared, or a page of a kept tree, held. True when a TLB invalidate must follow. The CPU
+ * invalidation path does not use this: it clears even a kept tree's PTEs and retries until confirmed
+ * (nv_rs_uvm_hmm_retire_sync). */
 static bool nv_rs_uvm_hmm_retire_clear(struct nv_rs_hmm_block *block, u64 first, u64 last, unsigned long *cleared)
 {
     bool any = false;
@@ -1183,10 +1186,81 @@ static bool nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 l
     return confirmed;
 }
 
+/* The GPU side of a CPU invalidation of pages [first, last] of block, under nv_rs_hmm_lock: every recorded PTE in
+ * the range is cleared (also for a kept tree: holding its page does not stop a GPU write while the CPU changes the
+ * page's mapping, e.g. for COW) and one TLB invalidate of the GPU confirmed before returning. The pages stay
+ * referenced and DMA-mapped (held, nv_rs_uvm_hmm_page_hold) while confirmation is pending; a failed clear or TLB
+ * invalidate is retried rather than leaving the callback to report the invalidation done. The notifier callback may
+ * sleep here (mmu_interval_notifier_ops.invalidate's contract); the pages' dma is unmapped only once the TLB
+ * invalidate answered, so the GPU cannot still translate to them. */
+static void nv_rs_uvm_hmm_retire_sync(struct nv_rs_hmm_block *block, u64 first, u64 last)
+{
+    for (;;) {
+        DECLARE_BITMAP(cleared, NV_RS_HMM_BLOCK_PAGES);
+        bool flush_needed = false, mapped_left = false;
+        u64 i;
+
+        bitmap_zero(cleared, NV_RS_HMM_BLOCK_PAGES);
+        for (i = first; i <= last; i++) {
+            if (!test_bit(i, block->mapped))
+                continue;
+            if (!nv_rs_uvm_hmm_clear_pte(&block->slot[i])) {
+                nv_rs_uvm_hmm_page_hold(block, i);
+                mapped_left = true;
+                continue;
+            }
+            set_bit(i, cleared);
+        }
+        for (i = first; i <= last; i++) {
+            if (test_bit(i, cleared) || test_bit(i, block->held) || block->stale_dma[i] ||
+                block->stale_pfn[i])
+                flush_needed = true;
+        }
+        if (!flush_needed) {
+            /* no PTE to clear and no held page of the range: the GPU has nothing left to translate to */
+            if (!mapped_left)
+                return;
+            cond_resched();
+            continue;
+        }
+        if (nv_rs_uvm_hmm_tlb_invalidate(block->gpu_id)) {
+            for (i = first; i <= last; i++) {
+                if (test_bit(i, cleared))
+                    clear_bit(i, block->mapped);
+                if (test_bit(i, cleared) ||
+                    (!test_bit(i, block->mapped) &&
+                     (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])))
+                    nv_rs_uvm_hmm_page_drop(block, i);
+            }
+            mapped_left = false;
+            for (i = first; i <= last; i++) {
+                if (test_bit(i, block->mapped)) {
+                    mapped_left = true;
+                    break;
+                }
+            }
+            if (!mapped_left)
+                return;
+        } else {
+            /* not confirmed: a cleared page is held (reference and dma stay) until a retry answers */
+            for (i = first; i <= last; i++) {
+                if (test_bit(i, cleared)) {
+                    clear_bit(i, block->mapped);
+                    nv_rs_uvm_hmm_page_hold(block, i);
+                }
+            }
+            pr_err_ratelimited("nvidia_rs: UVM: HMM invalidate: TLB invalidate of GPU %x not confirmed; retrying\n",
+                               block->gpu_id);
+        }
+        cond_resched();
+    }
+}
+
 /* hmm_invalidate's GPU side (uvm_hmm.c [OGKM 615]: the block's pages in the range unmapped from every GPU, and the
  * unmap waited for, before the callback returns): the recorded PTEs cleared, one TLB invalidate of the GPU, then the
  * pages' dma unmapped. Called by the notifier (hmm_adapter.c) under nv_rs_hmm_lock, without the UVM or RM API lock:
- * the PTE writes and the invalidate need neither (nv_rs_uvm_hmm_clear_pte, nv_rs_uvm_hmm_tlb_invalidate). */
+ * the PTE writes and the invalidate need neither (nv_rs_uvm_hmm_clear_pte, nv_rs_uvm_hmm_tlb_invalidate). It does not
+ * return while the GPU may still translate to a page of the range. */
 void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
 {
     struct nv_rs_hmm_block *block = (struct nv_rs_hmm_block *)(uintptr_t)cookie;
@@ -1200,7 +1274,7 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
         return;
     first = (start - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
     last = (end - 1 - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
-    nv_rs_uvm_hmm_retire(block, first, last);
+    nv_rs_uvm_hmm_retire_sync(block, first, last);
 }
 
 /* No lock that the notifier's invalidate takes may be held: mmu_interval_notifier_remove waits for it. */

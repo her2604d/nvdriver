@@ -833,15 +833,13 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
     return 0;
 }
 /* The VF invalidate lock (pci_adapter.c): the unit tests run one thread on a fake adapter. */
-unsigned long nv_rs_pci_mmu_invalidate_lock(void *pci)
+void nv_rs_pci_mmu_invalidate_lock(void *pci)
 {
     (void)pci;
-    return 0;
 }
-void nv_rs_pci_mmu_invalidate_unlock(void *pci, unsigned long flags)
+void nv_rs_pci_mmu_invalidate_unlock(void *pci)
 {
     (void)pci;
-    (void)flags;
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
