@@ -1186,6 +1186,14 @@ impl LockedGpuRegisters {
         // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
         unsafe { (*self.registers.gpu.raw.as_ptr()).gp104_pmu_i2c_recovery.get() }
     }
+    /// Record a successful cold POST as the current POST observation. Existing
+    /// recovery records keep their own evidence flag; only obligations created
+    /// after this observation use the refreshed posted baseline.
+    pub(crate) fn record_gp104_devinit_posted(&self, posted: bool) {
+        let gpu = self.registers.gpu.raw.as_ptr();
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
+        unsafe { (*gpu).gp104_devinit_posted.set(Some(posted)) }
+    }
     pub(crate) fn set_gp104_pmu_i2c_recovery(&self, rec: Gp104PmuI2cRecovery) {
         let gpu = self.registers.gpu.raw.as_ptr();
         // If this binding has not observed Devinit yet, capture its current
@@ -1363,10 +1371,11 @@ impl LockedGpuRegisters {
                 let Some(uuid) = (unsafe { read_or_cached_gp104_silicon_uuid(gpu) }) else {
                     return Err(-5);
                 };
-                let retired =
-                    retire_waiting_gp104_recovery_after_verified_reset(Some(uuid), boot0, owner_gen);
-                let unproven = !retired
-                    && waiting_gp104_recovery_requires_reset_evidence(Some(uuid), boot0, owner_gen);
+                let view = gp104_verified_reset_view(Some(uuid), boot0, owner_gen);
+                if view.other_reserved {
+                    return Err(-16);
+                }
+                let unproven = !view.retired && view.requires_reset_evidence;
                 // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
                 unsafe { (*gpu).gp104_reset_checked.set(true) };
                 if !unproven {
@@ -2125,24 +2134,13 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
                 ));
                 if is_verified_cold_reset_word(devinit_word) {
                     if let Some(uuid) = silicon_uuid {
-                        let retired = retire_waiting_gp104_recovery_after_verified_reset(
+                        let view = gp104_verified_reset_view(
                             Some(uuid),
                             boot0,
                             (*storage).gp104_owner_gen,
                         );
-                        let unproven = !retired
-                            && waiting_gp104_recovery_requires_reset_evidence(
-                                Some(uuid),
-                                boot0,
-                                (*storage).gp104_owner_gen,
-                            );
-                        if !unproven
-                            && !has_other_reserved_gp104_recovery(
-                                uuid,
-                                boot0,
-                                (*storage).gp104_owner_gen,
-                            )
-                        {
+                        let unproven = !view.retired && view.requires_reset_evidence;
+                        if !unproven && !view.other_reserved {
                             (*storage).gp104_reset_checked.set(true);
                         }
                     }
@@ -3366,84 +3364,87 @@ fn handoff_gp104_recovery_at_removal(owner_gen: u64, rec: Gp104PmuI2cRecovery) {
     handoff_gp104_recovery_at_removal_with_hooks(owner_gen, rec, real_gv100_module_put);
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Gp104VerifiedResetView {
+    retired: bool,
+    requires_reset_evidence: bool,
+    other_reserved: bool,
+}
+
+/// Decide retirement for a verified cold-reset observation against one locked
+/// view of the retained table. A concurrent handoff can therefore only be seen
+/// either as an active reservation (defer) or as a waiting record (retire or
+/// keep for evidence), never as a stale mix of both.
+fn gp104_verified_reset_view_with_hooks(
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    owner_gen: u64,
+    module_put: fn(),
+) -> Gp104VerifiedResetView {
+    let mut view = Gp104VerifiedResetView::default();
+    if owner_gen == 0 || !is_gp10x_pmu_i2c_boot0(boot0) {
+        return view;
+    }
+    let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) else {
+        return view;
+    };
+    let (result, need_put) = {
+        let _guard = Gp104RetentionGuard::lock();
+        // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
+        let slots = unsafe { &mut *RETAINED_GP104_RECOVERY.0.get() };
+        let mut need_put = false;
+        for slot in slots.iter_mut() {
+            if !slot.occupied || slot.silicon_uuid != uuid || slot.boot0 != boot0 {
+                continue;
+            }
+            if slot.reserved {
+                if slot.owner_gen != owner_gen {
+                    view.other_reserved = true;
+                }
+                continue;
+            }
+            if slot.owner_gen > owner_gen {
+                continue;
+            }
+            if slot.recovery.requires_reset_evidence() {
+                view.requires_reset_evidence = true;
+                continue;
+            }
+            if !view.retired {
+                need_put |= slot.module_pinned;
+                slot.clear();
+                view.retired = true;
+            }
+        }
+        (view, need_put)
+    };
+    if need_put {
+        module_put();
+    }
+    result
+}
+
+fn gp104_verified_reset_view(
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    owner_gen: u64,
+) -> Gp104VerifiedResetView {
+    gp104_verified_reset_view_with_hooks(
+        silicon_uuid,
+        boot0,
+        owner_gen,
+        real_gv100_module_put,
+    )
+}
+
+#[cfg(test)]
 fn retire_waiting_gp104_recovery_after_verified_reset_with_hooks(
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
     owner_gen: u64,
     module_put: fn(),
 ) -> bool {
-    if owner_gen == 0 || !is_gp10x_pmu_i2c_boot0(boot0) {
-        return false;
-    }
-    let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) else {
-        return false;
-    };
-    let (retired, need_put) = {
-        let _guard = Gp104RetentionGuard::lock();
-        // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
-        let slots = unsafe { &mut *RETAINED_GP104_RECOVERY.0.get() };
-        let mut outcome = (false, false);
-        for slot in slots.iter_mut() {
-            if slot.occupied
-                && !slot.reserved
-                && slot.silicon_uuid == uuid
-                && slot.boot0 == boot0
-                && !slot.recovery.requires_reset_evidence()
-            {
-                if slot.owner_gen <= owner_gen {
-                    let was_pinned = slot.module_pinned;
-                    slot.clear();
-                    outcome = (true, was_pinned);
-                }
-                break;
-            }
-        }
-        outcome
-    };
-    if need_put {
-        module_put();
-    }
-    retired
-}
-
-/// True when a matching waiting record cannot be retired by a clear Devinit
-/// word because it did not carry evidence that POST had completed before the
-/// recorded work.
-fn waiting_gp104_recovery_requires_reset_evidence(
-    silicon_uuid: Option<[u8; 16]>,
-    boot0: u32,
-    owner_gen: u64,
-) -> bool {
-    if owner_gen == 0 || !is_gp10x_pmu_i2c_boot0(boot0) {
-        return false;
-    }
-    let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) else {
-        return false;
-    };
-    let _guard = Gp104RetentionGuard::lock();
-    // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
-    let slots = unsafe { &*RETAINED_GP104_RECOVERY.0.get() };
-    slots.iter().any(|slot| {
-        slot.occupied
-            && !slot.reserved
-            && slot.silicon_uuid == uuid
-            && slot.boot0 == boot0
-            && slot.owner_gen <= owner_gen
-            && slot.recovery.requires_reset_evidence()
-    })
-}
-
-fn retire_waiting_gp104_recovery_after_verified_reset(
-    silicon_uuid: Option<[u8; 16]>,
-    boot0: u32,
-    owner_gen: u64,
-) -> bool {
-    retire_waiting_gp104_recovery_after_verified_reset_with_hooks(
-        silicon_uuid,
-        boot0,
-        owner_gen,
-        real_gv100_module_put,
-    )
+    gp104_verified_reset_view_with_hooks(silicon_uuid, boot0, owner_gen, module_put).retired
 }
 
 /// Retries restoring any retained GV100 P0 baseline during device teardown while the PCI
@@ -5096,6 +5097,79 @@ mod pm_tests {
         ));
         assert_eq!(TEST_GP104_PINS.load(Ordering::Acquire), 0);
         assert!(!has_any_waiting_gp104_recovery());
+    }
+
+    #[test]
+    fn gp104_verified_reset_view_decides_retire_defer_and_reserve_atomically() {
+        static PINS: AtomicU32 = AtomicU32::new(0);
+        fn pin_get() -> bool {
+            PINS.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+        fn pin_put() {
+            let prev = PINS.fetch_sub(1, Ordering::AcqRel);
+            assert!(prev > 0, "unbalanced GP104 verified-reset pin put");
+        }
+
+        let uuid = [0xa7u8; 16];
+        let boot0 = 0x1360_00a1;
+        let mut rec = Gp104PmuI2cRecovery::default();
+        rec.set_pramin_restore(Some(0x0010_0000));
+
+        // A waiting record with a posted baseline is retired atomically.
+        let (ok, prev) =
+            reserve_gp104_recovery_slot_with_hooks(uuid, boot0, 1, pin_get, pin_put);
+        assert!(ok && prev.is_none());
+        handoff_gp104_recovery_at_removal_with_hooks(1, rec, pin_put);
+        let view = gp104_verified_reset_view_with_hooks(Some(uuid), boot0, 2, pin_put);
+        assert!(view.retired);
+        assert!(!view.requires_reset_evidence);
+        assert!(!view.other_reserved);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        assert!(!has_any_waiting_gp104_recovery());
+
+        // A waiting record lacking reset evidence is kept for cleanup.
+        let mut unproven = rec;
+        unproven.set_reset_evidence_required(true);
+        let (ok, prev) =
+            reserve_gp104_recovery_slot_with_hooks(uuid, boot0, 3, pin_get, pin_put);
+        assert!(ok && prev.is_none());
+        handoff_gp104_recovery_at_removal_with_hooks(3, unproven, pin_put);
+        let view = gp104_verified_reset_view_with_hooks(Some(uuid), boot0, 4, pin_put);
+        assert!(!view.retired);
+        assert!(view.requires_reset_evidence);
+        assert!(!view.other_reserved);
+        assert!(has_any_waiting_gp104_recovery());
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        // Reclaim and clear the unproven record before the reservation case.
+        let (ok, prev) =
+            reserve_gp104_recovery_slot_with_hooks(uuid, boot0, 5, pin_get, pin_put);
+        assert!(ok && prev.is_some());
+        handoff_gp104_recovery_at_removal_with_hooks(5, Gp104PmuI2cRecovery::default(), pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+
+        // A still-reserved record from another owner is observed as busy in
+        // the same locked view, not retired or treated as waiting.
+        let (ok, prev) =
+            reserve_gp104_recovery_slot_with_hooks(uuid, boot0, 6, pin_get, pin_put);
+        assert!(ok && prev.is_none());
+        {
+            let _guard = Gp104RetentionGuard::lock();
+            // SAFETY: test holds the retention lock while updating the slot.
+            let slots = unsafe { &mut *RETAINED_GP104_RECOVERY.0.get() };
+            let slot = slots
+                .iter_mut()
+                .find(|slot| slot.occupied && slot.owner_gen == 6)
+                .unwrap();
+            rec.write_into_slot(&mut slot.recovery);
+        }
+        let view = gp104_verified_reset_view_with_hooks(Some(uuid), boot0, 7, pin_put);
+        assert!(!view.retired);
+        assert!(!view.requires_reset_evidence);
+        assert!(view.other_reserved);
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        handoff_gp104_recovery_at_removal_with_hooks(6, Gp104PmuI2cRecovery::default(), pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
     }
 
     #[test]

@@ -1158,6 +1158,9 @@ fn gp104_cold_post(
             }
         }
         if dma.close_in_place().is_ok() {
+            if result.is_ok() {
+                guard.record_gp104_devinit_posted(true);
+            }
             return result;
         }
     }

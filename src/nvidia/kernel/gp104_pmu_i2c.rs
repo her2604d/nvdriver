@@ -364,10 +364,11 @@ fn clock_frequency_from_domain(
 ) -> Result<u32, NvStatus> {
     match domain {
         pmu_level::ClockDomain13::Khz(val) if val != 0 => Ok(val),
-        // Fallback PWRCLK only when the mux/source is genuinely unconfigured.
-        pmu_level::ClockDomain13::Khz(_) | pmu_level::ClockDomain13::AlternateMux => {
-            Ok(pmu_level::CLOCK_SOURCE_KHZ)
-        }
+        // An unmatched mux word or a divider with the PLL disabled reports
+        // Khz(0); PMU boot must not accept a fabricated 27 MHz source for it.
+        pmu_level::ClockDomain13::Khz(_) => Err(pmu_level::INVALID_STATE),
+        // Fallback PWRCLK only when the mux selects a genuinely unconfigured input.
+        pmu_level::ClockDomain13::AlternateMux => Ok(pmu_level::CLOCK_SOURCE_KHZ),
         // Preserve invalid-PLL failures (e.g. m == 0 or n == 0): PMU boot must
         // not accept a fabricated 27 MHz clock when the selected PLL is invalid.
         pmu_level::ClockDomain13::InvalidPll => Err(pmu_level::INVALID_STATE),
@@ -2427,9 +2428,11 @@ mod tests {
             clock_frequency_from_domain(ClockDomain13::Khz(540_000)),
             Ok(540_000)
         );
+        // Zero from an unmatched mux word or a disabled PLL is refused, not
+        // substituted with the fixed 27 MHz source.
         assert_eq!(
             clock_frequency_from_domain(ClockDomain13::Khz(0)),
-            Ok(pmu_level::CLOCK_SOURCE_KHZ)
+            Err(pmu_level::INVALID_STATE)
         );
         assert_eq!(
             clock_frequency_from_domain(ClockDomain13::AlternateMux),
@@ -3986,6 +3989,61 @@ mod tests {
             };
             assert!(acr_unload_dma_can_release(&state, false, true));
             assert!(!acr_unload_dma_can_release(&state, false, false));
+        }
+
+        #[test]
+        fn gp104_cold_post_success_refreshes_new_record_posted_baseline() {
+            let info = gp104_probe_info();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x0, 0x560, true);
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    assert_eq!(guard.check_or_claim_gp104_recovery(), Ok(()));
+                    assert!(!guard.reserve_gp104_recovery_slot().unwrap());
+                    let mut old = guard.gp104_pmu_i2c_recovery();
+                    old.set_pramin_restore(Some(0x0010_0000));
+                    guard.set_gp104_pmu_i2c_recovery(old);
+                    assert!(guard.gp104_pmu_i2c_recovery().requires_reset_evidence());
+                    // A successful cold POST refreshes the observation but does not
+                    // clear the evidence requirement of a record already recorded.
+                    guard.record_gp104_devinit_posted(true);
+                    assert!(guard.gp104_pmu_i2c_recovery().requires_reset_evidence());
+                    let mut fresh = crate::gpu::Gp104PmuI2cRecovery::default();
+                    fresh.set_pramin_restore(Some(0x0020_0000));
+                    guard.set_gp104_pmu_i2c_recovery(fresh);
+                    assert!(!guard.gp104_pmu_i2c_recovery().requires_reset_evidence());
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+                lease.release_gp104_recovery_if_clean();
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                assert_eq!(fixture_module_pins(), 0);
+                fixture_gp104_disable();
+            }
         }
 
         #[test]

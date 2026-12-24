@@ -194,6 +194,22 @@ fn clock_domain_classifies_invalid_pll_and_alternate_mux_separately() {
         Ok(ClockDomain13::Khz(0))
     );
     assert_eq!(clock_domain_13_khz(&mut unmatched, false, false), Ok(Ok(0)));
+    // A divider input with the PLL enable bit clear also reports Khz(0);
+    // callers must refuse it instead of substituting a fallback clock.
+    let mut disabled_pll = Model::with(&[
+        (CLOCK_MUX, 3),
+        (CLOCK_DIVIDER, 0x8710_0004),
+        (CLOCK_PLL_CONFIG, 0x202_0014),
+        (CLOCK_PLL_COEFFICIENT, 0x6_3c01),
+    ]);
+    assert_eq!(
+        clock_domain_13_classified(&mut disabled_pll, false, false),
+        Ok(ClockDomain13::Khz(0))
+    );
+    assert_eq!(
+        clock_domain_13_khz(&mut disabled_pll, false, false),
+        Ok(Ok(0))
+    );
     // Input 8 is the fixed 27 MHz source itself.
     let mut source = Model::with(&[(CLOCK_MUX, 8)]);
     assert_eq!(
