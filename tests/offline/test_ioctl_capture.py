@@ -181,11 +181,16 @@ ssize_t readlink(const char *path, char *buf, size_t n) {
     return snprintf(buf, n, "/dev/nvidiactl");
 }
 static unsigned char nested[16];
+static unsigned char *asym_page;
+static size_t asym_len;
+static int asym_mode;
 static int touch_nested;
 static int reply(int fd, unsigned long req, ...) {
     (void)fd;
     (void)req;
     if (touch_nested) nested[0] = 0x22;
+    if (asym_mode == 1 && mprotect(asym_page, asym_len, PROT_NONE) != 0) return -1;
+    if (asym_mode == 2 && mprotect(asym_page, asym_len, PROT_READ | PROT_WRITE) != 0) return -1;
     return 0;
 }
 static void run_control(uint64_t nested_ptr) {
@@ -208,12 +213,27 @@ int main(void) {
     run_control((uintptr_t)nested);
     touch_nested = 0;
     run_control(0);
-    void *pages = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return 1;
+    size_t page = (size_t)ps;
+    unsigned char *pages = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (pages == MAP_FAILED) return 1;
-    if (mprotect((char *)pages + 4096, 4096, PROT_NONE) != 0) return 2;
-    memset((char *)pages + 4092, 0x33, 4);
-    run_control((uintptr_t)((char *)pages + 4096 - 4));
+    if (mprotect(pages + page, page, PROT_NONE) != 0) return 2;
+    memset(pages + page - 4, 0x33, 4);
+    run_control((uintptr_t)(pages + page - 4));
+    /* Readable before the ioctl, unreadable after (reply() seals the page). */
+    asym_len = page;
+    asym_page = mmap(NULL, page, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (asym_page == MAP_FAILED) return 3;
+    memset(asym_page, 0x11, 16);
+    asym_mode = 1;
+    run_control((uintptr_t)asym_page);
+    /* Unreadable before the ioctl, readable after (reply() unseals the page). */
+    if (mprotect(asym_page, page, PROT_NONE) != 0) return 4;
+    asym_mode = 2;
+    run_control((uintptr_t)asym_page);
     return 0;
 }
 """)
@@ -225,14 +245,13 @@ int main(void) {
             subprocess.run([str(probe)], env=dict(os.environ, NV_CAPTURE_OUT=str(trace)),
                            check=True)
             rows = [json.loads(line) for line in trace.read_text().splitlines()]
-            self.assertEqual(len(rows), 3)
-            full, null, partial = rows
+            self.assertEqual(len(rows), 5)
+            full, null, partial, unreadable_after, unreadable_before = rows
             self.assertEqual(full["pin2"], "11" * 16)
             self.assertEqual(full["pout2"], "22" + "11" * 15)
-            self.assertNotIn("pin2", null)
-            self.assertNotIn("pout2", null)
-            self.assertNotIn("pin2", partial)
-            self.assertNotIn("pout2", partial)
+            for row in (null, partial, unreadable_after, unreadable_before):
+                self.assertNotIn("pin2", row)
+                self.assertNotIn("pout2", row)
 
     def test_multi_gpu_node_kind_and_step_decoding(self) -> None:
         self.assertEqual(replay_diff.node_kind("/dev/nvidiactl"), "ctl")
