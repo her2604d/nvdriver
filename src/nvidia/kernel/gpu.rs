@@ -1075,6 +1075,9 @@ impl LockedGpuRegisters {
                 // is indistinguishable, so no cross-removal record may be created.
                 return true;
             }
+            // Read separately from the bridge key above; a verified key with an
+            // unreadable (zero) raw DSN is refused by the reservation helper below
+            // before any hardware mutation.
             let upstream_dsn = if upstream_key != 0 {
                 nv_rs_pci_upstream_bridge_dsn(gpu.pci.as_ptr())
             } else {
@@ -2423,6 +2426,15 @@ fn reserve_pcie_gen2_recovery_for_owner(
     // its own DSN. Reserving behind a bridge without one would leave an obligation that
     // can never be adopted (and no normal release path), so refuse before any write.
     if upstream_key != 0 && (upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0 {
+        return false;
+    }
+    // The bridge key and the raw bridge DSN are read separately. A verified key with an
+    // unreadable (zero) raw DSN would reserve a record with `upstream_dsn == 0`: if the
+    // removal recovery then failed, a replacement bridge at the same BDF with the same
+    // IDs and a different readable DSN would compare as `Unverified` against that stored
+    // zero, failing every later open closed. Refuse the reservation before any hardware
+    // mutation instead.
+    if upstream_key != 0 && upstream_dsn == 0 {
         return false;
     }
     // A port that still owes a Gen2 recovery (a waiting record or a handed-off bridge
@@ -6261,6 +6273,63 @@ mod gen2_retention_tests {
         ));
         assert_eq!(GETS.load(Ordering::SeqCst), 1);
         release_pcie_gen2_recovery_for_owner(adopter, hook_put);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unreadable_raw_bridge_dsn_is_refused_before_reservation() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x7777_8888_9999_aaaau64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0x9d00;
+        let dsn = 0x1234_5678_9abc_def5u64;
+        let boot0 = 0x0240_0400u32;
+        let verified = 0xc000_0000_0001_0000u64;
+        let unverified = verified & !GEN2_BRIDGE_KEY_DSN_VERIFIED;
+
+        // The bridge key read succeeded and carries the bridge DSN (bit 62), but the
+        // separately read raw bridge DSN is zero (read failure). Reservations that would
+        // store `upstream_dsn == 0` must be refused before any module pin or slot.
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, DEVICE, verified, 0, hook_get, hook_put
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 0);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        {
+            let _guard = Gv100RetentionGuard::lock();
+            // SAFETY: the retention spinlock is held for the whole access.
+            let slots = unsafe { &*RETAINED_GEN2_SNAPSHOTS.0.get() };
+            assert!(!slots
+                .iter()
+                .any(|slot| slot.occupied && slot.owner_gen == owner));
+        }
+
+        // No bridge (upstream_key == 0, raw DSN 0) keeps the existing behaviour: the
+        // reservation is taken with its module pin and can be released again.
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, DEVICE, 0, 0, hook_get, hook_put
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert!(release_pcie_gen2_recovery_for_owner(owner, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+
+        // A bridge key without a bridge DSN is still refused, reading a raw DSN or not.
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            owner,
+            id_key,
+            dsn,
+            boot0,
+            DEVICE,
+            unverified,
+            BRIDGE_DSN,
+            hook_get,
+            hook_put
+        ));
+        assert!(!reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, DEVICE, unverified, 0, hook_get, hook_put
+        ));
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
         assert_eq!(PUTS.load(Ordering::SeqCst), 1);
     }
 }
