@@ -5168,8 +5168,8 @@ mod register_live_gpu_tests {
 
     #[test]
     fn register_live_gpu_fails_when_the_uvm_registry_is_full() {
-        let _pool_guard = crate::rmapi_node::lock_test_engine_pool();
         let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _pool_guard = crate::rmapi_node::lock_test_engine_pool();
         unsafe {
             *test_iface_registry() = new_iface_registry();
             {

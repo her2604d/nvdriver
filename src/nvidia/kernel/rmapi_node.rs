@@ -4264,9 +4264,16 @@ unsafe fn finish_runtime_activation(
                 let _ = deactivate_runtime(pci);
                 return Err(-16);
             }
-            // Publish UVM metadata best-effort: RM-only GPU activation stays available even if
-            // all 16 UVM descriptor slots are pinned by other GPUs' open UVM handles (UVM
-            // attachment for an unrecorded UUID fails closed with `NV_ERR_GPU_UUID_NOT_FOUND`).
+            if let Err(err) = arm_runtime_irq_locked(gpu_id) {
+                let _ = deactivate_runtime(pci);
+                return Err(err);
+            }
+            // Publish UVM metadata best-effort only after startup IRQ arming succeeds so a
+            // failed arm unwinding through `deactivate_runtime` (which releases `nv_rs_rm_api_lock`)
+            // can never expose an aborting runtime to UVM registration. RM-only GPU activation
+            // stays available even if all 16 UVM descriptor slots are pinned by other GPUs' open
+            // UVM handles (UVM attachment for an unrecorded UUID fails closed with
+            // `NV_ERR_GPU_UUID_NOT_FOUND`).
             let _ = crate::uvm_interface_ffi::register_live_gv100(
                 gpu_id,
                 uuid,
@@ -4278,10 +4285,6 @@ unsafe fn finish_runtime_activation(
                 fault_ring_size,
                 pma_window,
             );
-            if let Err(err) = arm_runtime_irq_locked(gpu_id) {
-                let _ = deactivate_runtime(pci);
-                return Err(err);
-            }
             crate::modeset_ffi::register_live_gpu(gpu_id);
         }
         publish_bios_version(node_ptr, gpu_id, bios);
@@ -5051,7 +5054,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
             let _ = deactivate_runtime(pci);
             return Err(-16);
         }
-        // Keep RM-only activation independent of other GPUs' UVM descriptor exhaustion.
+        if let Err(err) = arm_runtime_irq_locked(gpu_id) {
+            let _ = deactivate_runtime(pci);
+            return Err(err);
+        }
+        // Publish UVM metadata only after startup IRQ arming succeeds so unwinding through
+        // `deactivate_runtime` (which releases `nv_rs_rm_api_lock`) can never expose an aborting
+        // runtime to UVM registration. Keep RM-only activation independent of other GPUs' UVM
+        // descriptor exhaustion.
         let _ = crate::uvm_interface_ffi::register_live_legacy_gpu(
             gpu_id,
             legacy_uuid,
@@ -5065,10 +5075,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),
         );
-        if let Err(err) = arm_runtime_irq_locked(gpu_id) {
-            let _ = deactivate_runtime(pci);
-            return Err(err);
-        }
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if has_pascal_userd_bar1 {
             nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
