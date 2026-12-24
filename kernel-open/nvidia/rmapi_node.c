@@ -3834,6 +3834,7 @@ u32 nv_rs_rmapi_os_mem_check_atomic(u32 gpu_id, u64 token, u64 offset, u64 lengt
 u32 nv_rs_rmapi_os_mem_pin_atomic(u32 gpu_id, u64 token, u64 offset, u64 length);
 void nv_rs_rmapi_os_mem_unpin_atomic(u64 token);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
+u32 nv_rs_rmapi_os_page_structs(u64 token, struct page **out, u32 *count);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out);
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
@@ -8895,6 +8896,26 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
         *phys = alloc->external_dma_addrs[page_index];
     else
         *phys = (u64)page_to_phys(alloc->pages[page_index]);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
+/* Lowers *count to the pages of the allocation and stores that many in out unless it is NULL. No page reference is
+ * taken: the list is valid while the caller keeps the memory object (nv_get_phys_pages). */
+u32 nv_rs_rmapi_os_page_structs(u64 token, struct page **out, u32 *count)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u32 rc = 0, i;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc || alloc->external_dma) {
+        rc = NV_RS_STATUS_INVALID_STATE;
+    } else {
+        *count = min_t(u64, *count, alloc->count);
+        for (i = 0; out && i < *count; i++)
+            out[i] = alloc->pages[i];
+    }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
 }

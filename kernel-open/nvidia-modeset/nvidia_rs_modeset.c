@@ -4104,13 +4104,9 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			u32 h_ctx = NV_KMS_H_FB_CTX_BASE + slot;
 			u8 mp[128];
 			u32 owner_tag = 0x4b4d5300U; /* "KMS\0" */
-			/* Kernel RM_ALLOC for CLASS_VIDEO (0x0040) runs memory::derive_attrs()
-			 * (_nv015907rm -> _nv000741rm), which decodes mp+0x08 as NVOS02 flags
-			 * (bits 7:4 physicality, bits 15:12 coherency 0..=5; 0 = contiguous +
-			 * uncached VIDMEM). Never pass NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED
-			 * (0x8000), whose bits 15:12 == 8 fail with NV_ERR_INVALID_FLAGS. */
 			u32 alloc_flags = 0U;
-			u32 alloc_attr = (2U << 27) | (2U << 23); /* CONTIGUOUS | VIDMEM | PAGE_64K */
+			u32 alloc_attr = 2U << 27; /* CONTIGUOUS | VIDMEM */
+			u32 alloc_attr2 = 2U << 2; /* GPU_CACHEABLE_NO */
 			u32 req_pte_kind = block_linear ? dev->caps.generic_page_kind : 0U;
 			u64 req_align = 65536ULL;
 			u32 st;
@@ -4119,6 +4115,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			memcpy(mp + 0x00, &owner_tag, 4);
 			memcpy(mp + 0x08, &alloc_flags, 4);
 			memcpy(mp + 0x18, &alloc_attr, 4);
+			memcpy(mp + 0x1c, &alloc_attr2, 4);
 			memcpy(mp + 0x20, &req_pte_kind, 4);
 			memcpy(mp + 0x40, &aligned_size, 8);
 			memcpy(mp + 0x48, &req_align, 8);

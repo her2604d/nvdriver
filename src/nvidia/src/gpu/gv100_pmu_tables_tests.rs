@@ -688,6 +688,192 @@ fn gpu_thermal_rom_preserves_group_slots_and_last_adjustment() {
 }
 
 #[test]
+fn thermal_device_candidates_keep_rom_ordinals_and_require_caller_admission() {
+    use pmu_volt::THERM_DEVICE_ENTRY_BYTES;
+
+    const DEVICES: usize = 0x180;
+    let mut rom = rom_with_p(0x50);
+    rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+    let device_pointer = (DEVICES as u32).to_le_bytes();
+    rom[0x54..0x58].copy_from_slice(&device_pointer);
+    rom[DEVICES..DEVICES + 4].copy_from_slice(&[0x10, 4, 3, 33]);
+    for (slot, data) in [
+        (0, [0x01, 0, 0]),
+        (1, [0x02, 0, 0]),
+        (4, [0x03, 0xfe, 0]),
+        (9, [0x72, 3, 0]),
+        (18, [0x70, 3, 0]),
+        (31, [0x71, 0xfe, 0]),
+        (32, [0x02, 5, 0]),
+    ] {
+        let row = DEVICES + 4 + slot * 3;
+        rom[row..row + 3].copy_from_slice(&data);
+    }
+
+    let vbios = Vbios::new(&rom, 0, 0x400, 0).unwrap();
+    let candidates = vbios.gv100_thermal_device_candidates().unwrap();
+    let dirty = [0xa5; THERM_DEVICE_ENTRY_BYTES];
+    let mut out = dirty;
+    for slot in [0, 2, 9, 32, u8::MAX] {
+        assert_eq!(candidates.candidate_at(slot), None);
+        assert_eq!(
+            candidates.write_admitted_slot(slot, |_, _| panic!("absent candidate"), &mut out),
+            None,
+        );
+        assert_eq!(out, dirty);
+    }
+    assert_eq!(
+        candidates.write_admitted_slot(1, |_, _| false, &mut out),
+        None
+    );
+    assert_eq!(out, dirty);
+
+    for (slot, class, selector, selector_byte) in [
+        (1, 0x02, Some(0), 0),
+        (4, 0x03, None, 0),
+        (18, 0x10, Some(3), 3),
+        (31, 0x11, None, 0),
+    ] {
+        let expected_candidate = Gv100ThermalDeviceCandidate { class, selector };
+        assert_eq!(candidates.candidate_at(slot), Some(expected_candidate));
+        let mut out = dirty;
+        let mut expected = [0; THERM_DEVICE_ENTRY_BYTES];
+        expected[0] = class;
+        expected[6] = selector_byte;
+        assert_eq!(
+            candidates.write_admitted_slot(
+                slot,
+                |index, candidate| (index, candidate) == (slot, expected_candidate),
+                &mut out,
+            ),
+            Some(())
+        );
+        assert_eq!(out, expected);
+    }
+
+    rom[DEVICES + 2] = 2;
+    let vbios = Vbios::new(&rom, 0, 0x400, 0).unwrap();
+    assert!(vbios.gv100_thermal_device_candidates().is_none());
+    rom[DEVICES + 2] = 3;
+    rom[DEVICES + 3] = u8::MAX;
+    let vbios = Vbios::new(&rom, 0, 0x400, 0).unwrap();
+    assert!(vbios.gv100_thermal_device_candidates().is_none());
+
+    // A short later token shadows the full one even though the old table is valid.
+    rom[DEVICES + 3] = 33;
+    rom[10] = 2;
+    rom[11] = rom[11].wrapping_sub(1);
+    rom[18..24].copy_from_slice(&[b'P', 2, 0x4f, 0, 0x90, 0]);
+    rom[0xa4..0xa8].copy_from_slice(&device_pointer);
+    let vbios = Vbios::new(&rom, 0, 0x400, 0).unwrap();
+    assert!(
+        vbios.gv100_thermal_device_candidates().is_none(),
+        "short final thermal token with a valid device-table pointer"
+    );
+}
+
+#[test]
+fn thermal_channel_reference_checks_original_slots_and_admission() {
+    const DEVICES: usize = 0x140;
+    const CHANNELS: usize = 0x200;
+    let mut rom = rom_with_p(0x50);
+    rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+    rom[0x54..0x58].copy_from_slice(&(DEVICES as u32).to_le_bytes());
+    rom[0x88..0x8c].copy_from_slice(&(CHANNELS as u32).to_le_bytes());
+    // Slot 2 uses 1.5x scaling and a -0.5 C offset.
+    rom[0x8c..0x90].copy_from_slice(&0x300u32.to_le_bytes());
+    rom[0x300..0x309].copy_from_slice(&[0x10, 4, 5, 1, 2, 0x80, 1, 0x80, 0xff]);
+    rom[DEVICES..DEVICES + 4].copy_from_slice(&[0x10, 4, 3, 33]);
+    rom[CHANNELS..CHANNELS + 4].copy_from_slice(&[0x10, 9, 5, 33]);
+    for (slot, kind, selector) in [
+        (0, 1, 0),
+        (2, 2, 0),
+        (6, 0x72, 3),
+        (9, 3, 0xff),
+        (14, 0x70, 3),
+        (31, 0x71, 0xff),
+        (32, 2, 1),
+    ] {
+        let start = DEVICES + 4 + slot * 3;
+        rom[start..start + 3].copy_from_slice(&[kind, selector, 0]);
+    }
+    for (slot, class, device, provider, flags) in [
+        (0, 1, 0, 1, 0),
+        (1, 2, 2, 0, 0),
+        (2, 1, 2, 1, 2),
+        (3, 1, 4, 0, 0),
+        (4, 1, 6, 0, 0),
+        (5, 1, 32, 0, 0),
+        (6, 1, 2, 2, 0),
+        (7, 1, 9, 1, 0),
+        (8, 1, 2, 0, 0x80),
+        (9, 1, 2, 0, 5),
+        (22, 1, 9, 0, 0),
+        (27, 1, 14, 0, 0),
+        (31, 1, 31, 0, 3),
+        (32, 1, 2, 0, 0),
+    ] {
+        let start = CHANNELS + 9 + slot * 5;
+        rom[start..start + 5].copy_from_slice(&[class, device, provider, flags, 0]);
+    }
+    let vbios = Vbios::new(&rom, 0, 0x400, 0).unwrap();
+    let references = vbios.gv100_thermal_channel_references().unwrap();
+    let dirty = [0xa5; THERM_CHANNEL_ENTRY_BYTES];
+    let mut out = dirty;
+    for slot in [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 32, 255] {
+        assert_eq!(references.reference_at(slot), None, "slot {slot}");
+        assert_eq!(
+            references.write_admitted_channel(slot, |_, _| panic!("invalid slot {slot}"), &mut out),
+            None,
+        );
+        assert_eq!(out, dirty);
+    }
+    for (slot, device_slot, class, selector, provider, channel_type, bounds) in [
+        (2, 2, 2, Some(0), 1, 2, (-40i32 << 8, 150i32 << 8)),
+        (22, 9, 3, None, 0, 0, (-256 << 8, 255 << 8)),
+        (27, 14, 0x10, Some(3), 0, 0, (0, 127 << 8)),
+        (31, 31, 0x11, None, 0, 3, (0, 127 << 8)),
+    ] {
+        let expected = Gv100ThermalChannelReference {
+            device_slot,
+            device: Gv100ThermalDeviceCandidate { class, selector },
+            provider,
+            channel_type,
+            provider_bounds: bounds,
+        };
+        assert_eq!(references.reference_at(slot), Some(expected));
+        let mut out = dirty;
+        assert_eq!(
+            references.write_admitted_channel(slot, |_, _| false, &mut out),
+            None
+        );
+        assert_eq!(out, dirty);
+        assert_eq!(
+            references.write_admitted_channel(
+                slot,
+                |ordinal, reference| (ordinal, reference) == (slot, expected),
+                &mut out,
+            ),
+            Some(()),
+        );
+        let mut row = [0; THERM_CHANNEL_ENTRY_BYTES];
+        row[0] = 1;
+        row[7] = 1;
+        row[0x0a] = 1;
+        row[0x0c..0x10].copy_from_slice(&bounds.0.to_le_bytes());
+        row[0x10..0x14].copy_from_slice(&bounds.1.to_le_bytes());
+        row[0x1c] = channel_type;
+        row[0x24] = device_slot;
+        row[0x25] = provider;
+        if slot == 2 {
+            row[4..0x0a].copy_from_slice(&[1, 0, 0x80, 1, 0x80, 0xff]);
+            row[0x0c..0x14].copy_from_slice(&[0x80, 0xc3, 0xff, 0xff, 0x80, 0xe0, 0, 0]);
+        }
+        assert_eq!(out, row, "slot {slot}");
+    }
+}
+
+#[test]
 fn gpu_thermal_device0_projection_checks_sparse_slots_and_publishes_header_last() {
     use pmu_volt::THERM_CHANNEL_HDR_BYTES;
 
@@ -696,13 +882,13 @@ fn gpu_thermal_device0_projection_checks_sparse_slots_and_publishes_header_last(
     rom_rows[31] = [1, 0, 9, 4, 0];
     rom_rows[32] = [1, 1, 1, 0, 0];
     let project = |rom_rows: &[[u8; 5]], out: &mut [u8; GV100_THERM_CHANNEL_PROJECTION_BYTES]| {
-        Gv100GpuThermalChannels {
+        Gv100GpuThermalChannels(ThermChannelTables {
             channels: RomRows {
                 bytes: rom_rows.as_flattened(),
                 stride: 5,
             },
             adjustments: None,
-        }
+        })
         .write_device0_projection(out)
     };
 

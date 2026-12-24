@@ -1,6 +1,8 @@
-//! GV100 UNIT_CLK CLK_VF_POINT GET_STATUS readback.
+//! GV100 UNIT_CLK CLK_VF_POINT GET_STATUS request and readback.
 
+use super::pmu_clk_groups::{ClkGroup, UNIT_CLK};
 use super::pmu_surface_size::GV100_SUPER_SURFACE_BYTES;
+use super::pmu_volt::{build_unit_boardobjgrp_rpc, RPC_SIZE_BOARDOBJGRP_CMD};
 use crate::le::idx;
 
 // Stock 580.178.04 RM _nv020035rm, 0x1af59c..0x1af5b2.
@@ -10,7 +12,7 @@ pub const ENTRY_STRIDE: usize = 0xa0;
 pub const RM_WINDOW_BYTES: usize = HEADER_BYTES + 2048 * ENTRY_STRIDE;
 
 const GROUP_TYPE: u8 = 0x05;
-const CLASS_ID: u8 = 0x05;
+const CLASS_ID: u8 = ClkGroup::VfPoint as u8;
 const MAX_SLOTS: usize = 512;
 const GPC_POINTS: usize = 128;
 const DISP_POINTS: usize = 3;
@@ -23,6 +25,14 @@ const _: () = assert!(RM_WINDOW_BYTES == 0x5_0110);
 const _: () = assert!(MIN_READ_BYTES == 0x5390);
 const _: () =
     assert!((CLK_VF_POINT_STATUS_OFFSET + RM_WINDOW_BYTES) as u64 <= GV100_SUPER_SURFACE_BYTES);
+
+/// Build the pre-submit GV100 CLK_VF_POINT GET_STATUS request.
+///
+/// Stock RM `_nv017936rm` passes `bCopyOut = 1` to `_nv012207rm`.
+/// The request length excludes transport framing and DMEM scratch.
+pub fn build_clk_vf_point_get_status_rpc() -> [u8; RPC_SIZE_BOARDOBJGRP_CMD] {
+    build_unit_boardobjgrp_rpc(UNIT_CLK, CLASS_ID, true)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClkVfPoint {
@@ -131,6 +141,17 @@ mod tests {
 
     use super::*;
     use std::{vec, vec::Vec};
+
+    #[test]
+    fn get_status_rpc_matches_stock_pre_submit_bytes() {
+        assert_eq!(
+            build_clk_vf_point_get_status_rpc(),
+            [
+                0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x05, 0x01, 0x00, 0x00,
+            ],
+        );
+    }
 
     fn entry_start(slot: usize) -> usize {
         HEADER_BYTES + slot * ENTRY_STRIDE

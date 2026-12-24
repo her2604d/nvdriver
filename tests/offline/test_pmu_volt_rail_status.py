@@ -31,6 +31,7 @@ FUNCTIONS = [
     "runtime_pmu_therm_load",
     "runtime_pmu_volt_rail_status",
     "runtime_pmu_volt_get_live_uv",
+    "pmu_exec_live_volt_set",
     "runtime_pmu_volt_step_live",
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",

@@ -6,6 +6,7 @@ Builds a local DKMS `.deb` package for `nvidia_rs`, `nvidia_rs_modeset`,
 ## Prerequisites
 
 - Debian/Ubuntu packaging tools: `sudo apt install debhelper dh-dkms dpkg-dev`
+  (Ubuntu 22.04 has no `dh-dkms` package; install `dkms` there instead)
 - Kernel headers matching your target kernel: `sudo apt install linux-headers-$(uname -r)`
 - The pinned Rust toolchain declared in `rust-toolchain.toml` (with the
   `x86_64-unknown-none` or `aarch64-unknown-none` target installed, plus

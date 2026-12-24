@@ -182,6 +182,7 @@ unsafe extern "C" {
         prev_out: *mut u32,
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_structs(token: u64, out: *mut *mut c_void, count: *mut u32) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
@@ -1122,6 +1123,14 @@ impl OsMemory for KernelOs {
         // SAFETY: the out pointer is a live local; the caller holds the node mutex.
         match unsafe { nv_rs_rmapi_os_page_dma(gpu, pages, page_index, &mut dma) } {
             0 => Ok(dma),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn page_structs(&mut self, pages: OsToken, out: u64, max: u32) -> Result<u32, NvStatus> {
+        let mut count = max;
+        // SAFETY: only a kernel client reaches this, and its `out` holds `max` pointers or is null.
+        match unsafe { nv_rs_rmapi_os_page_structs(pages, out as *mut *mut c_void, &mut count) } {
+            0 => Ok(count),
             error => Err(NvStatus(error)),
         }
     }

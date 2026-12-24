@@ -1789,7 +1789,13 @@ pub(crate) unsafe fn uvm_unpin_memory(pin: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).classes.memory.unpin_object(pin, &mut KernelOs);
+            // SAFETY: the caller holds the RM API node lock. A `LIVE_ENGINES` borrow is
+            // only taken under that same non-reentrant lock, so no borrow of it is
+            // outstanding on this thread here; UVM entry points hold the lock
+            // themselves and are never called from inside an RM operation.
+            with_live_engines_locked(|engines| {
+                (&mut *ptr).classes.memory.unpin_object(pin, &mut KernelOs, engines)
+            });
         }
     }
 }
@@ -6233,9 +6239,9 @@ unsafe fn rc_recover_fault_inner(
         if ptr.is_null() || inst_ptr == 0 {
             return 0;
         }
-        // Reject stale deferred records BEFORE looking up or quiescing any live IRQ handle,
-        // so a deferred fault dequeued from an old runtime generation cannot interrupt or
-        // quiesce a replacement runtime's IRQ on the same `gpu_id`.
+        // Reject stale deferred records BEFORE confirming a context-switch timeout or looking up
+        // / quiescing any live IRQ handle, so a deferred fault dequeued from an old runtime
+        // generation cannot stall or quiesce a replacement runtime on the same `gpu_id`.
         if deferred {
             // SAFETY: caller holds `nv_rs_rmapi_node_lock` (`nv_rs_rm_api_lock` -> node lock);
             // this read-only snapshot of `runtime_gen` ends before any IRQ quiesce or mutable borrow.
@@ -6249,6 +6255,16 @@ unsafe fn rc_recover_fault_inner(
                 return 0;
             }
         }
+        // The interrupt could only guess the group of a context-switch timeout. Under this one hold
+        // of the RMAPI lock neither the instance nor the hardware group id changes its owner
+        // between the check and the teardown. SAFETY: the lock serializes the node and the engine
+        // pool; both borrows are shared and end with this statement.
+        let unproven_ctxsw_timeout = xid_code
+            == nv_rs_core::gpu::gv100_irq_service::XID_FIFO_CTXSW_TIMEOUT
+            && !(&(*ptr).classes.channels)
+                .live_instance_tsg(gpu_id, inst_ptr)
+                .zip((&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id))
+                .is_some_and(|(tsg, eng)| eng.gr_ctxsw_timeout_confirmed(tsg));
         // Quiesce any bound Linux IRQ handle (`ops.mask` + `disable_irq` + `synchronize_irq`)
         // BEFORE borrowing `&mut LiveEngine` so neither an active IRQ callback nor the
         // adapter's `mask` callback can alias `&mut LiveEngine`.
@@ -6336,7 +6352,8 @@ unsafe fn rc_recover_fault_inner(
                 // PGRAPH ESRs or touching runlist scheduling, so a late recovery for an
                 // already-closed or retiring (UVM-pinned) channel never swallows another
                 // live channel's exception or disrupts shared runlist 0.
-                let channel_miss = !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
+                let channel_miss = unproven_ctxsw_timeout
+                    || !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
                 let (res, (gr_st, fecs_ctx, eng_st, gr_in_flight)) = if channel_miss {
                     let (gr, fecs, eng_s) = eng.rc_diag_snapshot(pre_reset_in_flight);
                     if !pre_reset_in_flight && irq_quiesced {

@@ -42,6 +42,8 @@ struct Model {
     fail_init_done: Option<NvStatus>,
     /// `(unit, func, byte16)` captured on each published `LPQ_HEAD` store.
     published_lpq: Vec<(u8, u8, u8)>,
+    /// Optional inspection of an LPQ element before a reply can overwrite it.
+    inspect_lpq_post: Option<fn(&[u8])>,
 }
 
 impl Model {
@@ -64,6 +66,7 @@ impl Model {
             fan_binding: None,
             fail_init_done: None,
             published_lpq: Vec::new(),
+            inspect_lpq_post: None,
         }
     }
 
@@ -149,6 +152,9 @@ impl Io for Model {
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         if offset == LPQ_HEAD {
             let elem = self.element(value.wrapping_add(ELEMENTS - 1) % ELEMENTS);
+            if let Some(inspect) = self.inspect_lpq_post {
+                inspect(elem);
+            }
             self.published_lpq
                 .push((elem[0x15], elem[0x16], elem[0x24]));
         }
@@ -3381,6 +3387,57 @@ fn execute_with_scratch_outcome_covers_sd28_and_error_paths() {
     let exp = outcome_of(Err(NvStatus(0x999)), true, Copy::None, false);
     chk(out, exp, Fan::Uncertain(0x8000_0999), t.has_failed());
     assert!(t.is_fixed_surface_held(td));
+}
+
+#[test]
+fn gv100_vf_status_post_uses_stock_scratch_and_checks_reply_framing() {
+    use crate::gpu::pmu_clk_vf_status::{build_clk_vf_point_get_status_rpc, HEADER_BYTES};
+
+    for checksum_error in [0, 1] {
+        let (mut model, mut transport) = ready();
+        let lpq = LPQ_OFFSET as usize;
+        model.surface[lpq..lpq + COMMAND_ELEMENT as usize].fill(0xa5);
+        let heap_before = command_free(&transport);
+        model.inspect_lpq_post = Some(|element| {
+            // Slot 0, reservation 0x138 (request 0x14 + scratch 0x110 + FBQ
+            // overhead/alignment), heap offset 0x100, sequence 1.
+            assert_eq!(
+                hex(&element[..0x14]),
+                "00000000380100010d0c01010000000014010000"
+            );
+            // Transport presets status at +4. Class 0x05, selector 0x01.
+            assert_eq!(
+                hex(&element[0x14..0x28]),
+                "000d00001b000000000000000000000005010000"
+            );
+            assert!(element[0x28..].iter().all(|&byte| byte == 0));
+        });
+        model.replies = vec![(1, 1, 1, 0, 0, checksum_error, 4)];
+        let mut request = build_clk_vf_point_get_status_rpc();
+        let outcome = transport.execute_with_scratch_outcome(
+            &mut model,
+            Queue::Low,
+            &mut request,
+            HEADER_BYTES,
+            None,
+        );
+        assert_eq!(
+            outcome,
+            outcome_of(
+                Ok(NvStatus::OK),
+                true,
+                ReplyCopy::CallerFull,
+                checksum_error != 0
+            )
+        );
+        assert_eq!(outcome.has_clean_caller_reply(), checksum_error == 0);
+        assert_eq!(
+            request[0x10], 0x77,
+            "the model's reply byte reached the caller"
+        );
+        assert_eq!(model.published_lpq, [(0x0d, 0, 5)]);
+        assert_eq!(command_free(&transport), heap_before);
+    }
 }
 
 fn outcome_of(

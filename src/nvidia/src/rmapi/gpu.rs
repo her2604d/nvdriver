@@ -3582,17 +3582,23 @@ impl GpuFacts {
     pub fn is_volta(&self) -> bool {
         self.is_gv100() || self.is_gv11b()
     }
-    /// P8/P0 cutoff on the live GPC clock (kHz). The 555 MHz value is the
-    /// 7.5 MHz NAFLL step at NDIV 74 (the GP100/GV100 P8 low-power ceiling).
-    /// Keep that NDIV-74 ceiling when the decoded step differs: GP10x uses
-    /// `405 MHz / 32` per NDIV, and an idle desktop GP107 in P8 can request
-    /// NDIV 48 (`607.5 MHz`), which a fixed 555 MHz cutoff misclassifies as P0.
+    /// P8/P0 cutoff on the live GPC clock (kHz); a clock below it is reported as P8.
+    ///
+    /// This is an approximation of this driver. Stock does not use a clock here: `_nv058389rm`
+    /// (0x20802068) returns the P-state of the performance level that is stored as current [D].
+    ///
+    /// - GP100: 0, so never P8. This is shown for the Tesla P100 only: one VBIOS image
+    ///   (86.00.41.00.06) has one performance level, P0 [D], and stock shows four boards with
+    ///   86.00.4D.00.01 in P0 at 405 MHz [O]. The levels of a Quadro GP100 are not known.
+    /// - GP10x: NDIV 74 at its step of `405 MHz / 32`. An idle desktop GP107 in P8 can request
+    ///   NDIV 48 (`607.5 MHz`), which a fixed 555 MHz cutoff misclassifies as P0.
+    /// - Others: `555_000`, GV100's NDIV 74 at 7.5 MHz.
     pub fn p8_ceiling_khz(boot0: u32) -> u32 {
         let boot_id = crate::gpu::chip_arch::BootId::decode(boot0, 0);
-        if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl != 0 {
-            74 * 405_000 / 32
-        } else {
-            555_000
+        match (boot_id.boot0_arch, boot_id.boot0_impl) {
+            (0x130, 0) => 0,
+            (0x130, _) => 74 * 405_000 / 32,
+            _ => 555_000,
         }
     }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) derived from the
@@ -6761,7 +6767,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             device_read_only: false,
             duped: false,
         };
-        memory::release(&tmp, os);
+        memory::release(&tmp, os, engine);
     }
 
     /// Drops one export pin for `(gpu, backing)` and releases the backing if no live memory
@@ -10816,6 +10822,34 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         status::OK
     }
 
+    /// `sysmemCtrlCmdGetSurfaceNumPhysPages_IMPL` and `sysmemCtrlCmdGetSurfacePhysPages_IMPL`, for kernel
+    /// callers only: `pPages` (+0) is a kernel address, `numPages` (+8) its capacity and the count stored.
+    fn surface_phys_pages(&mut self, object: &ObjectRef, cmd: u32, params: &mut [u8]) -> NvStatus {
+        let Some(Backing::System { pages, .. } | Backing::UserPages { pages, .. }) = self
+            .classes
+            .memory
+            .find(object.client, object.handle)
+            .map(|memory| memory.backing)
+        else {
+            return status::NOT_SUPPORTED;
+        };
+        let (out, max, at) = if cmd == ctrl_ext10::CMD_CLS_003E_0102 {
+            (0, u32::MAX, 0)
+        } else {
+            (quad(params, 0), get(params, 8), 8)
+        };
+        if at != 0 && out == 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        match self.os.page_structs(pages, out, max) {
+            Ok(count) => {
+                put(params, at, count);
+                status::OK
+            }
+            Err(error) => error,
+        }
+    }
+
     /// 0x503c0104 and 0x503c0105 on a ThirdPartyP2P object: the registration of a video
     /// memory object. Only the workload's form is established: a video memory object of
     /// the client, registered once, then unregistered.
@@ -11006,7 +11040,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         );
         classes
             .channels
-            .drain_retired_userds(&mut classes.memory, self.os);
+            .drain_retired_userds(&mut classes.memory, self.os, self.engine);
         if result != status::OK {
             return result;
         }
@@ -11273,7 +11307,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             };
         classes
             .channels
-            .drain_retired_userds(&mut classes.memory, self.os);
+            .drain_retired_userds(&mut classes.memory, self.os, self.engine);
         st
     }
 
@@ -12300,7 +12334,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 {
                     if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
                         if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                            memory::release(&mem, self.os);
+                            memory::release(&mem, self.os, self.engine);
                         }
                     }
                     let _ = self.classes.remove(object.client, object.handle);
@@ -12326,7 +12360,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         if let Some(mem) = self.classes.memory.remove(object.client, object.handle)
                         {
                             if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                                memory::release(&mem, self.os);
+                                memory::release(&mem, self.os, self.engine);
                             }
                         }
                         let _ = self.classes.remove(object.client, object.handle);
@@ -12439,10 +12473,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             &self.classes.channels,
                             &mut self.classes.memory,
                             self.os,
-                            channel.gpu,
-                            channel.userd_aperture,
-                            channel.userd_base,
-                            channel.userd_pages,
+                            self.engine,
+                            &channel::RetiredUserd::of(&channel),
                         );
                     }
                 }
@@ -13170,6 +13202,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 });
             params[0..8].copy_from_slice(&page.to_le_bytes());
             return status::OK;
+        }
+        if matches!(
+            method.id,
+            ctrl_ext10::CMD_CLS_003E_0102 | ctrl_ext10::CMD_CLS_003E_0103
+        ) {
+            return self.surface_phys_pages(object, method.id, params);
         }
         let gsp_short_name = self.gpus.gpu_short_name(entry.gpu_id);
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {

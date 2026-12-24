@@ -10461,8 +10461,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert_eq!(u32::from_le_bytes(unmap_top[24..28].try_into().unwrap()), 0);
     assert_eq!(os.unmapped_io, 0);
 
-    // Kernel-mode NVOS64 with a null/undersized parameter block must answer
-    // INVALID_PARAM_STRUCT, not index the empty slice while deriving attrs.
+    // Kernel-mode NVOS64 without the required parameter block (`rmapiParamsCopyInit`): INVALID_ARGUMENT.
     let mut short_alloc = [0u8; 48];
     short_alloc[0..4].copy_from_slice(&uclient.to_le_bytes());
     short_alloc[4..8].copy_from_slice(&0x101u32.to_le_bytes());
@@ -10484,7 +10483,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(
         u32::from_le_bytes(short_alloc[40..44].try_into().unwrap()),
-        status::INVALID_PARAM_STRUCT.0
+        status::INVALID_ARGUMENT.0
     );
 
     // Class 0x3f (NV01_MEMORY_LOCAL_PRIVILEGED): a non-admin client may allocate it
@@ -10548,31 +10547,40 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         status::PROTECTION_FAULT.0
     );
 
-    // NVOS32_TYPE_DEPTH (kind=1): plain request with attr=0 is refused (0x1f), while
-    // GNOME Shell's 4K Z24S8 depth buffer (attr=0x000a2004, DEPTH_32 + ZS_PACKING=1)
-    // succeeds on GA102 with exact REA'd memmgrChooseKindZ_TU102 PTE kind 0x03 (Z24S8).
-    let mut depth_bad = [0u8; 0xb8];
-    depth_bad[0..4].copy_from_slice(&uclient.to_le_bytes());
-    depth_bad[4..8].copy_from_slice(&0x101u32.to_le_bytes());
-    depth_bad[8..12].copy_from_slice(&2u32.to_le_bytes()); // NVOS32_FUNCTION_ALLOC_SIZE
-    depth_bad[0x28..0x2c].copy_from_slice(&0x474c_0000u32.to_le_bytes());
-    depth_bad[0x2c..0x30].copy_from_slice(&0x188u32.to_le_bytes());
-    depth_bad[0x30..0x34].copy_from_slice(&1u32.to_le_bytes()); // NVOS32_TYPE_DEPTH
-    depth_bad[0x34..0x38].copy_from_slice(&0xc000u32.to_le_bytes());
-    depth_bad[0x58..0x60].copy_from_slice(&0x01fe_0000u64.to_le_bytes());
+    // NVOS32_TYPE_DEPTH (kind=1): a plain request with attr=0 (DEPTH_UNKNOWN, ZS_PACKING_Z24S8)
+    // gets `memmgrChooseKindZ_TU102` kind 0x05 (Z24S8), and GNOME Shell's 4K depth buffer
+    // (attr=0x000a2004, DEPTH_32 + ZS_PACKING_S8Z24) its S8Z24 kinds.
+    let mut depth_plain = [0u8; 0xb8];
+    depth_plain[0..4].copy_from_slice(&uclient.to_le_bytes());
+    depth_plain[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    depth_plain[8..12].copy_from_slice(&2u32.to_le_bytes()); // NVOS32_FUNCTION_ALLOC_SIZE
+    depth_plain[0x28..0x2c].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+    depth_plain[0x2c..0x30].copy_from_slice(&0x188u32.to_le_bytes());
+    depth_plain[0x30..0x34].copy_from_slice(&1u32.to_le_bytes()); // NVOS32_TYPE_DEPTH
+    depth_plain[0x34..0x38].copy_from_slice(&0xc000u32.to_le_bytes());
+    depth_plain[0x58..0x60].copy_from_slice(&0x01fe_0000u64.to_le_bytes());
     exec(
         &mut node,
         &mut os,
         &mut engine,
         user,
         escape::RM_VID_HEAP_CONTROL,
-        &mut depth_bad,
+        &mut depth_plain,
         &mut [],
         &mut writes,
     );
     assert_eq!(
-        u32::from_le_bytes(depth_bad[20..24].try_into().unwrap()),
-        status::INVALID_ARGUMENT.0
+        u32::from_le_bytes(depth_plain[20..24].try_into().unwrap()),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(depth_plain[0x3c..0x40].try_into().unwrap()),
+        0x05
+    );
+    // depth, compression, layout and packing come back as sent
+    assert_eq!(
+        u32::from_le_bytes(depth_plain[0x38..0x3c].try_into().unwrap()) & 0x007f_ffff,
+        0
     );
 
     let mut depth_ok = [0u8; 0xb8];
@@ -15940,6 +15948,10 @@ mod pr10_tests {
     enum DmaCleanupEvent {
         Unmap(u32, u64, u64, u64, u64),
         Free(OsToken),
+        Flush(u32),
+        Unlock(OsToken),
+        /// `Engine::evict_sysmem_from_l2`: the hardware eviction on a pre-GSP GPU.
+        Evict(u32),
     }
 
     type DmaCleanupLog = std::rc::Rc<std::cell::RefCell<Vec<DmaCleanupEvent>>>;
@@ -16026,7 +16038,11 @@ mod pr10_tests {
         ) -> Result<OsToken, nv_rs_abi::NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
-        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn unlock_user_pages(&mut self, lock: OsToken, _: u64, _: bool) {
+            if let Some(log) = &self.dma_cleanup_log {
+                log.borrow_mut().push(DmaCleanupEvent::Unlock(lock));
+            }
+        }
         fn lookup_user_io(&mut self, _: u64, _: u64) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
@@ -16043,7 +16059,11 @@ mod pr10_tests {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> nv_rs_abi::NvStatus {
             status::OK
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, gpu: u32) {
+            if let Some(log) = &self.dma_cleanup_log {
+                log.borrow_mut().push(DmaCleanupEvent::Flush(gpu));
+            }
+        }
         fn map_video(
             &mut self,
             _: u32,
@@ -16145,6 +16165,12 @@ mod pr10_tests {
     impl Engine for TestEngine {
         fn present(&self, _: u32) -> bool {
             self.space_active
+        }
+        fn evict_sysmem_from_l2(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            if let Some(log) = &self.dma_cleanup_log {
+                log.borrow_mut().push(DmaCleanupEvent::Evict(gpu));
+            }
+            Ok(())
         }
         fn kernel_ids(&mut self, _: u32) -> KernelIds {
             KernelIds {
@@ -16447,6 +16473,10 @@ mod pr10_tests {
             self.unmaps.push((gpu, 0, va, size));
             self.unmap_sparse_log
                 .push((gpu, 0, va, size, restore_sparse));
+            if let Some(log) = &self.dma_cleanup_log {
+                log.borrow_mut()
+                    .push(DmaCleanupEvent::Unmap(gpu, 0, 0, va, size));
+            }
             status::OK
         }
         fn defers_dma_map_commit(&self, _: u32) -> bool {
@@ -22289,6 +22319,167 @@ mod pr10_tests {
                 0
             );
             assert_eq!(eng.sysmem_maps.last().unwrap().4, kind, "{ty} {attr:#x}");
+        }
+    }
+
+    /// Releasing system memory through `NV_ESC_RM_FREE` (and a UVM pin): the GPU mapping goes
+    /// first, then the L2 evict of GPU-cacheable memory, then the pages. Uncached memory has no
+    /// evict.
+    #[test]
+    fn release_of_gpu_cacheable_sysmem_unmaps_evicts_then_releases_the_pages() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1089u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(90, false, 1);
+        let log = DmaCleanupLog::default();
+        let mut os = TestOs {
+            dma_cleanup_log: Some(log.clone()),
+            ..TestOs::default()
+        };
+        let mut eng = TestEngine::active();
+        eng.dma_cleanup_log = Some(log.clone());
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f3, 0x70, &mut dyn_p),
+            0
+        );
+
+        let map = |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, handle: u32| {
+            let mut map_top = [0u8; 0x40];
+            map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+            map_top[8..12].copy_from_slice(&0x70f3u32.to_le_bytes());
+            map_top[12..16].copy_from_slice(&handle.to_le_bytes());
+            map_top[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+            assert_eq!(
+                run_escape(node, os, eng, who, 0x57, &mut map_top, &mut []),
+                0
+            );
+        };
+        let free = |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, handle: u32| {
+            log.borrow_mut().clear();
+            let mut top = [0u8; 16];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&dev.to_le_bytes());
+            top[8..12].copy_from_slice(&handle.to_le_bytes());
+            assert_eq!(
+                run_escape(node, os, eng, who, escape::RM_FREE, &mut top, &mut []),
+                0
+            );
+        };
+        // The events of a free, with the mapping's address left out.
+        let events = || {
+            log.borrow()
+                .iter()
+                .map(|event| match event {
+                    DmaCleanupEvent::Unmap(..) => "unmap",
+                    DmaCleanupEvent::Flush(gpu) => {
+                        assert_eq!(*gpu, gpu_id);
+                        "flush"
+                    }
+                    DmaCleanupEvent::Evict(gpu) => {
+                        assert_eq!(*gpu, gpu_id);
+                        "evict"
+                    }
+                    DmaCleanupEvent::Free(_) => "free",
+                    DmaCleanupEvent::Unlock(_) => "unlock",
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // `NV01_MEMORY_SYSTEM`, attr2 GPU_CACHEABLE YES (4) and NO (8).
+        for (handle, attr2, want) in [
+            (0x3e70u32, 4u32, &["unmap", "evict", "flush", "free"][..]),
+            (0x3e71, 8, &["unmap", "free"]),
+        ] {
+            let mut sp = [0u8; memory::PARAMS];
+            sp[0..4].copy_from_slice(&1u32.to_le_bytes());
+            // attr: location PCI, non-contiguous.
+            sp[24..28].copy_from_slice(&((1u32 << 25) | (1 << 27)).to_le_bytes());
+            sp[28..32].copy_from_slice(&attr2.to_le_bytes());
+            sp[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+            let class = memory::CLASS_SYSTEM;
+            assert_eq!(
+                alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, handle, class, &mut sp),
+                0
+            );
+            map(&mut node, &mut os, &mut eng, handle);
+            free(&mut node, &mut os, &mut eng, handle);
+            assert_eq!(events(), want, "attr2={attr2}");
+        }
+
+        // A UVM external mapping holds a pin: freeing the user handle releases nothing, the
+        // unpin after the mapping is gone evicts and frees.
+        let mut sp = [0u8; memory::PARAMS];
+        sp[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sp[24..28].copy_from_slice(&((1u32 << 25) | (1 << 27)).to_le_bytes());
+        sp[28..32].copy_from_slice(&4u32.to_le_bytes());
+        sp[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        let class = memory::CLASS_SYSTEM;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x3e72, class, &mut sp),
+            0
+        );
+        let pin = node.classes.memory.pin_object(cl, 0x3e72).unwrap();
+        free(&mut node, &mut os, &mut eng, 0x3e72);
+        assert_eq!(events(), [""; 0]);
+        node.classes.memory.unpin_object(pin, &mut os, &mut eng);
+        assert_eq!(events(), ["evict", "flush", "free"]);
+
+        // User pages (OS descriptor), NVOS02 GPU_CACHEABLE YES and NO: no evict, as in stock
+        // (`memdescFree` returns early for memory that `memdescAlloc` did not allocate).
+        for (idx, (handle, flags)) in [(0x5c00_0074u32, 0x4004_1010u32), (0x5c00_0075, 0x4000_1010)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut top = [0u8; 0x38];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&dev.to_le_bytes());
+            top[8..12].copy_from_slice(&handle.to_le_bytes());
+            top[12..16].copy_from_slice(&memory::CLASS_OS_DESCRIPTOR.to_le_bytes());
+            top[16..20].copy_from_slice(&flags.to_le_bytes());
+            top[0x18..0x20].copy_from_slice(&0x7f00_0000u64.to_le_bytes());
+            top[0x20..0x28].copy_from_slice(&0x1fffu64.to_le_bytes());
+            let mut pin = memory::OsDescPin {
+                address: 0x7f00_0000,
+                pages: 2,
+                token: 0x2000_0101 + idx as u64,
+                status: 0,
+                writable: true,
+                taken: false,
+            };
+            let call = Call {
+                caller: who,
+                escape: escape::RM_ALLOC_MEMORY,
+                control_node: false,
+            };
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute_full_with_file_owner(
+                    &mut os,
+                    &mut eng,
+                    &call,
+                    who.owner,
+                    &mut top,
+                    &mut [],
+                    &mut [],
+                    &mut writes,
+                    Some(&mut pin),
+                ),
+                0
+            );
+            assert_eq!(word(&top, 40), 0);
+            map(&mut node, &mut os, &mut eng, handle);
+            free(&mut node, &mut os, &mut eng, handle);
+            assert_eq!(events(), ["unmap", "unlock"], "flags={flags:#x}");
         }
     }
 

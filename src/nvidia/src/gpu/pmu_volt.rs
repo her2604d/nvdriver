@@ -1207,6 +1207,21 @@ pub enum Gv100ThermDeviceClass {
     Hbm2Combined,
 }
 
+impl Gv100ThermDeviceClass {
+    pub(crate) fn provider_bounds(self, provider: u8) -> Option<(i32, i32)> {
+        use Gv100ThermDeviceClass::*;
+        // _nv016161rm validates the device's provider range before applying calibration.
+        // Bounds come from _nv059295rm, _nv059287rm, _nv059289rm and _nv045169rm.
+        Some(match (self, provider) {
+            (Gpu, 0 | 1 | 4..=9) | (I2cMax6649, 0 | 1) => (-40 << 8, 150 << 8),
+            (Gpu, 2 | 3) => (-256 << 8, 0xfff8),
+            (GpuGpcCombined, 0) => (-256 << 8, 255 << 8),
+            (GpuGpcSci | Hbm2Combined, 0) => (0, 127 << 8),
+            _ => return None,
+        })
+    }
+}
+
 /// Encodes one initialized GV100 channel row with zero auxiliary state.
 /// The caller has already admitted the device and resolved its E32 slot,
 /// THERM_DEVICE class, channel type and optional calibration.
@@ -1222,16 +1237,7 @@ pub fn write_gv100_therm_channel_device_entry_calibrated(
     if u32::from(device) >= u32::BITS {
         return None;
     }
-    use Gv100ThermDeviceClass::*;
-    // _nv016161rm validates the device's provider range before applying calibration.
-    // Bounds come from _nv059295rm, _nv059287rm, _nv059289rm and _nv045169rm.
-    let (min_temp, max_temp) = match (class, provider) {
-        (Gpu, 0 | 1 | 4..=9) | (I2cMax6649, 0 | 1) => (-40 << 8, 150 << 8),
-        (Gpu, 2 | 3) => (-256 << 8, 0xfff8),
-        (GpuGpcCombined, 0) => (-256 << 8, 255 << 8),
-        (GpuGpcSci | Hbm2Combined, 0) => (0, 127 << 8),
-        _ => return None,
-    };
+    let (min_temp, max_temp) = class.provider_bounds(provider)?;
     let adjustment = calibration.unwrap_or(ThermChannelCalibration {
         scaling: 0x0100,
         offset_sw: 0,

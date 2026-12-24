@@ -1018,6 +1018,16 @@ pub trait Engine {
         self.unmap_space(gpu, pdb_phys, va, size)
     }
 
+    /// Evicts the GPU's L2 lines that cache system-memory pages of `gpu` before the pages
+    /// behind them are freed (stock `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY,
+    /// FB_CACHE_INVALIDATE)` at `memdescFree`). `memory::release` calls it with the engine the
+    /// caller already holds, so the eviction never borrows the live-engine pool again.
+    /// A provider without a hardware side does nothing; a failed eviction is reported by the
+    /// provider, and the pages are freed regardless, as stock does.
+    fn evict_sysmem_from_l2(&mut self, _gpu: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
     /// Returns `true` if the specific address space `(gpu, pdb_phys, space_id)` may still have
     /// active hardware/GSP PTEs or cached TLB entries.
     fn space_active(&self, gpu: u32, _pdb_phys: u64, _space_id: u64) -> bool {
@@ -2088,11 +2098,23 @@ struct UserdReleaseTarget<'a, A: RmAlloc> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RetiredUserd {
+pub struct RetiredUserd {
     gpu: u32,
     aperture: Aperture,
     base: u64,
     pages: OsToken,
+}
+
+impl RetiredUserd {
+    /// The USERD backing that `channel` held.
+    pub fn of(channel: &Channel) -> Self {
+        Self {
+            gpu: channel.gpu,
+            aperture: channel.userd_aperture,
+            base: channel.userd_base,
+            pages: channel.userd_pages,
+        }
+    }
 }
 
 /// Releases an orphaned USERD backing (video or system-coherent) when no live or retired
@@ -2101,21 +2123,19 @@ pub fn release_userd_orphan<A: RmAlloc>(
     channels: &Table<A>,
     memory: &mut memory::Table<A>,
     os: &mut dyn OsMemory,
-    gpu: u32,
-    userd_aperture: Aperture,
-    userd_base: u64,
-    userd_pages: OsToken,
+    engine: &mut dyn Engine,
+    userd: &RetiredUserd,
 ) {
-    match userd_aperture {
+    match userd.aperture {
         Aperture::Video => {
-            if !channels.userd_orphan(gpu, userd_base) {
-                memory.drop_video_orphan(gpu, userd_base);
+            if !channels.userd_orphan(userd.gpu, userd.base) {
+                memory.drop_video_orphan(userd.gpu, userd.base);
             }
         }
-        Aperture::SystemCoherent if !channels.has_sysmem_userd(userd_pages) => {
-            if let Some(orphan) = memory.take_system_orphan(userd_pages) {
+        Aperture::SystemCoherent if !channels.has_sysmem_userd(userd.pages) => {
+            if let Some(orphan) = memory.take_system_orphan(userd.pages) {
                 if !memory.has_backing_ref(orphan.gpu, orphan.backing) {
-                    memory::release(&orphan, os);
+                    memory::release(&orphan, os, engine);
                 }
             }
         }
@@ -4519,7 +4539,7 @@ impl<A: RmAlloc> Table<A> {
             let mut target = UserdReleaseTarget { memory, os };
             self.set_timeslice_internal(engine, Some(&mut target), client, handle, params)
         };
-        self.drain_retired_userds(memory, os);
+        self.drain_retired_userds(memory, os, engine);
         st
     }
 
@@ -4602,7 +4622,7 @@ impl<A: RmAlloc> Table<A> {
                 interleave_level,
             )
         };
-        self.drain_retired_userds(memory, os);
+        self.drain_retired_userds(memory, os, engine);
         res
     }
 
@@ -4891,9 +4911,15 @@ impl<A: RmAlloc> Table<A> {
     /// Returns `true` if a live (non-retiring) channel on `gpu` currently owns
     /// `instance_address` and resolves to an active TSG.
     pub fn has_live_instance(&self, gpu: u32, instance_address: u64) -> bool {
-        self.channels.iter().flatten().any(|ch| {
+        self.live_instance_tsg(gpu, instance_address).is_some()
+    }
+
+    /// Hardware id of the TSG that [`Self::has_live_instance`] found.
+    pub fn live_instance_tsg(&self, gpu: u32, instance_address: u64) -> Option<u32> {
+        self.channels.iter().flatten().find_map(|ch| {
             Self::is_live_rc_channel(ch, gpu, instance_address)
-                && self.group(ch.client, ch.group).is_some()
+                .then(|| self.group(ch.client, ch.group))?
+                .map(|group| group.id)
         })
     }
 
@@ -5353,18 +5379,15 @@ impl<A: RmAlloc> Table<A> {
 
     /// Releases any orphaned USERD backings queued by retired-channel finalization when the
     /// caller had no `&mut memory::Table` / `&mut dyn OsMemory` in scope (for instance, `schedule`).
-    pub fn drain_retired_userds(&mut self, memory: &mut memory::Table<A>, os: &mut dyn OsMemory) {
+    pub fn drain_retired_userds(
+        &mut self,
+        memory: &mut memory::Table<A>,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
         for i in 0..self.retired_userds.len() {
             let retired = self.retired_userds[i];
-            release_userd_orphan(
-                self,
-                memory,
-                os,
-                retired.gpu,
-                retired.aperture,
-                retired.base,
-                retired.pages,
-            );
+            release_userd_orphan(self, memory, os, engine, &retired);
         }
         self.retired_userds.clear();
     }
@@ -5409,23 +5432,11 @@ impl<A: RmAlloc> Table<A> {
                 if ch.userd_aperture == Aperture::Video
                     || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
                 {
+                    let userd = RetiredUserd::of(&ch);
                     if let Some(target) = memory_os.as_deref_mut() {
-                        release_userd_orphan(
-                            self,
-                            target.memory,
-                            target.os,
-                            ch.gpu,
-                            ch.userd_aperture,
-                            ch.userd_base,
-                            ch.userd_pages,
-                        );
+                        release_userd_orphan(self, target.memory, target.os, engine, &userd);
                     } else {
-                        let _ = self.retired_userds.try_push(RetiredUserd {
-                            gpu: ch.gpu,
-                            aperture: ch.userd_aperture,
-                            base: ch.userd_base,
-                            pages: ch.userd_pages,
-                        });
+                        let _ = self.retired_userds.try_push(userd);
                     }
                 }
             }
@@ -5474,7 +5485,7 @@ impl<A: RmAlloc> Table<A> {
     ) {
         let mut target = UserdReleaseTarget { memory, os };
         self.recover_retired_channels_internal(engine, Some(&mut target), gpu);
-        self.drain_retired_userds(target.memory, target.os);
+        self.drain_retired_userds(target.memory, target.os, engine);
     }
 
     fn recover_retired_channels_internal(
@@ -5718,7 +5729,7 @@ impl<A: RmAlloc> Table<A> {
             let mut target = UserdReleaseTarget { memory, os };
             self.internal_free_internal(engine, Some(&mut target), client, handle);
         }
-        self.drain_retired_userds(memory, os);
+        self.drain_retired_userds(memory, os, engine);
     }
 
     fn internal_free_internal(
@@ -5818,7 +5829,7 @@ impl<A: RmAlloc> Table<A> {
             let mut target = UserdReleaseTarget { memory, os };
             self.channel_free_internal(engine, Some(&mut target), client, handle);
         }
-        self.drain_retired_userds(memory, os);
+        self.drain_retired_userds(memory, os, engine);
     }
 
     fn channel_free_internal(

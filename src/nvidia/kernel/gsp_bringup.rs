@@ -64,6 +64,7 @@ use nv_rs_core::{
     },
 };
 use nv_rs_core::le::idx;
+use nv_rs_core::rmapi::node::nvos46;
 
 #[cfg(not(nv_rs_edu_guest))]
 #[path = "gsp_bringup/ga102_boot.rs"]
@@ -4500,7 +4501,8 @@ pub fn forward_escape(
             idx::put_u32(top, 24, st.0);
             Some(st)
         }
-        // NV_ESC_RM_MAP_MEMORY_DMA (0x57, 0x40 bytes: hClient, hDevice, hDma, hMemory, offset, length, flags, dmaOffset, status)
+        // NV_ESC_RM_MAP_MEMORY_DMA (0x57, 0x40 bytes, `nvos46`). `flags2` and `kindOverride` have no field in the 580
+        // RPC (`rpcMapMemoryDma_v03_00`). Stock maps on the CPU side instead: stock divergence SD-93.
         0x57 if top.len() >= 0x40 => {
             let mut payload = MapMemoryDmaPayload {
                 client: idx::u32(top, 0x00),
@@ -4510,7 +4512,7 @@ pub fn forward_escape(
                 offset: idx::u64(top, 0x10),
                 length: idx::u64(top, 0x18),
                 flags: idx::u32(top, 0x20),
-                dma_offset: idx::u64(top, 0x28),
+                dma_offset: idx::u64(top, nvos46::DMA_OFFSET),
             };
             let st = session
                 .engine
@@ -4525,9 +4527,9 @@ pub fn forward_escape(
                 )
                 .unwrap_or_else(|e| e);
             if st == NvStatus::OK {
-                idx::put_u64(top, 0x28, payload.dma_offset);
+                idx::put_u64(top, nvos46::DMA_OFFSET, payload.dma_offset);
             }
-            idx::put_u32(top, 0x38, st.0);
+            idx::put_u32(top, nvos46::STATUS, st.0);
             Some(st)
         }
         _ => None,
@@ -5394,6 +5396,84 @@ mod tests {
             true
         });
         assert!(slot.reserve(gpu_id + 1).is_some());
+    }
+
+    /// `NVOS46_PARAMETERS` and the RPC's `NVOS46_PARAMETERS_v03_00` differ after `flags`: 0x28 is `kindOverride` in
+    /// the escape and `dmaOffset` in the RPC.
+    #[test]
+    fn forwarded_map_memory_dma_uses_the_escape_layout() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+            fn fixture_mmio_set(offset: u64, value: u32);
+        }
+        const GPU: u32 = 0x0001_0305;
+        const ASKED: u64 = 0x0000_7f00_2000_0000;
+        const MAPPED: u64 = 0x0000_7f00_1000_0000;
+        let _guard = test_quarantine_lock();
+        // SAFETY: the DMA fixture returns a new PCI handle, closed at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+
+        for status in [NvStatus::OK, NvStatus::INVALID_ARGUMENT] {
+            let mut top = [0u8; 0x40];
+            for (i, b) in top.iter_mut().enumerate() {
+                *b = i as u8;
+            }
+            idx::put_u32(&mut top, 0x28, 0x6); // kindOverride
+            idx::put_u64(&mut top, 0x30, ASKED); // dmaOffset
+            let mut expected = top;
+            idx::put_u32(&mut expected, 0x38, status.0);
+            if status == NvStatus::OK {
+                idx::put_u64(&mut expected, 0x30, MAPPED);
+            }
+
+            let mut ws = HeapWorkspace::allocate().unwrap();
+            let mut reply = [0u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];
+            idx::put_u64(&mut reply, 0x28, MAPPED);
+            let mut head = 0;
+            let mut gsp = MockGspHost::new();
+            push_gsp_reply(
+                &mut gsp,
+                &mut ws.as_mut().msgq,
+                &mut head,
+                func::MAP_MEMORY_DMA,
+                0,
+                status.0,
+                &reply,
+            );
+            // SAFETY: the kernel unit tests run on one thread; `pci` and `ws` outlive the session's use of them.
+            let forwarded = unsafe {
+                fixture_mmio_enable();
+                fixture_mmio_set(u64::from(msgq_head_reg(0).unwrap()), head);
+                with_test_session(GPU, || {
+                    let session = &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0];
+                    session.engine.reset(RingIndices::new(GSP_RING_PAGES), 16);
+                    session.pci = pci;
+                    session.workspace = ws.as_mut();
+                    let forwarded = forward_escape(GPU, 0x57, &mut top, &mut []);
+                    let session = &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0];
+                    session.pci = ptr::null_mut();
+                    session.workspace = ptr::null_mut();
+                    forwarded
+                })
+            };
+            // SAFETY: as above.
+            unsafe { fixture_mmio_disable() };
+            assert_eq!(forwarded, Some(status));
+
+            let frame = &ws.as_mut().cmdq[..MSG_PAGE_BYTES];
+            let sent = match gsp_abi() {
+                GspAbiVersion::R620 => unpack_message_620(frame, false).unwrap().2,
+                GspAbiVersion::R580 => unpack_message(frame).unwrap().2,
+            };
+            assert_eq!(MapMemoryDmaPayload::decode(sent).unwrap().dma_offset, ASKED);
+            assert_eq!(top, expected);
+        }
+        // SAFETY: created above, and no session refers to it any more.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[test]

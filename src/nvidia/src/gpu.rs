@@ -202,6 +202,7 @@ pub mod pmu_sequence;
 pub mod pmu_surface_size;
 pub mod pmu_task_stack;
 pub mod pmu_unload;
+pub mod pmu_vfe;
 pub mod pmu_volt;
 pub mod pmu_wait;
 pub mod pstate40_table;

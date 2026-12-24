@@ -35,6 +35,15 @@ pub struct MemMapperMapPin {
     phys_size: u64,
 }
 
+/// `NVOS46_PARAMETERS` (580.178.04 `nvos.h:2167`, the same in 620) after `flags`. The RPC's
+/// `NVOS46_PARAMETERS_v03_00` has `dmaOffset` at 0x28 instead (`gsp_rpc::MapMemoryDmaPayload`).
+pub mod nvos46 {
+    pub const FLAGS2: usize = 0x24;
+    pub const KIND_OVERRIDE: usize = 0x28;
+    pub const DMA_OFFSET: usize = 0x30;
+    pub const STATUS: usize = 0x38;
+}
+
 /// Result for an escape that the dispatcher accepts but that has no body in this slice.
 pub const EOPNOTSUPP: i32 = -95;
 /// Largest parameter block the adapter is asked to copy. Every command with a table entry
@@ -2041,9 +2050,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
-    /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes).
-    /// `flags` is at `+0x20`, `flags2` at `+0x24`, `kindOverride` at `+0x28`,
-    /// `dmaOffset` at `+0x30`, `status` at `+0x38`.
+    /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes, [`nvos46`]).
     fn map_memory_dma(
         &mut self,
         os: &mut dyn OsMemory,
@@ -2063,9 +2070,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mem_offset = quad(top, 0x10);
         let req_len = quad(top, 0x18);
         let flags = word(top, 0x20);
-        let _flags2 = word(top, 0x24);
-        let kind_override = word(top, 0x28);
-        let in_va = quad(top, 0x30);
+        let _flags2 = word(top, nvos46::FLAGS2);
+        let kind_override = word(top, nvos46::KIND_OVERRIDE);
+        let in_va = quad(top, nvos46::DMA_OFFSET);
         // Verified against 580.196.07 `dmaAllocMap_IMPL` (`0x242177`, `0x242192`) and
         // `virtmemMapTo_IMPL` (`0x2ffd1c`):
         // - bit 15 (`0x0000_8000`): NVOS46_FLAGS_DMA_OFFSET_FIXED (bit 29 is REUSE_ALLOC)
@@ -3427,7 +3434,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let backing = plan.mem.backing;
         if st == status::OK {
-            top[0x30..0x38].copy_from_slice(&plan.out_va.to_le_bytes());
+            set_quad(top, nvos46::DMA_OFFSET, plan.out_va);
             if plan.map_len_aligned != 0 {
                 let record = crate::rmapi::gpu::DmaMapRecord {
                     client: plan.client,
@@ -4822,27 +4829,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
                 let legacy = top.len() == 0x20;
-                // A memory class allocated through NV_ESC_RM_ALLOC carries
-                // NV_MEMORY_ALLOCATION_PARAMS. Its constructor derives the attribute words
-                // from the request's flags (`_nv015907rm` -> `_nv000741rm`) instead of
-                // trusting the caller's `attr`/`attr2`. A kernel client (nvidia-modeset)
-                // leaves display-engine values there, so translate them the way the
-                // constructor does before `system_memory`/`video_memory` read the block.
-                let derived = if kernel
-                    && !legacy
-                    && matches!(class, memory::CLASS_SYSTEM | memory::CLASS_VIDEO)
-                {
-                    // The kernel adapter may hand an empty/undersized block when
-                    // the caller's parameter pointer is null. Never index it
-                    // before the constructor's own size validation.
-                    if params.len() < memory::PARAMS {
-                        Err(status::INVALID_PARAM_STRUCT)
-                    } else {
-                        memory::derive_attrs(params, class, word(params, 8))
-                    }
-                } else {
-                    Ok(())
-                };
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
@@ -4857,16 +4843,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         descriptor.internal_class == event::EVENT_CLASS_ID
                     })
                 };
-                let fixed = match derived {
-                    Err(st) => st,
-                    Ok(()) if is_event(class) => event::fixup(
+                let fixed = if is_event(class) {
+                    event::fixup(
                         request.root,
                         &mut request.parent,
                         &mut request.class,
                         params,
                         &is_event,
-                    ),
-                    Ok(()) => status::OK,
+                    )
+                } else {
+                    status::OK
                 };
                 // a shadow RUSD buffer's 620 layout is offered to R620 userspace only (`rusd::Table::r620_caller`)
                 let r620_rusd = class == rusd::CLASS

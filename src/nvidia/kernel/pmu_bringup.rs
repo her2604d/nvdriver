@@ -7102,6 +7102,17 @@ fn runtime_pmu_volt_get_live_uv(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     }
 }
 
+/// Submit one live LOGIC rail SET using the caller's existing register lock.
+/// The caller decides how to use the returned status and publication evidence.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_exec_live_volt_set(io: &mut PmuIo<'_, '_>, target_uv: u32) -> pmu_fbq::ExecuteOutcome {
+    let rpc = field!(io, volt_rpc_buf);
+    pmu_volt::init_volt_set_voltage_rpc(rpc, pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ, 0, target_uv);
+    let transport = field!(io, transport);
+    transport.execute_outcome(io, rpc)
+}
+
 #[inline]
 fn vbios_vf_volt_bounds(
     vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
@@ -7231,18 +7242,8 @@ fn runtime_pmu_volt_ask(
         {
             break;
         }
-        let rpc = field!(io, volt_rpc_buf);
-        pmu_volt::init_volt_set_voltage_rpc(
-            rpc,
-            pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
-            0,
-            encoded_uv,
-        );
-        let ok = {
-            let transport = field!(io, transport);
-            matches!(transport.execute(io, rpc), Ok(NvStatus::OK))
-        };
-        if !ok {
+        let outcome = pmu_exec_live_volt_set(io, encoded_uv);
+        if !matches!(outcome.status, Ok(NvStatus::OK)) {
             if pmu_handle_if_halted(io, gpu_id) {
                 result = None;
                 break;
@@ -7488,23 +7489,12 @@ fn runtime_pmu_volt_init_and_scale(
                 if next_uv <= cur_uv {
                     break;
                 }
-                let rpc = field!(io, volt_rpc_buf);
-                pmu_volt::init_volt_set_voltage_rpc(
-                    rpc,
-                    pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
-                    0,
-                    next_uv,
-                );
-                let (exec_res, published) = {
-                    let transport = field!(io, transport);
-                    let res = transport.execute(io, rpc);
-                    (res, transport.last_execute_published())
-                };
-                if published {
+                let outcome = pmu_exec_live_volt_set(io, next_uv);
+                if outcome.published {
                     set_submitted = true;
                     last_submitted_uv = next_uv;
                 }
-                set_st = match exec_res {
+                set_st = match outcome.status {
                     Ok(st) => st.0,
                     Err(st) => st.0,
                 };
@@ -7613,18 +7603,8 @@ fn runtime_pmu_volt_restore_to(
                 step_ok = false;
                 break;
             }
-            let rpc = field!(io, volt_rpc_buf);
-            pmu_volt::init_volt_set_voltage_rpc(
-                rpc,
-                pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
-                0,
-                encoded_uv,
-            );
-            let ok = {
-                let transport = field!(io, transport);
-                matches!(transport.execute(io, rpc), Ok(NvStatus::OK))
-            };
-            if !ok {
+            let outcome = pmu_exec_live_volt_set(io, encoded_uv);
+            if !matches!(outcome.status, Ok(NvStatus::OK)) {
                 step_ok = false;
                 break;
             }
