@@ -12577,12 +12577,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             if (st != 0 && !(hclass == 0x83deu && st == 0x19u))
                 pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
             if (st != 0 && hclass == 0xc06fU)
-                pr_info_ratelimited("nvidia_rs: rt RM_ALLOC 0xc06f status=0x%x root=0x%x parent=0x%x new=0x%x psize=0x%zx vaspace=0x%x userd0=0x%x f24=0x%x\n",
-                                    st, *(u32 *)(top + 0), *(u32 *)(top + 4),
-                                    *(u32 *)(top + 8), length,
-                                    (length >= 0x24 && params) ? *(u32 *)(params + 0x1c) : 0xffffffffU,
-                                    (length >= 0x24 && params) ? *(u32 *)(params + 0x20) : 0xffffffffU,
-                                    (length >= 0x24 && params) ? *(u32 *)(params + 0x24) : 0xffffffffU);
+            	pr_info_ratelimited("nvidia_rs: rt RM_ALLOC 0xc06f status=0x%x root=0x%x parent=0x%x new=0x%x psize=0x%zx vaspace=0x%x userd0=0x%x f24=0x%x flags=0x%x share=0x%x\n",
+            			    st, *(u32 *)(top + 0), *(u32 *)(top + 4),
+            			    *(u32 *)(top + 8), length,
+            			    (length >= 0x24 && params) ? *(u32 *)(params + 0x1c) : 0xffffffffU,
+            			    (length >= 0x24 && params) ? *(u32 *)(params + 0x20) : 0xffffffffU,
+            			    (length >= 0x24 && params) ? *(u32 *)(params + 0x24) : 0xffffffffU,
+            			    (length >= 0x1c && params) ? *(u32 *)(params + 0x14) : 0xffffffffU,
+            			    (length >= 0x1c && params) ? *(u32 *)(params + 0x18) : 0xffffffffU);
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
             u32 size = *(u32 *)(top + 24);
@@ -14762,6 +14764,12 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code)
 {
     return nv_rs_rmapi_handle_rc_fault_ex(gpu_id, false, 0, inst_ptr, fault_va, xid_code, 0, NULL);
+}
+
+void nv_rs_rmapi_ch_diag(u32 code, u32 a, u32 b, u32 c, u32 d)
+{
+    pr_info_ratelimited("nvidia_rs: rt CH_DIAG code=0x%x a=0x%x b=0x%x c=0x%x d=0x%x\n",
+                        code, a, b, c, d);
 }
 
 void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d)

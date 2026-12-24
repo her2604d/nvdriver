@@ -87,6 +87,7 @@ unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_v100_internal_vram_mb() -> u32;
     fn nv_rs_gv100_irq_diag_log(gpu_id: u32, kind: u32, a: u32, b: u32, c: u32, d: u32);
+    fn nv_rs_rmapi_ch_diag(code: u32, a: u32, b: u32, c: u32, d: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pascal_tlb_ack() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -13330,6 +13331,16 @@ impl Engine for LiveEngine {
         self.active && self.gpu_id == gpu
     }
 
+    fn ch_diag(&self, gpu: u32, code: u32, a: u32, b: u32, c: u32) {
+        let _ = gpu;
+        #[cfg(not(test))]
+        unsafe {
+            nv_rs_rmapi_ch_diag(code, a, b, c, self.gpu_id)
+        };
+        #[cfg(test)]
+        let _ = (code, a, b, c);
+    }
+
     fn kernel_ids(&mut self, _gpu: u32) -> KernelIds {
         // Reserve UVM's CE CCSR channel range (`64..320`, blocks `8..40`) so RM channel
         // allocation and UVM CE CCSR bind/runlist programming stay strictly disjoint.
@@ -16727,6 +16738,12 @@ impl LiveEnginePool {
 impl Engine for LiveEnginePool {
     fn present(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some()
+    }
+
+    fn ch_diag(&self, gpu: u32, code: u32, a: u32, b: u32, c: u32) {
+        if let Some(e) = self.by_gpu(gpu) {
+            e.ch_diag(gpu, code, a, b, c);
+        }
     }
 
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds {

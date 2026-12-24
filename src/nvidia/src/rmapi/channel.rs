@@ -298,6 +298,9 @@ pub trait Engine {
     /// manager, engine table, runlist buffers, scheduling enabled).
     fn present(&self, gpu: u32) -> bool;
 
+    /// Temporary bring-up diagnostic hook (no-op by default).
+    fn ch_diag(&self, _gpu: u32, _code: u32, _a: u32, _b: u32, _c: u32) {}
+
     /// The ids of the kernel channels and groups alive on the GPU
     /// (`kfifoChidMgrAllocChid_IMPL` isolation domain HOST_KERNEL; group bitmap
     /// `pChidMgr->channelGrpMgr.pHwIdInUse`). No hardware access. Level 6.
@@ -2679,6 +2682,13 @@ impl<A: RmAlloc> Table<A> {
             None
         };
         if !engine.present(request.gpu) {
+            engine.ch_diag(
+                request.gpu,
+                0x1002,
+                request.handle,
+                request.gpu,
+                space_handle,
+            );
             return status::NOT_SUPPORTED;
         }
         // kchangrpInit: group id, default timeslice, the heaps, the method buffers, the
@@ -2949,6 +2959,13 @@ impl<A: RmAlloc> Table<A> {
         let flags = word(request.params, 0x14);
         // CHANNEL_TYPE must be PHYSICAL.
         if flags & CHANNEL_FLAG_TYPE != 0 {
+            engine.ch_diag(
+                request.gpu,
+                0x1001,
+                flags,
+                word(request.params, 0x18),
+                word(request.params, 0x1c),
+            );
             return status::NOT_SUPPORTED;
         }
         // The unique id is taken before anything else can fail; it is written back only
@@ -2979,6 +2996,7 @@ impl<A: RmAlloc> Table<A> {
             (request.parent, 0)
         } else {
             if !engine.present(request.gpu) {
+                engine.ch_diag(request.gpu, 0x1003, request.parent, request.class, flags);
                 return status::NOT_SUPPORTED;
             }
             let Some(rm_group) = (request.internal)(request.parent, CLASS_GROUP) else {
@@ -3055,6 +3073,7 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_ARGUMENT;
         }
         if !engine.present(request.gpu) {
+            engine.ch_diag(request.gpu, 0x1004, group_handle, request.class, flags);
             cleanup_rm_group(self, engine);
             return status::NOT_SUPPORTED;
         }
@@ -3157,6 +3176,13 @@ impl<A: RmAlloc> Table<A> {
                 None
             };
             let Some(pdb) = native_pdb.or_else(|| engine.default_page_dir(request.gpu)) else {
+                engine.ch_diag(
+                    request.gpu,
+                    0x1005,
+                    space_handle,
+                    space.space_id as u32,
+                    space.space.externally_owned as u32,
+                );
                 cleanup_rm_group(self, engine);
                 return status::NOT_SUPPORTED;
             };
@@ -3166,6 +3192,13 @@ impl<A: RmAlloc> Table<A> {
                 sysmem: false,
             }
         } else {
+            engine.ch_diag(
+                request.gpu,
+                0x1006,
+                space_handle,
+                space.space_id as u32,
+                space.space.externally_owned as u32,
+            );
             cleanup_rm_group(self, engine);
             return status::NOT_SUPPORTED;
         };
@@ -3296,6 +3329,7 @@ impl<A: RmAlloc> Table<A> {
                         )
                     }
                     _ => {
+                        engine.ch_diag(request.gpu, 0x1007, userd_memory, flags, memory.handle);
                         cleanup_rm_group(self, engine);
                         // USERD in system memory (except GV11B unified sysmem) or non-contiguous video memory is not supported.
                         return status::NOT_SUPPORTED;
