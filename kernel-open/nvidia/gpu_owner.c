@@ -857,6 +857,28 @@ static bool nv_rs_pci_upstream_bridge_ids(struct nv_rs_pci *pci, struct pci_dev 
     return true;
 }
 
+/* PCIe Device Serial Number with each config read checked. Linux's pci_get_dsn()
+ * ignores the pci_read_config_dword() return codes and the kernel leaves ~0 in a
+ * dword whose read failed, so a failed DSN read can look like a nonzero serial
+ * number. Return 0 on any read error so the identity stays unverified and the
+ * fail-closed lookups treat it as unreadable instead of as a different device. */
+static u64 nv_rs_pci_dsn_checked(struct pci_dev *dev)
+{
+    u32 lo = 0, hi = 0;
+    int pos;
+
+    if (!dev || !pci_is_pcie(dev))
+        return 0;
+    pos = pci_find_ext_capability(dev, PCI_EXT_CAP_ID_DSN);
+    if (!pos)
+        return 0;
+    if (pci_read_config_dword(dev, pos + 4, &lo) != PCIBIOS_SUCCESSFUL)
+        return 0;
+    if (pci_read_config_dword(dev, pos + 8, &hi) != PCIBIOS_SUCCESSFUL)
+        return 0;
+    return (u64)lo | ((u64)hi << 32);
+}
+
 u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *pci)
 {
     struct pci_dev *bridge;
@@ -864,7 +886,7 @@ u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *pci)
 
     if (!nv_rs_pci_upstream_bridge_ids(pci, &bridge, &bdf, &ids))
         return 0;
-    dsn = pci_get_dsn(bridge);
+    dsn = nv_rs_pci_dsn_checked(bridge);
     key = nv_rs_mix64(bdf ^ nv_rs_mix64(ids) ^ nv_rs_mix64(dsn));
     key &= ~(3ULL << 62);
     key |= (1ULL << 63);
@@ -887,6 +909,19 @@ u64 nv_rs_pci_upstream_bridge_locator(struct nv_rs_pci *pci)
     key &= ~(3ULL << 62);
     key |= (1ULL << 63);
     return key;
+}
+
+/* Checked PCIe Device Serial Number of the upstream bridge, or 0 when there is no
+ * bridge, no DSN capability, or either config read failed. Stored next to the
+ * bridge key so a lookup compares the DSN value itself, not only bit 62. */
+u64 nv_rs_pci_upstream_bridge_dsn(struct nv_rs_pci *pci)
+{
+    struct pci_dev *bridge;
+    u64 bdf, ids;
+
+    if (!nv_rs_pci_upstream_bridge_ids(pci, &bridge, &bdf, &ids))
+        return 0;
+    return nv_rs_pci_dsn_checked(bridge);
 }
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);
@@ -1705,7 +1740,7 @@ u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     if (!device)
         return 0;
-    return pci_get_dsn(to_pci_dev(device));
+    return nv_rs_pci_dsn_checked(to_pci_dev(device));
 }
 
 static int runtime_kthread_fn(void *data)
