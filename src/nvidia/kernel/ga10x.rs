@@ -6872,7 +6872,7 @@ fn end_with_restore(
                 dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
                 (dma_leaked, pending_hbm) = h.get().teardown();
                 stopped = true;
-                poll_on = crate::uvm_r620::takes_fault_poll(h.get());
+                poll_on = crate::uvm_r620::take_fault_poll(h.get());
                 if dma_leaked {
                     s.retire_gpu(h.into_raw());
                 }

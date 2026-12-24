@@ -482,9 +482,12 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
     g.uvm_r620.poll_on = true;
 }
 
-/// Whether this GPU's R620 fault-poll registration is still owed its `fault_poll_r620(false)`.
-pub(crate) fn takes_fault_poll(g: &Ga10xGpu) -> bool {
-    g.uvm_r620.poll_on
+/// Take ownership of this GPU's outstanding `fault_poll_r620(true)` registration, if any, clearing `poll_on` so
+/// `uvm_r620::abandon` (called by retirement on a DMA-leaked teardown) cannot consume it a second time.
+pub(crate) fn take_fault_poll(g: &mut Ga10xGpu) -> bool {
+    let on = g.uvm_r620.poll_on;
+    g.uvm_r620.poll_on = false;
+    on
 }
 
 /// One pass on every GPU with a registered buffer; the fault poll worker calls it under the RM API node lock. Returns

@@ -362,6 +362,8 @@ void nv_rs_uvm_fault_poll_r620_abandon(void)
     if (nv_rs_uvm_fault_poll_r620_count > 0)
         nv_rs_uvm_fault_poll_r620_count--;
     active = atomic_read(&nv_rs_uvm_fault_poll_active) & ~NV_RS_UVM_FAULT_POLL_R620;
+    if (nv_rs_uvm_fault_poll_r620_count > 0)
+        active |= NV_RS_UVM_FAULT_POLL_R620;
     atomic_set(&nv_rs_uvm_fault_poll_active, active);
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
