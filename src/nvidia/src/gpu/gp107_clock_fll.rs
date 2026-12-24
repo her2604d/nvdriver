@@ -115,11 +115,14 @@ pub fn decode_nafll_khz(boot0: u32, raw_reg: u32) -> Option<u32> {
         return None;
     }
     let ndiv = (raw_reg >> 4) & 0x1ff;
-    if !(40..=300).contains(&ndiv) {
+    let boot_id = super::chip_arch::BootId::decode(boot0, 0);
+    let gp10x = boot_id.boot0_arch == 0x130 && boot_id.boot0_impl != 0x0;
+    // GP10x P8 can sit below the 40-step GP100 floor: P106-090 stock idle P8
+    // reads 0x3020_00bd (ndiv 11 -> 139 218 kHz).
+    if ndiv == 0 || ndiv > 300 || (!gp10x && ndiv < 40) {
         return None;
     }
-    let boot_id = super::chip_arch::BootId::decode(boot0, 0);
-    if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl != 0x0 {
+    if gp10x {
         Some((ndiv * 405_000) / 32)
     } else {
         Some(ndiv * 7_500)
@@ -541,10 +544,12 @@ mod tests {
         assert_eq!(decode_nafll_khz(gp100_boot0, 100 << 4), Some(750_000));
         assert_eq!(decode_nafll_khz(gv100_boot0, 100 << 4), Some(750_000));
 
-        assert_eq!(decode_nafll_khz(gp102_boot0, 39 << 4), None);
+        assert_eq!(decode_nafll_khz(gp102_boot0, 39 << 4), Some(493_593));
+        assert_eq!(decode_nafll_khz(gp102_boot0, 11 << 4), Some(139_218));
         assert_eq!(decode_nafll_khz(gp102_boot0, 301 << 4), None);
         assert_eq!(decode_nafll_khz(gp102_boot0, 0xbadf_1100), None);
         assert_eq!(decode_nafll_khz(gp102_boot0, u32::MAX), None);
+        assert_eq!(decode_nafll_khz(gp100_boot0, 39 << 4), None);
     }
 
     #[test]
