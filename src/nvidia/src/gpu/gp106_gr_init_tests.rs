@@ -162,6 +162,8 @@ fn init_programs_the_active_units() {
     for register in [0x50_3438, 0x50_6800, 0x50_e800] {
         assert_eq!(gr.last(register), None, "{register:#x}");
     }
+    // `gp100_gr_init_419c9c` belongs to GP100 only; the GP10x tables do not select it.
+    assert_eq!(gr.last(0x41_9c9c), None);
     for (register, _) in &gr.writes {
         assert!((0x40_0000..0x53_0000).contains(register), "{register:#x}");
     }

@@ -232,9 +232,6 @@ fn init_exceptions<I: Io>(io: &mut I, topology: &Topology) -> Result<(), NvStatu
             io.write32(register, 0xc000_0000);
         }
     }
-    // `gp100_gr_init_419c9c`.
-    set_bits(io, 0x41_9c9c, 0x0001_0000)?;
-    set_bits(io, 0x41_9c9c, 0x0002_0000)?;
     for (gpc, _) in topology.gpcs() {
         for ppc in 0..PPCS_PER_GPC as u32 {
             if topology.pascal.ppc_masks[gpc as usize] >> ppc & 1 != 0 {
