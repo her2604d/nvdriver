@@ -93,7 +93,7 @@ class TestMapVideoOwner(unittest.TestCase):
                     f"{name} must resolve the file descriptor with a single fget() (found {len(fgets)})",
                 )
 
-    def test_pascal_bar1_identity_guard_admits_degraded_and_latches_exposure(self):
+    def test_pascal_bar1_identity_guard_admits_degraded_and_framebuffer_maps_latches_degraded_exposure(self):
         for name in MAPS:
             with self.subTest(name=name):
                 body = c_body(self.src, name)
@@ -103,11 +103,25 @@ class TestMapVideoOwner(unittest.TestCase):
         begin_body = c_body(self.src, "nv_rs_pascal_begin_bar1_identity")
         self.assertIn("pascal_userd_gpu", begin_body)
         self.assertIn("!nv_rs_rmapi_gpu_nodes[gpu].userd_degraded_live", begin_body)
+        # P0-3c: framebuffer maps outside the USERD span are admitted while the
+        # dedicated Pascal BAR1 USERD root is live; exports keep allow_takeover=false.
+        self.assertIn("allow_takeover", begin_body)
+        self.assertIn("userd_runtime_live", begin_body)
         self.assertIn("pascal_bar1_identity_inflight++", begin_body)
 
         end_body = c_body(self.src, "nv_rs_pascal_end_bar1_identity")
+        self.assertIn(
+            "succeeded && !nv_rs_rmapi_gpu_nodes[gpu].userd_runtime_live", end_body
+        )
         self.assertIn("pascal_bar1_identity_exposed = true;", end_body)
         self.assertIn("pascal_bar1_identity_inflight--", end_body)
+
+        dyn_body = c_body(self.src, "nv_rs_rmapi_os_map_video_dyn")
+        self.assertNotIn(
+            "pascal_userd_gpu && nv_rs_runtime_engines()",
+            dyn_body,
+            "P0-3c removes the blanket dynamic-map refusal on Pascal",
+        )
 
         exposed_body = c_body(self.src, "nv_rs_rmapi_pascal_bar1_identity_exposed")
         self.assertIn("pascal_bar1_identity_exposed", exposed_body)

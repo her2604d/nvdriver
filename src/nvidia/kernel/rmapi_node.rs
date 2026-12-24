@@ -1426,11 +1426,22 @@ fn runtime_bar1_window(gpu_id: u32, boot0: u32) -> nv_rs_core::mmu::bar1_setup::
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
 pub(crate) fn pascal_userd_bar1_active(gpu_id: u32) -> bool {
     unsafe {
         (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
             .is_some_and(|engine| engine.has_pascal_userd_bar1())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pascal_userd_bar1_span(gpu_id: u32) -> Option<(u64, u64)> {
+    // SAFETY: Caller holds the RM API node lock; `by_gpu` returns a live engine borrow.
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)?
+            .pascal_userd_bar1_span()
     }
 }
 

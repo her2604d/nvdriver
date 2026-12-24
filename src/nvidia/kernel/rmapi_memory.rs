@@ -313,9 +313,18 @@ pub struct KernelOs;
 fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
-            // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
+        if super::bar1_identity_unmapped(gpu) {
+            // Failed runtime BAR1 setup has no framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
+        }
+        if let Some((userd_va, userd_bytes)) = super::pascal_userd_bar1_span(gpu) {
+            // PFIFO's Pascal BAR1 root maps [userd_va, userd_va + userd_bytes) to the
+            // driver-owned USERD pool, not to VRAM: refuse only that overlap instead of
+            // blocking every framebuffer mapping (S-EGL P0-3c: 0x4e MAPPING_DIRECT -> 0x56).
+            let end = offset.checked_add(length).ok_or(status::INVALID_ADDRESS)?;
+            if offset < userd_va.saturating_add(userd_bytes) && end > userd_va {
+                return Err(status::NOT_SUPPORTED);
+            }
         }
         let bar1_base = super::bar1_identity_base(gpu);
         let id_bytes = super::bar1_identity_bytes(gpu);
@@ -378,10 +387,12 @@ fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Res
     let mut address = 0u64;
     let mut owner = 0u64;
     #[cfg(not(nv_rs_edu_guest))]
-    if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
-        // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
+    if super::bar1_identity_unmapped(gpu) {
+        // Failed runtime BAR1 setup has no framebuffer identity mapping.
         return Err(status::NOT_SUPPORTED);
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    let userd_span = super::pascal_userd_bar1_span(gpu);
     #[cfg(not(nv_rs_edu_guest))]
     let bar1_base = super::bar1_identity_base(gpu);
     #[cfg(not(nv_rs_edu_guest))]
@@ -406,6 +417,12 @@ fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Res
                     .is_none_or(|end| end > gsp_bar1_len)
             {
                 return Err(status::NOT_SUPPORTED);
+            }
+            if let Some((userd_va, userd_bytes)) = userd_span {
+                let end = ext.base.checked_add(seg_len).ok_or(status::INVALID_ADDRESS)?;
+                if ext.base < userd_va.saturating_add(userd_bytes) && end > userd_va {
+                    return Err(status::NOT_SUPPORTED);
+                }
             }
             let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
                 ext.base, seg_len, bar1_base, id_bytes,
@@ -2936,5 +2953,75 @@ mod tests {
 
             nv_rs_uvm_dma_release_storage();
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_bar1_window_refuses_only_userd_span_overlap() {
+        use crate::rmapi_engine::EngineArchMode;
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+        use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
+
+        const GPU: u32 = 0x51;
+        let _guard = crate::rmapi_node::lock_test_engine_pool();
+        // SAFETY: the test holds the engine-pool lock, so slot 0 is exclusively ours.
+        let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+        {
+            let engine = pool.test_engine();
+            engine.active = true;
+            engine.gpu_id = GPU;
+            engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+            engine.bar1_identity_base = 0;
+            engine.bar1_identity_bytes = 0;
+            engine.set_test_pascal_userd_bar1_span(0x4000, 0x2000);
+        }
+        let userd_end = Span::VA + 0x2000;
+        // Non-overlapping framebuffer identity mappings pass through unchanged,
+        // including the eglcore MAPPING_DIRECT VBO offset outside the USERD window.
+        assert_eq!(bar1_window_offset(GPU, 0x1000, 0x1000), Ok(0x1000));
+        assert_eq!(
+            bar1_window_offset(GPU, 0x1_2345_0000, 0x1000),
+            Ok(0x1_2345_0000)
+        );
+        assert_eq!(
+            bar1_window_offset(GPU, userd_end, 0x1000),
+            Ok(userd_end)
+        );
+        assert_eq!(
+            bar1_window_offset(GPU, Span::VA - 0x1000, 0x1000),
+            Ok(Span::VA - 0x1000)
+        );
+        // Only an overlap with the USERD window is refused.
+        assert_eq!(
+            bar1_window_offset(GPU, Span::VA, 0x1000),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            bar1_window_offset(GPU, Span::VA - 0x800, 0x1000),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            bar1_window_offset(GPU, userd_end - 0x800, 0x1000),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            bar1_window_offset(GPU, Span::VA, 0x2000),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            bar1_window_offset(GPU, u64::MAX - 0x10, 0x100),
+            Err(status::INVALID_ADDRESS)
+        );
+        // The scatter path applies the same overlap-only rule.
+        let overlapping = [Extent {
+            base: Span::VA + 0x100,
+            last: Span::VA + 0x1ff,
+        }];
+        assert_eq!(
+            map_video_scatter_owned(GPU, &overlapping, -1),
+            Err(status::NOT_SUPPORTED)
+        );
+        // SAFETY: holding the pool lock; resets the shared slot 0 state.
+        unsafe { pool.clear_test_engine() };
     }
 }
