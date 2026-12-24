@@ -6637,13 +6637,13 @@ mod gen2_retention_tests {
 
         // A successor reading the two tables while the handoff runs must never see
         // neither the waiting record nor the handed-off obligation.
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (checked, first_check) = std::sync::mpsc::sync_channel(0);
         let done = std::sync::Arc::new(AtomicBool::new(false));
-        let reader_barrier = barrier.clone();
         let reader_done = done.clone();
         let reader = std::thread::spawn(move || {
-            reader_barrier.wait();
-            while !reader_done.load(Ordering::Acquire) {
+            let mut checks = 0;
+            loop {
+                let transferred = reader_done.load(Ordering::Acquire);
                 let (table, waiting) =
                     pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN);
                 assert!(
@@ -6653,13 +6653,21 @@ mod gen2_retention_tests {
                     ),
                     "snapshot missed both the waiting record and the handed-off obligation"
                 );
+                checks += 1;
+                if checks == 1 {
+                    assert!(matches!(waiting, WaitingBridgeLookup::Pending(_)));
+                    checked.send(()).unwrap();
+                } else if transferred {
+                    assert!(matches!(table, Gen2BridgeLookup::Pending { .. }));
+                    return checks;
+                }
             }
         });
-        barrier.wait();
+        first_check.recv().unwrap();
         handoff_waiting_gen2_bridge(&candidate, hook_put);
-        assert!(waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE).is_none());
         done.store(true, Ordering::Release);
-        reader.join().unwrap();
+        assert!(reader.join().unwrap() >= 2);
+        assert!(waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE).is_none());
 
         assert!(matches!(
             pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN),
