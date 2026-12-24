@@ -1308,29 +1308,8 @@ impl LockedGpuRegisters {
                         // port obligation off to the bridge table (it keeps the pin),
                         // and only then release the card record. If the table is full or
                         // the bridge key unverified, the whole record stays waiting.
-                        match retain_gen2_bridge_obligation(
-                            candidate.upstream_key,
-                            candidate.upstream_locator,
-                            candidate.upstream_dsn,
-                            candidate.upstream_tls,
-                            candidate.orig_speed,
-                        ) {
-                            Gen2BridgeObligationHandoff::RecordedOwnPin => {
-                                // Pin ownership moved with the obligation.
-                                let _ = retire_waiting_gen2_slot(&candidate, || {});
-                                Gen2RetireVerdict::BridgeUnverifiable
-                            }
-                            Gen2BridgeObligationHandoff::AlreadyRecorded => {
-                                // The obligation already owns its own pin; this record's
-                                // pin is released together with it.
-                                let _ =
-                                    retire_waiting_gen2_slot(&candidate, real_gv100_module_put);
-                                Gen2RetireVerdict::BridgeUnverifiable
-                            }
-                            Gen2BridgeObligationHandoff::NotRecorded => {
-                                Gen2RetireVerdict::BridgeUnverifiable
-                            }
-                        }
+                        handoff_waiting_gen2_bridge(&candidate, real_gv100_module_put);
+                        Gen2RetireVerdict::BridgeUnverifiable
                     }
                 }
                 other => other,
@@ -2718,7 +2697,7 @@ fn verify_gen2_retirement(
 /// alone; [`verify_gen2_retirement`] then decides from the card's own readback
 /// whether it may be retired (a recorded bridge target on a different bridge is
 /// reported as unverifiable rather than guessed at).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct WaitingGen2AtOtherAddress {
     owner_gen: u64,
     bdf_key: u64,
@@ -2733,6 +2712,12 @@ struct WaitingGen2AtOtherAddress {
     gpu_tls: u32,
     orig_speed: u32,
     backup: nv_rs_core::gpu::pcie_bif::PcieGen2Backup,
+}
+
+impl WaitingGen2AtOtherAddress {
+    fn matches_waiting_gen2(&self, slot: &RetainedGen2Slot) -> bool {
+        slot.occupied && !slot.reserved && slot.module_pinned && waiting_gen2_candidate(slot) == *self
+    }
 }
 
 fn waiting_gen2_candidate(slot: &RetainedGen2Slot) -> WaitingGen2AtOtherAddress {
@@ -2798,48 +2783,45 @@ fn waiting_gen2_at_other_address(
 /// The slot is cleared only if it is still exactly the same waiting record (owner
 /// generation, address, DSN, boot word, device, bridge, targets and backup payload).
 fn retire_waiting_gen2_slot(candidate: &WaitingGen2AtOtherAddress, module_put: fn()) -> bool {
-    let mut retired = false;
-    let mut put = false;
     {
         let _guard = Gv100RetentionGuard::lock();
         // SAFETY: the retention spinlock is held for the whole access.
         let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
-        for slot in slots.iter_mut() {
-            if slot.occupied
-                && !slot.reserved
-                && slot.module_pinned
-                && slot.owner_gen == candidate.owner_gen
-                && slot.bdf_key == candidate.bdf_key
-                && slot.dsn == candidate.dsn
-                && slot.boot0 == candidate.boot0
-                && slot.device == candidate.device
-                && slot.upstream_key == candidate.upstream_key
-                && slot.upstream_locator == candidate.upstream_locator
-                && slot.upstream_dsn == candidate.upstream_dsn
-                && slot.upstream_restored == candidate.upstream_restored
-                && slot.upstream_tls == candidate.upstream_tls
-                && slot.gpu_tls == candidate.gpu_tls
-                && slot.orig_speed == candidate.orig_speed
-                && slot.priv_misc1 == candidate.backup.priv_misc1
-                && slot.vsec_hier == candidate.backup.vsec_hier
-                && slot.ltssm == candidate.backup.ltssm
-                && slot.link_config0 == candidate.backup.link_config0
-                && slot.xp3g_ovr0 == candidate.backup.xp3g_ovr0
-                && slot.xp3g_ovr3 == candidate.backup.xp3g_ovr3
-                && slot.xp3g_val0 == candidate.backup.xp3g_val0
-                && slot.xp3g_val3 == candidate.backup.xp3g_val3
-            {
-                put = slot.module_pinned;
-                *slot = EMPTY_RETAINED_GEN2_SLOT;
-                retired = true;
-                break;
-            }
-        }
+        let Some(slot) = slots.iter_mut().find(|s| candidate.matches_waiting_gen2(s)) else {
+            return false;
+        };
+        *slot = EMPTY_RETAINED_GEN2_SLOT;
     }
-    if put {
+    module_put();
+    true
+}
+
+fn handoff_waiting_gen2_bridge(candidate: &WaitingGen2AtOtherAddress, module_put: fn()) {
+    let guard = Gv100RetentionGuard::lock();
+    // SAFETY: the same lock protects both tables, including the pin transfer.
+    let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+    let Some(slot) = slots.iter_mut().find(|s| candidate.matches_waiting_gen2(s)) else {
+        return;
+    };
+    if slot.upstream_restored {
+        return;
+    }
+    let handoff = record_gen2_bridge_obligation(
+        &guard,
+        slot.upstream_key,
+        slot.upstream_locator,
+        slot.upstream_dsn,
+        slot.upstream_tls,
+        slot.orig_speed,
+    );
+    if handoff == Gen2BridgeObligationHandoff::NotRecorded {
+        return;
+    }
+    *slot = EMPTY_RETAINED_GEN2_SLOT;
+    drop(guard);
+    if handoff == Gen2BridgeObligationHandoff::AlreadyRecorded {
         module_put();
     }
-    retired
 }
 
 /// A bridge-side Gen2 recovery obligation handed off from a card record whose card
@@ -2892,7 +2874,8 @@ enum Gen2BridgeObligationHandoff {
 /// different target for a bridge that already has an obligation is refused too: two
 /// obligations on one port cannot be replayed in a meaningful order, so the caller
 /// keeps its card record and pin instead.
-fn retain_gen2_bridge_obligation(
+fn record_gen2_bridge_obligation(
+    _guard: &Gv100RetentionGuard,
     bridge_key: u64,
     bridge_locator: u64,
     bridge_dsn: u64,
@@ -2907,7 +2890,6 @@ fn retain_gen2_bridge_obligation(
     {
         return Gen2BridgeObligationHandoff::NotRecorded;
     }
-    let _guard = Gv100RetentionGuard::lock();
     // SAFETY: the retention spinlock is held for the whole access.
     let slots = unsafe { &mut *GEN2_BRIDGE_OBLIGATIONS.0.get() };
     let mut free = None;
@@ -3076,37 +3058,9 @@ fn mark_waiting_gen2_bridge_restored(candidate: &WaitingGen2AtOtherAddress) -> b
     let _guard = Gv100RetentionGuard::lock();
     // SAFETY: the retention spinlock is held for the whole access.
     let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
-    for slot in slots.iter_mut() {
-        if slot.occupied
-            && !slot.reserved
-            && slot.module_pinned
-            && slot.owner_gen == candidate.owner_gen
-            && slot.bdf_key == candidate.bdf_key
-            && slot.dsn == candidate.dsn
-            && slot.boot0 == candidate.boot0
-            && slot.device == candidate.device
-            && slot.upstream_key == candidate.upstream_key
-            && slot.upstream_locator == candidate.upstream_locator
-            && slot.upstream_dsn == candidate.upstream_dsn
-            && slot.upstream_restored == candidate.upstream_restored
-            && slot.upstream_tls == candidate.upstream_tls
-            && slot.gpu_tls == candidate.gpu_tls
-            && slot.orig_speed == candidate.orig_speed
-            && slot.priv_misc1 == candidate.backup.priv_misc1
-            && slot.vsec_hier == candidate.backup.vsec_hier
-            && slot.ltssm == candidate.backup.ltssm
-            && slot.link_config0 == candidate.backup.link_config0
-            && slot.xp3g_ovr0 == candidate.backup.xp3g_ovr0
-            && slot.xp3g_ovr3 == candidate.backup.xp3g_ovr3
-            && slot.xp3g_val0 == candidate.backup.xp3g_val0
-            && slot.xp3g_val3 == candidate.backup.xp3g_val3
-        {
-            if slot.upstream_restored {
-                return true;
-            }
-            slot.upstream_restored = true;
-            return true;
-        }
+    if let Some(slot) = slots.iter_mut().find(|s| candidate.matches_waiting_gen2(s)) {
+        slot.upstream_restored = true;
+        return true;
     }
     !slots.iter().any(|slot| {
         slot.occupied
@@ -5720,6 +5674,36 @@ mod gen2_retention_tests {
         assert!(!reserved_pcie_gen2_recovery_for_owner(owner));
     }
 
+    fn retain_gen2_bridge_obligation(
+        key: u64, locator: u64, dsn: u64, tls: u32, speed: u32,
+    ) -> Gen2BridgeObligationHandoff {
+        record_gen2_bridge_obligation(&Gv100RetentionGuard::lock(), key, locator, dsn, tls, speed)
+    }
+
+    #[test]
+    fn waiting_gen2_handoff_moves_one_pin_to_the_bridge() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let bridge = 0xc000_0000_0001_0000;
+        let key = 0x8000_0000_0000_9b00;
+        let boot = 0x0240_0400;
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            1, key, 2, boot, DEVICE, bridge, BRIDGE_DSN, hook_get, hook_put
+        ));
+        assert!(store_pcie_gen2_recovery_for_owner(1, &sample(bridge)));
+        assert!(handoff_pcie_gen2_recovery_for_owner(1, hook_put));
+        let candidate = waiting_gen2_at_other_address(key, 2, boot, DEVICE).unwrap();
+        handoff_waiting_gen2_bridge(&candidate, hook_put);
+        assert!(waiting_gen2_at_other_address(key, 2, boot, DEVICE).is_none());
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert!(complete_gen2_bridge_obligation(bridge, hook_put));
+        handoff_waiting_gen2_bridge(&candidate, hook_put);
+        assert!(!complete_gen2_bridge_obligation(bridge, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn gen2_bridge_obligation_handoff_keeps_the_pin_until_completed() {
         let _serial = serial();
@@ -6133,6 +6117,8 @@ mod gen2_retention_tests {
         );
         // A stale copy from before the port-side completion no longer matches the
         // changed record; the refreshed candidate retires it once and releases the pin.
+        handoff_waiting_gen2_bridge(&candidate, hook_put);
+        assert!(!complete_gen2_bridge_obligation(bridge, hook_put));
         assert!(!retire_waiting_gen2_slot(&candidate, hook_put));
         assert_eq!(PUTS.load(Ordering::SeqCst), 0);
         assert!(retire_waiting_gen2_slot(&kept, hook_put));
