@@ -651,7 +651,7 @@ fn reclaim_retained_bridge_chan_pages(iface: &UvmInterfaceRegistry) {
 fn reclaim_engine_backings(iface: &mut UvmInterfaceRegistry, retry_unmap: bool) {
     let retry = crate::rmapi_node::with_uvm_backing(|engines, _| {
         iface.retire_engine_channels(|lifetime| engines.uvm_lifetime_retired(lifetime));
-        iface.reclaim_sysmem(|backing, va, bytes, active_pde3, can_retry| {
+        let retry = iface.reclaim_sysmem(|backing, va, bytes, active_pde3, can_retry| {
             let outcome = if engines.uvm_lifetime_retired(backing.lifetime) {
                 UvmSysmemReclaim::Released
             } else if retry_unmap
@@ -669,7 +669,12 @@ fn reclaim_engine_backings(iface: &mut UvmInterfaceRegistry, retry_unmap: bool) 
                 free_owned_sysmem(backing.cpu_ptr);
             }
             outcome
-        })
+        });
+        iface.sync_rm_live_gpus_with_retention(
+            |gpu_id| engines.by_gpu(gpu_id).is_some() || crate::ga10x::get(gpu_id).is_some(),
+            |gpu_id| engines.retains_gpu(gpu_id) || crate::ga10x::get(gpu_id).is_some(),
+        );
+        retry
     });
     schedule_retirement_retry(retry);
     reclaim_retained_bridge_chan_pages(iface);
@@ -708,6 +713,11 @@ fn retire_channel_batch(iface: &mut UvmInterfaceRegistry, scope: Option<UvmChann
     }
     schedule_retirement_retry(first_error != NvStatus::OK);
     first_error
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn mark_live_gpu_stopping(gpu_id: u32, retained: bool) {
+    unsafe { iface_mut().mark_gpu_stopping_by_id(gpu_id, retained) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -765,6 +775,8 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
         let needs_retry = crate::rmapi_node::with_uvm_backing(|engines, _| {
             engines.retry_abandoned_uvm_page_directories()
         });
+        reclaim_engine_backings(iface, false);
+        finish_retiring_tsgs_and_address_spaces(iface);
         schedule_retirement_retry(needs_retry);
     }
     if HAS_PENDING_BACKINGS.load(Ordering::Relaxed) {
@@ -855,7 +867,12 @@ pub unsafe extern "C" fn nv_rs_uvm_reclaim_backings() {
         }
         reclaim_backings(iface_mut(), true);
     }
-    schedule_retirement_retry(retry_unpins || crate::gsp_bringup::retry_access_bits_buf_frees());
+    let deferred_irq_pending = crate::irq::retry_all_deferred_cold_irq_closes();
+    let irq_pfifo_pending = crate::rmapi_engine::retry_pending_irq_pfifo_releases();
+    let access_bits_pending = crate::gsp_bringup::retry_access_bits_buf_frees();
+    schedule_retirement_retry(
+        retry_unpins || deferred_irq_pending || irq_pfifo_pending || access_bits_pending,
+    );
     finish_retiring_parents();
 }
 
@@ -876,6 +893,11 @@ mod test_locks {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rm_api_unlock() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_gpu_dma_bits(_gpu_id: u32) -> u32 {
+        47
+    }
 }
 
 /// Registers a live GPU in the RM↔UVM interface table with its live PCI/BAR0/DMA/PMA metadata.
@@ -887,6 +909,7 @@ mod test_locks {
 /// Must be called while `nv_rs_rm_api_lock` is already held.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 unsafe fn register_live_gpu_inner(
     gpu_id: u32,
     uuid: [u8; 16],
@@ -905,7 +928,7 @@ unsafe fn register_live_gpu_inner(
     fault_ring_size: u32,
     pma_window: (u64, u64),
     active_nvlink_mask: u32,
-) {
+) -> bool {
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
         desc.active_nvlink_mask = active_nvlink_mask;
@@ -927,10 +950,19 @@ unsafe fn register_live_gpu_inner(
             desc.dma_addressable_limit = limit;
         }
         let iface = iface_mut();
-        let _ = iface.add_probed_gpu(desc);
+        // The UVM registry has 16 fixed slots (reclaiming retired RM descriptors once
+        // zero UVM references remain). If all 16 slots are still pinned by other GPUs'
+        // open UVM handles, UVM descriptor admission fails closed (`false`, so UVM
+        // attachment for this UUID returns `NV_ERR_GPU_UUID_NOT_FOUND`), while keeping
+        // any RM BAR0 PFIFO ownership slot published so RM-only GPU activation remains
+        // independent of other GPUs' UVM state.
+        if iface.add_probed_gpu(desc).is_err() {
+            return false;
+        }
         // `pma_window` comes from `mmu::vram::uvm_pma_split`: disjoint from the RM user heap
         // and below the internal VRAM pool.
         iface.set_gpu_pma_window(&uuid, pma_window.0, pma_window.1);
+        true
     }
 }
 
@@ -945,6 +977,7 @@ unsafe fn register_live_gpu_inner(
 /// lock here would self-deadlock.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 pub(crate) unsafe fn register_live_gv100(
     gpu_id: u32,
     uuid: [u8; 16],
@@ -955,7 +988,7 @@ pub(crate) unsafe fn register_live_gv100(
     fault_ring_cpu: usize,
     fault_ring_size: u32,
     pma_window: (u64, u64),
-) {
+) -> bool {
     unsafe {
         register_live_gpu_inner(
             gpu_id,
@@ -969,7 +1002,7 @@ pub(crate) unsafe fn register_live_gv100(
             fault_ring_size,
             pma_window,
             0,
-        );
+        )
     }
 }
 
@@ -982,6 +1015,7 @@ pub(crate) unsafe fn register_live_gv100(
 /// Must be called while `nv_rs_rm_api_lock` is already held.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 pub(crate) unsafe fn register_live_legacy_gpu(
     gpu_id: u32,
     uuid: [u8; 16],
@@ -996,7 +1030,7 @@ pub(crate) unsafe fn register_live_legacy_gpu(
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     pma_window: (u64, u64),
-) {
+) -> bool {
     unsafe {
         register_live_gpu_inner(
             gpu_id,
@@ -1010,7 +1044,7 @@ pub(crate) unsafe fn register_live_legacy_gpu(
             0,
             pma_window,
             active_nvlink_mask,
-        );
+        )
     }
 }
 
@@ -4879,6 +4913,66 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_deregister_uvm_events() {
     }
 }
 
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_bar0_pub_gen(
+    uuid: *const [u8; 16],
+    bar0_vaddr: u64,
+) -> u32 {
+    if uuid.is_null() || bar0_vaddr == 0 {
+        return 0;
+    }
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let Some(gpu_id) = iface_mut().live_gpu_id_for_uuid_and_bar0(&*uuid, bar0_vaddr) else {
+            return 0;
+        };
+        crate::rmapi_engine::live_bar0_gen_for_gpu(gpu_id, bar0_vaddr)
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_uvm_iface_pbdma_poll_gate(
+    bar0_vaddr: u64,
+    pub_gen: u32,
+    enter: bool,
+) -> bool {
+    crate::rmapi_engine::pbdma_poll_gate_for_bar0_gen(bar0_vaddr, pub_gen, enter)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_uvm_iface_fault_poll_gate(
+    bar0_vaddr: u64,
+    pub_gen: u32,
+    enter: bool,
+) -> bool {
+    crate::rmapi_engine::fault_poll_gate_for_bar0_gen(bar0_vaddr, pub_gen, enter)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nv_rs_uvm_iface_select_pbdma_device_clear_mask(
+    m0: u32,
+    m1: u32,
+    m2: u32,
+    m3: u32,
+    d0: u32,
+    d1: u32,
+    d2: u32,
+    d3: u32,
+) -> i32 {
+    match nv_rs_core::gpu::gv100_irq_service::select_pbdma_device_clear_mask(
+        &[m0, m1, m2, m3],
+        &[d0, d1, d2, d3],
+    ) {
+        Some(mask) => i32::from(mask),
+        None => -1,
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn pma_bulk_free_preserves_split_capacity_under_memory_pressure() {
@@ -5080,5 +5174,122 @@ mod gsp_root_recovery_tests {
             csl_derive_nonce(&iv, &mask),
             [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x1f, 0x1f, 0x1f]
         );
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod register_live_gpu_tests {
+    use super::*;
+    use nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor;
+
+    #[test]
+    fn register_live_gpu_fails_when_the_uvm_registry_is_full() {
+        // Acquire engine-pool lock before quarantine lock to match the global test lock
+        // order (`rmapi_node.rs` / `gsp_route.rs` / `ga10x::with_test_control_gpu`).
+        let _pool_guard = crate::rmapi_node::lock_test_engine_pool();
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        unsafe {
+            *test_iface_registry() = new_iface_registry();
+            {
+                let reg = test_iface_registry();
+                for i in 0..16u8 {
+                    let mut desc = UvmGpuDescriptor::tesla_v100([i; 16], 0x1db5 << 16, 16 << 30);
+                    desc.gpu_id = 0x1000 + u32::from(i);
+                    reg.add_probed_gpu(desc).unwrap();
+                }
+            }
+            // A 17th distinct UUID is rejected when all 16 slots are live in RM, so the
+            // registration reports failure instead of silently returning true.
+            assert!(!register_live_gv100(
+                0x2000,
+                [0xaa; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                0,
+                0,
+                0,
+                (0, 0)
+            ));
+            // Updating an existing UUID still succeeds.
+            assert!(register_live_gv100(
+                0x1000,
+                [0; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                0,
+                0,
+                0,
+                (0, 0)
+            ));
+            let (session, _) = test_iface_registry().session_create().unwrap();
+            let dev0 = test_iface_registry().device_create(session, &[0; 16]).unwrap();
+            assert!(test_iface_registry().device_create(session, &[0xaa; 16]).is_err());
+
+            // Retiring slot 0 in RM while UVM still holds `dev0` (or `register_gpu`) keeps
+            // slot 0 alive so a 17th UUID is still refused; once UVM destroys `dev0`, slot 0
+            // is reclaimed and the 17th UUID succeeds.
+            test_iface_registry().register_gpu(&[0; 16]).unwrap();
+            test_iface_registry().retire_probed_gpu_by_id(0x1000);
+            assert!(!register_live_gv100(
+                0x2000,
+                [0xaa; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                0,
+                0,
+                0,
+                (0, 0)
+            ));
+            test_iface_registry().device_destroy(dev0, |_| {});
+            test_iface_registry().unregister_gpu(&[0; 16]);
+            assert!(register_live_gv100(
+                0x2000,
+                [0xaa; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                0,
+                0,
+                0,
+                (0, 0)
+            ));
+            assert!(test_iface_registry().device_create(session, &[0xaa; 16]).is_ok());
+
+            // An active BAR0 bridge reader entered AFTER `register_live_gpu_bar0` published
+            // `(gpu_id, bar0)` must NOT prevent `register_live_gv100` from updating `rm_live`
+            // on an existing descriptor during reopen.
+            let reopen_gpu = 0x1001u32;
+            let reopen_bar0 = 0xdc00_0000usize;
+            test_iface_registry().retire_probed_gpu_by_id(reopen_gpu);
+            assert!(crate::rmapi_engine::register_live_gpu_bar0(
+                reopen_gpu,
+                reopen_bar0 as u64
+            ));
+            assert!(crate::rmapi_engine::pbdma_poll_gate_for_bar0(
+                reopen_bar0 as u64,
+                true
+            ));
+            assert!(register_live_gv100(
+                reopen_gpu,
+                [1; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                reopen_bar0,
+                0,
+                0,
+                (0, 0)
+            ));
+            assert!(test_iface_registry().device_create(session, &[1; 16]).is_ok());
+            assert!(crate::rmapi_engine::pbdma_poll_gate_for_bar0(
+                reopen_bar0 as u64,
+                false
+            ));
+            assert!(crate::rmapi_engine::register_live_gpu_bar0(reopen_gpu, 0));
+            *test_iface_registry() = new_iface_registry();
+        }
     }
 }

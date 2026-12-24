@@ -51,6 +51,7 @@ static struct pci_dev*to_pci_dev(struct device*d){return (struct pci_dev*)d;}
 static int module_refs,allocated_vectors,requested_handlers,syncs,enables,disables,intx_disabled;
 static int fail_alloc,fail_request=-1,vector_result=2,choose_mode=PCI_IRQ_MSIX,module_available=1;
 static bool runtime_kthread;
+static void (*on_enable_irq)(int irq);
 struct handler {irqreturn_t(*top)(int,void*);irqreturn_t(*thread)(int,void*);void*cookie;unsigned long flags;bool used;};
 static struct handler handlers[32];
 static bool try_module_get(void*m){(void)m;if(!module_available)return false;module_refs++;return true;}
@@ -82,6 +83,6 @@ static int pci_irq_vector(struct pci_dev*p,unsigned int i){(void)p;return 100+(i
 static int request_threaded_irq(int irq,irqreturn_t(*top)(int,void*),irqreturn_t(*thread)(int,void*),unsigned long flags,const char*name,void*cookie){(void)name;int i=irq-100;if(i==fail_request)return -EBUSY;assert(!((flags&IRQF_SHARED)&&(flags&IRQF_NO_AUTOEN)));handlers[i]=(struct handler){top,thread,cookie,flags,true};requested_handlers++;return 0;}
 static void synchronize_irq(int irq){(void)irq;syncs++;}
 static void free_irq(int irq,void*cookie){int i=irq-100;assert(handlers[i].used&&handlers[i].cookie==cookie);handlers[i].used=false;requested_handlers--;}
-static void enable_irq(int irq){assert(handlers[irq-100].used);enables++;}
+static void enable_irq(int irq){assert(handlers[irq-100].used);enables++;if(on_enable_irq)on_enable_irq(irq);}
 static void disable_irq(int irq){assert(handlers[irq-100].used);disables++;}
 #endif

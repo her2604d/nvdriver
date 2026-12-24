@@ -2040,13 +2040,46 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0009;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
 /// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
 const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
 const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 
+#[cfg(not(nv_rs_edu_guest))]
+struct ColdIrqPublish(*mut core::ffi::c_void);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for ColdIrqPublish {
+    fn drop(&mut self) {
+        crate::rmapi_engine::set_cold_irq_handle(self.0, core::ptr::null_mut());
+    }
+}
+
+/// Owns a cold PCI IRQ registration and its published `COLD_IRQ_HANDLE` slot.
+/// Struct field drop order guarantees `_publish` clears the global slot before
+/// `_irq` closes and frees the underlying C IRQ owner.
+#[cfg(not(nv_rs_edu_guest))]
+struct PublishedColdIrq {
+    _publish: ColdIrqPublish,
+    _irq: ColdRegistration,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl PublishedColdIrq {
+    fn new(pci: *mut core::ffi::c_void, irq: ColdRegistration) -> Self {
+        crate::rmapi_engine::set_cold_irq_handle(pci, irq.raw_ptr());
+        Self {
+            _publish: ColdIrqPublish(pci),
+            _irq: irq,
+        }
+    }
+}
+
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
+
 
 struct LegacyAcrScratch {
     ws: nv_rs_core::gpu::firmware_unpack::Workspace,
@@ -3018,6 +3051,31 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
         // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {
+            // Register and publish a storm-guarded cold PCI IRQ owner for Pascal
+            // (`GP100`..`GP108` share `NV_PMC_INTR_EN_{SET,CLEAR}_0` `0x160`/`0x180`
+            // and `XVE_EOI` `0x88704` with GV100) before `activate_legacy_runtime()`
+            // calls `arm_pgraph_irq()`. `ColdRegistration::register` intentionally
+            // masks all PMC stall bits (`0x180 = u32::MAX`, including the pre-runtime
+            // `0x200` HUB bit) so no unowned HUB interrupt can storm the Linux MSI
+            // vector until Pascal HUB replayable-fault IRQ service is wired. Maxwell
+            // uses direct R/W `0x140` and stays on polling until a Maxwell-specific
+            // mask/EOI servicer exists.
+            // Declared before `_api` so teardown runs `deactivate_runtime` -> drop
+            // `_api` -> clear `COLD_IRQ_HANDLE` -> `nv_rs_irq_close`.
+            let _pascal_irq = if profile.id.is_pascal() {
+                match lease
+                    .lock_register_io()
+                    .and_then(|mut g| ColdRegistration::register(&mut g))
+                {
+                    Ok(irq) => Some(PublishedColdIrq::new(pci, irq)),
+                    Err(err) => {
+                        nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
             // again at stop, so the caller must own it across activate, park and
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
@@ -3513,9 +3571,15 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                         }
                     }
                     let (runtime, level) = resolve_bringup_mode();
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if legacy_profile.id.is_pascal() {
+                        crate::irq::retry_deferred_cold_irq_closes_for_pci(lease.pci_token())?;
+                    }
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
-                let (pci_token, _irq) = {
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::irq::retry_deferred_cold_irq_closes_for_pci(lease.pci_token())?;
+                let (_pci_token, _irq) = {
                     let mut guard = lease.lock_register_io()?;
                     let pci_token = guard.pci_token();
                     device_software::admit_cold_irq(&lease, &mut guard)?;
@@ -3527,17 +3591,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     (pci_token, irq)
                 };
                 #[cfg(not(nv_rs_edu_guest))]
-                struct ColdIrqPublish(*mut core::ffi::c_void);
-                #[cfg(not(nv_rs_edu_guest))]
-                impl Drop for ColdIrqPublish {
-                    fn drop(&mut self) {
-                        crate::rmapi_engine::set_cold_irq_handle(self.0, core::ptr::null_mut());
-                    }
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                crate::rmapi_engine::set_cold_irq_handle(pci_token, _irq.raw_ptr());
-                #[cfg(not(nv_rs_edu_guest))]
-                let _irq_pub = ColdIrqPublish(pci_token);
+                let _irq_pub = PublishedColdIrq::new(_pci_token, _irq);
                 runtime_threads::with(|registry| {
                     let mut services = ThreadServices::new(UnavailableDiagnostics);
                     let mut current = registry

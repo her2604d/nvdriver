@@ -74,6 +74,10 @@ pub(crate) fn spin_then_sleep_pause(spins: &mut u32) {
     }
 }
 
+pub(crate) fn events_enabled() -> bool {
+    unsafe { nv_rs_ga10x_events_enabled() }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
     unsafe extern "C" {
@@ -146,12 +150,20 @@ const KERNEL_CB_RING: usize = 512;
 const SEMSURF_CB_RING: usize = 1024;
 
 fn rd(pci: *mut c_void, a: u32) -> u32 {
+    #[cfg(test)]
+    if let Some(res) = crate::rmapi_engine::test_mock_pci_read32(pci, u64::from(a)) {
+        return res.unwrap_or(u32::MAX);
+    }
     let mut v = u32::MAX;
     unsafe { nv_rs_pci_read32_irq(pci, u64::from(a), &mut v) };
     v
 }
 
 fn wr(pci: *mut c_void, a: u32, v: u32) {
+    #[cfg(test)]
+    if crate::rmapi_engine::test_mock_pci_write32(pci, u64::from(a), v).is_some() {
+        return;
+    }
     unsafe { nv_rs_pci_write32_irq(pci, u64::from(a), v) };
 }
 
@@ -2550,7 +2562,12 @@ unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
             Some(inner) => (inner.mask)(e.inner_ctx),
             None => 0,
         };
-        e.mask_hw();
+        // Keep healthy GV100 non-stall completion events enabled when the inner
+        // managed stall quiesce fails (the C adapter returns the first mask error
+        // without rollback and callers return before rearm).
+        if r == 0 {
+            e.mask_hw();
+        }
         r
     }
 }
@@ -2702,6 +2719,12 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_GV100_CHAIN_MASK: core::cell::Cell<Option<u32>> =
+        const { core::cell::Cell::new(None) };
+}
+
 /// `LiveEngine::arm_pgraph_irq` with `live_pci_irq` on, in place of its `nv_rs_irq_bind(owner, inner, inner_ctx)`:
 /// binds our callbacks around nvdriver's. Returns what `nv_rs_irq_bind` returns; the caller arms. Without events
 /// nvdriver's callbacks are bound alone.
@@ -2714,12 +2737,22 @@ pub(crate) unsafe fn gv100_chain(
     inner_ctx: *mut c_void,
 ) -> i32 {
     unsafe {
-        if !nv_rs_ga10x_events_enabled() || pci.is_null() || owner.is_null() {
+        #[cfg(test)]
+        let forced_mask = TEST_GV100_CHAIN_MASK.with(|c| c.get());
+        #[cfg(not(test))]
+        let forced_mask: Option<u32> = None;
+        if (forced_mask.is_none() && !nv_rs_ga10x_events_enabled())
+            || pci.is_null()
+            || owner.is_null()
+        {
             return nv_rs_irq_bind(owner, inner, inner_ctx);
         }
         let Some(e) = gv100_entry(pci, gpu) else {
             return nv_rs_irq_bind(owner, inner, inner_ctx);
         };
+        if let Some(m) = forced_mask {
+            e.mask.store(m, Ordering::Release);
+        }
         e.owner = owner;
         e.inner = Some(*inner);
         e.inner_ctx = inner_ctx;
