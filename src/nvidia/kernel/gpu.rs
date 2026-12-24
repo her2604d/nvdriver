@@ -6318,4 +6318,278 @@ mod gen2_retention_tests {
         assert_eq!(GETS.load(Ordering::SeqCst), 1);
         assert_eq!(PUTS.load(Ordering::SeqCst), 1);
     }
+
+    fn seed_waiting_record(
+        owner: u64,
+        id_key: u64,
+        dsn: u64,
+        boot0: u32,
+        retained: &nv_rs_core::gpu::pcie_bif::PcieGen2Retained,
+        upstream_locator: u64,
+        upstream_dsn: u64,
+    ) {
+        let _guard = Gv100RetentionGuard::lock();
+        // SAFETY: the retention spinlock is held for the whole access.
+        let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
+        let slot = slots.iter_mut().find(|s| !s.occupied).expect("free slot");
+        *slot = RetainedGen2Slot {
+            occupied: true,
+            reserved: false,
+            module_pinned: true,
+            owner_gen: owner,
+            bdf_key: id_key,
+            dsn,
+            boot0,
+            device: DEVICE,
+            upstream_key: retained.upstream_key,
+            upstream_locator,
+            upstream_dsn,
+            upstream_restored: retained.upstream_restored,
+            gpu_tls: retained.gpu_tls,
+            upstream_tls: retained.upstream_tls,
+            orig_speed: retained.orig_speed,
+            priv_misc1: retained.backup.priv_misc1,
+            vsec_hier: retained.backup.vsec_hier,
+            ltssm: retained.backup.ltssm,
+            link_config0: retained.backup.link_config0,
+            xp3g_ovr0: retained.backup.xp3g_ovr0,
+            xp3g_ovr3: retained.backup.xp3g_ovr3,
+            xp3g_val0: retained.backup.xp3g_val0,
+            xp3g_val3: retained.backup.xp3g_val3,
+        };
+    }
+
+    fn occupied_bridge_obligations(bridge_key: u64) -> usize {
+        let _guard = Gv100RetentionGuard::lock();
+        // SAFETY: the retention spinlock is held for the whole access.
+        let obligations = unsafe { &*GEN2_BRIDGE_OBLIGATIONS.0.get() };
+        obligations
+            .iter()
+            .filter(|slot| slot.occupied && slot.bridge_key == bridge_key)
+            .count()
+    }
+
+    #[test]
+    fn atomic_handoff_rejects_restore_marked_candidate_and_keeps_the_record_pinned() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x8111_2222_3333_4444u64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0xa100;
+        let dsn = 0x2233_4455_6677_8899u64;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0xc000_0000_0002_0000u64;
+        let locator = 0x8000_0000_0000_2001u64;
+
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, DEVICE, bridge, BRIDGE_DSN, hook_get, hook_put
+        ));
+        let mut snap = sample(bridge);
+        snap.upstream_locator = locator;
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &snap));
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+        let candidate = waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE)
+            .expect("waiting candidate");
+        assert!(!candidate.upstream_restored);
+
+        // Another GPU's restore marks the stored record's port side restored
+        // between the candidate snapshot and the handoff.
+        assert!(mark_waiting_gen2_bridge_restored(&candidate));
+        handoff_waiting_gen2_bridge(&candidate, hook_put);
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert_eq!(occupied_bridge_obligations(bridge), 0);
+        let kept = waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE)
+            .expect("restore-marked record kept with its pin");
+        assert!(kept.upstream_restored);
+        // The kept record still owns its one pin and retires normally later.
+        assert!(retire_waiting_gen2_slot(&kept, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+        assert!(waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE).is_none());
+    }
+
+    #[test]
+    fn atomic_handoff_failures_leave_the_waiting_record_pinned_and_insert_nothing() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x8222_2222_3333_4444u64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0xa200;
+        let dsn = 0x3344_5566_7788_99aau64;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0xc000_0000_0003_0000u64;
+        let locator = 0x8000_0000_0000_2002u64;
+
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, DEVICE, bridge, BRIDGE_DSN, hook_get, hook_put
+        ));
+        let mut snap = sample(bridge);
+        snap.upstream_locator = locator;
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &snap));
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+        let candidate = waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE)
+            .expect("waiting candidate");
+
+        // A conflicting obligation for the same port (different target) must not
+        // let the handoff insert or clear anything.
+        assert_eq!(
+            retain_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN, 3, 1),
+            Gen2BridgeObligationHandoff::RecordedOwnPin
+        );
+        handoff_waiting_gen2_bridge(&candidate, hook_put);
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            pending_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN),
+            Gen2BridgeLookup::Pending {
+                upstream_tls: 3,
+                orig_speed: 1
+            }
+        );
+        assert_eq!(occupied_bridge_obligations(bridge), 1);
+        assert!(waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE).is_some());
+        assert!(complete_gen2_bridge_obligation(bridge, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+        assert_eq!(occupied_bridge_obligations(bridge), 0);
+
+        // A full bridge table must also fail closed and keep the waiting record.
+        for i in 1..=4u64 {
+            assert_eq!(
+                retain_gen2_bridge_obligation(bridge + i, locator, BRIDGE_DSN, 4, 1),
+                Gen2BridgeObligationHandoff::RecordedOwnPin
+            );
+        }
+        handoff_waiting_gen2_bridge(&candidate, hook_put);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+        assert_eq!(occupied_bridge_obligations(bridge), 0);
+        assert!(waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE).is_some());
+        assert!(bridge_has_pending_gen2_recovery(bridge));
+        for i in 1..=4u64 {
+            assert!(complete_gen2_bridge_obligation(bridge + i, hook_put));
+        }
+        assert_eq!(PUTS.load(Ordering::SeqCst), 5);
+        assert!(retire_waiting_gen2_slot(&candidate, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 6);
+        assert!(waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE).is_none());
+    }
+
+    #[test]
+    fn atomic_handoff_transfers_exactly_one_pin_and_releases_exactly_once() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x8333_2222_3333_4444u64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0xa300;
+        let dsn = 0x4455_6677_8899_aabbu64;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0xc000_0000_0004_0000u64;
+        let locator = 0x8000_0000_0000_2003u64;
+
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, DEVICE, bridge, BRIDGE_DSN, hook_get, hook_put
+        ));
+        let mut snap = sample(bridge);
+        snap.upstream_locator = locator;
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &snap));
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+        let candidate = waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE)
+            .expect("waiting candidate");
+        handoff_waiting_gen2_bridge(&candidate, hook_put);
+        // The single module pin moved to the obligation: no put, no second get.
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert!(waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE).is_none());
+        assert_eq!(occupied_bridge_obligations(bridge), 1);
+        assert_eq!(
+            pending_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN),
+            Gen2BridgeLookup::Pending {
+                upstream_tls: 4,
+                orig_speed: 1
+            }
+        );
+        // A repeat with the now-stale candidate inserts nothing and puts nothing.
+        handoff_waiting_gen2_bridge(&candidate, hook_put);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert_eq!(occupied_bridge_obligations(bridge), 1);
+
+        // An identical obligation already owning its own pin: the second waiting
+        // record is cleared and its separate pin released exactly once.
+        let owner2 = 0x8444_2222_3333_4444u64;
+        let id_key2 = 0x8000_0000_0000_0000u64 | 0xa301;
+        let dsn2 = 0x5566_7788_99aa_bbccu64;
+        let mut snap2 = sample(bridge);
+        snap2.upstream_locator = locator;
+        seed_waiting_record(owner2, id_key2, dsn2, boot0, &snap2, locator, BRIDGE_DSN);
+        let candidate2 = waiting_gen2_at_other_address(id_key2, dsn2, boot0, DEVICE)
+            .expect("second waiting candidate");
+        handoff_waiting_gen2_bridge(&candidate2, hook_put);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+        assert!(waiting_gen2_at_other_address(id_key2, dsn2, boot0, DEVICE).is_none());
+        assert_eq!(occupied_bridge_obligations(bridge), 1);
+        assert_eq!(
+            pending_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN),
+            Gen2BridgeLookup::Pending {
+                upstream_tls: 4,
+                orig_speed: 1
+            }
+        );
+        // Completing the obligation releases the one pin it still owns.
+        assert!(complete_gen2_bridge_obligation(bridge, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 2);
+        assert_eq!(occupied_bridge_obligations(bridge), 0);
+        assert_eq!(
+            pending_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN),
+            Gen2BridgeLookup::None
+        );
+    }
+
+    #[test]
+    fn atomic_handoff_is_exclusive_under_concurrent_retirement() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x8555_2222_3333_4444u64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0xa400;
+        let dsn = 0x6677_8899_aabb_ccddu64;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0xc000_0000_0005_0000u64;
+        let locator = 0x8000_0000_0000_2004u64;
+
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, DEVICE, bridge, BRIDGE_DSN, hook_get, hook_put
+        ));
+        let mut snap = sample(bridge);
+        snap.upstream_locator = locator;
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &snap));
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+        let candidate = waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE)
+            .expect("waiting candidate");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                handoff_waiting_gen2_bridge(&candidate, hook_put);
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert!(waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE).is_none());
+        assert_eq!(occupied_bridge_obligations(bridge), 1);
+        assert_eq!(
+            pending_gen2_bridge_obligation(bridge, locator, BRIDGE_DSN),
+            Gen2BridgeLookup::Pending {
+                upstream_tls: 4,
+                orig_speed: 1
+            }
+        );
+        assert!(complete_gen2_bridge_obligation(bridge, hook_put));
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+        assert_eq!(occupied_bridge_obligations(bridge), 0);
+    }
 }
