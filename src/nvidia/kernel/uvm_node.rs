@@ -4165,7 +4165,16 @@ fn map_peer_bar1(
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry; a page
 /// that could not be unmapped quarantines the tree ([`SysmemPageTree::clear_channel_range`]).
 #[inline(never)]
-fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+fn map_global_ctx_buffers_with_flags(
+    tree: &mut SysmemPageTree,
+    globals: &[(u64, u64, u64); 3],
+    privileged: bool,
+) -> bool {
+    let priv_flag = if privileged {
+        mmu_v2::PTE_PRIVILEGE_TRUE
+    } else {
+        0
+    };
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;
@@ -4177,7 +4186,7 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
                     Protection::ReadWriteAtomic,
                     true,
                     mmu_v2::PTE_KIND_PITCH,
-                )
+                ) | priv_flag
             }) {
                 tree.clear_channel_range(va, mapped * PAGE_4K);
                 for &(prev_va, prev_phys, prev_size) in &globals[..buf_idx] {
@@ -4190,6 +4199,11 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
         }
     }
     true
+}
+
+#[cfg(test)]
+fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+    map_global_ctx_buffers_with_flags(tree, globals, false)
 }
 
 fn alloc_tree(
@@ -5706,8 +5720,14 @@ impl Backend for KernelUvmBackend {
             // promoting the channel context so OOM leaves channel state untouched and
             // fails the current bind while preserving retry on a later bind.
             if !resources.is_empty() && !tree.globals_mapped {
-                let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-                if !map_global_ctx_buffers(tree, &globals) {
+                // SAFETY: UVM channel bind holds `nv_rs_rmapi_node_lock`.
+                let (globals, privileged) = unsafe {
+                    (
+                        rmapi_node::global_ctx_buffers_phys(gpu_id),
+                        rmapi_node::gpu_global_ctx_privileged(gpu_id),
+                    )
+                };
+                if !map_global_ctx_buffers_with_flags(tree, &globals, privileged) {
                     tree.flush_rollback_tlb();
                     return Ok(status::NO_MEMORY);
                 }

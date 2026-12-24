@@ -52,6 +52,24 @@ pub const EOPNOTSUPP: i32 = -95;
 /// commands that have none, where the original would allocate what the caller asked for.
 pub const MAX_PARAMS: usize = 0x4_0000;
 
+/// BAR0 NVLink link-status registers (`NV_PNVL_LINK_STATE` for links 0..6) shared between
+/// `ATTACH_REGISTERS[23..29]` and legacy GP100 first-open activation.
+pub const NVLINK_LINK_STATUS_REGS: [u32; 6] = [
+    0xa1_0000, 0xa1_8000, 0xa2_0000, 0xa2_8000, 0xa3_0000, 0xa3_8000,
+];
+
+/// Decodes the active NVLink link bitmask from link-status register words (`0xa1_0000..0xa3_8000`):
+/// link `i` is active when its word is not a `0xbad*` PRI fault and its low byte equals `3`.
+pub fn active_nvlink_mask_from_words(words: &[u32]) -> u32 {
+    let mut mask = 0u32;
+    for (link, &val) in words.iter().enumerate() {
+        if link < 32 && (val >> 20) != 0xbad && (val & 0xff) == 3 {
+            mask |= 1u32 << link;
+        }
+    }
+    mask
+}
+
 /// BAR0 registers the kernel adapter reads, read-only, at the first open of a GV100's
 /// device node, in this order: the two words of the original's attach-time display fuse
 /// query (`class_db::REGISTERS`), the PCE-LCE words of the copy-engine class update
@@ -87,12 +105,12 @@ pub const ATTACH_REGISTERS: [u32; 42] = [
     0x21c48,
     0x21c4c,
     0x9a_050c,
-    0xa1_0000,
-    0xa1_8000,
-    0xa2_0000,
-    0xa2_8000,
-    0xa3_0000,
-    0xa3_8000,
+    NVLINK_LINK_STATUS_REGS[0],
+    NVLINK_LINK_STATUS_REGS[1],
+    NVLINK_LINK_STATUS_REGS[2],
+    NVLINK_LINK_STATUS_REGS[3],
+    NVLINK_LINK_STATUS_REGS[4],
+    NVLINK_LINK_STATUS_REGS[5],
     0x2_0400,
     super::gpu::FbGeometry::REGISTERS[0],
     super::gpu::FbGeometry::REGISTERS[1],
@@ -1639,12 +1657,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 } else {
                     if channel.userd_aperture != Aperture::Video
                         || (!channel.internal_userd && channel.userd == 0)
-                        || self
-                            .gpus
-                            .facts(channel.gpu)
-                            .is_some_and(|gpu| matches!(gpu.arch(), [0x130, 0 | 4, _]))
+                        || (channel.internal_userd
+                            && self
+                                .gpus
+                                .facts(channel.gpu)
+                                .is_some_and(|gpu| matches!(gpu.arch(), [0x130, 0 | 4 | 6, _])))
                     {
-                        // Only the driver-owned Pascal pool has an established BAR1 route.
+                        // Internal Pascal USERD on GP100/GP104/GP106 requires the driver-owned
+                        // BAR1 pool (`pascal_bar1_userd`). Caller-owned contiguous video USERD
+                        // (`!channel.internal_userd`) proceeds through object extent validation
+                        // to `os.map_video_with_cookie`, which maps through BAR1 when BAR1
+                        // takeover is inactive and returns `NOT_SUPPORTED` while
+                        // `runtime_engines=1` owns BAR1 (`rmapi_node.c`).
                         return status::NOT_SUPPORTED;
                     }
                     if channel.internal_userd {
@@ -6968,12 +6992,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             &fs_words,
         ));
         facts.ecc_enabled = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
-        let mut active_nvlink_mask = 0u32;
-        for (link, &val) in values[23..29].iter().enumerate() {
-            if (val >> 20) != 0xbad && (val & 0xff) == 3 {
-                active_nvlink_mask |= 1u32 << link;
-            }
-        }
+        let active_nvlink_mask = active_nvlink_mask_from_words(&values[23..29]);
         facts.active_nvlink_mask = active_nvlink_mask;
         let arch = facts.arch();
         let mapping = if facts.pci_device_id == 0x15f8_10de
@@ -10018,5 +10037,22 @@ mod version_negotiation_tests {
         assert_eq!(node.classes.events.generation, gen_before_os_only + 1);
         assert!(find_os_record(&node, client_os_only, 99).is_none());
         assert!(find_os_record(&node, client_live, 88).is_some());
+    }
+
+    #[test]
+    fn active_nvlink_mask_from_words_filters_faults_and_inactive_states() {
+        assert_eq!(active_nvlink_mask_from_words(&[u32::MAX; 6]), 0);
+        assert_eq!(
+            active_nvlink_mask_from_words(&[
+                0x0000_0003,
+                0xbadf_0003,
+                0x0000_0002,
+                0x0001_0003,
+                0x0000_0000,
+                0xffff_ffff,
+            ]),
+            (1u32 << 0) | (1u32 << 3),
+        );
+        assert_eq!(&ATTACH_REGISTERS[23..29], &NVLINK_LINK_STATUS_REGS);
     }
 }

@@ -3365,6 +3365,18 @@ pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3
     }
 }
 
+/// Returns whether the GPU's global GR circular buffers require `PTE_PRIVILEGE_TRUE`
+/// (Pascal V2 MMU only; leaves GV100 unchanged).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_global_ctx_privileged(gpu_id: u32) -> bool {
+    // SAFETY: caller holds `nv_rs_rmapi_node_lock` (or UVM bind path under node lock).
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|eng| eng.uses_privileged_global_ctx_ptes())
+    }
+}
+
 /// Resolves the GPU id of a channel object without mutating its context-bound state.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_rs_abi::NvStatus> {
@@ -5750,6 +5762,26 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
                 facts.ecc_enabled = (ecc_ctl & 1) != 0;
             }
+            // Read NV_PNVL_LINK_STATE (0xa1_0000..0xa3_8000, same registers as attach
+            // slots 23..29) on GP100 so UVM receives the live NVLink mask on first open,
+            // before `nv_rs_rmapi_gpu_attach_registers` runs.
+            if facts.is_gp100() {
+                let mut nvlink_words = [u32::MAX; 6];
+                let mut any_nvlink_read = false;
+                for (dst, &reg) in nvlink_words
+                    .iter_mut()
+                    .zip(nv_rs_core::rmapi::node::NVLINK_LINK_STATUS_REGS.iter())
+                {
+                    if let Some(val) = try_rd(u64::from(reg)) {
+                        *dst = val;
+                        any_nvlink_read = true;
+                    }
+                }
+                if any_nvlink_read {
+                    facts.active_nvlink_mask =
+                        nv_rs_core::rmapi::node::active_nvlink_mask_from_words(&nvlink_words);
+                }
+            }
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &rd);
             facts.thermal_event_regs = if profile.id.is_pascal() {
@@ -5768,15 +5800,23 @@ pub(crate) unsafe fn activate_legacy_runtime(
             }
             legacy_ecc = facts.ecc_enabled;
         }
-        let (legacy_ecc_enabled, is_gp100) = (&*node)
+        let (legacy_ecc_enabled, is_gp100, legacy_nvlink_mask) = (&*node)
             .gpus
             .facts(gpu_id)
-            .map_or((false, false), |f| (f.ecc_enabled, f.is_gp100()));
+            .map_or((false, false, 0), |f| {
+                (f.ecc_enabled, f.is_gp100(), f.active_nvlink_mask)
+            });
         let retired_pages =
             apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, is_gp100);
-        let has_pascal_userd_bar1 = (&*ptr::addr_of!(LIVE_ENGINES))
-            .by_gpu(gpu_id)
-            .is_some_and(|engine| engine.has_pascal_userd_bar1());
+        let (has_pascal_userd_bar1, legacy_copy_runlists) =
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                .by_gpu_mut(gpu_id)
+                .map_or((false, Some([None; 9])), |engine| {
+                    (
+                        engine.has_pascal_userd_bar1(),
+                        Some(engine.uvm_copy_runlists().unwrap_or([None; 9])),
+                    )
+                });
         if retired_pages.is_ok()
             && let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id)
         {
@@ -5836,6 +5876,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_arch,
             legacy_impl,
             legacy_ecc,
+            legacy_copy_runlists,
+            legacy_nvlink_mask,
             legacy_pdev_cookie,
             legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),

@@ -78,6 +78,7 @@ pub(super) struct RecordingEngine {
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     pinned_userd_block_owner: Option<(u32, u64)>,
+    reserved_group_range: Option<(u32, u32)>,
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
@@ -116,6 +117,7 @@ impl Default for RecordingEngine {
             unavailable_userd_block: None,
             reused: Vec::new(),
             pinned_userd_block_owner: None,
+            reserved_group_range: None,
             instances: 0,
         }
     }
@@ -142,6 +144,10 @@ impl Engine for RecordingEngine {
     }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
+    }
+    fn group_id_reserved(&self, _: u32, group: u32) -> bool {
+        self.reserved_group_range
+            .is_some_and(|(base, end)| (base..end).contains(&group))
     }
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
         self.ce2_runlist
@@ -9728,4 +9734,42 @@ fn physical_channel_count_follows_the_channel_table() {
     assert_eq!((status, word(&reply, 8)), (0, 0));
     world.engine.kernel.channels = engine;
     assert_eq!(count(&mut world), (0x1000, 1));
+}
+
+#[test]
+fn rm_group_id_allocation_skips_reserved_uvm_ce_tsg_range() {
+    use crate::uvm::interface_dispatch::{UVM_CE_HW_TSG_BASE, UVM_CE_HW_TSG_END};
+
+    let mut world = World::new();
+    world.engine.reserved_group_range = Some((UVM_CE_HW_TSG_BASE, UVM_CE_HW_TSG_END));
+    let mut allocated = Vec::new();
+    for i in 0..(UVM_CE_HW_TSG_BASE + 2) {
+        let handle = 0x5c00_5000 + i;
+        assert_eq!(
+            world
+                .alloc(DEVICE, handle, channel::CLASS_GROUP, &group_params(0, 0, 1))
+                .0,
+            0
+        );
+        let group = world
+            .node
+            .classes
+            .channels
+            .group(world.client, handle)
+            .expect("allocated group");
+        allocated.push(group.id);
+    }
+    assert_eq!(allocated[0], 0);
+    assert_eq!(
+        allocated[(UVM_CE_HW_TSG_BASE - 1) as usize],
+        UVM_CE_HW_TSG_BASE - 1
+    );
+    assert_eq!(allocated[UVM_CE_HW_TSG_BASE as usize], UVM_CE_HW_TSG_END);
+    assert_eq!(
+        allocated[(UVM_CE_HW_TSG_BASE + 1) as usize],
+        UVM_CE_HW_TSG_END + 1
+    );
+    assert!(allocated
+        .iter()
+        .all(|id| !(UVM_CE_HW_TSG_BASE..UVM_CE_HW_TSG_END).contains(id)));
 }
