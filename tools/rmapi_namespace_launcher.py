@@ -12,8 +12,9 @@ namespace the command sees:
                              /dev/nvidia-modeset are bind-mounted from the Rust
                              UVM and modeset nodes (--uvm-node / --modeset-node)
                              when those nodes exist
-  /proc/driver/nvidia        a staged directory: params (ModifyDeviceFiles: 0)
-                             and gpus/<bdf>/
+  /proc/driver/nvidia        a staged directory: params (ModifyDeviceFiles: 0, or
+                             --modify-device-files 1) and gpus/<bdf>/
+  /dev/dri                   with --dri: nodes bound to the Rust DRM device
   /sys/module/<m>/initstate  left alone when the host has it, otherwise staged
 
 The bind mounts are a snapshot taken when the namespace starts: if the Rust
@@ -132,6 +133,8 @@ class Config:
     user: Optional[Tuple[int, int]]
     strace_out: Optional[str]
     command: List[str]
+    dri: bool = False
+    modify_device_files: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -147,6 +150,7 @@ class HostFacts:
     modprobe_exists: bool
     strace_path: Optional[str]
     env: Dict[str, str]
+    dri_nodes: Dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -214,9 +218,30 @@ def parse_chrdev_majors(proc_devices: str) -> Dict[str, int]:
     return majors
 
 
+def gather_dri_nodes() -> Dict[str, str]:
+    """Presentable /dev/dri nodes whose DRM device is bound to the Rust driver."""
+    out: Dict[str, str] = {}
+    drm = "/sys/class/drm"
+    try:
+        names = sorted(os.listdir(drm))
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join("/dev/dri", name)
+        try:
+            driver = os.path.basename(os.path.realpath(os.path.join(drm, name, "device", "driver")))
+        except OSError:
+            continue
+        if driver == "nvidia_rs" and os.path.exists(path):
+            out[name] = path
+    return out
+
+
 def gather_host_facts(config: Config) -> HostFacts:
     paths = [config.ctl_node, config.uvm_node, config.modeset_node, *config.gpu_nodes.values()]
     paths += ["/dev/" + name for name in GENERIC_NODES]
+    dri_nodes = gather_dri_nodes() if config.dri else {}
+    paths += list(dri_nodes.values())
     initstate = {}
     for module in MODULES:
         text = read_text("/sys/module/%s/initstate" % module)
@@ -232,6 +257,7 @@ def gather_host_facts(config: Config) -> HostFacts:
         modprobe_exists=os.path.lexists(MODPROBE),
         strace_path=shutil.which("strace"),
         env={name: os.environ[name] for name in REPORTED_ENV if name in os.environ},
+        dri_nodes=dri_nodes,
     )
 
 
@@ -239,16 +265,17 @@ def gather_host_facts(config: Config) -> HostFacts:
 # Plan construction (pure: depends only on Config and HostFacts)
 # ---------------------------------------------------------------------------
 
-def render_params(host_text: Optional[str]) -> str:
-    """Copy the host's key list and values, with ModifyDeviceFiles forced to 0."""
+def render_params(host_text: Optional[str], modify_device_files: int = 0) -> str:
+    """Copy the host's key list and values, with ModifyDeviceFiles replaced by the chosen value."""
     lines = (host_text if host_text is not None else FALLBACK_PARAMS).splitlines()
     out, seen = [], False
+    value = "ModifyDeviceFiles: %d" % modify_device_files
     for line in lines:
         if line.split(":", 1)[0] == "ModifyDeviceFiles":
-            line, seen = "ModifyDeviceFiles: 0", True
+            line, seen = value, True
         out.append(line)
     if not seen:
-        out.insert(0, "ModifyDeviceFiles: 0")
+        out.insert(0, value)
     return "\n".join(out) + "\n"
 
 
@@ -413,6 +440,17 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
                 "it, #172); without it vkEnumeratePhysicalDevices is expected to fail "
                 "(ERROR_INITIALIZATION_FAILED)." % config.modeset_node, status=SKIPPED))
 
+    if config.dri:
+        dri_stage = os.path.join(stage_dev, "dri")
+        steps.append(_mkdir(dri_stage))
+        if facts.dri_nodes:
+            for name, path in sorted(facts.dri_nodes.items()):
+                steps.extend(_bind_node(dri_stage, name, path, facts.nodes[path],
+                                       "Rust DRM node"))
+        else:
+            steps.append(Step("note", "/dev/dri is not presented: no /dev/dri node is bound "
+                                      "to nvidia_rs on the host", status=SKIPPED))
+
     steps.append(_mkdir(os.path.join(stage_dev, "char")))
     for name, minor in presented.items():
         steps.append(_symlink(os.path.join(stage_dev, "char", "%d:%d" % (NVIDIA_MAJOR, minor)),
@@ -437,7 +475,8 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
     steps.append(_mkdir(proc_nvidia))
     host_note = "copied from the host" if facts.params_text is not None else \
         "host file missing: only the four keys libcuda reads"
-    steps.append(_file(os.path.join(proc_nvidia, "params"), render_params(facts.params_text),
+    steps.append(_file(os.path.join(proc_nvidia, "params"),
+                       render_params(facts.params_text, config.modify_device_files),
                        0o444, "params with ModifyDeviceFiles: 0 (key list %s)" % host_note))
     steps.append(_mkdir(os.path.join(proc_nvidia, "gpus")))
     for minor, bdf in sorted(config.bdfs.items()):
@@ -732,7 +771,9 @@ def make_config(args: argparse.Namespace) -> Config:
     return Config(ctl_node=args.ctl_node, gpu_nodes=gpu_nodes, uvm_node=args.uvm_node,
                   modeset_node=args.modeset_node, bdfs=bdfs,
                   workdir=workdir, user=parse_user(args.user), strace_out=args.strace_out,
-                  command=list(args.command))
+                  command=list(args.command),
+                  dri=bool(getattr(args, "dri", False)),
+                  modify_device_files=int(getattr(args, "modify_device_files", 0)))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -761,6 +802,12 @@ def build_parser() -> argparse.ArgumentParser:
                              "be openable by it")
     parser.add_argument("--strace-out", metavar="FILE",
                         help="wrap the command in strace -f (node-related syscalls) writing FILE")
+    parser.add_argument("--dri", action="store_true",
+                        help="also present /dev/dri nodes bound to the Rust driver "
+                             "(for DRM render-node userspace such as vulkan_smoke)")
+    parser.add_argument("--modify-device-files", type=int, choices=(0, 1), default=0,
+                        help="value staged into /proc/driver/nvidia/params "
+                             "ModifyDeviceFiles (default 0)")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the plan and change nothing")
     parser.add_argument("--json", action="store_true", help="with --dry-run: print JSON")
