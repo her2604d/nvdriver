@@ -60,9 +60,9 @@ FATAL_TAINT_BITS = frozenset({4, 5, 7, 14})
 P106_BDFS = ("0000:01:00.0", "0000:02:00.0", "0000:04:00.0")
 
 # SIGTERM is turned into SystemExit so run_cmd and cmd_three_card kill their
-# session-isolated child groups. Around child spawn + registration the exit is
-# deferred so a child created by Popen cannot escape cleanup before it is
-# recorded; the pending signal is then raised from a point that can see it.
+# session-isolated child groups. Around child spawn + registration SIGTERM and
+# Ctrl-C are deferred so a child created by Popen cannot escape cleanup before it
+# is recorded; a pending signal is raised when the outermost window closes.
 _TERM_SIGNAL = None
 _TERM_DEFERRED = 0
 
@@ -72,7 +72,11 @@ def _on_sigterm(signum, _frame):
     if _TERM_DEFERRED:
         _TERM_SIGNAL = signum
         return
-    raise SystemExit(128 + signum)
+    raise _signal_exit(signum)
+
+
+def _signal_exit(signum) -> BaseException:
+    return KeyboardInterrupt() if signum == signal.SIGINT else SystemExit(128 + signum)
 
 
 class _DeferSigterm:
@@ -83,6 +87,8 @@ class _DeferSigterm:
     def __exit__(self, *_exc):
         global _TERM_DEFERRED
         _TERM_DEFERRED -= 1
+        if not _TERM_DEFERRED:
+            raise_pending_sigterm()
         return False
 
 
@@ -94,7 +100,7 @@ def raise_pending_sigterm() -> None:
     global _TERM_SIGNAL
     if _TERM_SIGNAL is not None:
         signum, _TERM_SIGNAL = _TERM_SIGNAL, None
-        raise SystemExit(128 + signum)
+        raise _signal_exit(signum)
 
 
 def bench_release_timeout(timeout: int, open_timeout: int, cards: int) -> int:
@@ -353,30 +359,33 @@ def _decode_output(value) -> str:
 
 def run_cmd(cmd: list[str], timeout: int, cwd: Path = ROOT, env: dict | None = None) -> dict:
     started = time.time()
+    proc = None
     try:
         # Own process group: on timeout the whole group must die, not just the
         # direct child (cargo/shell children would keep running and writing).
         with defer_sigterm():
             proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     text=True, env=env, start_new_session=True)
-            raise_pending_sigterm()
     except OSError as exc:
         return {"command": cmd, "rc": None, "stdout": "", "stderr": f"{type(exc).__name__}: {exc}",
                 "timed_out": False, "seconds": round(time.time() - started, 1)}
-    except BaseException:
-        # A pending SIGTERM surfaced right after Popen: reap the session child
-        # before propagating the exit.
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            proc.communicate(timeout=10)
-        except Exception:
-            proc.kill()
+    except BaseException as exc:
+        # A pending signal surfaced right after Popen: reap the session child, then
+        # report Ctrl-C like one during the run (rc=130) and propagate any other exit.
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=10)
+            except Exception:
+                proc.kill()
+        if isinstance(exc, KeyboardInterrupt):
+            return {"command": cmd, "rc": 130, "stdout": "", "stderr": "", "timed_out": False,
+                    "interrupted": True, "seconds": round(time.time() - started, 1)}
         raise
     try:
-        raise_pending_sigterm()
         stdout, stderr = proc.communicate(timeout=timeout)
         return {"command": cmd, "rc": proc.returncode, "stdout": stdout or "",
                 "stderr": stderr or "", "timed_out": False,
@@ -894,14 +903,13 @@ def cmd_three_card(args) -> int:
             log = log_path.open("w", encoding="utf-8")
             started = time.time()
             try:
-                # Register the child in `procs` before a deferred SIGTERM can
+                # Register the child in `procs` before a deferred signal can
                 # exit: the finally cleanup must see every spawned pid.
                 with defer_sigterm():
                     proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                             start_new_session=True)
                     procs.append((bdf, proc, log))
                     entry["pid"] = proc.pid
-                    raise_pending_sigterm()
             except OSError as exc:
                 log.close()
                 entry["error"] = f"cannot start launcher: {type(exc).__name__}: {exc}"
@@ -1174,15 +1182,31 @@ def self_test() -> int:
         # Deferred SIGTERM: remembered inside the spawn window, raised after.
         global _TERM_SIGNAL, _TERM_DEFERRED
         _TERM_SIGNAL, _TERM_DEFERRED = None, 0
-        with defer_sigterm():
-            _on_sigterm(signal.SIGTERM, None)
-            check(_TERM_SIGNAL == signal.SIGTERM, "SIGTERM must be deferred inside window")
+        window = defer_sigterm()
+        window.__enter__()
+        _on_sigterm(signal.SIGTERM, None)
+        check(_TERM_SIGNAL == signal.SIGTERM, "SIGTERM must be deferred inside window")
         try:
-            raise_pending_sigterm()
-            check(False, "pending SIGTERM must raise")
+            window.__exit__(None, None, None)
+            check(False, "pending SIGTERM must raise when the window closes")
         except SystemExit as exc:
             check(exc.code == 128 + signal.SIGTERM, exc.code)
         check(_TERM_SIGNAL is None, "pending SIGTERM must be cleared")
+        # Ctrl-C while the child is being spawned: the child is reaped, rc=130.
+        spawned = []
+        real_popen = subprocess.Popen
+
+        def popen_then_interrupt(*popen_args, **popen_kwargs):
+            spawned.append(real_popen(*popen_args, **popen_kwargs))
+            _on_sigterm(signal.SIGINT, None)
+            return spawned[-1]
+        subprocess.Popen = popen_then_interrupt
+        try:
+            stopped = run_cmd(["sleep", "30"], timeout=20, cwd=Path(tmp))
+        finally:
+            subprocess.Popen = real_popen
+        check(stopped["rc"] == 130 and stopped.get("interrupted") is True, stopped)
+        check(spawned[0].poll() == -signal.SIGKILL, "interrupted child must be reaped")
     print(f"PASS p106_hw_suite self-test ({checks} checks)")
     return 0
 
@@ -1251,6 +1275,7 @@ def main(argv: list[str] | None = None) -> int:
     # Turn SIGTERM into SystemExit so run_cmd and cmd_three_card kill their
     # session-isolated child groups instead of leaving them running on the GPU.
     signal.signal(signal.SIGTERM, _on_sigterm)
+    signal.signal(signal.SIGINT, _on_sigterm)
     return args.func(args)
 
 

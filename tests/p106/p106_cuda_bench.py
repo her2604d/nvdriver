@@ -189,7 +189,8 @@ def main(argv: list[str] | None = None) -> int:
 
     out = sys.stderr if args.json else sys.stdout
     T0 = time.time()
-    result: dict = {"passed": False, "stage": STAGE}
+    result: dict = {"passed": False, "stage": STAGE, "d2d_verified": False, "memset_verified": False,
+                    "fma_nonzero": False, "fma_finite": False}
     if not 1 <= args.release_timeout <= 3600:
         raise SystemExit("--release-timeout must be in 1..=3600")
     if args.runs < 1:
@@ -268,6 +269,8 @@ def main(argv: list[str] | None = None) -> int:
         advisory(f"[p106-bench] device={result['device']} cc={result.get('cc_major')}.{result.get('cc_minor')} "
                  f"sm={result.get('sm_count')} vram={result['total_mib']}MiB", out)
 
+        # Bound first: the cleanup below must be able to destroy any created context.
+        ctx_destroy = bind(cuda, "cuCtxDestroy_v2", C.c_int, [C.c_void_p])
         ck(bind(cuda, "cuCtxCreate_v2", C.c_int, [C.POINTER(C.c_void_p), C.c_uint, C.c_int])(
             C.byref(ctx), 0, dev), "cuCtxCreate_v2")
         ctx_created = True
@@ -294,8 +297,6 @@ def main(argv: list[str] | None = None) -> int:
             C.c_void_p, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint, C.c_uint,
             C.c_void_p, C.POINTER(C.c_void_p), C.c_void_p])
 
-        ctx_destroy = bind(cuda, "cuCtxDestroy_v2", C.c_int, [C.c_void_p])
-
         stage("alloc", out)
         ck(alloc(C.byref(a), size), "alloc a")
         held["a"] = True
@@ -303,8 +304,9 @@ def main(argv: list[str] | None = None) -> int:
         held["b"] = True
 
         def timed(fn, prepare, verify):
+            # The first failed verification stops all further GPU work, also so that a
+            # three-card runner sees this launcher exit instead of a live failed card.
             samples = []
-            ok = True
             for _ in range(args.runs):
                 prepare()
                 ck(sync(), "sync prepare")
@@ -312,8 +314,9 @@ def main(argv: list[str] | None = None) -> int:
                 fn()
                 ck(sync(), "sync")
                 samples.append(time.perf_counter() - t)
-                ok = verify() and ok
-            return samples, ok
+                if not verify():
+                    raise RuntimeError(f"verification failed: {STAGE}")
+            return samples
 
         # D2D copy + correctness: dst is poisoned before every timed sample and
         # the copied head and tail are verified after it, outside the measured
@@ -334,27 +337,29 @@ def main(argv: list[str] | None = None) -> int:
             tail_ok = all(v == 0x5A for v in sample_tail)
             return head_ok and tail_ok
 
-        d2d_samples, d2d_ok = timed(lambda: ck(d2d(b, a, size), "d2d copy"),
-                                    d2d_prepare, d2d_verify)
+        d2d_samples = timed(lambda: ck(d2d(b, a, size), "d2d copy"),
+                            d2d_prepare, d2d_verify)
         result["d2d_samples_gbps"] = [round(size / s / 1e9, 3) for s in d2d_samples]
         result["d2d_gbps"] = round(statistics.median(size / s for s in d2d_samples) / 1e9, 3)
-        result["d2d_verified"] = d2d_ok
+        result["d2d_verified"] = True
 
         stage("memset", out)
         sample2 = (C.c_ubyte * 4096)()
+        poison = (C.c_ubyte * 4096)()
 
         def memset_prepare():
-            ck(mset(a, 0, size), "memset clear")
+            # Not with cuMemsetD8 itself: a memset that stops writing must not pass on old data.
+            ck(h2d(a, poison, len(poison)), "h2d memset poison")
 
         def memset_verify():
             ck(d2h(sample2, a, len(sample2)), "d2h memset check")
             return all(v == 0x22 for v in sample2)
 
-        memset_samples, memset_ok = timed(lambda: ck(mset(a, 0x22, size), "memset"),
-                                          memset_prepare, memset_verify)
+        memset_samples = timed(lambda: ck(mset(a, 0x22, size), "memset"),
+                               memset_prepare, memset_verify)
         result["memset_samples_gbps"] = [round(size / s / 1e9, 3) for s in memset_samples]
         result["memset_gbps"] = round(statistics.median(size / s for s in memset_samples) / 1e9, 3)
-        result["memset_verified"] = memset_ok
+        result["memset_verified"] = True
 
         stage("fma", out)
         mod = C.c_void_p()
@@ -374,7 +379,6 @@ def main(argv: list[str] | None = None) -> int:
         launched = args.blocks * args.threads
         checked = min(4096, launched)
         host_out = (C.c_float * checked)()
-        fma_flags = {"nonzero": True, "finite": True}
 
         def fma_prepare():
             ck(mset(a, 0, 4 * launched), "clear fma output")
@@ -383,30 +387,18 @@ def main(argv: list[str] | None = None) -> int:
             ck(d2h(host_out, a, C.sizeof(host_out)), "d2h fma output")
             nonzero = all(v != 0.0 for v in host_out)
             finite = all(v == v and abs(v) != float("inf") for v in host_out)
-            fma_flags["nonzero"] &= nonzero
-            fma_flags["finite"] &= finite
+            result["fma_nonzero"], result["fma_finite"] = nonzero, finite
             return nonzero and finite
 
         fma_prepare()
         ck(sync(), "sync prepare fma")
         run_fma()
         ck(sync(), "sync warmup fma")
-        fma_samples, _ = timed(run_fma, fma_prepare, fma_verify)
+        fma_samples = timed(run_fma, fma_prepare, fma_verify)
         flops = launched * args.iters * 8 * 2
         result["fma_samples_tflops"] = [round(flops / s / 1e12, 3) for s in fma_samples]
         result["fma_tflops"] = round(statistics.median(flops / s for s in fma_samples) / 1e12, 3)
         result["fma_checked"] = checked
-        result["fma_nonzero"] = fma_flags["nonzero"]
-        result["fma_finite"] = fma_flags["finite"]
-        # A verification failure must stop the three-card session before the
-        # release hold: the runner checks launcher liveness, so a live failed
-        # card would otherwise allow the next card to open.
-        failed_checks = [name for name, ok in (
-            ("d2d", d2d_ok), ("memset", memset_ok),
-            ("fma_nonzero", fma_flags["nonzero"]), ("fma_finite", fma_flags["finite"]),
-        ) if not ok]
-        if failed_checks:
-            raise RuntimeError("verification failed: " + ", ".join(failed_checks))
         if args.release_file:
             # Hold the live CUDA context for the three-card overlap check: the
             # runner writes this file only after every card reported ready and
@@ -414,9 +406,9 @@ def main(argv: list[str] | None = None) -> int:
             # mistaken for a concurrent open. Bounded; a missing release fails.
             stage("release-wait", out)
             release = Path(args.release_file)
-            deadline = time.time() + args.release_timeout
+            deadline = time.monotonic() + args.release_timeout
             while not release.exists():
-                if time.time() >= deadline:
+                if time.monotonic() >= deadline:
                     raise RuntimeError(
                         f"release file {release} not seen within {args.release_timeout}s")
                 time.sleep(0.05)
@@ -459,7 +451,8 @@ def main(argv: list[str] | None = None) -> int:
     result["runs"] = args.runs
     result["size_mib"] = args.size_mib
     result["iters"] = args.iters
-    result["stage"] = "done"
+    if failure is None:
+        result["stage"] = "done"
     advisory(f"[p106-bench] device={result.get('device')} D2D={result.get('d2d_gbps')} GB/s "
              f"memset={result.get('memset_gbps')} GB/s FMA={result.get('fma_tflops')} TFLOP/s "
              f"passed={result['passed']}" + (f" error={failure}" if failure else ""), out)
