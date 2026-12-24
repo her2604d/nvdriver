@@ -28,6 +28,102 @@
   },
   {
    "section": "data",
+   "id": "data:layout.fmc.boot_gsp_rm_params",
+   "text": "`layout.fmc.boot_gsp_rm_params`: 0 -> 64",
+   "blocking": false,
+   "detail": "",
+   "evidence": "c9fdedbca3f293e6"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fmc.bytes",
+   "text": "`layout.fmc.bytes`: 0 -> 256",
+   "blocking": false,
+   "detail": "",
+   "evidence": "dad4bcc557fb2e68"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fmc.gsp_rm_mem_params",
+   "text": "`layout.fmc.gsp_rm_mem_params`: 0 -> 192",
+   "blocking": false,
+   "detail": "",
+   "evidence": "0de2df740b3dec3e"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fmc.gsp_rm_params",
+   "text": "`layout.fmc.gsp_rm_params`: 0 -> 128",
+   "blocking": false,
+   "detail": "",
+   "evidence": "470a24dbeec45c22"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fmc.gsp_tdisp_params",
+   "text": "`layout.fmc.gsp_tdisp_params`: 0 -> 248",
+   "blocking": false,
+   "detail": "",
+   "evidence": "c81f576a80e18044"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.libos2_min_mb",
+   "text": "`layout.fw_heap.libos2_min_mb`: 64 -> 28",
+   "blocking": false,
+   "detail": "",
+   "evidence": "1db7070abcb2642d"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.libos3_baremetal_max_mb",
+   "text": "`layout.fw_heap.libos3_baremetal_max_mb`: 280 -> 265",
+   "blocking": false,
+   "detail": "",
+   "evidence": "87089ba7ae5ae794"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.libos3_baremetal_min_mb",
+   "text": "`layout.fw_heap.libos3_baremetal_min_mb`: 88 -> 37",
+   "blocking": false,
+   "detail": "",
+   "evidence": "faa2852f44842530"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.os_size_libos3_baremetal",
+   "text": "`layout.fw_heap.os_size_libos3_baremetal`: 23068672 -> 7340032",
+   "blocking": false,
+   "detail": "",
+   "evidence": "5c7b3fbc918d2cde"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.ucode_reclaim_ga10x",
+   "text": "`layout.fw_heap.ucode_reclaim_ga10x`: 0 -> 57671680",
+   "blocking": false,
+   "detail": "",
+   "evidence": "e248af217649d571"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.ucode_reclaim_tu10x",
+   "text": "`layout.fw_heap.ucode_reclaim_tu10x`: 0 -> 7340032",
+   "blocking": false,
+   "detail": "",
+   "evidence": "354f34ee0bbba105"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.oom_report_bytes",
+   "text": "`layout.oom_report_bytes`: 0 -> 16384",
+   "blocking": false,
+   "detail": "",
+   "evidence": "b9d6730298ee7146"
+  },
+  {
+   "section": "data",
    "id": "data:layout.queue.status_queue_bytes",
    "text": "`layout.queue.status_queue_bytes`: 262144 -> 524288",
    "blocking": false,

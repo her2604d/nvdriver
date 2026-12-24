@@ -186,6 +186,9 @@ int ioctl(int fd, unsigned long req, ...) {
                 /* A zero paramsSize lets RM choose the class's fixed layout. */
                 if (class == 0x05 || class == 0x79)
                     l = RM_ALLOC_EVENT_PARAMS;
+                /* CUDA 580 sends NV_MEMORY_ALLOCATION_PARAMS this way. */
+                else if (class == 0x40 && size == 48)
+                    l = 128;
             }
             if (pptr != 0)
                 req_plen = l;

@@ -141,11 +141,15 @@ pub(crate) const SPARSE_PTE: u64 = 0x8;
 struct VasPageList {
     root: u64,
     pages: crate::kernel_vec::KernelVec<u64>,
+    /// Tables nothing points to any more, still allocated until the GPU's TLB has dropped them
+    /// ([`Ga10xMem::retire_detached_tables`]).
+    detached: crate::kernel_vec::KernelVec<u64>,
 }
 
 impl VasPageList {
     fn clear_and_deactivate(&mut self) {
         self.pages.clear_and_free();
+        self.detached.clear_and_free();
         self.root = 0;
     }
 }
@@ -464,6 +468,7 @@ impl Ga10xMem {
             if entry.root == 0 {
                 entry.root = root;
                 entry.pages = pages;
+                entry.detached = crate::kernel_vec::KernelVec::new();
                 return Ok(());
             }
         }
@@ -471,7 +476,15 @@ impl Ga10xMem {
             pages.clear_and_free();
             return Err(ENOMEM);
         }
-        if self.vas_pages.push(VasPageList { root, pages }).is_none() {
+        if self
+            .vas_pages
+            .push(VasPageList {
+                root,
+                pages,
+                detached: crate::kernel_vec::KernelVec::new(),
+            })
+            .is_none()
+        {
             return Err(ENOMEM);
         }
         Ok(())
@@ -545,6 +558,14 @@ impl Ga10xMem {
     #[cfg(test)]
     pub(crate) fn test_tracked_vas_count(&self) -> usize {
         self.vas_pages.iter().filter(|e| e.root != 0).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_detached_count(&self, root: u64) -> Option<usize> {
+        self.vas_pages
+            .iter()
+            .find(|e| e.root == root)
+            .map(|e| e.detached.len())
     }
 
     #[cfg(test)]
@@ -2460,6 +2481,61 @@ impl Ga10xMem {
         Ok(page)
     }
 
+    /// Whether `page` is one of the tables in `root`'s list.
+    fn vas_page_tracked(&self, root: u64, page: u64) -> bool {
+        self.vas_pages
+            .iter()
+            .any(|e| root != 0 && e.root == root && e.pages.iter().any(|&p| p == page))
+    }
+
+    /// Room in `root`'s detached tables for `n` more, so that [`Self::detach_vas_page`] cannot fail. `false` when
+    /// `root` has no list or the room cannot be had.
+    fn reserve_detached(&mut self, root: u64, n: usize) -> bool {
+        self.vas_pages
+            .iter_mut()
+            .find(|e| root != 0 && e.root == root)
+            .is_some_and(|e| e.detached.reserve(n))
+    }
+
+    /// Moves the table `page`, which nothing points to any more, from `root`'s list to its detached tables: it stays
+    /// allocated until [`Self::retire_detached_tables`]. `false`, with nothing changed, when it is not in that list or
+    /// there is no room (see [`Self::reserve_detached`]).
+    #[inline(never)]
+    fn detach_vas_page(&mut self, root: u64, page: u64) -> bool {
+        let Some(entry) = self.vas_pages.iter_mut().find(|e| root != 0 && e.root == root) else {
+            return false;
+        };
+        let Some(i) = entry.pages.iter().rposition(|&p| p == page) else {
+            return false;
+        };
+        if !entry.detached.reserve(1) {
+            return false;
+        }
+        let pages = entry.pages.as_mut_slice();
+        pages[i] = pages[pages.len() - 1];
+        entry.pages.pop();
+        let _ = entry.detached.push(page);
+        true
+    }
+
+    /// Settles the tables [`Self::unsparsify_range`] detached from `root`, after its caller flushed FB and invalidated
+    /// the TLB (`invalidated`: both succeeded). Then every detached table of `root` is freed: the invalidation also drops
+    /// any reference an earlier failed one left. Otherwise the GPU may still hold their addresses, so they stay detached
+    /// until a later call here that follows a successful invalidation (a sparse free or unmap; DMA map and unmap
+    /// through `sync_dma_vas` invalidate without calling this), or until the VA space is freed (`vas_release`).
+    #[inline(never)]
+    pub fn retire_detached_tables(&mut self, root: u64, invalidated: bool) {
+        if !invalidated {
+            return;
+        }
+        let Some(idx) = self.vas_pages.iter().position(|e| root != 0 && e.root == root) else {
+            return;
+        };
+        while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
+            self.free(page, 0x1000);
+        }
+    }
+
     /// A zeroed table for `root`, recorded in its list. It comes from [`Self::pt_window`] while that has a free page,
     /// else from the rest of the area: on a card whose BAR1 does not reach the area, a table outside the window is
     /// read and written through the BAR0 window, which costs several register accesses for each entry.
@@ -2486,18 +2562,23 @@ impl Ga10xMem {
         let Some(idx) = self.vas_pages.iter().position(|e| e.root == root) else {
             return false;
         };
-        let mut pages = {
+        let (mut pages, mut detached) = {
             let slot = &mut self.vas_pages.as_mut_slice()[idx];
             slot.root = 0;
-            core::mem::replace(&mut slot.pages, crate::kernel_vec::KernelVec::new())
+            (
+                core::mem::replace(&mut slot.pages, crate::kernel_vec::KernelVec::new()),
+                core::mem::replace(&mut slot.detached, crate::kernel_vec::KernelVec::new()),
+            )
         };
-        for i in (0..pages.len()).rev() {
-            let pa = pages.as_slice()[i];
-            if pa >= self.int_floor && pa < self.int_top {
-                self.free(pa, 0x1000);
+        for list in [&mut pages, &mut detached] {
+            for i in (0..list.len()).rev() {
+                let pa = list.as_slice()[i];
+                if pa >= self.int_floor && pa < self.int_top {
+                    self.free(pa, 0x1000);
+                }
             }
+            list.clear_and_free();
         }
-        pages.clear_and_free();
         if self.vas_pages.iter().all(|e| e.root == 0) {
             self.vas_pages.clear();
         }
@@ -3246,6 +3327,15 @@ impl Ga10xMem {
             } else {
                 self.pde_target(pd1_e)
             };
+            // A whole region under a PD0 table of `root`'s is left with nothing in it: its tables are detached (freed
+            // once the caller has invalidated the TLB, `retire_detached_tables`) and the 512 MiB entry cleared, so the next
+            // reservation over it is one write (stock releases a table that holds nothing, `_mmuWalkPdeRelease`; stock
+            // divergence SD-108).
+            let release = region == 0x2000_0000
+                && pd1_e != SPARSE_PDE
+                && pd0.is_some_and(|t| self.vas_page_tracked(root, t));
+            let mut all_released = true;
+            let region_start = cur_va;
             let region_end = cur_va + region;
             while cur_va < region_end {
                 let step = (region_end - cur_va).min(0x20_0000 - (cur_va & 0x1f_ffff));
@@ -3255,12 +3345,48 @@ impl Ga10xMem {
                     let (low, high) = slots.get(self, pd0, idx, ahead);
                     (pd0 + idx * 16, low, high)
                 });
-                self.unsparsify_slot(root, slot, cur_va, step)?;
+                let released = release && slot.is_some_and(|(entry, low, high)| self.release_slot(root, entry, low, high));
+                if !released {
+                    all_released = false;
+                    self.unsparsify_slot(root, slot, cur_va, step)?;
+                }
                 cur_va += step;
                 rem -= step;
             }
+            if release && all_released && let Some(table) = pd0 && self.reserve_detached(root, 1) {
+                self.wr64(pd1 + pd1_idx * 8, 0);
+                self.invalidate_pd0_cache_va(root, region_start);
+                self.detach_vas_page(root, table);
+            }
         }
         Ok(())
+    }
+
+    /// Clears the PD0 entry at `entry` (words `low`, `high`) of a whole 2 MiB slot being freed, and detaches the page
+    /// tables it points to ([`Self::detach_vas_page`]). `false`, with nothing changed, when one of them is not a table of
+    /// `root`'s or there is no room to detach them.
+    #[inline(never)]
+    fn release_slot(&mut self, root: u64, entry: u64, low: u64, high: u64) -> bool {
+        // a 2 MiB page or a sparse entry points to no table
+        let big = self.pde_target(low);
+        let small = self.pde_target(high);
+        if big.is_some_and(|t| !self.vas_page_tracked(root, t))
+            || small.is_some_and(|t| !self.vas_page_tracked(root, t))
+            || !self.reserve_detached(root, usize::from(big.is_some()) + usize::from(small.is_some()))
+        {
+            return false;
+        }
+        if low != 0 {
+            self.wr64(entry, 0);
+        }
+        if high != 0 {
+            self.wr64(entry + 8, 0);
+        }
+        // a table is zeroed again when it is next allocated
+        for t in [big, small].into_iter().flatten() {
+            self.detach_vas_page(root, t);
+        }
+        true
     }
 
     /// [`Self::unsparsify_range`] for `[va, va + len)` inside one 2 MiB slot: `slot` is its PD0 entry's address and its
@@ -4058,6 +4184,203 @@ mod tests {
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
         assert!(sys_pool.close());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn unsparsify_range_frees_the_tables_of_a_whole_region_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        // A page in slot 0 that was unmapped again and a page still mapped in slot 7 leave a PD0 table and two
+        // Small-PTs, so the reservation over the whole 512 MiB region goes slot by slot.
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + 0x5000, 0x2000_0000, false).unwrap();
+        mem.map4k(root, base + (7 << 21), 0x2000_1000, false).unwrap();
+        mem.unmap4k_range(root, base + 0x5000, 1).unwrap();
+        let pd1 = mem.find_pd1(root, base).unwrap();
+        let pd1_off = ((base >> 29) & 0x1ff) * 8;
+        let pd0 = mem.pde_target(mem.rd64(pd1 + pd1_off)).unwrap();
+        let tables = mem.test_vas_page_count(root).unwrap();
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.test_vas_page_count(root), Some(tables));
+        let used = mem.int_used;
+
+        // Freeing it detaches the PD0 table and both Small-PTs and clears the 512 MiB entry; the tables stay allocated
+        // until the TLB has dropped them.
+        mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(pd1 + pd1_off), 0);
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 3));
+        assert_eq!(mem.test_detached_count(root), Some(3));
+        assert_eq!(mem.int_used, used);
+        assert!(!mem.vas_page_tracked(root, pd0));
+        mem.retire_detached_tables(root, true);
+        assert_eq!(mem.test_detached_count(root), Some(0));
+        assert_eq!(mem.int_used, used - 3 * 0x1000);
+        assert_eq!(mem.find_pd0(root, base), None);
+        for va in [base + 0x5000, base + (7 << 21), base + 0x1fff_f000] {
+            assert_eq!(mem.probe4k(root, va).1, 0, "{va:#x}");
+        }
+
+        // The next reservation over the region is the 512 MiB entry alone.
+        test_reset_pt_counters();
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(pd1 + pd1_off), SPARSE_PDE);
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 3));
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn retire_detached_tables_waits_for_an_invalidation_that_succeeds_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + 0x5000, 0x2000_0000, false).unwrap();
+        mem.unmap4k_range(root, base + 0x5000, 1).unwrap();
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        let tables = mem.test_vas_page_count(root).unwrap();
+        let used = mem.int_used;
+        mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.test_detached_count(root), Some(2));
+
+        // A failed invalidation keeps them detached and allocated; a later one that succeeds frees them.
+        mem.retire_detached_tables(root, false);
+        assert_eq!(mem.test_detached_count(root), Some(2));
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 2));
+        assert_eq!(mem.int_used, used);
+        mem.retire_detached_tables(root, true);
+        assert_eq!(mem.test_detached_count(root), Some(0));
+        assert_eq!(mem.int_used, used - 2 * 0x1000);
+
+        // Tables still detached when the VA space goes are freed with it: the next region's PD0 table and Small-PT.
+        let next = base + 0x2000_0000;
+        mem.map4k(root, next + 0x5000, 0x2000_0000, false).unwrap();
+        mem.unmap4k_range(root, next + 0x5000, 1).unwrap();
+        mem.sparsify_range(root, next, 0x2000_0000).unwrap();
+        mem.unsparsify_range(root, next, 0x2000_0000).unwrap();
+        assert_eq!(mem.test_detached_count(root), Some(2));
+        let before = mem.int_used;
+        let all = mem.test_vas_page_count(root).unwrap() + 2;
+        assert!(mem.free_tracked_vas_pages(root));
+        assert_eq!(mem.int_used, before - all as u64 * 0x1000);
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn unsparsify_range_keeps_a_table_it_does_not_track_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        // The PD1 table exists (a page in the next region), and the region's PD0 table is a page outside `root`'s list.
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + 0x2000_0000, 0x2000_0000, false).unwrap();
+        let pd1 = mem.find_pd1(root, base).unwrap();
+        let pd1_off = ((base >> 29) & 0x1ff) * 8;
+        let foreign = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.wr64(pd1 + pd1_off, pde_vid(foreign));
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(foreign), SPARSE_PDE);
+        let tables = mem.test_vas_page_count(root).unwrap();
+
+        // Its slots are cleared, and the table and the entry pointing to it stay.
+        mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(pd1 + pd1_off), pde_vid(foreign));
+        for i in 0..256u64 {
+            assert_eq!((mem.rd64(foreign + i * 16), mem.rd64(foreign + i * 16 + 8)), (0, 0), "slot {i}");
+        }
+        assert_eq!(mem.test_vas_page_count(root), Some(tables));
+        mem.free(foreign, 0x1000);
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn unsparsify_range_keeps_a_region_with_a_foreign_page_table_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        // Slot 0 has a Small-PT of `root`'s; slot 3 points to a page table outside `root`'s list.
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + 0x5000, 0x2000_0000, false).unwrap();
+        let pd1 = mem.find_pd1(root, base).unwrap();
+        let pd1_off = ((base >> 29) & 0x1ff) * 8;
+        let pd0_e = mem.rd64(pd1 + pd1_off);
+        let pd0 = mem.pde_target(pd0_e).unwrap();
+        let foreign = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.wr64(pd0 + 3 * 16 + 8, pde_vid(foreign));
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        let tables = mem.test_vas_page_count(root).unwrap();
+
+        // Slot 0's Small-PT is freed; slot 3 keeps its table, so the PD0 table and the 512 MiB entry stay.
+        mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(pd1 + pd1_off), pd0_e);
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 1));
+        assert_eq!((mem.rd64(pd0), mem.rd64(pd0 + 8)), (0, 0), "slot 0");
+        assert_eq!(mem.rd64(pd0 + 3 * 16 + 8), pde_vid(foreign), "slot 3");
+        for va in [base + 0x5000, base + (3 << 21) + 0x1000, base + (9 << 21)] {
+            assert_eq!(mem.probe4k(root, va).1, 0, "{va:#x}");
+        }
+        mem.free(foreign, 0x1000);
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 

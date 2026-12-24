@@ -5427,6 +5427,7 @@ pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<
 }
 
 /// Adapts fallible input to the shared PROM parsers and discards any parse that used a stand-in.
+/// Nothing is read after the first failure.
 #[derive(Default)]
 struct PromReadStatus {
     failed: bool,
@@ -5435,10 +5436,9 @@ struct PromReadStatus {
 impl PromReadStatus {
     fn reader(&mut self, mut read: impl FnMut(u64) -> Option<u32>) -> impl FnMut(u64) -> u32 {
         move |addr| {
-            read(addr).unwrap_or_else(|| {
-                self.failed = true;
-                0
-            })
+            let word = if self.failed { None } else { read(addr) };
+            self.failed = word.is_none();
+            word.unwrap_or(0)
         }
     }
 
@@ -8219,6 +8219,22 @@ mod tests {
         ] {
             assert_eq!(read_prom_vbios_fan_cooler_built(prom_reader(&prom)), None);
         }
+    }
+
+    #[test]
+    fn prom_read_status_reads_nothing_after_the_first_failure() {
+        let mut asked = 0;
+        let mut status = PromReadStatus::default();
+        let words = [0, 4, 8, 0].map(status.reader(|addr| {
+            asked += 1;
+            (addr != 4).then_some(7)
+        }));
+        assert_eq!((words, asked), ([7, 0, 0, 0], 2));
+        assert_eq!(status.finish(Some(())), None);
+
+        let mut status = PromReadStatus::default();
+        assert_eq!([0, 8].map(status.reader(|_| Some(7))), [7, 7]);
+        assert_eq!(status.finish(Some(())), Some(()));
     }
 
     #[test]

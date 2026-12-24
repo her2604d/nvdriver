@@ -54,7 +54,7 @@ class CheckAllPrerequisiteTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("{all|memory|legacy|", result.stderr)
-        self.assertIn("|pte-policy|bar2}", result.stderr)
+        self.assertIn("|pte-policy|bar2|mclk}", result.stderr)
 
 
 if __name__ == "__main__":

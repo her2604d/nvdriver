@@ -25,6 +25,7 @@ use crate::kernel_vec::{AutoKernelVec, KernelVec};
 
 unsafe extern "C" {
     fn nv_rs_rmapi_gp104_ce_config(gpu: u32, value: *mut u32) -> bool;
+    fn nv_rs_rmapi_os_alloc_gtt(gpu_id: u32, count: u64, token: *mut u64) -> u32;
     fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,
@@ -55,6 +56,7 @@ unsafe extern "C" {
         token: u64,
         page_index: u64,
         caching: u32,
+        area_size: u64,
     ) -> u32;
     fn nv_rs_rmapi_os_map_register(
         gpu_id: u32,
@@ -547,6 +549,15 @@ impl OsMemory for KernelOs {
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)
     }
 
+    fn alloc_gtt_pages(&mut self, gpu: u32, count: u64) -> Result<OsToken, NvStatus> {
+        let mut token = 0;
+        // SAFETY: the out pointer is a live local; the caller holds the node mutex.
+        match unsafe { nv_rs_rmapi_os_alloc_gtt(gpu, count, &mut token) } {
+            0 => Ok(token),
+            error => Err(NvStatus(error)),
+        }
+    }
+
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
     /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
     /// On x86, cache type 1 (uncached) gets an uncached (`UC-`) kernel mapping
@@ -655,6 +666,7 @@ impl OsMemory for KernelOs {
                 context.pages,
                 context.page_index,
                 context.caching,
+                context.area_size,
             )
         })
     }
@@ -1863,6 +1875,7 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_alloc(
     page_index: u64,
     protection: u32,
     caching: u32,
+    area_size: u64,
 ) -> i32 {
     insert_file_map(|slots| {
         FileMappingLedger::insert_alloc(
@@ -1872,6 +1885,7 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_alloc(
             page_index,
             protection,
             caching,
+            area_size,
         )
     })
 }

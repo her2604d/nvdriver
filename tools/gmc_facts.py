@@ -113,6 +113,10 @@ FACTS = {
     "args.rmStateMonitorBufferArgs": "offsetof(GSP_ARGUMENTS_CACHED, rmStateMonitorBufferArgs)",
     "args.bindataArgs": "offsetof(GSP_ARGUMENTS_CACHED, bindataArgs)",
     "args.vbiosOverrideArgs": "offsetof(GSP_ARGUMENTS_CACHED, vbiosOverrideArgs)",
+    # ctxswDumpArgs follows vbiosOverrideArgs in the releases that have it (620 and later). The member is not in 615,
+    # where `offsetof` would not compile; this is where it starts, and a release without it has
+    # `args.ctxswDumpArgs + 16 > args.sizeof` (`tools/bootdump_diff.py` tests exactly that).
+    "args.ctxswDumpArgs": "offsetof(GSP_ARGUMENTS_CACHED, vbiosOverrideArgs) + sizeof(((GSP_ARGUMENTS_CACHED *)0)->vbiosOverrideArgs)",
     "GSP_ARGUMENTS_MAGIC_VALUE": "GSP_ARGUMENTS_MAGIC_VALUE",
     "GSP_ARGUMENTS_FLAG_IN_PM_TRANSITION": "GSP_ARGUMENTS_FLAG_IN_PM_TRANSITION",
     "GSP_ARGUMENTS_FLAG_STACK_IN_DMEM": "GSP_ARGUMENTS_FLAG_STACK_IN_DMEM",
@@ -125,6 +129,24 @@ FACTS = {
     "wpr.pagingConfig": "offsetof(GspFwWprMeta, pagingConfig)",
     "wpr.flags": "offsetof(GspFwWprMeta, flags)",
     "GSP_FW_WPR_META_REVISION": "GSP_FW_WPR_META_REVISION",
+    # GSP_FMC_BOOT_PARAMS (gspifpub.h). gspTdispParams is 620+ only (OPTIONAL_FACTS); without it
+    # profile_values stores layout.fmc.bytes = 0 for a non-R620-shaped layout.
+    "fmc.sizeof": "sizeof(GSP_FMC_BOOT_PARAMS)",
+    "fmc.bootGspRmParams": "offsetof(GSP_FMC_BOOT_PARAMS, bootGspRmParams)",
+    "fmc.gspRmParams": "offsetof(GSP_FMC_BOOT_PARAMS, gspRmParams)",
+    "fmc.gspRmMemParams": "offsetof(GSP_FMC_BOOT_PARAMS, gspRmMemParams)",
+    "fmc.gspTdispParams": "offsetof(GSP_FMC_BOOT_PARAMS, gspTdispParams)",
+    # GSP-RM WPR heap sizing (gsp_fw_heap.h / _kgspCalculateFwHeapSize)
+    "heap.OS_SIZE_LIBOS2": "GSP_FW_HEAP_PARAM_OS_SIZE_LIBOS2",
+    "heap.OS_SIZE_LIBOS3_BAREMETAL": "GSP_FW_HEAP_PARAM_OS_SIZE_LIBOS3_BAREMETAL",
+    "heap.BASE_RM_SIZE_TU10X": "GSP_FW_HEAP_PARAM_BASE_RM_SIZE_TU10X",
+    "heap.BASE_RM_SIZE_GH100": "GSP_FW_HEAP_PARAM_BASE_RM_SIZE_GH100",
+    "heap.SIZE_PER_GB": "GSP_FW_HEAP_PARAM_SIZE_PER_GB",
+    "heap.CLIENT_ALLOC_SIZE": "GSP_FW_HEAP_PARAM_CLIENT_ALLOC_SIZE",
+    "heap.LIBOS2_MIN_MB": "GSP_FW_HEAP_SIZE_OVERRIDE_LIBOS2_MIN_MB",
+    "heap.LIBOS2_MAX_MB": "GSP_FW_HEAP_SIZE_OVERRIDE_LIBOS2_MAX_MB",
+    "heap.LIBOS3_BAREMETAL_MIN_MB": "GSP_FW_HEAP_SIZE_OVERRIDE_LIBOS3_BAREMETAL_MIN_MB",
+    "heap.LIBOS3_BAREMETAL_MAX_MB": "GSP_FW_HEAP_SIZE_OVERRIDE_LIBOS3_BAREMETAL_MAX_MB",
     # GspStaticConfigInfo (gsp_static_config.h): the fields the GA10x path reads
     "static.sizeof": "sizeof(GspStaticConfigInfo)",
     "static.gidInfo": "offsetof(GspStaticConfigInfo, gidInfo)",
@@ -275,13 +297,27 @@ INVARIANTS = {
     "RUSD_TIMESTAMP_WRITE_IN_PROGRESS": 0xFFFFFFFFFFFFFFFF,
 }
 
+# the other named members of GspFwWprMeta, for the field table of `tools/bootdump_diff.py` (the union members
+# `partitionRpc*`, `elf*` and `gspFwHeapFreeList*` are not named there: their bytes are compared raw)
+FACTS.update({f"wpr.{member}": f"offsetof(GspFwWprMeta, {member})" for member in (
+    "magic", "sysmemAddrOfRadix3Elf", "sizeOfRadix3Elf", "sysmemAddrOfBootloader", "sizeOfBootloader",
+    "bootloaderCodeOffset", "bootloaderDataOffset", "bootloaderManifestOffset", "sysmemAddrOfSignature",
+    "sizeOfSignature", "gspFwRsvdStart", "nonWprHeapOffset", "nonWprHeapSize", "gspFwWprStart", "gspFwHeapOffset",
+    "gspFwHeapSize", "gspFwOffset", "bootBinOffset", "frtsOffset", "frtsSize", "gspFwWprEnd", "fbSize",
+    "vgaWorkspaceOffset", "vgaWorkspaceSize", "bootCount", "sysmemAddrOfCrashReportQueue",
+    "sizeOfCrashReportQueue", "gspFwHeapVfPartitionCount", "pmuReservedSize", "verified")})
+
+# facts of a member some releases lack: fact -> (header under src/nvidia, member). The probe leaves such a fact out
+# when the header does not name the member, so the fact is absent from that release's facts.json.
+OPTIONAL_FACTS = {"fmc.gspTdispParams": ("arch/nvalloc/common/inc/gsp/gspifpub.h", "gspTdispParams")}
+
 PRELUDE_SOURCE = "src/kernel/gpu/gsp/message_queue_cpu.c"
 EXTRA_HEADERS = (
     "gsp/gsp_fw_wpr_meta.h", "gpu/gsp/gsp_init_args.h", "libos_init_args.h", "msgq/msgq_priv.h",
     "gpu/gsp/gsp_static_config.h", "gmcapi/gmcapi_base.h", "gmcapi/gmcapi_gsp.h", "mctp_format.h",
     "nvdm_format.h", "vgpu/rpc_global_enums.h", "gpu/mem_mgr/rm_page_size.h", "rmgspseq.h",
     "ctrl/ctrl2080.h", "ctrl/ctrl0080.h", "gpu/fifo/engine_info.h", "alloc/alloc_channel.h", "class/cla06c.h",
-    "class/cl00de.h", "nvrm_registry.h",
+    "class/cl00de.h", "nvrm_registry.h", "gpu/gsp/gsp_fw_heap.h", "gsp/gspifpub.h",
 )
 
 # profile field (`DriverProfile` path in src/nvidia/src/profile.rs) -> header fact
@@ -362,6 +398,23 @@ PROFILE_FACTS = {
     "rusd.telemetry.temp_gpu_value": "rusd.temp_gpu.value",
     "rusd.telemetry.inst_power": "rusd.inst_power", "rusd.telemetry.inst_power_bytes": "rusd.inst_power.sizeof",
     "rusd.telemetry.inst_power_gpu_mw": "rusd.inst_power.gpu_mw",
+    # `_kgspCalculateFwHeapSize` inputs (gsp_fw_heap.h); chip HAL picks carveout/base/reclaim/min
+    "layout.fw_heap.os_size_libos2": "heap.OS_SIZE_LIBOS2",
+    "layout.fw_heap.os_size_libos3_baremetal": "heap.OS_SIZE_LIBOS3_BAREMETAL",
+    "layout.fw_heap.base_rm_size_tu10x": "heap.BASE_RM_SIZE_TU10X",
+    "layout.fw_heap.base_rm_size_gh100": "heap.BASE_RM_SIZE_GH100",
+    "layout.fw_heap.size_per_gb": "heap.SIZE_PER_GB",
+    "layout.fw_heap.client_alloc_size": "heap.CLIENT_ALLOC_SIZE",
+    "layout.fw_heap.libos2_min_mb": "heap.LIBOS2_MIN_MB",
+    "layout.fw_heap.libos2_max_mb": "heap.LIBOS2_MAX_MB",
+    "layout.fw_heap.libos3_baremetal_min_mb": "heap.LIBOS3_BAREMETAL_MIN_MB",
+    "layout.fw_heap.libos3_baremetal_max_mb": "heap.LIBOS3_BAREMETAL_MAX_MB",
+    # GSP_FMC_BOOT_PARAMS (gspifpub.h); a release without the R620-shaped layout stores bytes=0 via profile_values
+    "layout.fmc.bytes": "fmc.sizeof",
+    "layout.fmc.boot_gsp_rm_params": "fmc.bootGspRmParams",
+    "layout.fmc.gsp_rm_params": "fmc.gspRmParams",
+    "layout.fmc.gsp_rm_mem_params": "fmc.gspRmMemParams",
+    "layout.fmc.gsp_tdisp_params": "fmc.gspTdispParams",
 }
 
 # Values that are local to a .c function (or a registry default), read from the source text:
@@ -390,6 +443,32 @@ PROFILE_SOURCE_FACTS_IF_USED = {
         rf"\b(?:NV_GPU_)?DEFAULT_TIMEOUT_US_{name}\b")
     for name in ("VGPU", "GRAPHICS_MODE", "COMPUTE_MODE")
 }
+# Bytes from `(N << S)` reclaim macros (620.73.04+); 0 when the release has no ucode-reclaim term. A pattern with two
+# groups is a shifted value (`_captured_value`).
+# OOMRPT: 0 when gsp_oom_report.h / the use is absent (615); else 16 KiB from `(N * 1024)`.
+PROFILE_SOURCE_FACTS_IF_USED.update({
+    "layout.oom_report_bytes": (
+        "src/nvidia/inc/kernel/diagnostics/gsp_oom_report.h",
+        r"#define\s+GSP_OOM_REPORT_BUFFER_SIZE\s+\((\d+)U?\s*\*\s*1024U?\)", 10,
+        "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
+        r"\bGSP_OOM_REPORT_BUFFER_SIZE\b",
+        r"\bGSP_OOM_REPORT_BUFFER_SIZE\b|OOMRPT|oom_report",
+    ),
+    "layout.fw_heap.ucode_reclaim_tu10x": (
+        "src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h",
+        r"#define GSP_FW_HEAP_PARAM_UCODE_RECLAIM_TU10X\s+\((\d+)\s*<<\s*(\d+)\)", 10,
+        "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
+        r"\bfwHeapParamUcodeReclaim\b",
+        r"\bfwHeapParamUcodeReclaim\b|UCODE_RECLAIM",
+    ),
+    "layout.fw_heap.ucode_reclaim_ga10x": (
+        "src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h",
+        r"#define GSP_FW_HEAP_PARAM_UCODE_RECLAIM_GA10X\s+\((\d+)\s*<<\s*(\d+)\)", 10,
+        "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
+        r"\bfwHeapParamUcodeReclaim\b",
+        r"\bfwHeapParamUcodeReclaim\b|UCODE_RECLAIM",
+    ),
+})
 # Values written as an expression in a .c function: profile field -> (file under the tree root, regex that must
 # match, expression over the header facts)
 PROFILE_SOURCE_EXPR = {
@@ -421,16 +500,27 @@ def _live_source(path: Path) -> str:
     return re.sub(r"/\*.*?\*/|//[^\n]*", " ", path.read_text(), flags=re.S)
 
 
-def profile_values(root: Path, facts: dict) -> tuple:
-    """Profile field -> value, and the fields that could not be determined (field -> reason). A source pattern
-    must match exactly once in the file's code (comments removed); several matches are ambiguous."""
+def _captured_value(m: re.Match, base: int) -> int:
+    """The number a source pattern captured: group 1, shifted left by group 2 when the pattern has one."""
+    value = int(m.group(1), base)
+    return value << int(m.group(2)) if m.re.groups > 1 else value
+
+
+def profile_values(root: Path, facts: dict, prefix: str = "") -> tuple:
+    """Profile field -> value, and the fields that could not be determined (field -> reason), of the fields that
+    start with `prefix`. A source pattern must match exactly once in the file's code (comments removed); several
+    matches are ambiguous."""
     values, missing = {}, {}
     for field, fact in PROFILE_FACTS.items():
+        if not field.startswith(prefix):
+            continue
         if fact in facts:
             values[field] = facts[fact]
         else:
             missing[field] = f"fact {fact} not produced"
     for field, (rel, pattern, base) in PROFILE_SOURCE_FACTS.items():
+        if not field.startswith(prefix):
+            continue
         path = root / rel
         found = [m.group(1) for m in re.finditer(pattern, _live_source(path))] if path.is_file() else []
         if len(found) == 1:
@@ -440,6 +530,8 @@ def profile_values(root: Path, facts: dict) -> tuple:
         else:
             missing[field] = f"{rel}: /{pattern}/ not found"
     for field, (rel, pattern, base, use_rel, use, mention) in PROFILE_SOURCE_FACTS_IF_USED.items():
+        if not field.startswith(prefix):
+            continue
         # 0 only when the user's file is there and names the key nowhere; a use not recognised is missing, not 0
         use_path = root / use_rel
         if not use_path.is_file():
@@ -453,12 +545,15 @@ def profile_values(root: Path, facts: dict) -> tuple:
                 values[field] = 0
             continue
         path = root / rel
-        found = [m.group(1) for m in re.finditer(pattern, _live_source(path))] if path.is_file() else []
+        found = [_captured_value(m, base) for m in re.finditer(pattern, _live_source(path))] if path.is_file() else []
         if len(found) == 1:
-            values[field] = int(found[0], base)
+            # OOM header is `(N * 1024)`; reclaim uses `N << S` via `_captured_value`.
+            values[field] = found[0] * 1024 if field == "layout.oom_report_bytes" else found[0]
         else:
             missing[field] = f"{rel}: /{pattern}/ matches {len(found)} times ({found}), used in {use_rel}"
     for field, (rel, choices) in PROFILE_SOURCE_CHOICE.items():
+        if not field.startswith(prefix):
+            continue
         path = root / rel
         live = _live_source(path) if path.is_file() else ""
         hits = [(value, len(re.findall(pattern, live))) for pattern, value in choices]
@@ -467,7 +562,16 @@ def profile_values(root: Path, facts: dict) -> tuple:
             values[field] = found[0]
         else:
             missing[field] = f"{rel}: {[n for _, n in hits]} matches of the known shapes: none or ambiguous"
+    # Usable R620-shaped FMC layout requires gspTdispParams (620+). Else store bytes=0 so GB20x is refused, and zero
+    # the offsets. Decided from the facts: a field has the same value whatever other fields the prefix selects.
+    if PROFILE_FACTS["layout.fmc.bytes"] in facts and "fmc.gspTdispParams" not in facts:
+        for k in ("bytes", "boot_gsp_rm_params", "gsp_rm_params", "gsp_rm_mem_params", "gsp_tdisp_params"):
+            if f"layout.fmc.{k}".startswith(prefix):
+                values[f"layout.fmc.{k}"] = 0
+        missing.pop("layout.fmc.gsp_tdisp_params", None)
     for field, (rel, pattern, expr) in PROFILE_SOURCE_EXPR.items():
+        if not field.startswith(prefix):
+            continue
         path = root / rel
         n = len(re.findall(pattern, _live_source(path))) if path.is_file() else 0
         if n == 1:
@@ -586,16 +690,20 @@ def makefile_flags(rm: Path) -> list:
     return flags
 
 
-def probe_source(rm: Path) -> str:
+def probe_source(rm: Path, keys=None, headers=EXTRA_HEADERS) -> str:
+    """The probe program printing `keys` (default: every fact the release has) with `headers` included."""
     prelude = []
     for line in (rm / PRELUDE_SOURCE).read_text().splitlines()[:150]:
         if re.match(r"#(include|define|undef)\b", line):
             prelude.append(line)
     lines = ["#include <stdatomic.h>", "#include <stdio.h>", "#include <stddef.h>"] + prelude
-    lines += [f'#include "{h}"' for h in EXTRA_HEADERS]
+    lines += [f'#include "{h}"' for h in headers]
     lines.append("int main(void) {")
     lines.append('    printf("{\\n");')
-    keys = list(FACTS)
+    if keys is None:
+        keys = [k for k in FACTS
+                if k not in OPTIONAL_FACTS
+                or re.search(rf"\b{OPTIONAL_FACTS[k][1]}\b", (rm / OPTIONAL_FACTS[k][0]).read_text())]
     for i, key in enumerate(keys):
         sep = "," if i + 1 < len(keys) else ""
         lines.append(f'    printf("  \\"{key}\\": %llu{sep}\\n", (unsigned long long)({FACTS[key]}));')
@@ -605,12 +713,12 @@ def probe_source(rm: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def collect(root: Path) -> dict:
+def collect(root: Path, keys=None, headers=EXTRA_HEADERS) -> dict:
     rm = root / "src" / "nvidia"
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "probe.c"
         exe = Path(tmp) / "probe"
-        src.write_text(probe_source(rm))
+        src.write_text(probe_source(rm, keys, headers))
         cmd = ["gcc", "-std=gnu11", "-w", *DEFINES, *makefile_flags(rm), str(src), "-o", str(exe)]
         r = subprocess.run(cmd, cwd=rm, capture_output=True, text=True)
         if r.returncode != 0:
@@ -618,6 +726,19 @@ def collect(root: Path) -> dict:
             raise SystemExit("probe build failed")
         out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
     return json.loads(out)
+
+
+FW_HEAP_PREFIX = "layout.fw_heap."
+
+
+def fw_heap(root: Path) -> dict:
+    """The `_kgspCalculateFwHeapSize` inputs of a release (`layout.fw_heap.*` without the prefix), compiled from its
+    gsp_fw_heap.h alone, so a release without the GMCAPI headers (580.178.04) has them too."""
+    facts = collect(root, [k for k in FACTS if k.startswith("heap.")], ("gpu/gsp/gsp_fw_heap.h",))
+    values, missing = profile_values(root, facts, FW_HEAP_PREFIX)
+    if missing:
+        raise SystemExit(f"fw_heap facts not determined: {missing}")
+    return {f.removeprefix(FW_HEAP_PREFIX): v for f, v in values.items()}
 
 
 def main() -> int:

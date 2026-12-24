@@ -58,6 +58,7 @@ impl<const C: usize, const R: usize> ControlNode<C, R> {
                 status,
                 writable: request.writable,
                 taken: false,
+                created_id: 0,
             }
         });
         let result = self.execute_full_with_file_owner(

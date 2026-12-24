@@ -159,6 +159,42 @@ Verified live on the same physical **RTX 4060 (`AD107`, `10de:2882`, 115 W board
 
 ---
 
+## Experimental GTT spill (#618)
+
+`gtt=1` lets eligible new `0x0040` allocations use DMA-mapped host pages after
+VRAM allocation fails. It defaults to off. `NVreg_GTTsize` limits these pages
+across GPUs and clients in MiB (0 adds no limit beyond the system-memory budget).
+Aliases and live mappings retain the charge until the backing is destroyed.
+This requires 4 KiB host pages. Fixed, display, explicitly contiguous and
+compression-required requests keep their original failure status.
+
+The host regression `gtt_spills_only_relocatable_local_memory_after_exhaustion`
+exercises RM allocation, CPU and GPU mapping dispatch and release with mock backends.
+The QEMU EDU guest uses a synthetic 64 KiB heap on the INTx pass. It checks
+`0x0040` spill, GPU-file `mmap`, and release of the 1 MiB charge after `munmap`.
+Neither test verifies NVIDIA hardware or GSP behavior. Existing VRAM allocations stay
+resident; this path does not implement eviction or promotion.
+
+On GB203 at `e451436f`, 64 × 32 MiB filled a 2048 MiB client heap. A further
+32 MiB passed CPU page probes and retained its charge until `munmap`.
+
+On the same GB203 with a translating IOMMU and libcuda 580.178.04, two
+passes each at 2080 and 2082 MiB verified all bytes. Each pass had four 64 MiB
+noncontiguous class `0x40` replies with zero offset. CUDA context allocations
+also consume the heap: the capture includes 28 and 166 MiB grants. With the
+same 256 MiB GTT cap, a 2112 MiB target stopped at 2082 MiB (CUDA OOM).
+[AD107 with libcuda 580.196.07](https://github.com/nvdriver/nvdriver/pull/1690#issuecomment-7773217206)
+returned CUDA 801 because ThirdPartyP2P registration rejected the first spill.
+With `7c3eb69a`, registration accepts spilled video handles but still rejects ordinary
+system memory. The tester reported two successful 3840 MiB passes and CUDA OOM
+at 3894 MiB with the 256 MiB cap.
+
+In a dedicated guest with `vram_limit_mb=2048 gtt=1 NVreg_GTTsize=256` and
+the replacement driver selected, run `timeout 90s python3 tools/ioctl_capture/cuda_gtt.py 2080`.
+The target must exceed the effective local heap. Both passes must reach it,
+verify GPU memset and host-copy readback, and free all allocations. Only CUDA
+OOM permits a retry with smaller blocks; `801` fails immediately.
+
 ## NVIDIA Artificial Restrictions Exposed & Unlocked
 
 Static reverse engineering of NVIDIA's closed-source **580.178.04** kernel binary (`nv-kernel.o_binary`, SHA-256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) revealed an extensive set of **software-enforced product-tier, architecture-generation, and virtualization restrictions** that intentionally cripple consumer, workstation, and older GPUs independently of hardware capability.
