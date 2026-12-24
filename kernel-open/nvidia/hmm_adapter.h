@@ -19,6 +19,9 @@ struct nv_rs_hmm_notifier;
 /* uvm_va_space_mm_register's __mmu_notifier_register(NULL, mm) (uvm_va_space_mm.c:199-213): lets
  * mmu_interval_notifier_insert run later under the mmap_lock held for read. Takes the mmap_lock for write. */
 int nv_rs_hmm_register_mm(struct mm_struct *mm);
+/* The same without sleeping on the mmap_lock (returns -EBUSY when it is held): the fault worker may run while a
+ * CPU invalidation callback holds the mmap_lock and GPU teardown waits for the worker to stop. */
+int nv_rs_hmm_register_mm_try(struct mm_struct *mm);
 
 /* hmm_va_block_find_create's mmu_interval_notifier_insert over [start, start + length) (uvm_hmm.c:667-673); cookie is
  * handed to the invalidate path. Caller holds the mmap_lock for read, after nv_rs_hmm_register_mm. */

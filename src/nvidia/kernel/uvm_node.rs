@@ -7417,6 +7417,7 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_resolved(
         let mut written = false;
         let mapped = dma != 0
             && (writable || !write)
+            && crate::uvm_r620::gpu_hmm(gpu_id)
             && hmm_page_tree(gpu_id, va_space, key.page).is_some_and(|tree| {
                 let prot = if writable {
                     Protection::ReadWriteAtomic

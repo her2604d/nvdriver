@@ -2259,6 +2259,7 @@ static void wake_up(wait_queue_head_t *q) { (void)q; }
 #define pr_err_ratelimited(...) do { } while (0)
 static void *kvzalloc(unsigned long size, int gfp) { (void)gfp; return calloc(1, size); }
 static void mmap_read_lock(struct mm_struct *mm) { (void)mm; }
+static int mmap_read_trylock(struct mm_struct *mm) { (void)mm; return 1; }
 static void mmap_read_unlock(struct mm_struct *mm) { (void)mm; }
 static void cond_resched(void) { }
 static void msleep(unsigned int ms) { (void)ms; }
@@ -2275,6 +2276,7 @@ static int nv_rs_hmm_notifier_insert(struct mm_struct *mm, u64 start, u64 size, 
 }
 static int nv_rs_hmm_notifier_remove(struct nv_rs_hmm_notifier *n) { (void)n; return 0; }
 static bool nv_rs_hmm_register_mm(struct mm_struct *mm) { (void)mm; return false; }
+static int nv_rs_hmm_register_mm_try(struct mm_struct *mm) { (void)mm; return -16; }
 static int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *n, u64 addr, u32 npages, bool write,
                                  u64 *pfn, unsigned long *seq) {
     (void)n; (void)addr; (void)npages; (void)write; (void)pfn; (void)seq; return -EFAULT;

@@ -1781,9 +1781,16 @@ static void nv_rs_uvm_hmm_fault(struct nv_rs_uvm_deferred *d)
     }
     /* uvm_va_space_mm_register's __mmu_notifier_register, if UVM_INITIALIZE did not do it (no GPU serviced pageable
      * faults yet then, or it failed): pageable access may have come on since, and blocks need it; none of our locks
-     * is held here (it takes the mmap_lock for write) */
+     * is held here (it takes the mmap_lock for write). The worker must not sleep on the mmap_lock: a CPU invalidation
+     * callback holds it while it waits for the GPU to retire, and GPU teardown stops this worker before reporting
+     * quiescence; -EBUSY requeues the page instead. */
     if (!READ_ONCE(d->va->mm_notifier)) {
-        if (!nv_rs_hmm_register_mm(d->mm)) {
+        int nrc = nv_rs_hmm_register_mm_try(d->mm);
+        if (nrc == -EBUSY) {
+            d->err = -EBUSY;
+            return;
+        }
+        if (!nrc) {
             WRITE_ONCE(d->va->mm_notifier, true);
         } else {
             /* no notifier, no block: the VA space stops advertising pageable access, and the page fails */
@@ -1792,7 +1799,10 @@ static void nv_rs_uvm_hmm_fault(struct nv_rs_uvm_deferred *d)
             return;
         }
     }
-    mmap_read_lock(d->mm);
+    if (!mmap_read_trylock(d->mm)) {
+        d->err = -EBUSY;
+        return;
+    }
     d->err = nv_rs_hmm_vma_check(d->mm, d->addr, &vm_start, &vm_end, &writable, &io_pfnmap);
     if (!d->err && (io_pfnmap || (d->write && !writable)))
         d->err = -EFAULT;
@@ -1818,15 +1828,15 @@ static u64 nv_rs_uvm_hmm_map(struct nv_rs_uvm_deferred *d)
     bool fresh = false;
     u32 res;
 
+    /* the mm file's release started: the VA space is shut down (UVM_VA_SPACE_MM_STATE_RELEASED) */
+    if (d->err || !d->va || !block || !READ_ONCE(d->va->mm_alive)) {
+        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, NULL);
+        return 0;
+    }
     /* a CPU invalidation callback is retiring this block and has dropped nv_rs_hmm_lock between retries: do not
      * map into it meanwhile, queue the page for the pass after it finishes */
     if (block->invalidating) {
         nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, true, NULL);
-        return 0;
-    }
-    /* the mm file's release started: the VA space is shut down (UVM_VA_SPACE_MM_STATE_RELEASED) */
-    if (d->err || !d->va || !READ_ONCE(d->va->mm_alive)) {
-        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, NULL);
         return 0;
     }
     page = (d->addr >> PAGE_SHIFT) & (NV_RS_HMM_BLOCK_PAGES - 1);

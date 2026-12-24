@@ -81,6 +81,19 @@ int nv_rs_hmm_register_mm(struct mm_struct *mm)
     return ret;
 }
 
+int nv_rs_hmm_register_mm_try(struct mm_struct *mm)
+{
+    int ret;
+
+    if (!mm)
+        return -EINVAL;
+    if (!down_write_trylock(&mm->mmap_lock))
+        return -EBUSY;
+    ret = __mmu_notifier_register(NULL, mm);
+    mmap_write_unlock(mm);
+    return ret;
+}
+
 int nv_rs_hmm_notifier_insert(struct mm_struct *mm, u64 start, u64 length, u64 cookie,
                               struct nv_rs_hmm_notifier **out)
 {
@@ -230,6 +243,12 @@ struct nv_rs_hmm_notifier {
 
 int nv_rs_hmm_register_mm(struct mm_struct *mm)
 {
+    return -EOPNOTSUPP;
+}
+
+int nv_rs_hmm_register_mm_try(struct mm_struct *mm)
+{
+    (void)mm;
     return -EOPNOTSUPP;
 }
 
