@@ -867,11 +867,29 @@ static bool nv_rs_pci_upstream_bridge_ids(struct nv_rs_pci *pci, struct pci_dev 
     return true;
 }
 
+/* Whether the device exposes a PCIe Device Serial Number extended capability.
+ * Together with nv_rs_pci_dsn_checked(), this distinguishes a card without DSN
+ * capability from a DSN-capable card whose config read failed (both read back 0). */
+int nv_rs_pci_dsn_capable(struct nv_rs_pci *pci)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev;
+
+    if (!device)
+        return 0;
+    pdev = to_pci_dev(device);
+    if (!pci_is_pcie(pdev))
+        return 0;
+    return pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_DSN) != 0;
+}
+
 /* PCIe Device Serial Number with each config read checked. Linux's pci_get_dsn()
  * ignores the pci_read_config_dword() return codes and the kernel leaves ~0 in a
  * dword whose read failed, so a failed DSN read can look like a nonzero serial
  * number. Return 0 on any read error so the identity stays unverified and the
- * fail-closed lookups treat it as unreadable instead of as a different device. */
+ * fail-closed lookups treat it as unreadable instead of as a different device.
+ * Callers that must tell an absent capability from a failed read also query
+ * nv_rs_pci_dsn_capable(). */
 static u64 nv_rs_pci_dsn_checked(struct pci_dev *dev)
 {
     u32 lo = 0, hi = 0;
