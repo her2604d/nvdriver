@@ -8,7 +8,9 @@
 // one boot that share a time namespace, since each namespace may offset the clock), dur_ns, dev, request,
 // nr, rc, errno, "in" (top-level struct before), "out" (after),
 // and for RM_CONTROL (0x2a) / RM_ALLOC (0x2b), NVKMS (0x0), and DRM buffer ioctls the nested
-// parameter buffer "pin"/"pout", heap-allocated per call up to MAX_PARAM_BYTES (16 MiB).
+// parameter buffer "pin"/"pout", heap-allocated per call up to MAX_PARAM_BYTES (16 MiB),
+// plus a nested list "pin2"/"pout2" for the RM controls that point at one from their
+// parameter struct (0x801104, 0x801x01 caps tables, 0x20800101).
 // If a requested parameter buffer exceeds MAX_PARAM_BYTES, cannot be allocated, or cannot be read
 // in full, the record sets "param_truncated":true with "param_size", "param_kept_in", and
 // "param_kept_out" instead of silently cutting the payload.
@@ -166,6 +168,13 @@ int ioctl(int fd, unsigned long req, ...) {
     size_t top_in_n = 0, plen = 0, pin_n = 0;
     uint64_t pptr = 0, req_plen = 0;
     int param_alloc_failed = 0;
+    /* Nested parameter list: a few RM controls carry a pointer to a small list
+     * inside the parameter struct (GR_GET_INFO 0x801104, the 0x801x01 caps
+     * tables, GPU_GET_INFO 0x20800101). Record that list before/after the ioctl
+     * as pin2/pout2. */
+    unsigned char *nin = NULL, *nout = NULL;
+    size_t nested_len = 0, nin_n = 0, nout_n = 0;
+    uint64_t nested_ptr = 0;
     if (out) {
         top_in_n = safe_read(arg, top_in, cap);
         if (is_rm && (nr == 0x2a || nr == 0x2b)) {
@@ -211,6 +220,37 @@ int ioctl(int fd, unsigned long req, ...) {
             pout = malloc(plen);
             if (pin && pout) {
                 pin_n = safe_read((void *)(uintptr_t)pptr, pin, plen);
+                if (pin_n >= 16 && is_rm && nr == 0x2a && top_in_n >= 16) {
+                    uint32_t ncmd = 0, ncnt = 0;
+                    memcpy(&ncmd, top_in + 8, 4);
+                    memcpy(&ncnt, pin + 0, 4);
+                    memcpy(&nested_ptr, pin + 8, 8);
+                    if (ncmd == 0x801104) {
+                        if (ncnt > 0 && ncnt <= 0x3a)
+                            nested_len = (size_t)ncnt * 8;
+                    } else if (ncmd == 0x801102 || ncmd == 0x801301 ||
+                               ncmd == 0x801401 || ncmd == 0x801701) {
+                        if (ncnt > 0 && ncnt <= 64)
+                            nested_len = ncnt;
+                    } else if (ncmd == 0x20800101) {
+                        if (ncnt > 0 && ncnt <= 0x46)
+                            nested_len = (size_t)ncnt * 8;
+                    }
+                    if (nested_len > 4096)
+                        nested_len = 4096;
+                    if (nested_len && nested_ptr) {
+                        nin = malloc(nested_len);
+                        nout = malloc(nested_len);
+                        if (nin && nout)
+                            nin_n = safe_read((void *)(uintptr_t)nested_ptr, nin, nested_len);
+                        else {
+                            free(nin);
+                            free(nout);
+                            nin = nout = NULL;
+                            nested_len = 0;
+                        }
+                    }
+                }
             } else {
                 free(pin);
                 free(pout);
@@ -259,6 +299,14 @@ int ioctl(int fd, unsigned long req, ...) {
             if (have)
                 fprintf(out, ",\"rm_status\":%u", status);
         }
+        if (nested_len) {
+            nout_n = safe_read((void *)(uintptr_t)nested_ptr, nout, nested_len);
+            fprintf(out, ",\"pin2\":\"");
+            if (nin_n) hex(nin, nin_n);
+            fprintf(out, "\",\"pout2\":\"");
+            if (nout_n) hex(nout, nout_n);
+            fprintf(out, "\"");
+        }
         if (plen || param_truncated) {
             fprintf(out, ",\"pin\":\"");
             if (pin_n) hex(pin, pin_n);
@@ -278,6 +326,8 @@ int ioctl(int fd, unsigned long req, ...) {
     }
     free(pin);
     free(pout);
+    free(nin);
+    free(nout);
     errno = err;
     return rc;
 }
