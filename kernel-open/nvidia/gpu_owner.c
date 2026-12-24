@@ -252,7 +252,7 @@ MODULE_PARM_DESC(gp104_runtime_boost, "Opt the GP104 GTX 1070 Ti (10de:1b82) and
 bool nv_rs_gp104_runtime_boost(void) { return gp104_runtime_boost; }
 static unsigned int gp102_events = 3;
 module_param(gp102_events, uint, 0444);
-MODULE_PARM_DESC(gp102_events, "Global GP102 (and GP104 with gp104_runtime_boost=1) runtime interrupts on each card's MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled; applies to all GP102 cards and to opted-in GP104 cards)");
+MODULE_PARM_DESC(gp102_events, "Global GP102, GP106 (and GP104 with gp104_runtime_boost=1) runtime interrupts on each card's MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH and PFIFO stall service (default: 3; 0 = disabled; applies to all GP102 and GP106 cards and to opted-in GP104 cards)");
 unsigned int nv_rs_gp102_events(void) { return gp102_events; }
 static bool pascal_cold_post_unverified;
 module_param(pascal_cold_post_unverified, bool, 0400);
