@@ -65,6 +65,8 @@ pub(super) struct RecordingEngine {
     pub dummy: Option<u64>,
     /// The engine has no serviced replayable fault buffer (the legacy Pascal runtime).
     pub no_replayable_faults: bool,
+    /// Result of `native_space_pdb` for a native explicit VA space (None: not supported).
+    pub native_pdb: Option<u64>,
     pascal_pool: Option<u64>,
     gp107_ramfc: bool,
     ce2_runlist: Option<u32>,
@@ -101,6 +103,7 @@ impl Default for RecordingEngine {
             timeslice: None,
             dummy: None,
             no_replayable_faults: false,
+            native_pdb: None,
             pascal_pool: None,
             gp107_ramfc: false,
             ce2_runlist: None,
@@ -176,6 +179,11 @@ impl Engine for RecordingEngine {
     }
     fn dummy_page(&mut self, _: u32) -> Option<u64> {
         self.dummy
+    }
+    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
+        self.log
+            .push(format!("native-pdb gpu={gpu:x} space={space_id}"));
+        self.native_pdb
     }
     fn services_replayable_faults(&mut self, _: u32) -> bool {
         !self.no_replayable_faults
@@ -1377,6 +1385,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
                 externally_owned: true,
                 ..VaSpace::DEVICE_DEFAULT
             },
+            space_id: 0,
             directory: Some(DIRECTORY),
         },
         memory: MemoryInfo {
@@ -1556,6 +1565,165 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
             "runlist-channel eee30000 7 fdb96001 7",
             "runlist-submit rl=0"
         ]
+    );
+}
+
+/// P0-3: a channel in a pre-GSP native explicit VA space gets its root page directory from
+/// `Engine::native_space_pdb(gpu, space_id)`, not the shared default directory.
+#[test]
+fn native_explicit_space_channel_uses_per_space_page_dir() {
+    let mut world = World::new();
+    let mut space_p = [0u8; 56];
+    space_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes()); // vaSize
+    space_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes()); // vaBase
+    let native_space = 0x5c00_0090u32;
+    assert_eq!(
+        world
+            .alloc_in(
+                world.client,
+                DEVICE,
+                native_space,
+                vaspace::CLASS_VASPACE,
+                &space_p
+            )
+            .0,
+        0
+    );
+    let space = world
+        .node
+        .classes
+        .space(world.client, native_space)
+        .unwrap();
+    assert!(space.native_default_root && !space.externally_owned);
+    let space_id = world.node.classes.space_id_of(world.client, native_space);
+    assert_ne!(space_id, 0);
+    let native_pdb = 0x7_fde1_2000u64;
+    world.engine.dummy = Some(0x7_fdf6_4000);
+    world.engine.native_pdb = Some(native_pdb);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, native_space, 1)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                TSG,
+                SHARE,
+                channel::CLASS_SHARE,
+                &share_params(native_space, 0, 0)
+            )
+            .0,
+        0
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let block = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(
+        world.engine.word(block, 0x200),
+        Some((native_pdb as u32 & !0xfff) | 0xc00),
+        "Ramin page directory base must come from native_space_pdb, not default_page_dir"
+    );
+    assert_eq!(
+        world.engine.word(block, 0x204),
+        Some((native_pdb >> 32) as u32)
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|l| l == &format!("native-pdb gpu={GPU:x} space={space_id}")),
+        "native_space_pdb was not called: {:?}",
+        world.engine.log
+    );
+}
+
+/// P0-3b: a legacy-mode channel (its internal SYNC/ASYNC shares share one native space)
+/// populates `native_dirs` in `build_channel`; with the table allocator `A` that push
+/// succeeds, so class 0xc6f allocation no longer fails with `0x51 NO_MEMORY`.
+#[test]
+fn native_legacy_channel_in_explicit_space_allocates_without_no_memory() {
+    let mut world = World::new();
+    let mut space_p = [0u8; 56];
+    space_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
+    space_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+    let native_space = 0x5c00_0091u32;
+    assert_eq!(
+        world
+            .alloc_in(
+                world.client,
+                DEVICE,
+                native_space,
+                vaspace::CLASS_VASPACE,
+                &space_p
+            )
+            .0,
+        0
+    );
+    let native_pdb = 0x7_fde1_3000u64;
+    world.engine.dummy = Some(0x7_fdf6_4000);
+    world.engine.native_pdb = Some(native_pdb);
+    // Copy-style group in the explicit space (engine 0xb); channel carries no share so
+    // `channel_alloc` enters legacy mode and creates SYNC/ASYNC shares for this space.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, native_space, 0xb)
+            )
+            .0,
+        0
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0,
+        "native legacy channel must not hit 0x51 NO_MEMORY (0xc6f)"
+    );
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap();
+    assert!(group.legacy && group.subcontexts == 3);
+    let channel = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert_eq!((channel.veid, channel.share), (0, group.legacy_shares[0]));
+    assert_eq!(
+        world.engine.word(channel.instance.address, 0x200),
+        Some((native_pdb as u32 & !0xfff) | 0xc00)
+    );
+    assert_eq!(
+        world.engine.word(channel.instance.address, 0x204),
+        Some((native_pdb >> 32) as u32)
     );
 }
 
@@ -2762,6 +2930,7 @@ fn work_submit_token_writes_the_notifier() {
                 externally_owned: true,
                 ..VaSpace::DEVICE_DEFAULT
             },
+            space_id: 0,
             directory: Some(DIRECTORY),
         },
         memory: MemoryInfo {
@@ -2845,6 +3014,7 @@ fn a_scattered_video_notifier_is_refused_whatever_its_window() {
         space: SpaceInfo {
             handle: 7,
             space: VaSpace::DEVICE_DEFAULT,
+            space_id: 0,
             directory: Some(DIRECTORY),
         },
         memory: MemoryInfo {
@@ -6789,6 +6959,7 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 externally_owned: true,
                 ..VaSpace::DEVICE_DEFAULT
             },
+            space_id: 0,
             directory: Some(DIRECTORY),
         },
         memory: MemoryInfo {

@@ -2124,20 +2124,45 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }) => (space, range, pte_kind, sparse),
                 _ => (0, None, 0, false),
             };
-        let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_checked_with_gpu(
-            client,
-            va_space_handle,
-            dev_handle,
-            dma,
-        ) {
+        let space_id = self
+            .classes
+            .resolve_space_id(client, va_space_handle, dev_handle, dma);
+        let (mut space_dir_gpu, mut space_pdb) = match self
+            .classes
+            .resolve_space_page_dir_checked_with_gpu(client, va_space_handle, dev_handle, dma)
+        {
             Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
             Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
             Ok(None) => (0, 0),
             Err(st) => return st,
         };
-        let space_id = self
-            .classes
-            .resolve_space_id(client, va_space_handle, dev_handle, dma);
+        // P0-3: on a pre-GSP GPU an explicit native space (`native_default_root`) gets its own
+        // root page directory in VRAM instead of sharing the GPU default root, so two clients
+        // cannot collide at the same VA (0x51 NO_MEMORY in the shared default root). This runs
+        // before any VA accounting so records key `(gpu, space_pdb)` per space.
+        if space_pdb == 0
+            && va_space_handle != 0
+            && self
+                .classes
+                .space(client, va_space_handle)
+                .is_some_and(|s| s.native_default_root)
+        {
+            let space_gpu = self
+                .classes
+                .find(client, va_space_handle)
+                .map(|e| e.gpu_id)
+                .or_else(|| {
+                    self.classes
+                        .ancestor_device(client, va_space_handle)
+                        .map(|d| d.gpu_id)
+                })
+                .unwrap_or(0);
+            let Some(pdb) = engine.native_space_pdb(space_gpu, space_id) else {
+                return status::NO_MEMORY;
+            };
+            space_dir_gpu = space_gpu;
+            space_pdb = pdb;
+        }
         let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
             return status::INVALID_ARGUMENT;

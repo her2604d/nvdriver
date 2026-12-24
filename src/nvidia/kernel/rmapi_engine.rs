@@ -3609,6 +3609,10 @@ pub struct LiveEngine {
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
     pub rm_default_pdb: u64,
+    /// Per-VA-space native root page directories (`(space_id, pdb_phys)`) allocated lazily for
+    /// explicit `Constructed::New` spaces on pre-GSP GPUs. Stock keeps one root per VA space;
+    /// P0-3 isolates clients at equal VAs instead of sharing `rm_default_pdb`.
+    pub native_space_pdbs: KernelVec<(u64, u64)>,
     /// True if the most recent failed default-space map could not confirm rollback of written PTEs.
     pub last_map_unconfirmed: bool,
     /// True if the most recent failed default-space map wrote at least one PTE before failing
@@ -3900,6 +3904,7 @@ impl LiveEngine {
             vram_floor: 0x7_eec0_0000,
             dummy_page: 0,
             rm_default_pdb: 0,
+            native_space_pdbs: KernelVec::new(),
             last_map_unconfirmed: false,
             last_map_touched_ptes: false,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
@@ -4124,6 +4129,7 @@ impl LiveEngine {
         self.failed_pte_restores_overflow = false;
         self.unresolved_pd_migrations.clear_and_free();
         self.external_pd_roots.clear_and_free();
+        self.native_space_pdbs.clear_and_free();
         self.pgraph_fifo_restore_pending = false;
     }
 
@@ -5540,6 +5546,51 @@ impl LiveEngine {
             self.rm_default_pdb = root;
         }
         Some(self.rm_default_pdb)
+    }
+
+    /// Lazily allocates the root page directory (`PDE3`) for one explicit native VA space
+    /// (`space_id != 0`) on a pre-GSP GPU. Stock keeps one root per VA space, so two spaces
+    /// cannot collide at the same VA (S-VULKAN / S-EGL P0-3: 0x51 NO_MEMORY in default root).
+    #[inline(never)]
+    pub fn ensure_native_space_pdb(&mut self, space_id: u64) -> Option<u64> {
+        if space_id == 0 || !self.active || self.pci.is_null() {
+            return None;
+        }
+        if let Some(&(_, pdb)) = self
+            .native_space_pdbs
+            .iter()
+            .find(|&&(id, _)| id == space_id)
+        {
+            return Some(pdb);
+        }
+        let root_bytes = if self.arch_mode.is_maxwell() {
+            0x4000
+        } else {
+            0x1000
+        };
+        let saved_cursor = self.vram_cursor;
+        let root = self.alloc_vram(root_bytes, 0x1000)?;
+        if self.pramin_zero_checked(root, root_bytes).is_err()
+            || self.flush_bus_checked().is_err()
+        {
+            self.vram_cursor = saved_cursor;
+            return None;
+        }
+        // The saved golden GR context (used by a native channel without a private MAIN
+        // clone) reads the three global GR buffers at their global VAs; map them into
+        // this space root as well, or the first GR work faults (Xid 31, VA limit).
+        if self.gp107_graphics.is_some()
+            && self.uses_mmu_v2()
+            && self.map_global_ctx_in_pdb(root).is_err()
+        {
+            self.vram_cursor = saved_cursor;
+            return None;
+        }
+        if self.native_space_pdbs.push((space_id, root)).is_none() {
+            self.vram_cursor = saved_cursor;
+            return None;
+        }
+        Some(root)
     }
 
     fn is_default_pdb(&self, pde3: u64) -> bool {
@@ -8539,11 +8590,13 @@ impl LiveEngine {
     }
 
     /// Maps the 3 global GR circular buffers (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`)
-    /// referenced by the saved golden context image into a stock-UVM-owned VRAM V2 page
-    /// directory (`pde3`), walking existing PDEs via PRAMIN without clobbering any
-    /// UVM-created entries, then flushes the bus and invalidates the GV100 MMU TLB.
+    /// referenced by the saved golden context image into a VRAM V2 page directory
+    /// (`pde3`), walking existing PDEs via PRAMIN without clobbering any entries.
+    /// A native (non-UVM) graphics channel has no other way to reach them: the saved
+    /// golden context names their VAs and FECS loads it for a channel without a private
+    /// MAIN clone, so every native graphics VA space needs these mappings.
     #[inline(never)]
-    pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) -> Result<(), NvStatus> {
+    fn map_global_ctx_in_pdb(&mut self, pde3: u64) -> Result<(), NvStatus> {
         use nv_rs_core::uvm::mmu_v2;
         use nv_rs_core::uvm::va_space::Protection;
 
@@ -8574,6 +8627,15 @@ impl LiveEngine {
             return Err(st);
         }
         Ok(())
+    }
+
+    /// Maps the 3 global GR circular buffers (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`)
+    /// referenced by the saved golden context image into a stock-UVM-owned VRAM V2 page
+    /// directory (`pde3`), walking existing PDEs via PRAMIN without clobbering any
+    /// UVM-created entries, then flushes the bus and invalidates the GV100 MMU TLB.
+    #[inline(never)]
+    pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) -> Result<(), NvStatus> {
+        self.map_global_ctx_in_pdb(pde3)
     }
 
     /// Builds a real 5-level GV100 V2 page directory in VRAM mapping `ctx_vram`
@@ -9131,6 +9193,7 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
+        self.native_space_pdbs.clear_and_free();
         for slot in self.p2p_peers.iter_mut() {
             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
         }
@@ -10864,6 +10927,7 @@ impl LiveEngine {
             self.bar1_identity_bytes = 0;
         }
         self.rm_default_pdb = 0;
+        self.native_space_pdbs.clear_and_free();
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         if !self.runtime_bar1_reserved && !self.has_retirement_work() {
@@ -11851,6 +11915,7 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
+        self.native_space_pdbs.clear_and_free();
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -13382,6 +13447,10 @@ impl Engine for LiveEngine {
         self.ensure_rm_default_pdb()
     }
 
+    fn native_space_pdb(&mut self, _gpu: u32, space_id: u64) -> Option<u64> {
+        self.ensure_native_space_pdb(space_id)
+    }
+
     fn map_default_sysmem(
         &mut self,
         _gpu: u32,
@@ -14317,7 +14386,63 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn gr_object_alloc(&mut self, _gpu: u32, _object: &GrObject) -> NvStatus {
+    fn gr_object_alloc(&mut self, _gpu: u32, object: &GrObject) -> NvStatus {
+        if object.external_space
+            || !self.active
+            || self.pci.is_null()
+            || !self.has_gp107_graphics()
+            || !self.arch_mode.is_pascal()
+        {
+            return status::OK;
+        }
+        // A native (non-UVM) Pascal graphics channel gets no promote_ctx call from
+        // eglcore; stock's class constructor maps a per-TSG MAIN context into the
+        // channel VAS and commits its VA to instance+0x210/0x214 itself. Without
+        // that pointer FECS runs the first GR work without the cloned golden
+        // context. Use a fixed high VA range reserved for this internal mapping.
+        struct NativeGrOwner;
+        impl RunlistOwner for NativeGrOwner {
+            fn submit_runlist(&self, _: &mut dyn Engine, _: u32, _: u32) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn gp107_compute_preemption(&self, _: u32, _: u32) -> Option<ComputePreemptMode> {
+                Some(ComputePreemptMode::Wfi)
+            }
+        }
+        let (vram, size) = match self.gr_context_buffer_for_group(object.group, &NativeGrOwner) {
+            Ok(pair) => pair,
+            Err(st) => return st,
+        };
+        if vram == 0 || size == 0 {
+            return status::INVALID_STATE;
+        }
+        let pdb_lo = self.pramin_read32(object.instance.address + 0x200);
+        let pdb_hi = self.pramin_read32(object.instance.address + 0x204);
+        if pdb_lo == u32::MAX || pdb_hi == u32::MAX {
+            return status::INVALID_STATE;
+        }
+        let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
+        if pde3 == 0 {
+            return status::INVALID_STATE;
+        }
+        const MAIN_CTX_VA_BASE: u64 = 0x7f_0000_0000;
+        const MAIN_CTX_VA_STRIDE: u64 = 0x20_0000;
+        let Some(va) =
+            MAIN_CTX_VA_BASE.checked_add(u64::from(object.group) * MAIN_CTX_VA_STRIDE)
+        else {
+            return status::INVALID_ARGUMENT;
+        };
+        let st = self.map_vram_in_pdb_full(pde3, va, vram, size, 0, false, false, false);
+        if st != status::OK {
+            return st;
+        }
+        self.pramin_write32(object.instance.address + 0x210, ((va as u32) & !0xfff) | 0x4);
+        self.pramin_write32(object.instance.address + 0x214, ((va >> 32) as u32) & 0xff);
+        let ramfc_ac = self.pramin_read32(object.instance.address + 0xac);
+        self.pramin_write32(object.instance.address + 0xac, ramfc_ac | 0x1_0000);
+        if self.flush_bus_checked().is_err() {
+            return status::INVALID_STATE;
+        }
         status::OK
     }
 
@@ -17316,6 +17441,11 @@ impl Engine for LiveEnginePool {
 
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {
         self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
+    }
+
+    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
+        self.by_gpu_mut(gpu)
+            .and_then(|e| e.ensure_native_space_pdb(space_id))
     }
 
     fn map_default_sysmem(
@@ -34151,5 +34281,149 @@ mod tests {
         );
         mock.with(|m| m.fail_bus_flush_after = None);
         assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
+    }
+
+    #[test]
+    fn native_space_pdbs_are_allocated_per_space_and_cached() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut engine = LiveEngine::new();
+        engine.active = true;
+        engine.pci = mock.pci();
+        engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        engine.vram_floor = floor;
+        engine.vram_cursor = cursor;
+        let default_pdb = engine.ensure_rm_default_pdb().unwrap();
+        assert_eq!(
+            engine.ensure_native_space_pdb(0),
+            None,
+            "space_id 0 is not per-space"
+        );
+        let pdb_a = engine.ensure_native_space_pdb(11).unwrap();
+        let pdb_b = engine.ensure_native_space_pdb(12).unwrap();
+        assert_ne!(pdb_a, 0);
+        assert_ne!(pdb_b, 0);
+        assert_ne!(pdb_a, pdb_b, "distinct native spaces need distinct roots");
+        assert_ne!(pdb_a, default_pdb);
+        assert_ne!(pdb_b, default_pdb);
+        assert_eq!(engine.ensure_native_space_pdb(11), Some(pdb_a), "cached root");
+        assert_eq!(engine.ensure_native_space_pdb(12), Some(pdb_b));
+        assert_eq!(engine.native_space_pdbs.len(), 2);
+        // Deactivate/clear drops the cache; the space gets a freshly allocated root.
+        engine.clear_and_free();
+        engine.rm_default_pdb = 0;
+        assert!(engine.native_space_pdbs.is_empty());
+        let pdb_a2 = engine.ensure_native_space_pdb(11).unwrap();
+        assert_ne!(pdb_a2, 0);
+        assert_eq!(engine.native_space_pdbs.len(), 1);
+        engine.clear_and_free();
+    }
+
+    /// P0-3k: a native space root maps the saved golden global GR buffers (three VAs from
+    /// the runtime resources) into its own PDE3; the shared default root keeps no such PTEs.
+    #[test]
+    fn native_space_pdb_maps_global_gr_ctx_buffers() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut engine = LiveEngine::new();
+        engine.active = true;
+        engine.pci = mock.pci();
+        engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        engine.vram_floor = floor;
+        engine.vram_cursor = cursor;
+        let globals_phys = 0x3_0000_0000u64;
+        engine.gp107_graphics = Some(
+            crate::gp107_firmware::Gp107RuntimeResources::test_with_globals(
+                cursor - 0x1000,
+                0x1000,
+                globals_phys,
+                0x100_0000,
+            ),
+        );
+        let default_pdb = engine.ensure_rm_default_pdb().unwrap();
+        let pdb = engine.ensure_native_space_pdb(11).unwrap();
+        assert_ne!(pdb, default_pdb);
+        let globals = engine.global_ctx_buffers_phys();
+        for &(va, phys, size) in &globals {
+            assert_ne!(phys, 0);
+            assert_ne!(size, 0);
+            let pages = size / 0x1000;
+            for index in [0u64, pages - 1] {
+                let page_va = va + index * 0x1000;
+                let table = engine
+                    .walk_v2_pte4k_checked(pdb, page_va)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("no PTE table for va {page_va:#x}"));
+                let pte = table + ((page_va >> 12) & 0x1ff) * 8;
+                let expected = nv_rs_core::uvm::mmu_v2::make_pte_4k(
+                    phys + index * 0x1000,
+                    true,
+                    nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
+                    true,
+                ) | nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE;
+                assert_eq!(mock.with(|m| m.read64(pte)), expected, "va {page_va:#x}");
+            }
+            assert!(
+                engine.walk_v2_pte4k_checked(default_pdb, va).unwrap().is_none(),
+                "global buffer va {va:#x} must not be mapped into the shared default root"
+            );
+        }
+        engine.clear_and_free();
+    }
+
+    /// P0-3l (generalized from GP100): on a Pascal runtime (`gp107_graphics` set) the
+    /// class alloc hook enters the native MAIN binding path for GP106 as well as GP100;
+    /// non-Pascal and externally owned spaces stay no-ops.
+    #[test]
+    fn gr_object_alloc_admits_pascal_gp106_native_channel() {
+        let mock = MockPraminGuard::install();
+        let mut engine = LiveEngine::new();
+        engine.active = true;
+        engine.pci = mock.pci();
+        engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        engine.gp107_graphics = Some(
+            crate::gp107_firmware::Gp107RuntimeResources::test_with_globals(
+                0x1000, 0x1000, 0x2000, 0x10000,
+            ),
+        );
+        let object = GrObject {
+            group: 0,
+            channel: 0,
+            veid: 0,
+            instance: Instance {
+                address: 0x3000,
+                aperture: Aperture::Video,
+            },
+            external_space: false,
+            first_in_group: true,
+        };
+        // No golden MAIN image configured: the hook reaches the per-TSG bind path and
+        // fails closed instead of behaving like the old no-op.
+        assert_eq!(engine.gr_object_alloc(0, &object), status::INVALID_STATE);
+        engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        assert_eq!(engine.gr_object_alloc(0, &object), status::INVALID_STATE);
+        engine.arch_mode = EngineArchMode::VoltaGv100;
+        assert_eq!(engine.gr_object_alloc(0, &object), status::OK);
+        engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        let external = GrObject {
+            external_space: true,
+            ..object
+        };
+        assert_eq!(engine.gr_object_alloc(0, &external), status::OK);
+        engine.clear_and_free();
+    }
+
+    /// P0-3o: the cloned golden context header clears both VA pairs (+0x10..0x2c and the
+    /// second pair +0xa4/+0xa8) so a clone does not inherit a stale golden VA.
+    #[test]
+    fn cloned_context_header_clears_second_va_fields() {
+        let header = crate::gp107_firmware::CLONED_CONTEXT_HEADER;
+        assert_eq!(header.len(), 11);
+        assert!(header.contains(&(0xa4, 0)));
+        assert!(header.contains(&(0xa8, 0)));
+        for (i, &(field, _)) in header.iter().enumerate() {
+            assert!(field % 4 == 0 && field + 4 <= 0x100);
+            assert!(header[..i].iter().all(|&(other, _)| other != field));
+        }
     }
 }
