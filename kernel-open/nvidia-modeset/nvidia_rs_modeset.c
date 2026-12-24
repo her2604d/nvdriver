@@ -3944,6 +3944,8 @@ static bool kms_bind_fb_ctxdma(struct nv_rs_kms_device *dev,
 
 	if (dev->caps.window_channel_class >= 0xc97eU)
 		return false;
+	if (!dev->hw_channels_ready)
+		return true;
 	if (nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
 					   NV_KMS_H_SUBDEVICE, h_ctx, h_mem, 0, 0,
 					   entry->mem.size - 1) != 0)
@@ -4197,7 +4199,11 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						bool ctx_ok = false;
 						bool ctx_freed = true;
 
-						if (dev->caps.window_channel_class < 0xc97eU &&
+						if (!dev->hw_channels_ready) {
+							/* No display channel session (pre-GSP GP106): the BO
+							 * has no display ctxdma to bind; keep RM ownership + BAR1. */
+							ctx_ok = true;
+						} else if (dev->caps.window_channel_class < 0xc97eU &&
 						    nv_rs_modeset_gsp_register_mem(
 							    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
 							    h_mem, 0x0040U, vram_off, vram_size,
