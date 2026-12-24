@@ -1292,13 +1292,12 @@ a new entry starts at SD-26.
   version byte is always 0. The bytes of `0x2080013f` past `board699PartNumber`, which stock leaves alone, are zeroed.
   `0x2080014b` takes the version from the object's first block alone: it answers when only a later block is damaged or
   missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks only
-  the checksums, compares sequence bytes modulo 256, and skips both when neither is good. A flash dword that reads
-  `0xbadXXXXX` counts as a failed read and ends the whole read; the board then answers as if it had no file system.
+  the checksums, compares sequence bytes modulo 256, and skips both when neither is good.
 - **Why:** the scan needs no VBIOS walk and no register write, and the existing P100 answers stay as they are.
 - **Stock's likely reason:** guess: the record is authoritative when the flash holds more than one image.
 - **Suspect it when:** `nvidia-smi -q` shows no serial number or image version on a board where stock shows them, shows
   another image's data, or shows N/A for the image version or a version for an object where stock reports an error.
-- **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`find_area`, `word`, `newer`, `collect_versions`),
+- **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`find_area`, `newer`, `collect_versions`),
   `src/nvidia/src/rmapi/nvml_ctrl.rs` (`gp100_inforom_image_version`, `gp100_oem_board_info`).
 - **Status:** open.
 

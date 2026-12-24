@@ -1305,6 +1305,22 @@ impl Default for PblEntries {
     }
 }
 
+/// Slots in each of the two page arrays of a `PBL` object. Checks in stock's order: the version
+/// (`_nv037253rm`, 0x56), the size word, which must be the size that belongs to the version, and
+/// the tag (both `_nv013828rm`, 0x25).
+fn inforom_pbl_array_slots(header: &InfoRomObjectHeader, raw: &[u8]) -> Result<u8, NvStatus> {
+    let (size, slots) = match (header.version, header.subversion) {
+        (2, 0) => (1040, 64),
+        (2, 1) => (336, 20),
+        (3, 0) => (1292, 64),
+        _ => return Err(NvStatus(0x56)),
+    };
+    match inforom_validate_object_header(b"PBL", size, raw) {
+        NvStatus::OK => Ok(slots),
+        refused => Err(refused),
+    }
+}
+
 /// Decodes all retired-page entries from a raw InfoROM `PBL` object using the exact
 /// stock 580.178.04 `_nv037253rm` / `_nv057676rm` packed layout:
 /// - v2.00 (`"3s2bwb3b128q5b"`, 1040 B): 64 × `u64` ECC-on at `+11`, 64 × `u64` ECC-off at `+523`
@@ -1332,22 +1348,11 @@ pub fn parse_inforom_pbl_entries_with_checksum(
     out: &mut PblEntries,
 ) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
     let header = parse_inforom_header_with_checksum(raw, verify_checksum)?;
-    if !crate::le::idx::eq(&header.object_type, b"PBL") || header.size < 16 {
-        return Err(NvStatus(0x25));
-    }
-    let (array_slots, max_valid) = match (header.version, header.subversion) {
-        (2, 0) => (64usize, 64usize),
-        (2, 1) => (20usize, 20usize),
-        (3, 0) => {
-            let v3_cap = usize::from(raw[10]);
-            let eff_cap = if v3_cap == 0 || v3_cap > 64 {
-                64
-            } else {
-                v3_cap
-            };
-            (64usize, eff_cap)
-        }
-        _ => return Err(NvStatus(0x56)),
+    let array_slots = usize::from(inforom_pbl_array_slots(&header, raw)?);
+    // Only the v3.00 object limits the count itself; 0 and more than 64 mean 64.
+    let max_valid = match (header.version, raw[10]) {
+        (3, cap @ 1..=64) => usize::from(cap),
+        _ => array_slots,
     };
     let ecc_on_base = 11usize;
     let ecc_off_base = ecc_on_base + array_slots * 8;
@@ -1391,15 +1396,7 @@ pub fn parse_inforom_pbl_entries_with_checksum(
 /// v2.01 `"3s2bwb3b40q5b"`, v3.00 `"3s2bwb3b128q64d1b"`).
 pub fn parse_inforom_pbl(raw: &[u8]) -> Result<InfoRomPbl, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"PBL" || header.size < 16 {
-        return Err(NvStatus(0x25));
-    }
-    let max_entries = match (header.version, header.subversion) {
-        (2, 0) => 128u16,
-        (2, 1) => 40u16,
-        (3, 0) => 128u16,
-        _ => return Err(NvStatus(0x56)),
-    };
+    let max_entries = 2 * u16::from(inforom_pbl_array_slots(&header, raw)?);
     let page_size_log2 = raw[8];
     let retired_count = raw[9];
     let mut sample_pages = [0u64; 8];
@@ -1914,7 +1911,7 @@ mod tests {
         assert_eq!(parsed_rrl.valid_entries, 7);
 
         // PBL v2.01
-        let mut pbl = [0u8; 40];
+        let mut pbl = [0u8; 336];
         pbl[8] = 12;
         pbl[9] = 1;
         pbl[11..19].copy_from_slice(&0x1234_5000u64.to_le_bytes());
@@ -1953,6 +1950,34 @@ mod tests {
         assert!(
             h100.gsp_rm_default && h100.confidential_compute_capable && h100.row_remapper_supported
         );
+    }
+
+    /// Stock takes a list only at the exact size of its version and with the right tag. The version
+    /// is checked first. Byte 10 limits the count, here two, in version 3.0 only.
+    #[test]
+    fn pbl_size_must_be_the_size_of_its_version() {
+        let parse = |tag: &[u8; 3], version: u8, sub: u8, size: usize| {
+            let mut pbl = [0u8; 1536];
+            pbl[9..11].copy_from_slice(&[2, 1]);
+            finalize_inforom(&mut pbl[..size], tag, version, sub);
+            let mut entries = PblEntries::new();
+            let list = parse_inforom_pbl_entries(&pbl, &mut entries).map(|(_, count)| count);
+            assert_eq!(entries.count, list.unwrap_or(0));
+            assert_eq!(parse_inforom_pbl(&pbl).map(|_| ()), list.map(|_| ()));
+            list
+        };
+        for (version, sub, size, count) in [(2, 0, 1040, 2), (2, 1, 336, 2), (3, 0, 1292, 1)] {
+            assert_eq!(parse(b"PBL", version, sub, size), Ok(count));
+            for (tag, wrong) in [
+                (b"PBL", 8),
+                (b"PBL", size - 1),
+                (b"PBL", size + 1),
+                (b"RRL", size),
+            ] {
+                assert_eq!(parse(tag, version, sub, wrong), Err(NvStatus(0x25)));
+                assert_eq!(parse(tag, version, 7, wrong), Err(NvStatus(0x56)));
+            }
+        }
     }
 
     #[test]

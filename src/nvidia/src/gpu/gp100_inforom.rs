@@ -193,11 +193,13 @@ impl Default for Gp100InfoRom {
 }
 
 // Zeroes a buffer byte by byte (no `memset` call in the kernel object).
-use crate::le::idx::zero;
+use crate::gpu::rom_bit::prom_read32_checked;
+use crate::le::idx::{copy, put_u32, zero};
 
 /// A block header, as read.
 #[derive(Clone, Copy)]
 struct Header {
+    words: [u32; 2],
     state: u8,
     tag: [u8; 3],
     offset: u16,
@@ -210,6 +212,7 @@ impl Header {
         let a = w0.to_le_bytes();
         let b = w1.to_le_bytes();
         Self {
+            words: [w0, w1],
             state: a[0],
             tag: [a[1], a[2], a[3]],
             offset: u16::from_le_bytes([b[0], b[1]]),
@@ -230,6 +233,8 @@ struct Chunk {
     len: u8,
     seq: u8,
     block: u32,
+    /// The first two dwords of its header, as read when the block was picked.
+    words: [u32; 2],
 }
 
 /// `new` is newer than `old` (sequence numbers wrap at 256).
@@ -237,48 +242,56 @@ fn newer(new: u8, old: u8) -> bool {
     (new.wrapping_sub(old) as i8) > 0
 }
 
-struct Prom<F: FnMut(u64) -> u32> {
+/// `rd32` returns `None` for a read that failed. Every value it returns is flash content.
+struct Prom<F: FnMut(u64) -> Option<u32>> {
     rd32: F,
+    /// The block that `read_block` read last.
+    block: [u8; BLOCK as usize],
 }
 
-impl<F: FnMut(u64) -> u32> Prom<F> {
-    /// One dword of the PROM window; `None` on a priv error or a lost device.
+impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
+    fn new(rd32: F) -> Self {
+        Self {
+            rd32,
+            block: [0; BLOCK as usize],
+        }
+    }
+
+    /// One dword of the PROM window; `None` when the read failed.
     fn word(&mut self, off: u32) -> Option<u32> {
         if off >= PROM_WINDOW {
             return None;
         }
-        let w = (self.rd32)(PROM_BASE + u64::from(off));
-        if (w >> 20) == 0xbad {
-            return None;
-        }
-        Some(w)
+        let rd32 = &mut self.rd32;
+        prom_read32_checked(
+            &mut |at| rd32(u64::from(at)).ok_or(()),
+            PROM_BASE as u32 + off,
+        )
     }
 
     fn header(&mut self, block: u32) -> Option<Header> {
         Some(Header::from_words(self.word(block)?, self.word(block + 4)?))
     }
 
-    /// The 128 bytes of the block sum to 0 modulo 256, or state bit 3 exempts it from the
-    /// checksum, as in stock (`_nv013819rm`).
-    fn block_sum_ok(&mut self, block: u32) -> Option<bool> {
-        let mut sum = 0u8;
-        let mut i = 0;
-        while i < BLOCK {
-            let word = self.word(block + i)?;
-            if i == 0 && word & 0x08 != 0 {
-                return Some(true);
-            }
-            for b in word.to_le_bytes() {
-                sum = sum.wrapping_add(b);
-            }
-            i += 4;
+    /// Reads a block into `self.block`, except for the header words the caller picked it by. Returns
+    /// whether its 128 bytes, those `payload` returns included, sum to 0 modulo 256, or state bit 3
+    /// exempts it from the checksum, as in stock (`_nv013819rm`).
+    fn read_block(&mut self, block: u32, words: [u32; 2]) -> Option<bool> {
+        put_u32(&mut self.block, 0, words[0]);
+        put_u32(&mut self.block, 4, words[1]);
+        let mut at = 8;
+        while at < BLOCK {
+            let word = self.word(block + at)?;
+            put_u32(&mut self.block, at as usize, word);
+            at += 4;
         }
-        Some(sum == 0)
+        let sum = self.block.iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
+        Some(words[0] & 0x08 != 0 || sum == 0)
     }
 
-    fn byte(&mut self, off: u32) -> Option<u8> {
-        let w = self.word(off & !3)?;
-        Some(w.to_le_bytes()[(off & 3) as usize])
+    /// The payload area of the block that `read_block` read last.
+    fn payload(&self) -> &[u8] {
+        &self.block[BLOCK_HEADER as usize..]
     }
 
     /// Looks for the area header on a block boundary.
@@ -302,7 +315,7 @@ impl<F: FnMut(u64) -> u32> Prom<F> {
 
 /// Picks the newest current chunk per offset for `tag`, keeping only blocks whose
 /// checksum holds. `None` on a read error.
-fn pick_chunks<F: FnMut(u64) -> u32>(
+fn pick_chunks<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
@@ -312,7 +325,7 @@ fn pick_chunks<F: FnMut(u64) -> u32>(
     pick_chunks_in_range(prom, base, size, tag, 0, u16::MAX, out)
 }
 
-fn pick_chunks_in_range<F: FnMut(u64) -> u32>(
+fn pick_chunks_in_range<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
@@ -337,6 +350,7 @@ fn pick_chunks_in_range<F: FnMut(u64) -> u32>(
                 len: h.len,
                 seq: h.seq,
                 block,
+                words: h.words,
             };
             let slot = out
                 .iter()
@@ -347,7 +361,7 @@ fn pick_chunks_in_range<F: FnMut(u64) -> u32>(
                     Some(old) => newer(h.seq, old.seq),
                     None => true,
                 };
-                if replace && prom.block_sum_ok(block)? {
+                if replace && prom.read_block(block, h.words)? {
                     out[slot] = Some(chunk);
                 }
             }
@@ -359,7 +373,7 @@ fn pick_chunks_in_range<F: FnMut(u64) -> u32>(
 
 /// Joins the chunks of `tag` into `buf`. The object must fill `buf` exactly, with
 /// no gap, and its header must name `tag` with the size `buf.len()`.
-fn assemble<F: FnMut(u64) -> u32>(
+fn assemble<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
@@ -375,15 +389,13 @@ fn assemble<F: FnMut(u64) -> u32>(
     let mut covered = [0u64; 2];
     for chunk in chunks.iter().flatten() {
         let start = usize::from(chunk.offset);
-        if start + usize::from(chunk.len) > buf.len() {
+        let end = start + usize::from(chunk.len);
+        if end > buf.len() || !prom.read_block(chunk.block, chunk.words)? {
             return Some(false);
         }
-        let mut i = 0u32;
-        while (i as usize) < usize::from(chunk.len) {
-            let at = start + i as usize;
-            buf[at] = prom.byte(chunk.block + BLOCK_HEADER + i)?;
+        copy(&mut buf[start..end], prom.payload());
+        for at in start..end {
             covered[at / 64] |= 1u64 << (at % 64);
-            i += 1;
         }
     }
     let mut at = 0;
@@ -399,7 +411,7 @@ fn assemble<F: FnMut(u64) -> u32>(
 
 /// Records the object header of every tag that has a current, intact chunk at
 /// offset 0 (the newest one when there are several).
-fn collect_versions<F: FnMut(u64) -> u32>(
+fn collect_versions<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
@@ -421,15 +433,11 @@ fn collect_versions<F: FnMut(u64) -> u32>(
                 None => None,
             };
             if let Some(i) = slot {
-                if prom.block_sum_ok(block)?
-                    && prom.byte(block + BLOCK_HEADER)? == h.tag[0]
-                    && prom.byte(block + BLOCK_HEADER + 1)? == h.tag[1]
-                    && prom.byte(block + BLOCK_HEADER + 2)? == h.tag[2]
-                {
+                if prom.read_block(block, h.words)? && same_bytes(&prom.payload()[..3], &h.tag) {
                     out.versions[i] = ObjectVersion {
                         tag: h.tag,
-                        version: prom.byte(block + BLOCK_HEADER + 3)?,
-                        subversion: prom.byte(block + BLOCK_HEADER + 4)?,
+                        version: prom.payload()[3],
+                        subversion: prom.payload()[4],
                     };
                     seqs[i] = h.seq;
                     if i == count {
@@ -445,7 +453,7 @@ fn collect_versions<F: FnMut(u64) -> u32>(
 
 /// Picks the newest checksum-valid current chunk of `tag` covering byte offset `pos`.
 /// Returns `None` on PROM read failure, `Some(None)` if no valid chunk covers `pos`.
-fn pick_chunk_covering<F: FnMut(u64) -> u32>(
+fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
@@ -469,12 +477,13 @@ fn pick_chunk_covering<F: FnMut(u64) -> u32>(
                 Some(old) => newer(h.seq, old.seq),
                 None => true,
             };
-            if replace && prom.block_sum_ok(block)? {
+            if replace && prom.read_block(block, h.words)? {
                 best = Some(Chunk {
                     offset: h.offset,
                     len: h.len,
                     seq: h.seq,
                     block,
+                    words: h.words,
                 });
             }
         }
@@ -489,23 +498,18 @@ fn pick_chunk_covering<F: FnMut(u64) -> u32>(
 /// without fixed-size chunk arrays. Returns `Some(obj_size)` when a complete `PBL` object
 /// was reassembled (#1683).
 #[inline(never)]
-pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Option<usize> {
-    let mut prom = Prom { rd32 };
+pub fn read_pbl_into(rd32: impl FnMut(u64) -> Option<u32>, buf: &mut [u8; 1536]) -> Option<usize> {
+    let mut prom = Prom::new(rd32);
     let (base, size) = prom.find_area()?;
     let mut fill_up_to = |buf: &mut [u8; 1536], pos: &mut usize, limit: usize| -> Option<()> {
         while *pos < limit {
             let chunk = pick_chunk_covering(&mut prom, base, size, b"PBL", *pos as u16)??;
             let start = usize::from(chunk.offset);
             let end = start.saturating_add(usize::from(chunk.len));
-            if end <= *pos || end > buf.len() {
+            if end <= *pos || end > buf.len() || !prom.read_block(chunk.block, chunk.words)? {
                 return None;
             }
-            let mut at = *pos;
-            while at < end {
-                let delta = (at - start) as u32;
-                buf[at] = prom.byte(chunk.block + BLOCK_HEADER + delta)?;
-                at += 1;
-            }
+            copy(&mut buf[*pos..end], &prom.payload()[*pos - start..]);
             *pos = end;
         }
         Some(())
@@ -521,19 +525,19 @@ pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Opti
     }
     fill_up_to(buf, &mut pos, obj_len)?;
     // GP100/GV100 block-FS protects every 128-byte block with its own checksum
-    // (`prom.block_sum_ok` above) and does not maintain the inner InfoROM object
+    // (`prom.read_block`; not with state bit 3) and does not maintain the inner InfoROM object
     // checksum byte, so do not reject objects on `inforom_verify_checksum`.
     Some(obj_len)
 }
 
 /// Reads the GP100 InfoROM through the PROM window into `out` (cleared first).
 /// `rd32` reads one BAR0 dword at an absolute BAR0 offset. Returns whether the
-/// file system was found; `out` then holds what could be read intact. A priv error
-/// (or a failed read) stops the read at once: no further dword is read, `out` is left
+/// file system was found; `out` then holds what could be read intact. A read
+/// that fails (`None`) stops the read at once: no further dword is read, `out` is left
 /// cleared and the result is false.
-pub fn read_into(rd32: impl FnMut(u64) -> u32, out: &mut Gp100InfoRom) -> bool {
+pub fn read_into(rd32: impl FnMut(u64) -> Option<u32>, out: &mut Gp100InfoRom) -> bool {
     out.clear();
-    let mut prom = Prom { rd32 };
+    let mut prom = Prom::new(rd32);
     if read_area(&mut prom, out).is_none() {
         out.clear();
         return false;
@@ -544,7 +548,10 @@ pub fn read_into(rd32: impl FnMut(u64) -> u32, out: &mut Gp100InfoRom) -> bool {
 /// [`read_into`] without the final clear: `None` when the area is not found or a
 /// read fails. `Some(false)` from `assemble` is a complete but invalid object, and
 /// the read goes on after it.
-fn read_area<F: FnMut(u64) -> u32>(prom: &mut Prom<F>, out: &mut Gp100InfoRom) -> Option<()> {
+fn read_area<F: FnMut(u64) -> Option<u32>>(
+    prom: &mut Prom<F>,
+    out: &mut Gp100InfoRom,
+) -> Option<()> {
     let (base, size) = prom.find_area()?;
     out.found = true;
     out.area = base;
@@ -613,13 +620,17 @@ mod tests {
             at
         }
 
+        fn dword(&self, addr: u64) -> Option<u32> {
+            Some(crate::le::u32(&self.bytes, (addr - PROM_BASE) as usize))
+        }
+
         fn read(&self) -> Gp100InfoRom {
             let mut out = Gp100InfoRom::EMPTY;
             let bytes = &self.bytes;
             read_into(
                 |addr| {
                     let at = (addr - PROM_BASE) as usize;
-                    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+                    Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
                 },
                 &mut out,
             );
@@ -734,8 +745,8 @@ mod tests {
             let ir = im.read();
             assert_eq!(ir.img().unwrap()[8] == b'X', read, "{state:#x}");
             assert_eq!(ir.object_version(b"EEN").unwrap().0 == 7, read);
-            let rd = |addr| crate::le::u32(&im.bytes, (addr - PROM_BASE) as usize);
-            assert_eq!(read_pbl_into(rd, &mut [0; 1536]).is_some(), read);
+            let list = read_pbl_into(|addr| im.dword(addr), &mut [0; 1536]);
+            assert_eq!(list.is_some(), read);
         }
     }
 
@@ -756,17 +767,20 @@ mod tests {
     }
 
     #[test]
-    fn priv_errors_stop_the_read() {
+    fn a_failed_read_stops_the_read() {
         let mut out = Gp100InfoRom::EMPTY;
-        assert!(!read_into(|_| 0xbadf_1100, &mut out));
+        assert!(!read_into(|_| None, &mut out));
         assert_eq!(out, Gp100InfoRom::EMPTY);
         assert_eq!((out.found, out.area, out.area_size), (false, 0, 0));
-        assert!(!read_into(|_| 0, &mut out));
+        // A window full of register error words is content without a file system.
+        for word in [0, u32::MAX, 0xbadf_1100] {
+            assert!(!read_into(|_| Some(word), &mut out));
+        }
     }
 
     #[test]
-    fn a_priv_error_after_the_area_was_found_stops_the_read() {
-        // The error hits the second OBD chunk's payload, after the area, IMG and the
+    fn a_failed_read_after_the_area_was_found_stops_the_read() {
+        // The failed read hits the second OBD chunk's payload, after the area, IMG and the
         // block headers were read: nothing is kept and no dword is read after it.
         let im = standard(0x2_0000);
         let bad = 0x2_0000 + 3 * 0x80 + 0x40;
@@ -782,9 +796,9 @@ mod tests {
                 }
                 if at == bad {
                     errored = true;
-                    return 0xbadf_1100;
+                    return None;
                 }
-                u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+                Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
             },
             &mut out,
         );
@@ -851,7 +865,7 @@ mod tests {
         let got = read_pbl_into(
             |addr| {
                 let at = (addr - PROM_BASE) as usize;
-                u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+                Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
             },
             &mut buf,
         );
@@ -892,11 +906,79 @@ mod tests {
         let sgot = read_pbl_into(
             |addr| {
                 let at = (addr - PROM_BASE) as usize;
-                u32::from_le_bytes(sbytes[at..at + 4].try_into().unwrap())
+                Some(u32::from_le_bytes(sbytes[at..at + 4].try_into().unwrap()))
             },
             &mut sbuf,
         );
         assert_eq!(sgot, Some(1292));
         assert_eq!(&sbuf[..1292], &pbl[..]);
+    }
+
+    /// The first block that [`with_list`] adds.
+    const LIST: usize = 0x2_0000 + 7 * 0x80;
+
+    /// [`standard`] plus a patterned PBL v2.01 in overlapping chunks. `word` is in OBD and in PBL.
+    fn with_list(word: u32) -> (Image, Vec<u8>, Vec<u8>) {
+        let (mut im, mut o, mut list) = (standard(0x2_0000), obd(), object(b"PBL", 2, 1, 336));
+        drop(list.splice(8.., (1..=255).cycle().take(328)));
+        for object in [&mut o, &mut list] {
+            object[0x44..0x48].copy_from_slice(&word.to_le_bytes());
+        }
+        for at in [0, 0x60, 0xd0, 0x140] {
+            im.block(0x06, b"PBL", at as u16, 1, &list[at..336.min(at + 0x70)]);
+        }
+        im.next = 2;
+        im.block(0x02, b"OBD", 0, 0, &o[..0x70]);
+        (im, o, list)
+    }
+
+    /// Flash holds any value: a dword that looks like a register error is content, both where the
+    /// search looks for the area and inside a block.
+    #[test]
+    fn flash_words_that_look_like_register_errors_are_content() {
+        for word in [0xbad0_0000u32, 0xbadb_9f99, 0xbadf_1100] {
+            let (mut im, o, list) = with_list(word);
+            for off in [0, 0x80, 0x1_ff80] {
+                im.bytes[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let (ir, mut buf) = (im.read(), [0u8; 1536]);
+            assert_eq!(ir.obd().unwrap()[..], o[..], "{word:#x}");
+            assert_eq!(ir.object_version(b"PBL"), Some((2, 1)));
+            assert_eq!(read_pbl_into(|addr| im.dword(addr), &mut buf), Some(336));
+            assert_eq!(buf[..336], list[..]);
+        }
+    }
+
+    /// A dword that reads right once and as a register error from then on is never used, and a
+    /// failed read of the list stops it at once instead of counting as erased flash.
+    #[test]
+    fn a_dword_that_changes_or_fails_after_the_checksum_is_not_used() {
+        let (im, _, _) = with_list(0);
+        let changing = |bad: usize| {
+            let (mut reads, im) = (0, &im);
+            move |addr: u64| {
+                let hit = addr == PROM_BASE + bad as u64;
+                reads += u32::from(hit);
+                im.dword(addr)
+                    .map(|w| if hit && reads > 1 { 0xbadf_1100 } else { w })
+            }
+        };
+        let (mut buf, mut out) = ([0u8; 1536], Gp100InfoRom::EMPTY);
+        assert_eq!(read_pbl_into(changing(LIST + 0x18), &mut buf), None);
+        assert!(read_into(changing(0x2_0000 + 2 * 0x80 + 0x40), &mut out));
+        assert!(out.img().is_some() && out.obd().is_none());
+        // A version comes from one read of its block, so a later change is not seen.
+        assert!(read_into(changing(LIST + 0x10), &mut out));
+        assert_eq!(out.object_version(b"PBL"), Some((2, 1)));
+        for bad in [0, 0x1_0000, 0x2_0000, LIST, LIST + 0x40] {
+            let mut reads_from_failure = 0;
+            let failing = |addr| {
+                let failed = reads_from_failure > 0 || addr == PROM_BASE + bad as u64;
+                reads_from_failure += u32::from(failed);
+                im.dword(addr).filter(|_| !failed)
+            };
+            assert_eq!(read_pbl_into(failing, &mut buf), None);
+            assert_eq!(reads_from_failure, 1, "{bad:#x}");
+        }
     }
 }

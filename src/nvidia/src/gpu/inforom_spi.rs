@@ -553,7 +553,7 @@ mod tests {
         dir[0x13..0x16].copy_from_slice(b"PBL");
         dir[0x16..0x18].copy_from_slice(&128u16.to_le_bytes());
         dir[0x18..0x1b].copy_from_slice(b"BBX");
-        dir[0x1b..0x1d].copy_from_slice(&192u16.to_le_bytes());
+        dir[0x1b..0x1d].copy_from_slice(&464u16.to_le_bytes());
         finish_obj(&mut dir, b"ROM", 1, 0);
         rom[dir_base..dir_base + dir.len()].copy_from_slice(&dir);
 
@@ -562,15 +562,15 @@ mod tests {
         finish_obj(&mut img, b"IMG", 1, 0);
         rom[dir_base + 64..dir_base + 128].copy_from_slice(&img);
 
-        let mut pbl = [0u8; 64];
+        let mut pbl = [0u8; 336];
         pbl[8] = 16; // page_size_log2 = 16 (64 KiB)
         pbl[9] = 2; // 2 retired pages
         finish_obj(&mut pbl, b"PBL", 2, 1);
-        rom[dir_base + 128..dir_base + 192].copy_from_slice(&pbl);
+        rom[dir_base + 128..dir_base + 464].copy_from_slice(&pbl);
 
         let mut bbx = [0u8; 32];
         finish_obj(&mut bbx, b"BBX", 1, 0);
-        rom[dir_base + 192..dir_base + 224].copy_from_slice(&bbx);
+        rom[dir_base + 464..dir_base + 496].copy_from_slice(&bbx);
 
         let parsed = scan_inforom_from_bytes(&rom);
         assert!(parsed.valid);

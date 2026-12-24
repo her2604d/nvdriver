@@ -3690,9 +3690,7 @@ unsafe fn refresh_flash_inforom(
     // SAFETY: a slot belongs to one GPU id and is written only here; the one reference to it, in
     // that GPU's facts, was dropped above under the caller's locks.
     let ir = unsafe { &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot] };
-    // A failed PCI read gives a priv error word, which stops the reader, instead of a zero.
-    let rd32 = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
-    if nv_rs_core::gpu::gp100_inforom::read_into(rd32, ir) {
+    if nv_rs_core::gpu::gp100_inforom::read_into(try_rd, ir) {
         facts.gp100_inforom = Some(&*ir);
     }
 }
@@ -3765,7 +3763,7 @@ unsafe fn apply_live_inforom_retired_pages(
         let mut regs = PciPromRegs { pci };
         let rd32 = |addr: u64| {
             use nv_rs_core::gpu::registers::RegisterIo;
-            regs.read32(addr as u32).unwrap_or(u32::MAX)
+            regs.read32(addr as u32).ok()
         };
         if let Some(len) =
             nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
@@ -3834,6 +3832,78 @@ fn flash_inforom_is_published_only_for_a_file_system_that_was_read() {
     assert_eq!(refresh(v100, &area), Some((0x4_0600, 0xb000)));
     assert_eq!(refresh(v100, &failing), None);
     assert_eq!(refresh(p100_sxm2, &area), None);
+}
+
+/// The retired-page list of the flash file system reaches the GPU also when flash words look like
+/// register errors. A failed PCI read gives no list, and neither does a size word that is not the
+/// size of the list's version, whether the block checksum covers it or state bit 3 waives the check.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut core::ffi::c_void;
+        fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_fail_read(offset: u64);
+        fn fixture_prom_set(bytes: *const u8, size: usize);
+    }
+    const ERROR_WORD: [u8; 4] = 0xbadb_9f99u32.to_le_bytes();
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 0x5d, 0x1db5, 0x1400_00a1);
+    // PBL v2.01 with one page (ECC-on 0x12345, ECC-off 0x23456).
+    let mut list = [0u8; 336];
+    list[..11].copy_from_slice(&[b'P', b'B', b'L', 2, 1, 0x50, 1, 0, 12, 1, 0]);
+    list[11..15].copy_from_slice(&0x1_2345u32.to_le_bytes());
+    list[171..175].copy_from_slice(&0x2_3456u32.to_le_bytes());
+    list[176..180].copy_from_slice(&ERROR_WORD);
+    // One such word is in the list, one where the search looks for the area at 0x1000.
+    let mut prom = std::vec![0u8; 0x1800];
+    prom[0x80..0x84].copy_from_slice(&ERROR_WORD);
+    prom[0x1000..0x100c].copy_from_slice(b"JFFS\x02\0\0\0\0\x08\0\0");
+    for (index, chunk) in list.chunks(0x70).enumerate() {
+        let block = &mut prom[0x1080 + index * 0x80..][..0x80];
+        block[..8].copy_from_slice(&[6, b'P', b'B', b'L', (index * 0x70) as u8, 0, 0x70, 1]);
+        block[16..].copy_from_slice(chunk);
+        block[8] = block.iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
+    }
+    // The size word of the list says 335 bytes instead of 336.
+    let mut short = prom.clone();
+    short[0x1095] -= 1;
+    let mut unchecked = short.clone();
+    short[0x1088] += 1;
+    unchecked[0x1080] |= 8;
+    // SAFETY: the test owns the node and, with the engine pool lock, the scan scratch; the images
+    // outlive their use by the fixture.
+    unsafe {
+        let pci = fixture_pci_create();
+        fixture_mmio_enable();
+        fixture_prom_set(prom.as_ptr(), prom.len());
+        let apply = || {
+            (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).pbl.count = 0;
+            let node = &mut *test_node.node;
+            let applied = apply_live_inforom_retired_pages(node, gpu_id, true, pci, true);
+            assert_eq!(applied, Ok(()));
+            node.gpus
+                .pbl_entries(gpu_id)
+                .map(|list| (list.count, list.ecc_on[0], list.ecc_off[0]))
+        };
+        let read = apply();
+        let wrong_size = [&short, &unchecked].map(|image| {
+            fixture_prom_set(image.as_ptr(), image.len());
+            apply()
+        });
+        fixture_prom_set(prom.as_ptr(), prom.len());
+        fixture_mmio_fail_read(0x30_0000);
+        let failed = apply();
+        fixture_prom_set(ptr::null(), 0);
+        fixture_mmio_disable();
+        fixture_pci_close(pci);
+        assert_eq!(read, Some((1, 0x1_2345, 0x2_3456)));
+        assert_eq!(wrong_size, [None, None]);
+        assert_eq!(failed, None);
+    }
 }
 
 /// The pages that `FB_GET_OFFLINED_PAGES` lists are the pages that the allocator excludes: a list

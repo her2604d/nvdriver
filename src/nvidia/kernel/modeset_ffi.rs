@@ -3491,19 +3491,21 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_grant(
     grant_file_id: u64,
     perm_type: u32,
     payload: *const u8,
+    from_sub_owner: u8,
 ) -> i32 {
     if payload.is_null() {
         return nv_rs_core::nvkms::EINVAL;
     }
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
     let pay = unsafe { &*(payload as *const [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
-    match tbl.grant(
+    match tbl.grant_with_authority(
         owner_file_id,
         owner_device_handle,
         rm_device_id,
         grant_file_id,
         perm_type,
         pay,
+        from_sub_owner != 0,
     ) {
         Ok(()) => 0,
         Err(e) => e,
@@ -3564,9 +3566,13 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_acquire(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_commit(grant_file_id: u64, pending_token: u64) {
+pub unsafe extern "C" fn nv_rs_nvkms_perm_commit(grant_file_id: u64, pending_token: u64) -> i32 {
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    tbl.commit_acquire(grant_file_id, pending_token);
+    if tbl.commit_acquire(grant_file_id, pending_token) {
+        0
+    } else {
+        -2 /* -ENOENT */
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -3625,6 +3631,32 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_has(
 ) -> u8 {
     let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) };
     if tbl.has_permission(file_id, rm_device_id, perm_type) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_perm_has_head(
+    file_id: u64,
+    rm_device_id: u32,
+    disp_idx: u32,
+    head: u32,
+    head_dpy_mask: u32,
+    required_layers: u8,
+) -> u8 {
+    // SAFETY: Caller holds `nv_rs_modeset_owner_lock`, which serializes all
+    // accesses to `NVKMS_PERMS`.
+    let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) };
+    if tbl.has_head_layer_permission(
+        file_id,
+        rm_device_id,
+        disp_idx,
+        head,
+        head_dpy_mask,
+        required_layers,
+    ) {
         1
     } else {
         0
