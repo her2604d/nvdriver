@@ -110,6 +110,10 @@ impl Gp104PmuI2cRecovery {
     const SEC2_IRQ_RESTORED: u16 = 1 << 10;
     const SEC2_HAS_SAVED_IRQ: u16 = 1 << 11;
     const SEC2_HAS_COMPLETION: u16 = 1 << 12;
+    /// This driver acquired WPR1 and has not yet confirmed its release. A locked
+    /// WPR1 without this flag belongs to someone else (e.g. a pre-existing or
+    /// foreign owner) and must never be torn down by this driver.
+    const WPR_OWNED: u16 = 1 << 13;
 
     #[inline(always)]
     const fn flag(self, bit: u16) -> bool {
@@ -127,7 +131,11 @@ impl Gp104PmuI2cRecovery {
 
     pub(crate) const fn is_clean(self) -> bool {
         self.flags
-            & (Self::WPR_UNRESOLVED | Self::PMU_UNRESOLVED | Self::PRAMIN_VALID | Self::SEC2_PRESENT)
+            & (Self::WPR_UNRESOLVED
+                | Self::WPR_OWNED
+                | Self::PMU_UNRESOLVED
+                | Self::PRAMIN_VALID
+                | Self::SEC2_PRESENT)
             == 0
     }
 
@@ -137,6 +145,24 @@ impl Gp104PmuI2cRecovery {
 
     pub(crate) fn set_wpr_unresolved(&mut self, value: bool) {
         self.set_flag(Self::WPR_UNRESOLVED, value);
+    }
+
+    /// True only when this driver acquired WPR1 and still owes its release.
+    /// A locked WPR1 with a clean (or unowned) record is a foreign/pre-existing
+    /// region that this driver must leave untouched.
+    pub(crate) const fn wpr_owned(self) -> bool {
+        self.flag(Self::WPR_OWNED)
+    }
+
+    pub(crate) fn set_wpr_owned(&mut self, value: bool) {
+        self.set_flag(Self::WPR_OWNED, value);
+    }
+
+    /// Records or clears the complete WPR1 ownership obligation together so
+    /// ownership and unresolved state can never drift apart.
+    pub(crate) fn set_wpr_obligation(&mut self, owned: bool) {
+        self.set_wpr_owned(owned);
+        self.set_wpr_unresolved(owned);
     }
 
     pub(crate) const fn pmu_unresolved(self) -> bool {
@@ -245,7 +271,10 @@ impl Gp104PmuI2cRecovery {
             self.sec2_completion = extra.sec2_completion;
             self.sec2_root = extra.sec2_root;
         }
-        self.flags |= extra.flags & (Self::WPR_UNRESOLVED | Self::PMU_UNRESOLVED);
+        self.flags |= extra.flags
+            & (Self::WPR_UNRESOLVED
+                | Self::WPR_OWNED
+                | Self::PMU_UNRESOLVED);
         if !self.flag(Self::PRAMIN_VALID) && extra.flag(Self::PRAMIN_VALID) {
             self.pramin_restore = extra.pramin_restore;
             self.set_flag(Self::PRAMIN_VALID, true);
@@ -4890,7 +4919,7 @@ mod pm_tests {
         let mut rec = Gp104PmuI2cRecovery::default();
         rec.set_sec2_state(Some(&timed_out_sec2));
         rec.sec2_root = 0x1_ffe0_0000;
-        rec.set_wpr_unresolved(true);
+        rec.set_wpr_obligation(true);
         rec.set_pramin_restore(Some(0x0010_0000));
 
         let (ok, prev) =
@@ -4915,6 +4944,7 @@ mod pm_tests {
         assert_eq!(decoded.irq_restored, timed_out_sec2.irq_restored);
         assert_eq!(claimed.sec2_root, 0x1_ffe0_0000);
         assert!(claimed.wpr_unresolved());
+        assert!(claimed.wpr_owned());
         assert_eq!(claimed.pramin_restore(), Some(0x0010_0000));
         assert!(!has_any_waiting_gp104_recovery());
 

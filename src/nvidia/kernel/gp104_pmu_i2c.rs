@@ -673,6 +673,31 @@ fn is_wpr_unlocked(region: acr_wpr_region::Region) -> bool {
     region.start == 0 && (region.end <= 0x1_ffff || region.end < region.start)
 }
 
+/// Classification of the WPR1 region observed before a session starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExistingWpr {
+    /// No WPR1 loaded: safe to upload our own image.
+    Unlocked,
+    /// Locked WPR1 that this driver acquired and still owes a release for.
+    OwnedLocked,
+    /// Locked WPR1 owned by someone else (stock driver, firmware, another
+    /// session): this driver must neither modify nor tear it down.
+    ForeignLocked,
+}
+
+fn classify_existing_wpr(
+    region: acr_wpr_region::Region,
+    rec: crate::gpu::Gp104PmuI2cRecovery,
+) -> ExistingWpr {
+    if is_wpr_unlocked(region) {
+        ExistingWpr::Unlocked
+    } else if rec.wpr_owned() && rec.wpr_unresolved() {
+        ExistingWpr::OwnedLocked
+    } else {
+        ExistingWpr::ForeignLocked
+    }
+}
+
 pub(crate) fn reconcile_recovery(
     lease: &GpuLease,
     preloaded_fw: Option<&Result<LoadedPack, crate::firmware_pack::Error>>,
@@ -696,7 +721,8 @@ pub(crate) fn reconcile_recovery(
         }
         reconcile_non_wpr_under_guard(&mut guard)?;
         let mut rec = guard.gp104_pmu_i2c_recovery();
-        if !rec.wpr_unresolved() {
+        let owned_obligation = rec.wpr_owned() && rec.wpr_unresolved();
+        if !rec.wpr_unresolved() && !rec.wpr_owned() {
             drop(guard);
             lease.release_gp104_recovery_if_clean();
             return Ok(());
@@ -707,15 +733,27 @@ pub(crate) fn reconcile_recovery(
         };
         match acr_wpr_region::read_region(&mut acr_io, 1) {
             Ok(Ok(r1)) if is_wpr_unlocked(r1) => {
-                rec.set_wpr_unresolved(false);
+                rec.set_wpr_obligation(false);
                 guard.set_gp104_pmu_i2c_recovery(rec);
                 drop(guard);
                 lease.release_gp104_recovery_if_clean();
                 return Ok(());
             }
-            Ok(Ok(_)) => {
+            Ok(Ok(_)) if owned_obligation => {
                 let fuse = guard.read(flcn::REG_10AC08).unwrap_or(0);
                 (true, rec.sec2_root, fuse)
+            }
+            Ok(Ok(_)) => {
+                // Pre-existing/foreign locked WPR1 that this driver did not
+                // acquire: never run ACR unload against it. Drop any unowned
+                // legacy flag and finish reconciling the remaining state.
+                if rec.wpr_unresolved() || rec.wpr_owned() {
+                    rec.set_wpr_obligation(false);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+                drop(guard);
+                lease.release_gp104_recovery_if_clean();
+                return Ok(());
             }
             _ => return Err(-5),
         }
@@ -742,11 +780,11 @@ pub(crate) fn reconcile_recovery(
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         if let Ok(guard) = unsafe { lease.lock_register_io() } {
             let mut rec = guard.gp104_pmu_i2c_recovery();
-            rec.set_wpr_unresolved(!unload_ok);
+            rec.set_wpr_obligation(!unload_ok);
             guard.set_gp104_pmu_i2c_recovery(rec);
         } else if !unload_ok {
             let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
-            rec.set_wpr_unresolved(true);
+            rec.set_wpr_obligation(true);
             lease.retain_gp104_pmu_i2c_recovery(rec);
         }
         if !unload_ok {
@@ -782,7 +820,7 @@ fn reconcile_non_wpr_under_guard(guard: &mut LockedGpuRegisters) -> Result<(), i
         }
         rec.set_sec2_state(None);
         if sec2_state.submitted {
-            rec.set_wpr_unresolved(true);
+            rec.set_wpr_obligation(true);
         }
         guard.set_gp104_pmu_i2c_recovery(rec);
     }
@@ -1163,7 +1201,7 @@ impl Session {
         prior_unresolved: bool,
     ) -> Result<(), StartError> {
         let pci = lease.pci_token();
-        let (sec2_root, stale_wpr, fuse_word) = {
+        let (sec2_root, owned_stale_wpr, fuse_word) = {
             // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             let mut guard = unsafe { lease.lock_register_io() }.map_err(|e| {
                 if prior_unresolved || !lease.gp104_pmu_i2c_recovery().is_clean() {
@@ -1215,19 +1253,33 @@ impl Session {
                     });
                 }
             };
-            let stale = !is_wpr_unlocked(existing);
-            if !stale && rec.wpr_unresolved() {
-                rec.set_wpr_unresolved(false);
-                guard.set_gp104_pmu_i2c_recovery(rec);
+            let existing_state = classify_existing_wpr(existing, rec);
+            match existing_state {
+                ExistingWpr::Unlocked => {
+                    if rec.wpr_unresolved() || rec.wpr_owned() {
+                        // Region is observed unlocked: any recorded WPR1
+                        // obligation is discharged without running unload.
+                        rec.set_wpr_obligation(false);
+                        guard.set_gp104_pmu_i2c_recovery(rec);
+                    }
+                    (sec2_root, false, 0)
+                }
+                ExistingWpr::OwnedLocked => {
+                    let fuse = guard.read(flcn::REG_10AC08).unwrap_or(0);
+                    (sec2_root, true, fuse)
+                }
+                ExistingWpr::ForeignLocked => {
+                    // Pre-existing/foreign locked WPR1: this session did not
+                    // acquire it and must never tear it down. Refuse cleanly
+                    // (no obligations created) so the caller can keep using
+                    // the legacy path without touching the foreign region.
+                    // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
+                    unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x14) };
+                    return Err(StartError::Clean(-16));
+                }
             }
-            let fuse = if stale {
-                guard.read(flcn::REG_10AC08).unwrap_or(0)
-            } else {
-                0
-            };
-            (sec2_root, stale, fuse)
         };
-        if stale_wpr {
+        if owned_stale_wpr {
             let unload_ok = matches!(
                 run_acr_unload(lease, pci, sec2_root, pack, fuse_word),
                 Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
@@ -1235,11 +1287,11 @@ impl Session {
             // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             if let Ok(guard) = unsafe { lease.lock_register_io() } {
                 let mut rec = guard.gp104_pmu_i2c_recovery();
-                rec.set_wpr_unresolved(!unload_ok);
+                rec.set_wpr_obligation(!unload_ok);
                 guard.set_gp104_pmu_i2c_recovery(rec);
             } else if !unload_ok {
                 let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
-                rec.set_wpr_unresolved(true);
+                rec.set_wpr_obligation(true);
                 lease.retain_gp104_pmu_i2c_recovery(rec);
             }
             if !unload_ok {
@@ -1351,7 +1403,7 @@ impl Session {
                 let sec2 = inner.sec2_state.take();
                 rec.set_sec2_state(sec2.as_ref());
                 rec.sec2_root = inner.layout.sec2_pages[1];
-                rec.set_wpr_unresolved(inner.wpr_loaded);
+                rec.set_wpr_obligation(inner.wpr_loaded);
                 rec.set_pmu_unresolved(inner.pmu_started);
                 rec.set_pramin_restore(inner.pramin.pending_restore());
                 lease.retain_gp104_pmu_i2c_recovery(rec);
@@ -1389,7 +1441,9 @@ impl Session {
                     let mut rec = guard.gp104_pmu_i2c_recovery();
                     rec.set_sec2_state(Some(&st));
                     rec.sec2_root = layout.sec2_pages[1];
-                    rec.set_wpr_unresolved(rec.wpr_unresolved() || *wpr_loaded);
+                    if *wpr_loaded {
+                        rec.set_wpr_obligation(true);
+                    }
                     rec.set_pmu_unresolved(rec.pmu_unresolved() || *pmu_started);
                     if rec.pramin_restore().is_none() {
                         rec.set_pramin_restore(pramin.pending_restore());
@@ -1468,7 +1522,9 @@ impl Session {
                     stop_err = Some(-5);
                     let mut rec = guard.gp104_pmu_i2c_recovery();
                     rec.set_pmu_unresolved(true);
-                    rec.set_wpr_unresolved(rec.wpr_unresolved() || *wpr_loaded);
+                    if *wpr_loaded {
+                        rec.set_wpr_obligation(true);
+                    }
                     guard.set_gp104_pmu_i2c_recovery(rec);
                 }
             } else {
@@ -1535,7 +1591,7 @@ impl Session {
                 // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
                 if let Ok(guard) = unsafe { lease.lock_register_io() } {
                     let mut rec = guard.gp104_pmu_i2c_recovery();
-                    rec.set_wpr_unresolved(false);
+                    rec.set_wpr_obligation(false);
                     guard.set_gp104_pmu_i2c_recovery(rec);
                 }
             } else {
@@ -1543,11 +1599,11 @@ impl Session {
                 // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
                 if let Ok(guard) = unsafe { lease.lock_register_io() } {
                     let mut rec = guard.gp104_pmu_i2c_recovery();
-                    rec.set_wpr_unresolved(true);
+                    rec.set_wpr_obligation(true);
                     guard.set_gp104_pmu_i2c_recovery(rec);
                 } else {
                     let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
-                    rec.set_wpr_unresolved(true);
+                    rec.set_wpr_obligation(true);
                     lease.retain_gp104_pmu_i2c_recovery(rec);
                 }
             }
@@ -2280,6 +2336,58 @@ mod tests {
     }
 
     #[test]
+    fn wpr_classification_distinguishes_owned_from_foreign_and_unlocked() {
+        let locked = acr_wpr_region::Region {
+            start: 0x1000_0000,
+            end: 0x1001_ffff,
+            third: 0,
+            fourth: 0x5,
+        };
+        let unlocked = acr_wpr_region::Region {
+            start: 0,
+            end: 0x1_ffff,
+            third: 0,
+            fourth: 0,
+        };
+        let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
+        assert_eq!(
+            classify_existing_wpr(locked, rec),
+            ExistingWpr::ForeignLocked
+        );
+        assert_eq!(
+            classify_existing_wpr(unlocked, rec),
+            ExistingWpr::Unlocked
+        );
+
+        // An owned, unresolved WPR1 obligation may be torn down by this driver.
+        rec.set_wpr_obligation(true);
+        assert!(rec.wpr_owned() && rec.wpr_unresolved());
+        assert_eq!(
+            classify_existing_wpr(locked, rec),
+            ExistingWpr::OwnedLocked
+        );
+        // Once the region is observed unlocked, ownership is irrelevant.
+        assert_eq!(
+            classify_existing_wpr(unlocked, rec),
+            ExistingWpr::Unlocked
+        );
+
+        // A legacy/foreign unresolved flag without ownership is never owned.
+        let mut unowned = crate::gpu::Gp104PmuI2cRecovery::default();
+        unowned.set_wpr_unresolved(true);
+        assert!(!unowned.wpr_owned());
+        assert_eq!(
+            classify_existing_wpr(locked, unowned),
+            ExistingWpr::ForeignLocked
+        );
+
+        // Clearing the obligation clears both flags.
+        rec.set_wpr_obligation(false);
+        assert!(!rec.wpr_owned() && !rec.wpr_unresolved());
+        assert!(rec.is_clean());
+    }
+
+    #[test]
     fn sec2_recovery_pending_tracks_unrestored_irq_and_pre_launch_resources() {
         let mut st = gp106_sec2_run::State::new();
         assert!(!sec2_recovery_pending(&st));
@@ -2612,6 +2720,200 @@ mod tests {
         }
 
         #[test]
+        fn foreign_locked_wpr1_is_never_torn_down() {
+            let pack_bytes = make_test_gp104_pack(0x100);
+            let pack = Pack::parse(&pack_bytes).unwrap();
+            for info in [gp104_probe_info(), gp106_probe_info()] {
+                let vram = if info.device == 0x1c09 {
+                    6u64 << 30
+                } else {
+                    8u64 << 30
+                };
+                // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+                unsafe {
+                    LOCK_HELD.store(false, AtomicOrdering::Release);
+                    FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                    FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                    fixture_gp104_enable(info.boot0, 0x2, 0x201, true);
+                    // Region 1: index 2 = 0x100000 -> start 0x1000_0000,
+                    // index 3 = 0x100100 -> end 0x1001_ffff (locked).
+                    fixture_gp104_set_wpr_words(0, 0, 0x10_0000, 0x10_0100);
+                    let pci = fixture_pci_create();
+                    let mut storage = core::mem::MaybeUninit::uninit();
+                    let gpu = storage.as_mut_ptr();
+                    assert_eq!(
+                        nv_rs_gpu_prepare_owned(
+                            pci,
+                            &info,
+                            gpu,
+                            pci,
+                            Some(test_destroy),
+                            Some(test_retry),
+                            Some(test_lock),
+                            Some(test_unlock),
+                        ),
+                        0
+                    );
+                    assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                    let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                    // A clean record and a locked, readable WPR1 mean the region
+                    // is pre-existing/foreign: refuse cleanly without unload.
+                    assert_eq!(
+                        Session::start_with_pack(&lease, &pack, Some(vram), vram).err(),
+                        Some(StartError::Clean(-16))
+                    );
+                    {
+                        let mut guard = lease.lock_register_io().unwrap();
+                        let mut acr_io = AcrIo {
+                            guard: &mut guard,
+                            sec2_root: 0x1_ffe0_0000,
+                        };
+                        let r1 = acr_wpr_region::read_region(&mut acr_io, 1)
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(r1.start, 0x1000_0000);
+                        assert!(!is_wpr_unlocked(r1));
+                    }
+                    // No unload writes reached the card and no obligation was left.
+                    assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                    let rec = lease.gp104_pmu_i2c_recovery();
+                    assert!(rec.is_clean());
+                    assert!(!rec.wpr_owned());
+                    assert!(!rec.wpr_unresolved());
+                    drop(lease);
+                    assert_eq!(fixture_module_pins(), 0);
+                    nv_rs_gpu_release_driver(gpu);
+                    fixture_pci_remove(pci);
+                    assert_eq!(fixture_pci_close(pci), 0);
+                    fixture_gp104_disable();
+                }
+            }
+        }
+
+        #[test]
+        fn owned_locked_wpr1_runs_unload_and_retains_obligation_on_failure() {
+            let pack_bytes = make_test_gp104_pack(0x100);
+            let pack = Pack::parse(&pack_bytes).unwrap();
+            let info = gp104_probe_info();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x202, true);
+                fixture_gp104_set_wpr_words(0, 0, 0x10_0000, 0x10_0100);
+                let pci = fixture_pci_create();
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    assert!(!guard.reserve_gp104_recovery_slot().unwrap());
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.set_wpr_obligation(true);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+                // This driver owns the locked WPR1: startup must attempt ACR
+                // unload. The mock unload launch fails, so the obligation must
+                // stay retained as Unresolved instead of being dropped.
+                assert_eq!(
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Some(StartError::Unresolved(-5))
+                );
+                let rec = lease.gp104_pmu_i2c_recovery();
+                assert!(rec.wpr_owned());
+                assert!(rec.wpr_unresolved());
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+                lease.release_gp104_recovery_if_clean();
+                drop(lease);
+                assert_eq!(fixture_module_pins(), 0);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn reconcile_never_unloads_a_foreign_locked_wpr1() {
+            let info = gp104_probe_info();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x203, true);
+                fixture_gp104_set_wpr_words(0, 0, 0x10_0000, 0x10_0100);
+                let pci = fixture_pci_create();
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    assert!(!guard.reserve_gp104_recovery_slot().unwrap());
+                    // Unowned legacy unresolved flag on a foreign locked WPR1.
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.set_wpr_unresolved(true);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+                assert_eq!(reconcile_recovery(&lease, None), Ok(()));
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    let mut acr_io = AcrIo {
+                        guard: &mut guard,
+                        sec2_root: 0x1_ffe0_0000,
+                    };
+                    let r1 = acr_wpr_region::read_region(&mut acr_io, 1)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(r1.start, 0x1000_0000);
+                    assert!(!is_wpr_unlocked(r1));
+                }
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                let rec = lease.gp104_pmu_i2c_recovery();
+                assert!(rec.is_clean());
+                assert!(!rec.wpr_owned());
+                drop(lease);
+                assert_eq!(fixture_module_pins(), 0);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
         fn start_returns_unresolved_on_lock_failure_when_recovery_pending() {
             let pack_bytes = make_test_gp104_pack(0x100);
             let pack = Pack::parse(&pack_bytes).unwrap();
@@ -2700,7 +3002,7 @@ mod tests {
                     let mut guard = lease.lock_register_io().unwrap();
                     let _ = guard.reserve_gp104_recovery_slot().unwrap();
                     let mut rec = guard.gp104_pmu_i2c_recovery();
-                    rec.set_wpr_unresolved(true);
+                    rec.set_wpr_obligation(true);
                     guard.set_gp104_pmu_i2c_recovery(rec);
                 }
 
@@ -2821,7 +3123,7 @@ mod tests {
 
                 let guard = lease.lock_register_io().unwrap();
                 let mut clean = guard.gp104_pmu_i2c_recovery();
-                clean.set_wpr_unresolved(false);
+                clean.set_wpr_obligation(false);
                 guard.set_gp104_pmu_i2c_recovery(clean);
                 drop(guard);
                 lease.release_gp104_recovery_if_clean();
