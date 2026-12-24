@@ -168,6 +168,72 @@ int main(void) {
                 block = first + "5a" * 23
                 self.assertEqual([row.get(field) for row in rows], [block, block, block[:8], None, None])
 
+    def test_nested_parameter_snapshot_requires_full_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "nested.c"
+            source.write_text("""
+#include "nv_ioctl_capture.c"
+#include <sys/mman.h>
+
+ssize_t readlink(const char *path, char *buf, size_t n) {
+    (void)path;
+    return snprintf(buf, n, "/dev/nvidiactl");
+}
+static unsigned char nested[16];
+static int touch_nested;
+static int reply(int fd, unsigned long req, ...) {
+    (void)fd;
+    (void)req;
+    if (touch_nested) nested[0] = 0x22;
+    return 0;
+}
+static void run_control(uint64_t nested_ptr) {
+    unsigned char top[32] = {0};
+    unsigned char params[16] = {0};
+    uint32_t cmd = 0x801104, count = 2, len = sizeof params;
+    uint64_t ptr = (uintptr_t)params;
+    memcpy(top + 8, &cmd, 4);
+    memcpy(top + 16, &ptr, 8);
+    memcpy(top + 24, &len, 4);
+    memcpy(params + 0, &count, 4);
+    memcpy(params + 8, &nested_ptr, 8);
+    ioctl(7, (32U << 16) | ('F' << 8) | 0x2a, top);
+}
+int main(void) {
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = reply;
+    memset(nested, 0x11, sizeof nested);
+    touch_nested = 1;
+    run_control((uintptr_t)nested);
+    touch_nested = 0;
+    run_control(0);
+    void *pages = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) return 1;
+    if (mprotect((char *)pages + 4096, 4096, PROT_NONE) != 0) return 2;
+    memset((char *)pages + 4092, 0x33, 4);
+    run_control((uintptr_t)((char *)pages + 4096 - 4));
+    return 0;
+}
+""")
+            probe = root / "nested"
+            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I",
+                            str(ROOT / "tools/ioctl_capture"), "-o", str(probe),
+                            str(source), "-ldl", "-pthread"], check=True)
+            trace = root / "nested.jsonl"
+            subprocess.run([str(probe)], env=dict(os.environ, NV_CAPTURE_OUT=str(trace)),
+                           check=True)
+            rows = [json.loads(line) for line in trace.read_text().splitlines()]
+            self.assertEqual(len(rows), 3)
+            full, null, partial = rows
+            self.assertEqual(full["pin2"], "11" * 16)
+            self.assertEqual(full["pout2"], "22" + "11" * 15)
+            self.assertNotIn("pin2", null)
+            self.assertNotIn("pout2", null)
+            self.assertNotIn("pin2", partial)
+            self.assertNotIn("pout2", partial)
+
     def test_multi_gpu_node_kind_and_step_decoding(self) -> None:
         self.assertEqual(replay_diff.node_kind("/dev/nvidiactl"), "ctl")
         self.assertEqual(replay_diff.node_kind("/dev/nvidia0"), "gpu")

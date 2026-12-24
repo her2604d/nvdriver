@@ -299,13 +299,17 @@ int ioctl(int fd, unsigned long req, ...) {
             if (have)
                 fprintf(out, ",\"rm_status\":%u", status);
         }
-        if (nested_len) {
+        if (nested_len && nested_ptr && nin && nout) {
             nout_n = safe_read((void *)(uintptr_t)nested_ptr, nout, nested_len);
-            fprintf(out, ",\"pin2\":\"");
-            if (nin_n) hex(nin, nin_n);
-            fprintf(out, "\",\"pout2\":\"");
-            if (nout_n) hex(nout, nout_n);
-            fprintf(out, "\"");
+            /* Only a full pair of reads is a snapshot: a failed/partial read is
+             * omitted rather than emitted as a complete record. */
+            if (nin_n == nested_len && nout_n == nested_len) {
+                fprintf(out, ",\"pin2\":\"");
+                hex(nin, nin_n);
+                fprintf(out, "\",\"pout2\":\"");
+                hex(nout, nout_n);
+                fprintf(out, "\"");
+            }
         }
         if (plen || param_truncated) {
             fprintf(out, ",\"pin\":\"");
