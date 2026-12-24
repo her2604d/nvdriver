@@ -1217,6 +1217,26 @@ impl LockedGpuRegisters {
             }
         };
         if !any_other_or_waiting && !local_pending {
+            // Latch the initial verified Devinit observation before any session can
+            // create recovery state. Otherwise a later open with pending obligations
+            // reads the same uncompleted POST word and mistakes it for a fresh cold
+            // reset that superseded them.
+            // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
+            if unsafe { !(*gpu).gp104_reset_checked.get() } {
+                let mut devinit_word = 0u32;
+                // SAFETY: `pci` is valid for this active `LockedGpuRegisters` and `devinit_word` is a stack local.
+                let read_ok = unsafe {
+                    nv_rs_pci_read32(
+                        (*gpu).pci.as_ptr(),
+                        u64::from(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED),
+                        &mut devinit_word,
+                    ) == 0
+                };
+                if read_ok && devinit_word != u32::MAX && (devinit_word >> 20) != 0xbad {
+                    // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
+                    unsafe { (*gpu).gp104_reset_checked.set(true) };
+                }
+            }
             return Ok(());
         }
         if !owned && any_other_or_waiting {
@@ -3019,9 +3039,11 @@ fn has_any_other_or_waiting_gp104_recovery(owner_gen: u64) -> bool {
     let _guard = Gp104RetentionGuard::lock();
     // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
     let slots = unsafe { &*RETAINED_GP104_RECOVERY.0.get() };
-    slots
-        .iter()
-        .any(|slot| slot.occupied && (!slot.reserved || slot.owner_gen != owner_gen))
+    slots.iter().any(|slot| {
+        slot.occupied
+            && (!slot.reserved
+                || (slot.owner_gen != owner_gen && !slot.recovery.is_clean()))
+    })
 }
 
 fn has_other_reserved_gp104_recovery(

@@ -4,8 +4,8 @@
 The Pascal LS PMU board-power session needs the ACR HS/unload images, the PMU
 LS image and boot loader, and the SEC2 boot loader. This runs the 580.178.04
 binders for GP106 and asserts the getter slots return the same bundles the
-`gp104-runtime.fw` container carries (and that the PMU super-surface size for
-chip word 0x20 is 0x20_7a00, as on GP104). No GPU access.
+`gp104-runtime.fw` container carries, and measures the PMU super-surface size
+with `_nv052179rm` for chip word 0x20. No GPU access.
 """
 import json
 from pathlib import Path
@@ -39,6 +39,13 @@ def main():
     for binder in ('_nv006010rm', '_nv006011rm'):
         o.call(binder, sec2, o.CHIP, o.RM)
 
+    sizes = o.allocate(16)
+    assert o.status(o.call('_nv052179rm', o.GPU, sizes, sizes + 8)) == 0
+    super_surface_bytes = o.q(sizes)
+    super_surface_second = o.q(sizes + 8)
+    assert super_surface_bytes == 0x207a00, hex(super_surface_bytes)
+    assert super_surface_second == 0x207a00, hex(super_surface_second)
+
     objects = {'FALCON': o.FALCON, 'PMUOBJ': o.PMUOBJ, 'SEC2': sec2}
     result = {}
     for name, (label, slot, getter, bundle) in EXPECTED.items():
@@ -54,7 +61,7 @@ def main():
         'evidence': 'E: original binders and getters under Unicorn',
         'chip_hal': '0x20',
         'boot0': '0x136000a1',
-        'pmu_super_surface_bytes': '0x207a00',
+        'pmu_super_surface_bytes': f'0x{super_surface_bytes:x}',
         'bundles': result,
         'scope': 'LS PMU I2C data-selection path for GP106; no GPU access',
     }
