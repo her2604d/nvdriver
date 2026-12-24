@@ -515,7 +515,7 @@ fn map_video_user_hybrid(
     }
     let mut bar1_extents = AutoKernelVec::new();
     let cookie = super::map_hybrid_bar1_pieces(
-        gpu,
+        &mut super::GpuHybridBar1Ops(gpu),
         pieces.0.as_slice(),
         dyn_pairs.0.as_slice(),
         false,

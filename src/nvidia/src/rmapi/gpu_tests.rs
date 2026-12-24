@@ -23975,8 +23975,17 @@ mod pr10_tests {
                 let mut chunks: DynVec<Bar1Chunk, DefaultAlloc> = DynVec::new();
                 let mut ops: DynVec<Bar1PteOp, DefaultAlloc> = DynVec::new();
                 let cookie =
-                    self.alloc
-                        .reserve(&[(offset, length)], ro, true, &mut chunks, &mut ops)?;
+                    match self
+                        .alloc
+                        .reserve(&[(offset, length)], ro, true, &mut chunks, &mut ops)
+                    {
+                        Ok(cookie) => cookie,
+                        // Production RM/CPU maps remap a full window to stock NV_ERR_NO_MEMORY.
+                        Err(st) if st == status::INSUFFICIENT_RESOURCES => {
+                            return Err(status::NO_MEMORY);
+                        }
+                        Err(st) => return Err(st),
+                    };
                 let bar1_off = chunks.as_slice()[0].bar1_offset;
                 self.active_cookies.push(cookie);
                 Ok((bar1_off, cookie))

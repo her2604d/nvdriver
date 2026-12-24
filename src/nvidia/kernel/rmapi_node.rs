@@ -1190,7 +1190,7 @@ pub(crate) fn bar1_dynamic_stats(gpu_id: u32) -> Option<(u64, u64)> {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn bar1_dynamic_map(
+fn bar1_dynamic_map_raw(
     gpu_id: u32,
     extents: &[(u64, u64)],
     read_only: bool,
@@ -1206,6 +1206,28 @@ pub(crate) fn bar1_dynamic_map(
         }
     }
     crate::ga10x::bar1_map_dynamic(gpu_id, extents, read_only, allow_discontig, out_extents)
+}
+
+/// The status of an RM/CPU BAR1 map: a full dynamic window is stock's `NV_ERR_NO_MEMORY` (`0x51`;
+/// `gvaspaceAlloc_IMPL` returns it for every `eheapAlloc` failure, `gpu_vaspace.c:1213-1217`, 620.85.02).
+/// dma-buf maps skip this, so there a full window stays `0x1a` and becomes `-ENOSPC` (stock divergence SD-34).
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_bar1_map_status(st: nv_rs_abi::NvStatus) -> nv_rs_abi::NvStatus {
+    use nv_rs_core::rmapi::status;
+    if st == status::INSUFFICIENT_RESOURCES { status::NO_MEMORY } else { st }
+}
+
+/// Dynamic BAR1 map for RM/CPU mappings, see [`rm_bar1_map_status`].
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn bar1_dynamic_map(
+    gpu_id: u32,
+    extents: &[(u64, u64)],
+    read_only: bool,
+    allow_discontig: bool,
+    out_extents: &mut crate::kernel_vec::KernelVec<nv_rs_core::rmapi::memory::Extent>,
+) -> Result<u64, nv_rs_abi::NvStatus> {
+    bar1_dynamic_map_raw(gpu_id, extents, read_only, allow_discontig, out_extents).map_err(rm_bar1_map_status)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1305,7 +1327,7 @@ impl HybridBar1Ops for GpuHybridBar1Ops {
         pairs: &[(u64, u64)],
         out_chunks: &mut crate::kernel_vec::KernelVec<nv_rs_core::rmapi::memory::Extent>,
     ) -> Result<u64, nv_rs_abi::NvStatus> {
-        bar1_dynamic_map(self.0, pairs, false, true, out_chunks)
+        bar1_dynamic_map_raw(self.0, pairs, false, true, out_chunks)
     }
     fn unmap_dyn(&mut self, cookie: u64) {
         bar1_dynamic_unmap(self.0, cookie);
@@ -1361,17 +1383,17 @@ fn map_hybrid_bar1_pieces_with(
 
 /// Maps the dynamic portion of a hybrid BAR1 segment list and merges static + dynamic BAR1
 /// extents in original byte order. On failure unmaps any dynamic BAR1 cookie before returning.
+/// For RM/CPU mappings, see [`rm_bar1_map_status`].
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn map_hybrid_bar1_pieces(
-    gpu: u32,
+fn map_hybrid_bar1_pieces(
+    ops: &mut impl HybridBar1Ops,
     pieces: &[nv_rs_core::gpu::ga10x_gsp::HybridBar1Piece],
     dyn_pairs: &[(u64, u64)],
     coalesce: bool,
     out_extents: &mut crate::kernel_vec::KernelVec<nv_rs_core::rmapi::memory::Extent>,
 ) -> Result<u64, nv_rs_abi::NvStatus> {
-    let mut ops = GpuHybridBar1Ops(gpu);
-    map_hybrid_bar1_pieces_with(pieces, dyn_pairs, coalesce, &mut ops, out_extents)
+    map_hybrid_bar1_pieces_with(pieces, dyn_pairs, coalesce, ops, out_extents).map_err(rm_bar1_map_status)
 }
 
 /// Classifies `gpu_id`'s runtime BAR1 identity state for [`modeset_bar1_window`], keeping
@@ -11745,7 +11767,8 @@ pub struct DmabufResolved {
     pub reserved: u32,
 }
 
-/// One physically contiguous piece of an exported entry, as an offset into the GPU's BAR1.
+/// One physically contiguous piece of an exported entry. `bar1_offset` is a BAR1 offset, or the
+/// VRAM physical address while a hybrid export waits for map-time BAR1 placement.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct DmabufRange {
@@ -11764,6 +11787,63 @@ pub struct DmabufPin {
     pub offset: u64,
     pub bytes: u64,
     pub dyn_bar1_cookie: u64,
+    /// [`BAR1_PLACED`], [`BAR1_DEFERRED_STATIC`] or [`BAR1_DEFERRED_DYNAMIC`] (`enum nv_rs_dmabuf_bar1`).
+    pub bar1_deferred: u32,
+}
+
+/// The export's ranges are BAR1 offsets, fixed at export time.
+const BAR1_PLACED: u32 = 0;
+/// The ranges are VRAM offsets, placed into BAR1 at map time; all of them lie in the static 1:1 window.
+#[cfg(not(nv_rs_edu_guest))]
+const BAR1_DEFERRED_STATIC: u32 = 1;
+/// As above, and at least one range needs the dynamic window, which a runtime stop takes away.
+#[cfg(not(nv_rs_edu_guest))]
+const BAR1_DEFERRED_DYNAMIC: u32 = 2;
+
+/// Whether deferred `runs` need the dynamic window, or fit the static one `[0, static_end)`.
+#[cfg(not(nv_rs_edu_guest))]
+fn dmabuf_deferral(runs: &[(u64, u64)], static_end: u64) -> u32 {
+    let fits = |&(phys, len): &(u64, u64)| phys.checked_add(len).is_some_and(|end| end <= static_end);
+    if runs.iter().all(fits) { BAR1_DEFERRED_STATIC } else { BAR1_DEFERRED_DYNAMIC }
+}
+
+/// Splits VRAM runs at `static_end` and returns those pieces as dma-buf ranges whose
+/// `bar1_offset` is still the VRAM physical address. Used when hybrid dynamic BAR1 is active:
+/// stock maps such exports at `map_dma_buf` time (`static_phys_addrs` is false).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn defer_dmabuf_vram_ranges(
+    vram_runs: &[(u64, u64)],
+    static_end: u64,
+    max_ranges: u32,
+    out_ranges: &mut crate::kernel_vec::KernelVec<DmabufRange>,
+) -> Result<u32, nv_rs_abi::NvStatus> {
+    use nv_rs_core::rmapi::status;
+
+    out_ranges.clear();
+    let mut pieces = crate::kernel_vec::AutoKernelVec::new();
+    let mut dyn_pairs = crate::kernel_vec::AutoKernelVec::new();
+    split_hybrid_bar1_pairs(vram_runs, static_end, &mut pieces.0, &mut dyn_pairs.0)?;
+    let count = u32::try_from(pieces.0.len()).map_err(|_| status::INVALID_ARGUMENT)?;
+    if count > max_ranges {
+        return Ok(count);
+    }
+    for piece in pieces.0.as_slice() {
+        let (phys, len) = match *piece {
+            nv_rs_core::gpu::ga10x_gsp::HybridBar1Piece::Static { base, len } => (base, len),
+            nv_rs_core::gpu::ga10x_gsp::HybridBar1Piece::Dynamic { phys, len } => (phys, len),
+        };
+        if out_ranges
+            .push(DmabufRange {
+                bar1_offset: phys,
+                size: len,
+            })
+            .is_none()
+        {
+            return Err(status::NO_MEMORY);
+        }
+    }
+    Ok(count)
 }
 
 /// Resolves coalesced VRAM `(phys, len)` runs for a GSP-RM dma-buf export into BAR1 ranges,
@@ -11859,11 +11939,12 @@ fn resolve_dmabuf_bar1_ranges_with(
 /// has several), for Linux `dma-buf` P2PDMA export. On success the backing is pinned
 /// ([`Table::pin_export`]): freeing the handle by any route leaves the frames allocated until
 /// [`nv_rs_rmapi_dmabuf_unpin`] drops the pin, as the original's export holds its own reference
-/// to the memory. On non-ReBAR GSP-RM GPUs with hybrid dynamic BAR1 active, VRAM above the
-/// static 1:1 BAR1 prefix is mapped through [`bar1_dynamic_map`] and released by
-/// [`nv_rs_rmapi_dmabuf_unpin`] before the VRAM frame pin is dropped. `ranges` has room for
-/// `max_ranges`; when more are needed, nothing is pinned, `num_ranges` says how many and the
-/// status is `NV_ERR_BUFFER_TOO_SMALL`.
+/// to the memory. On non-ReBAR GSP-RM GPUs with hybrid dynamic BAR1, the returned ranges are VRAM
+/// offsets and `reserved`/`bar1_deferred` are not [`BAR1_PLACED`]: BAR1 placement waits until the
+/// first importer map (as stock when `kbusIsStaticBar1Enabled` is false) or CPU mmap (stock
+/// divergence SD-34). `ranges`
+/// has room for `max_ranges`; when more are needed, nothing is pinned, `num_ranges` says how
+/// many and the status is `NV_ERR_BUFFER_TOO_SMALL`.
 ///
 /// [`Table::pin_export`]: nv_rs_core::rmapi::memory::Table::pin_export
 ///
@@ -11953,29 +12034,46 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
         }
         let mut resolved_ranges = crate::kernel_vec::AutoKernelVec::<DmabufRange>::new();
         #[cfg(not(nv_rs_edu_guest))]
-        let (dyn_bar1_cookie, count) = {
+        let (dyn_bar1_cookie, count, bar1_deferred) = {
             let Some(g) = crate::ga10x::get(obj.gpu) else {
                 return status::NOT_SUPPORTED.0;
             };
             let static_end = g.mem.bar1_mapped;
+            // What the ranges mean must not change within one export: `is_active` is fixed while the node lock is
+            // held, `is_live` is not (`publish_facts` sets it after dropping that lock).
             let dyn_active = g.dyn_bar1.is_active();
-            let dyn_live = dyn_active && nv_rs_rmapi_dyn_bar1_is_live(obj.gpu);
-            let mut ops = GpuHybridBar1Ops(obj.gpu);
-            match resolve_dmabuf_bar1_ranges_with(
-                vram_runs.0.as_slice(),
-                static_end,
-                dyn_active,
-                dyn_live,
-                max_ranges,
-                &mut ops,
-                &mut resolved_ranges.0,
-            ) {
-                Ok(res) => res,
-                Err(e) => return e.0,
+            if dyn_active {
+                let bar1 = dmabuf_deferral(vram_runs.0.as_slice(), static_end);
+                if bar1 == BAR1_DEFERRED_DYNAMIC && !nv_rs_rmapi_dyn_bar1_is_live(obj.gpu) {
+                    return status::NOT_SUPPORTED.0;
+                }
+                match defer_dmabuf_vram_ranges(
+                    vram_runs.0.as_slice(),
+                    static_end,
+                    max_ranges,
+                    &mut resolved_ranges.0,
+                ) {
+                    Ok(c) => (0u64, c, bar1),
+                    Err(e) => return e.0,
+                }
+            } else {
+                let mut ops = GpuHybridBar1Ops(obj.gpu);
+                match resolve_dmabuf_bar1_ranges_with(
+                    vram_runs.0.as_slice(),
+                    static_end,
+                    false,
+                    false,
+                    max_ranges,
+                    &mut ops,
+                    &mut resolved_ranges.0,
+                ) {
+                    Ok((cookie, c)) => (cookie, c, BAR1_PLACED),
+                    Err(e) => return e.0,
+                }
             }
         };
         #[cfg(nv_rs_edu_guest)]
-        let (dyn_bar1_cookie, count) = {
+        let (dyn_bar1_cookie, count, bar1_deferred) = {
             let Ok(c) = u32::try_from(vram_runs.0.len()) else {
                 return status::INVALID_ARGUMENT.0;
             };
@@ -11993,7 +12091,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                     }
                 }
             }
-            (0u64, c)
+            (0u64, c, BAR1_PLACED)
         };
         ptr::write(
             out,
@@ -12002,7 +12100,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                 gpu_id: obj.gpu,
                 client_owner,
                 num_ranges: count,
-                reserved: 0,
+                reserved: bar1_deferred,
             },
         );
         if count > max_ranges {
@@ -12026,10 +12124,105 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                 offset: vram_offset,
                 bytes,
                 dyn_bar1_cookie,
+                bar1_deferred,
             },
         );
         status::OK.0
     }
+}
+
+/// Places deferred dma-buf VRAM pieces into BAR1. Static-prefix pieces keep their 1:1 offset;
+/// the rest go through `bar1_dynamic_map_raw` so a full window stays `0x1a`. `vram` holds
+/// the pieces from a deferred resolve.
+/// On `max_ranges == 0` this probes the needed BAR1 range count without mapping.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_lock`; `vram` is readable for `n` entries; `out` is writable
+/// for `max_ranges` entries; `cookie_out` and `num_out` are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_bar1_map(
+    gpu_id: u32,
+    vram: *const DmabufRange,
+    n: u32,
+    out: *mut DmabufRange,
+    max_ranges: u32,
+    cookie_out: *mut u64,
+    num_out: *mut u32,
+) -> u32 {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, vram, n, out, max_ranges, cookie_out, num_out);
+        nv_rs_core::rmapi::status::NOT_SUPPORTED.0
+    }
+    // SAFETY: Caller upholds the pointer and lock preconditions documented above.
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        use nv_rs_core::rmapi::status;
+        const BUFFER_TOO_SMALL: u32 = 0x02;
+
+        if cookie_out.is_null() || num_out.is_null() || (n != 0 && vram.is_null()) {
+            return status::INVALID_ARGUMENT.0;
+        }
+        if max_ranges != 0 && out.is_null() {
+            return status::INVALID_ARGUMENT.0;
+        }
+        let Some(g) = crate::ga10x::get(gpu_id) else {
+            return status::NOT_SUPPORTED.0;
+        };
+        let static_end = g.mem.bar1_mapped;
+        let dyn_active = g.dyn_bar1.is_active();
+        // Only ranges above the static window need an active, live runtime; the resolver below checks that.
+        let dyn_live = dyn_active && nv_rs_rmapi_dyn_bar1_is_live(gpu_id);
+        let mut vram_runs = crate::kernel_vec::AutoKernelVec::<(u64, u64)>::new();
+        let mut i = 0u32;
+        while i < n {
+            let r = *vram.add(i as usize);
+            if r.size == 0 || ((r.bar1_offset | r.size) & 0xfff) != 0 {
+                return status::INVALID_ARGUMENT.0;
+            }
+            if vram_runs.0.push((r.bar1_offset, r.size)).is_none() {
+                return status::NO_MEMORY.0;
+            }
+            i += 1;
+        }
+        let mut resolved_ranges = crate::kernel_vec::AutoKernelVec::<DmabufRange>::new();
+        let mut ops = GpuHybridBar1Ops(gpu_id);
+        let (cookie, count) = match resolve_dmabuf_bar1_ranges_with(
+            vram_runs.0.as_slice(),
+            static_end,
+            dyn_active,
+            dyn_live,
+            max_ranges,
+            &mut ops,
+            &mut resolved_ranges.0,
+        ) {
+            Ok(res) => res,
+            Err(e) => return e.0,
+        };
+        ptr::write(cookie_out, cookie);
+        ptr::write(num_out, count);
+        if count > max_ranges {
+            return BUFFER_TOO_SMALL;
+        }
+        let mut idx = 0u32;
+        while idx < count {
+            ptr::write(out.add(idx as usize), resolved_ranges.0.as_slice()[idx as usize]);
+            idx += 1;
+        }
+        status::OK.0
+    }
+}
+
+/// Releases a BAR1 placement [`nv_rs_rmapi_dmabuf_bar1_map`] took.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_bar1_unmap(gpu_id: u32, cookie: u64) {
+    #[cfg(not(nv_rs_edu_guest))]
+    bar1_dynamic_unmap(gpu_id, cookie);
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu_id, cookie);
 }
 
 /// Drops a pin [`nv_rs_rmapi_resolve_dmabuf_object`] took, releasing any dynamic BAR1 translation
@@ -12368,12 +12561,129 @@ mod dmabuf_hybrid_bar1_tests {
         assert_eq!(err, Err(nv_rs_core::rmapi::status::NOT_SUPPORTED));
         assert_eq!(ops.map_calls, calls_before);
 
+        // A request larger than the remaining dynamic window fails with 0x1a, not host OOM.
+        let err = resolve_dmabuf_bar1_ranges_with(
+            &[(2048 * MIB, 200 * MIB)],
+            static_end,
+            true,
+            true,
+            8,
+            &mut ops,
+            &mut ranges.0,
+        );
+        assert_eq!(err, Err(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES));
+        assert_eq!(ops.hw.stats().unwrap().0, avail_after_c2);
+
+        // The same full window seen by an RM/CPU map that straddles the static boundary is stock's 0x51.
+        let mut pieces = crate::kernel_vec::AutoKernelVec::new();
+        let mut dyn_pairs = crate::kernel_vec::AutoKernelVec::new();
+        let mut extents = crate::kernel_vec::AutoKernelVec::new();
+        split_hybrid_bar1_pairs(&[(70 * MIB, 200 * MIB)], static_end, &mut pieces.0, &mut dyn_pairs.0).unwrap();
+        let err = map_hybrid_bar1_pieces(
+            &mut ops,
+            pieces.0.as_slice(),
+            dyn_pairs.0.as_slice(),
+            false,
+            &mut extents.0,
+        );
+        assert_eq!(err, Err(nv_rs_core::rmapi::status::NO_MEMORY));
+        assert_eq!(ops.hw.stats().unwrap().0, avail_after_c2);
+
         // 6. Unpin releases overlapping and straddling cookies back to full BAR1 availability.
         ops.unmap_dyn(c3);
         assert_eq!(ops.hw.stats().unwrap().0, avail_after_c2);
         ops.unmap_dyn(c2);
         assert_eq!(ops.hw.stats().unwrap().0, initial_avail - 2 * MIB);
         ops.unmap_dyn(c1);
+        assert_eq!(ops.hw.stats().unwrap().0, initial_avail);
+        ops.hw.clear_and_free();
+    }
+
+    /// An export inside the static window is deferred too, so one dma-buf never mixes VRAM offsets with bus
+    /// addresses, but it needs no dynamic window: it maps while the runtime is not live, and takes no cookie.
+    #[test]
+    fn a_static_deferred_export_needs_no_live_dynamic_window() {
+        let static_end = 72 * MIB;
+        let fits = [(8 * MIB, MIB), (71 * MIB, MIB)];
+        assert_eq!(dmabuf_deferral(&fits, static_end), BAR1_DEFERRED_STATIC);
+        assert_eq!(dmabuf_deferral(&[(8 * MIB, MIB), (71 * MIB, 2 * MIB)], static_end), BAR1_DEFERRED_DYNAMIC);
+        assert_eq!(dmabuf_deferral(&[(u64::MAX, 2)], static_end), BAR1_DEFERRED_DYNAMIC);
+
+        let mut ops = TestHybridOps {
+            io: MockBar1Io::new(),
+            hw: DynamicBar1Hw::new(),
+            map_calls: 0,
+        };
+        let mut ranges = crate::kernel_vec::AutoKernelVec::new();
+        let placed = resolve_dmabuf_bar1_ranges_with(&fits, static_end, true, false, 4, &mut ops, &mut ranges.0);
+        assert_eq!(placed, Ok((0, 2)));
+        assert_eq!(ranges.0.as_slice()[1].bar1_offset, 71 * MIB);
+        assert_eq!(ops.map_calls, 0);
+    }
+
+    /// The map call itself, on a GPU whose dynamic window is not active at all.
+    #[test]
+    fn a_static_deferred_export_maps_while_dynamic_bar1_is_inactive() {
+        use nv_rs_core::rmapi::status;
+        const GPU: u32 = 0x100;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                crate::ga10x::get(GPU).unwrap().mem.bar1_mapped = 72 * MIB;
+                let map = |bar1_offset| {
+                    let vram = DmabufRange { bar1_offset, size: MIB };
+                    let mut out = DmabufRange { bar1_offset: 0, size: 0 };
+                    let (mut cookie, mut num) = (u64::MAX, 0);
+                    // SAFETY: every pointer names one live local, and the test owns the only GPU slot.
+                    let st = unsafe {
+                        nv_rs_rmapi_dmabuf_bar1_map(GPU, &vram, 1, &mut out, 1, &mut cookie, &mut num)
+                    };
+                    (st, out.bar1_offset, cookie, num)
+                };
+                assert_eq!(map(71 * MIB), (status::OK.0, 71 * MIB, 0, 1));
+                // A range above the static window still needs the dynamic one.
+                assert_eq!(map(72 * MIB).0, status::NOT_SUPPORTED.0);
+            })
+        });
+    }
+
+    #[test]
+    fn tu117_deferred_dmabuf_export_does_not_hold_bar1_until_map() {
+        let mut ops = TestHybridOps {
+            io: MockBar1Io::new(),
+            hw: DynamicBar1Hw::new(),
+            map_calls: 0,
+        };
+        let static_end = 72 * MIB;
+        ops.hw
+            .init_range(0x1_0000, 0x4_0000, static_end, 256 * MIB, true)
+            .expect("init TU117 dynamic BAR1");
+        let initial_avail = ops.hw.stats().unwrap().0;
+        let mut ranges = crate::kernel_vec::AutoKernelVec::new();
+
+        let n = defer_dmabuf_vram_ranges(&[(70 * MIB, 4 * MIB)], static_end, 4, &mut ranges.0)
+            .expect("deferred straddling export");
+        assert_eq!(n, 2);
+        assert_eq!(ops.map_calls, 0);
+        assert_eq!(ops.hw.stats().unwrap().0, initial_avail);
+        assert_eq!(ranges.0.as_slice()[0].bar1_offset, 70 * MIB);
+        assert_eq!(ranges.0.as_slice()[0].size, 2 * MIB);
+        assert_eq!(ranges.0.as_slice()[1].bar1_offset, 72 * MIB);
+        assert_eq!(ranges.0.as_slice()[1].size, 2 * MIB);
+
+        let (cookie, mapped) = resolve_dmabuf_bar1_ranges_with(
+            &[(70 * MIB, 2 * MIB), (72 * MIB, 2 * MIB)],
+            static_end,
+            true,
+            true,
+            4,
+            &mut ops,
+            &mut ranges.0,
+        )
+        .expect("map-time placement");
+        assert_ne!(cookie, 0);
+        assert_eq!(mapped, 1);
+        assert_eq!(ops.hw.stats().unwrap().0, initial_avail - 2 * MIB);
+        ops.unmap_dyn(cookie);
         assert_eq!(ops.hw.stats().unwrap().0, initial_avail);
         ops.hw.clear_and_free();
     }

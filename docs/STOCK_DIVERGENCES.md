@@ -242,6 +242,21 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
+### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
+- **Stock:** on a GPU without static BAR1 (`kbusIsStaticBar1Enabled` false) only `nv_dma_buf_map` places an export
+  into BAR1 (580.178.04 `nv-dmabuf.c:1089-1096`), and the last unmap releases it. `nv_dma_buf_mmap` (`:1230`) maps
+  whatever an importer's map left placed; with nothing placed it fails with `-EINVAL` ("Could not find first map
+  page"). A VMA does not keep the placement. A failed importer map reaches the importer as `-ENOMEM`.
+- **nvdriver:** the first importer map or the first CPU mmap places the export, each map and each VMA holds the
+  placement, and the last of them releases it. A failure says why: `-ENOSPC` for a full dynamic window, `-ENOMEM` for
+  host memory, `-ENODEV` once the runtime or GPU is gone.
+- **Why:** a CPU mapping has to work without an importer, and must not outlive the BAR1 range it points to.
+- **Stock's likely reason:** guess: mmap of such an export was added for the static BAR1 case.
+- **Suspect it when:** BAR1 stays in use while no importer has the buffer mapped (a VMA still holds it), or an mmap
+  that fails on stock works here.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_bar1_get_locked`, `nv_rs_dmabuf_mmap`).
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
