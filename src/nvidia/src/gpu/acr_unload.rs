@@ -50,7 +50,9 @@
 //! and +28c4, and OBJACR+38a or +380 (another Falcon for the status check).
 use super::{
     acr_load::{self, DescriptorRequest, Error, Unsupported},
-    acr_wpr_region, clock_gating, falcon_imem,
+    acr_wpr_region,
+    bar0_poll::is_pri_fault_word,
+    clock_gating, falcon_imem,
     firmware_pack::Pack,
     firmware_signature,
     firmware_unpack::Workspace,
@@ -146,6 +148,8 @@ pub struct PmuState {
     pub word_f60: u32,
     /// Whether this launch wrote the PMU DMA index words for its descriptor.
     pub dma_addresses_published: bool,
+    /// This ACR image observed a reset and halted after launch.
+    pub stop_confirmed: bool,
 }
 
 /// OBJACR bytes.
@@ -340,26 +344,50 @@ fn stopped(gpu: GpuFlags) -> bool {
     gpu.byte_917 || gpu.byte_918 || gpu.byte_919 || gpu.byte_926
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResetStep {
+    Confirmed,
+    Unconfirmed,
+    Failed(NvStatus),
+}
+
+impl ResetStep {
+    fn observed(word: u32) -> Self {
+        if is_pri_fault_word(word) {
+            Self::Unconfirmed
+        } else {
+            Self::Confirmed
+        }
+    }
+
+    fn status(self) -> NvStatus {
+        match self {
+            Self::Confirmed | Self::Unconfirmed => NvStatus::OK,
+            Self::Failed(status) => status,
+        }
+    }
+}
+
 /// _nv028516rm with Falcon+2a8 (_nv028520rm): the halt request.
 fn halt<S: Services>(
     io: &mut S,
     falcon: &Falcon,
     state: &PmuFalcon,
     inputs: &Inputs,
-) -> Result<NvStatus, Error> {
+) -> Result<ResetStep, Error> {
     io.gpu_section(true)?;
     let status = (|| {
         if stopped(inputs.gpu)
             || inputs.gpu_97c
             || (state.byte_3b6 && !super::vbios_devinit::is_gpu_posted(io)?)
         {
-            return Ok(NvStatus::OK);
+            return Ok(ResetStep::Unconfirmed);
         }
         // _nv041589rm.
         if inputs.gpu_e00 == 0 {
             let status = io.power_slot_160()?;
             if status != NvStatus::OK {
-                return Ok(status);
+                return Ok(ResetStep::Failed(status));
             }
         }
         let mut timeout = io.timeout_start(0, 0)?;
@@ -369,12 +397,13 @@ fn halt<S: Services>(
         }
         flcn::wr(io, falcon, ICD_COMMAND, 2)?;
         loop {
-            if flcn::rd(io, falcon, ICD_COMMAND)? & 0x200 != 0 {
-                return Ok(NvStatus::OK);
+            let command = flcn::rd(io, falcon, ICD_COMMAND)?;
+            if command & 0x200 != 0 {
+                return Ok(ResetStep::observed(command));
             }
             let status = io.timeout_check(&mut timeout, HALT_REQUEST_LINE)?;
             if status != NvStatus::OK {
-                return Ok(status);
+                return Ok(ResetStep::Failed(status));
             }
         }
     })();
@@ -407,48 +436,54 @@ fn idle_wait<S: Services>(
     falcon: &Falcon,
     state: &PmuFalcon,
     inputs: &Inputs,
-) -> Result<NvStatus, Error> {
+) -> Result<ResetStep, Error> {
     let gpu = inputs.gpu;
     if !gpu.byte_915 || gpu.byte_918 || state.byte_3af {
-        return Ok(NvStatus::OK);
+        return Ok(ResetStep::Unconfirmed);
     }
     let mut timeout = io.timeout_start(0, 0)?;
     let mut status = NvStatus::OK;
-    while flcn::rd(io, falcon, IDLE)? & 0xffff != 0 {
+    loop {
+        let idle = flcn::rd(io, falcon, IDLE)?;
+        if idle & 0xffff == 0 {
+            return Ok(ResetStep::observed(idle));
+        }
         io.interrupt_service()?;
         if status == flcn::TIMEOUT {
             io.pmu_slot_508()?;
-            return Ok(status);
+            return Ok(ResetStep::Failed(status));
         }
         if stopped(gpu) {
-            return Ok(NvStatus::OK);
+            return Ok(ResetStep::Unconfirmed);
         }
         status = io.timeout_check(&mut timeout, IDLE_CHECK_LINE)?;
     }
-    Ok(NvStatus::OK)
 }
 
 /// Falcon+1a0, _nv028785rm, with its status: 0x10 when one of the GPU bytes
 /// stops it, the status of a time check that ended the wait otherwise (a
 /// wait that ended by time is a success when the next reading is done).
-fn scrub_wait<S: Services>(io: &mut S, falcon: &Falcon, gpu: GpuFlags) -> Result<NvStatus, Error> {
+fn scrub_wait<S: Services>(io: &mut S, falcon: &Falcon, gpu: GpuFlags) -> Result<ResetStep, Error> {
     if stopped(gpu) {
-        return Ok(SCRUB_SKIPPED);
+        return Ok(ResetStep::Failed(SCRUB_SKIPPED));
     }
     io.gpu_section(true)?;
     let mailbox = flcn::rd(io, falcon, flcn::MAILBOX0)?;
     flcn::wr(io, falcon, flcn::MAILBOX0, mailbox)?;
     let mut timeout = io.timeout_start(0, 0)?;
+    let mut timed_out = false;
     let status = loop {
-        if flcn::scrub_done(io, falcon)? {
-            break NvStatus::OK;
+        let (word, done) = flcn::scrub_readback(io, falcon)?;
+        if done {
+            break ResetStep::observed(word);
+        }
+        if timed_out {
+            break ResetStep::Failed(flcn::TIMEOUT);
         }
         let status = io.timeout_check(&mut timeout, flcn::SCRUB_CHECK_LINE)?;
-        if status == flcn::TIMEOUT && flcn::scrub_done(io, falcon)? {
-            break NvStatus::OK;
-        }
-        if status != NvStatus::OK {
-            break status;
+        timed_out = status == flcn::TIMEOUT;
+        if status != NvStatus::OK && !timed_out {
+            break ResetStep::Failed(status);
         }
     };
     io.gpu_section(false)?;
@@ -462,65 +497,85 @@ fn reset<S: Services>(
     state: &PmuFalcon,
     inputs: &Inputs,
     release: bool,
-) -> Result<NvStatus, Error> {
+) -> Result<ResetStep, Error> {
     let gpu = inputs.gpu;
     if !gpu.byte_915 || gpu.byte_918 {
-        return Ok(NvStatus::OK);
+        return Ok(ResetStep::Unconfirmed);
     }
     if release {
         let status = reset_register(io, falcon, true)?;
         if status != NvStatus::OK {
-            return Ok(status);
+            return Ok(ResetStep::Failed(status));
         }
-        let status = scrub_wait(io, falcon, gpu)?;
-        if status != NvStatus::OK {
-            return Ok(status);
+        let scrub = scrub_wait(io, falcon, gpu)?;
+        if scrub.status() != NvStatus::OK {
+            return Ok(scrub);
         }
         // _nv052188rm; byte +f8 of the object is set on a GV100.
         clock_gating::load_slcg(io, inputs.clock, PMU_TABLE)?;
         clock_gating::load_blcg(io, inputs.clock, PMU_TABLE)?;
-        let status = idle_wait(io, falcon, state, inputs)?;
-        if status != NvStatus::OK {
-            return Ok(status);
+        let idle = idle_wait(io, falcon, state, inputs)?;
+        if idle.status() != NvStatus::OK {
+            return Ok(idle);
         }
         io.read32(BOOT0)?;
         interrupt_mask(io, falcon, true)?;
-        return Ok(NvStatus::OK);
+        return Ok(if scrub == ResetStep::Confirmed {
+            idle
+        } else {
+            ResetStep::Unconfirmed
+        });
     }
     // _nv052223rm: bit 0 set, the Falcon is already held.
-    if flcn::rd(io, falcon, RESET)? & 1 != 0 {
-        return Ok(NvStatus::OK);
+    let held = flcn::rd(io, falcon, RESET)?;
+    if held & 1 != 0 {
+        return Ok(ResetStep::observed(held));
     }
     interrupt_mask(io, falcon, false)?;
     if state.byte_3a7 {
-        return Ok(NvStatus::OK);
+        return Ok(ResetStep::Unconfirmed);
     }
     if inputs.gpu_4de4 {
         let status = idle_wait(io, falcon, state, inputs)?;
-        if status != NvStatus::OK {
+        if status.status() != NvStatus::OK {
             return Ok(status);
         }
     }
-    let status = halt(io, falcon, state, inputs)?;
-    if status != NvStatus::OK {
-        return Ok(status);
+    let stall = halt(io, falcon, state, inputs)?;
+    if stall.status() != NvStatus::OK {
+        return Ok(stall);
     }
     let status = reset_register(io, falcon, false)?;
     if status != NvStatus::OK {
-        return Ok(status);
+        return Ok(ResetStep::Failed(status));
     }
     let mut timeout = io.timeout_start(0, 0)?;
     let mut status = NvStatus::OK;
-    while flcn::rd(io, falcon, RESET)? & 1 == 0 {
+    loop {
+        let held = flcn::rd(io, falcon, RESET)?;
+        if held & 1 != 0 {
+            return Ok(if stall == ResetStep::Confirmed {
+                ResetStep::observed(held)
+            } else {
+                ResetStep::Unconfirmed
+            });
+        }
         if status == flcn::TIMEOUT {
-            return Ok(status);
+            return Ok(ResetStep::Failed(status));
         }
         if stopped(gpu) {
-            return Ok(NvStatus::OK);
+            return Ok(ResetStep::Unconfirmed);
         }
         status = io.timeout_check(&mut timeout, HOLD_CHECK_LINE)?;
     }
-    Ok(NvStatus::OK)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PmuResetOutcome {
+    pub status: NvStatus,
+    /// Reset hold (or a valid already-held read), scrub and idle were observed.
+    /// This covers the reset fallback, before the separate ACR unload.
+    pub reset_confirmed: bool,
 }
 
 /// The PMU class's reset sequence _nv052253rm on a Falcon that is no longer
@@ -537,14 +592,19 @@ pub fn pmu_reset_sequence<S: Services>(
     io: &mut S,
     state: &PmuFalcon,
     inputs: &Inputs,
-) -> Result<NvStatus, Error> {
+) -> Result<PmuResetOutcome, Error> {
     let falcon = pmu();
     idle_wait(io, &falcon, state, inputs)?;
-    let status = reset(io, &falcon, state, inputs, false)?;
-    if status != NvStatus::OK {
-        return Ok(status);
-    }
-    reset(io, &falcon, state, inputs, true)
+    let hold = reset(io, &falcon, state, inputs, false)?;
+    let finish = if hold.status() == NvStatus::OK {
+        reset(io, &falcon, state, inputs, true)?
+    } else {
+        hold
+    };
+    Ok(PmuResetOutcome {
+        status: finish.status(),
+        reset_confirmed: hold == ResetStep::Confirmed && finish == ResetStep::Confirmed,
+    })
 }
 
 /// Existing GV100 PMU bootstrap entry point.
@@ -726,9 +786,9 @@ fn launch<S: Services>(
     state.byte_3a7 = false;
     state.byte_3aa = false;
     acr_load::mc_gate(io, inputs.gpu_997)?;
-    // Both statuses are discarded.
-    reset(io, &falcon, state, inputs, false)?;
-    reset(io, &falcon, state, inputs, true)?;
+    // Keep the launcher status and MMIO order. Use the observations for teardown.
+    let hold = reset(io, &falcon, state, inputs, false)?;
+    let release = reset(io, &falcon, state, inputs, true)?;
     interrupt_mask(io, &falcon, false)?;
     // PMU+278 and +280: indexes 0 and 2 for the framebuffer, 1 unused, 3
     // and 4 for system memory.
@@ -765,20 +825,8 @@ fn launch<S: Services>(
     flcn::wr(io, &falcon, flcn::CPUCTL, value | flcn::CPUCTL_STARTCPU)?;
     pmu_state.byte_42f = true;
     pmu_state.word_f60 = image_type;
-    // _nv052647rm with _nv052260rm: a status other than zero and 0x65 does
-    // not end the wait and is returned once the Falcon halts.
-    let mut timeout = io.timeout_start(0, 0)?;
-    let mut status = NvStatus::OK;
-    loop {
-        if flcn::rd(io, &falcon, flcn::CPUCTL)? & flcn::CPUCTL_HALTED != 0 {
-            break;
-        }
-        if status == flcn::TIMEOUT {
-            io.pmu_slot_508()?;
-            break;
-        }
-        status = io.timeout_check(&mut timeout, RUN_CHECK_LINE)?;
-    }
+    let (status, stopped) = wait_acr_stop(io, &falcon, hold, release)?;
+    pmu_state.stop_confirmed = stopped;
     if status == NvStatus::OK {
         flcn::wr(io, &falcon, IRQSCLR, 0x10)?;
         pmu_state.byte_42f = false;
@@ -786,6 +834,31 @@ fn launch<S: Services>(
     state.byte_3a7 = saved.0;
     state.byte_3aa = saved.1;
     Ok(status)
+}
+
+fn wait_acr_stop<S: Services>(
+    io: &mut S,
+    falcon: &Falcon,
+    hold: ResetStep,
+    release: ResetStep,
+) -> Result<(NvStatus, bool), Error> {
+    // _nv052647rm with _nv052260rm: a status other than zero and 0x65 does
+    // not end the wait and is returned once the Falcon halts.
+    let mut timeout = io.timeout_start(0, 0)?;
+    let mut status = NvStatus::OK;
+    let halted = loop {
+        let cpuctl = flcn::rd(io, falcon, flcn::CPUCTL)?;
+        if cpuctl & flcn::CPUCTL_HALTED != 0 {
+            break !is_pri_fault_word(cpuctl);
+        }
+        if status == flcn::TIMEOUT {
+            io.pmu_slot_508()?;
+            break false;
+        }
+        status = io.timeout_check(&mut timeout, RUN_CHECK_LINE)?;
+    };
+    let stopped = hold == ResetStep::Confirmed && release == ResetStep::Confirmed && halted;
+    Ok((status, stopped))
 }
 
 /// OBJACR+130, _nv016972rm.
@@ -937,6 +1010,7 @@ pub fn unload<S: Services>(
     acr_37d: &mut bool,
     inputs: &Inputs,
 ) -> Result<NvStatus, Error> {
+    pmu_state.stop_confirmed = false;
     let mut status = NvStatus::OK;
     if !inputs.gpu_91d && (inputs.gpu_69e4 != 1 || inputs.gpu_22c0_1eb) {
         status = unlock(

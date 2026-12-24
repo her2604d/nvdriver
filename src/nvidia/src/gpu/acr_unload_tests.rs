@@ -430,14 +430,20 @@ fn gp104_halt_checks_post_before_requesting_a_stop() {
         byte_3bb: true,
         ..PmuFalcon::default()
     };
-    assert_eq!(halt(&mut io, &pmu(), &state, &inputs), Ok(NvStatus::OK));
+    assert_eq!(
+        halt(&mut io, &pmu(), &state, &inputs),
+        Ok(ResetStep::Unconfirmed)
+    );
     assert_eq!(io.trace, ["gs:1", "r:2240c:0", "gs:0"]);
 
     io.trace.clear();
     io.reads.insert(0x2240c, vec![2]);
     io.reads.insert(0x10a048, vec![0]);
     io.reads.insert(0x10a0a4, vec![0x200]);
-    assert_eq!(halt(&mut io, &pmu(), &state, &inputs), Ok(NvStatus::OK));
+    assert_eq!(
+        halt(&mut io, &pmu(), &state, &inputs),
+        Ok(ResetStep::Confirmed)
+    );
     assert_eq!(
         io.trace,
         [
@@ -452,6 +458,120 @@ fn gp104_halt_checks_post_before_requesting_a_stop() {
             "gs:0"
         ]
     );
+}
+
+#[test]
+fn acr_stop_requires_usable_halt_after_confirmed_reset() {
+    use ResetStep::{Confirmed, Unconfirmed};
+    for (hold, release, word, expected) in [
+        (Confirmed, Confirmed, 0x10, true),
+        (Unconfirmed, Confirmed, 0x10, false),
+        (Confirmed, Unconfirmed, 0x10, false),
+        (Confirmed, Confirmed, 0xbad0_0010, false),
+        (Confirmed, Confirmed, u32::MAX, false),
+    ] {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(0x10a100, vec![word]);
+        assert_eq!(
+            wait_acr_stop(&mut io, &pmu(), hold, release),
+            Ok((NvStatus::OK, expected))
+        );
+    }
+    let mut io = gp104_cold_pmu();
+    io.reads.insert(0x10a100, vec![0]);
+    io.checks.push(flcn::TIMEOUT.0);
+    assert_eq!(
+        wait_acr_stop(&mut io, &pmu(), Confirmed, Confirmed),
+        Ok((flcn::TIMEOUT, false))
+    );
+}
+
+#[test]
+fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
+    use crate::gpu::level_guard::{dma_release, Reach, Release};
+
+    for (case, status, confirmed) in [
+        ("complete", NvStatus::OK, true),
+        ("already held", NvStatus::OK, true),
+        ("gpu reset skipped", NvStatus::OK, false),
+        ("light secure", NvStatus::OK, false),
+        ("stall skipped", NvStatus::OK, false),
+        ("hold poll skipped", SCRUB_SKIPPED, false),
+        ("idle skipped", NvStatus::OK, false),
+        ("false stall ack", NvStatus::OK, false),
+        ("false already held", NvStatus::OK, false),
+        ("false scrub done", NvStatus::OK, false),
+        ("scrub done at timeout", NvStatus::OK, true),
+        ("scrub timeout", flcn::TIMEOUT, false),
+        ("false idle", NvStatus::OK, false),
+        ("reset locked", RESET_NOT_ALLOWED, false),
+        ("stall timeout", flcn::TIMEOUT, false),
+    ] {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(0x10a0a4, vec![0x200]);
+        let mut inputs = inputs_of(&io);
+        let mut state = PmuFalcon::default();
+        match case {
+            "already held" => {
+                io.reads.insert(0x10a3c0, vec![1, 0]);
+                io.reads.remove(&0x10a0a4);
+            }
+            "gpu reset skipped" => inputs.gpu.byte_915 = false,
+            "light secure" => state.byte_3a7 = true,
+            "stall skipped" => inputs.gpu_97c = true,
+            "hold poll skipped" => {
+                inputs.gpu.byte_917 = true;
+                io.reads.insert(0x10a3c0, vec![0]);
+            }
+            "idle skipped" => state.byte_3af = true,
+            "false stall ack" => {
+                io.reads.insert(0x10a0a4, vec![u32::MAX]);
+            }
+            "false already held" => {
+                io.reads.insert(0x10a3c0, vec![0xbad0_0001, 0]);
+            }
+            "false scrub done" => {
+                io.reads.insert(0x10a10c, vec![0xbad0_0000]);
+            }
+            "scrub done at timeout" | "scrub timeout" => {
+                let final_word = if case == "scrub timeout" { 6 } else { 0 };
+                io.reads.insert(0x10a10c, vec![6, final_word]);
+                io.checks.push(flcn::TIMEOUT.0);
+            }
+            "false idle" => {
+                io.reads.insert(0x10a04c, vec![0xbad0_0000]);
+            }
+            "reset locked" => {
+                io.reads.insert(0x10a3c4, vec![0]);
+            }
+            "stall timeout" => {
+                io.reads.insert(0x10a0a4, vec![0]);
+                io.checks.push(flcn::TIMEOUT.0);
+            }
+            "complete" => {}
+            _ => unreachable!(),
+        }
+        let result = pmu_reset_sequence(&mut io, &state, &inputs);
+        assert_eq!(
+            result,
+            Ok(PmuResetOutcome {
+                status,
+                reset_confirmed: confirmed,
+            }),
+            "{case}"
+        );
+        let reach = Reach {
+            mastering_off: false,
+            falcons_stopped: result.is_ok_and(|reset| reset.reset_confirmed),
+            unmapped: true,
+        };
+        let expected = if confirmed {
+            Release::Free
+        } else {
+            Release::Leak
+        };
+        assert_eq!(dma_release(reach), expected, "{case}");
+    }
 }
 
 #[test]

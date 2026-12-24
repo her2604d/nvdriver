@@ -3440,6 +3440,132 @@ fn gv100_vf_status_post_uses_stock_scratch_and_checks_reply_framing() {
     }
 }
 
+#[test]
+fn gv100_vf_output_copy_requires_clean_retirement() {
+    use crate::gpu::pmu_clk_vf_status::{CLK_VF_POINT_STATUS_OFFSET, RM_WINDOW_BYTES};
+
+    let start = CLK_VF_POINT_STATUS_OFFSET;
+    let end = start + RM_WINDOW_BYTES;
+    let output_read = format!("l:{:x}+{RM_WINDOW_BYTES:x}", SURFACE + start as u64);
+    for (flags, status, checksum_error, fail_retire, expected) in [
+        (0, 0, 0, false, Ok(())),
+        (2, 0, 0, false, Err(INVALID_STATE)),
+        (0, 0x13, 0, false, Err(TIMEOUT)),
+        (0, 0, 1, false, Err(INVALID_STATE)),
+        (0, 0, 0, true, Err(NvStatus(0x999))),
+    ] {
+        let (mut model, mut transport) = ready();
+        model.surface.resize(end, 0xa5);
+        model.surface[start] = 0x12;
+        model.surface[end - 1] = 0x34;
+        model.replies = vec![(1, 1, 1, flags, status, checksum_error, 4)];
+        model.fail_head_after_successful_copy = fail_retire;
+
+        let mut bytes = vec![0; RM_WINDOW_BYTES];
+        let out = bytes.first_chunk_mut::<RM_WINDOW_BYTES>().unwrap();
+        assert_eq!(transport.read_gv100_vf_status(&mut model, out), expected);
+        assert_eq!(
+            transport.is_fixed_surface_held(FixedSurface::ClkVfPointStatus),
+            fail_retire || checksum_error != 0
+        );
+        if expected.is_ok() {
+            assert_eq!(out, &model.surface[start..end]);
+            let retire = model
+                .trace
+                .iter()
+                .rposition(|entry| entry == "r:10a804:1")
+                .unwrap();
+            assert!(retire < model.trace.len() - 1);
+            assert_eq!(model.trace.last(), Some(&output_read));
+        } else {
+            assert!(out.iter().all(|&byte| byte == 0));
+            assert!(!model.trace.contains(&output_read));
+        }
+    }
+}
+
+#[test]
+fn gv100_vf_output_timeout_waits_for_clean_matching_late_retirement() {
+    use crate::gpu::pmu_clk_vf_status::{CLK_VF_POINT_STATUS_OFFSET, RM_WINDOW_BYTES};
+
+    let (mut model, mut transport) = ready();
+    let surface = FixedSurface::ClkVfPointStatus;
+    let mut bytes = vec![0; RM_WINDOW_BYTES];
+    let out = bytes.first_chunk_mut::<RM_WINDOW_BYTES>().unwrap();
+    let heap_before = command_free(&transport);
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(TIMEOUT)
+    );
+    assert_eq!(transport.fixed_surface_owner(surface), Some(1));
+    assert!(transport.cancelled_offset(1).is_some());
+
+    let status_count = model.published_lpq.len();
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(STATE_IN_USE)
+    );
+    assert_eq!(model.published_lpq.len(), status_count);
+    for (sequence, skipped, checksum_error, result) in [
+        (2, 0, 0, Err(NOT_SUPPORTED)),
+        (1, 0, 1, Err(INVALID_STATE)),
+        (1, 1, 0, Err(INVALID_STATE)),
+        (1, 0, 0, Ok(())),
+    ] {
+        let number = transport.next_number + skipped;
+        enqueue_raw(
+            &mut model,
+            &reply_message(sequence, (0, 0, number, 0, 0, checksum_error, 4)),
+        );
+        assert_eq!(
+            transport.receive(&mut model, &mut []),
+            result,
+            "sequence {sequence}, {skipped} numbers skipped, checksum error {checksum_error}"
+        );
+        assert_eq!(transport.is_fixed_surface_held(surface), result.is_err());
+        assert_eq!(transport.cancelled_offset(1).is_some(), result.is_err());
+    }
+    assert_eq!(command_free(&transport), heap_before);
+
+    // A clean late reply whose retirement fails ends the cancelled sequence,
+    // but the window stays held until teardown (SD-107), also when the reply
+    // is repeated.
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(TIMEOUT)
+    );
+    assert_eq!(transport.fixed_surface_owner(surface), Some(2));
+    model.fail_head_after_successful_copy = true;
+    model.reply_copy_succeeded = true;
+    for result in [Err(NvStatus(0x999)), Err(NOT_SUPPORTED)] {
+        inject_reply(&mut model, 2, transport.next_number);
+        assert_eq!(transport.receive(&mut model, &mut []), result);
+        assert_eq!(
+            transport.fixed_surface_owner(surface),
+            Some(2),
+            "VF owner after a late reply that returned {result:?}"
+        );
+        assert_eq!(transport.cancelled_offset(2), None);
+    }
+    let status_count = model.published_lpq.len();
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(STATE_IN_USE)
+    );
+    assert_eq!(model.published_lpq.len(), status_count);
+    transport.shut_down();
+    assert!(!transport.is_fixed_surface_held(surface));
+    assert!(out.iter().all(|&byte| byte == 0));
+
+    let output_read = format!(
+        "l:{:x}+{RM_WINDOW_BYTES:x}",
+        SURFACE + CLK_VF_POINT_STATUS_OFFSET as u64
+    );
+    assert!(!model.trace.contains(&output_read));
+}
+
 fn outcome_of(
     status: Result<NvStatus, NvStatus>,
     published: bool,

@@ -171,6 +171,8 @@ pub enum FixedSurface {
     ThermChannelSet,
     /// `VOLT_RAIL` `CMD_SET` (`0x1e5770`, `0xa20` bytes; stock divergence SD-36).
     VoltRailSet,
+    /// Full GV100 `CLK_VF_POINT` `CMD_GET_STATUS` output window.
+    ClkVfPointStatus,
 }
 
 impl FixedSurface {
@@ -179,7 +181,11 @@ impl FixedSurface {
         Self::ThermDeviceSet,
         Self::ThermChannelSet,
     ];
-    const RELEASE_AFTER_RETIRE: [Self; 2] = [Self::VoltRailStatus, Self::VoltRailSet];
+    const RELEASE_AFTER_RETIRE: [Self; 3] = [
+        Self::VoltRailStatus,
+        Self::VoltRailSet,
+        Self::ClkVfPointStatus,
+    ];
 
     const fn index(self) -> usize {
         match self {
@@ -188,6 +194,7 @@ impl FixedSurface {
             Self::ThermDeviceSet => 2,
             Self::ThermChannelSet => 3,
             Self::VoltRailSet => 4,
+            Self::ClkVfPointStatus => 5,
         }
     }
 }
@@ -791,8 +798,8 @@ impl Transport {
             (self.fixed_surface_owners & !(0xff << shift)) | (u64::from(sequence) << shift);
     }
 
-    /// Returns whether `surface` is still held by an unretired cancelled
-    /// command and therefore cannot be overwritten yet.
+    /// Returns whether `surface` is still held after cancellation or failed
+    /// retirement and therefore cannot be overwritten yet.
     pub fn is_fixed_surface_held(&self, surface: FixedSurface) -> bool {
         self.fixed_surface_owner(surface).is_some()
     }
@@ -1126,9 +1133,15 @@ impl Transport {
                     Some(pending) => pending.is_mutating_voltage(),
                     None => self.is_cancelled_mutating_voltage_owner(sequence),
                 };
-                // Stock divergence SD-36: refuse an irregular voltage reply
-                // before it can complete or retire its owner.
-                if mutating_voltage {
+                let vf_status = match active {
+                    Some(pending) => pending.fixed_surface == Some(FixedSurface::ClkVfPointStatus),
+                    None => {
+                        self.fixed_surface_owner(FixedSurface::ClkVfPointStatus) == Some(sequence)
+                    }
+                };
+                // Stock divergences SD-36 and SD-107: irregular replies cannot
+                // complete or retire these owners.
+                if mutating_voltage || vf_status {
                     // A polling waiter can drain past an unrelated late reply.
                     // Active replies and direct service still report the refusal.
                     if active.is_none() && self.in_poll {
@@ -1143,11 +1156,11 @@ impl Transport {
                     // Phase 3 (`_nv052433rm` 0xa07689): retire without
                     // copying into the caller's buffer. Clear `cancelled_mask`
                     // before `retire` so a partial retirement error cannot
-                    // double-release or re-retire the slot. Release voltage
-                    // tracking only after clean retirement (stock divergence SD-36).
+                    // double-release or re-retire the slot. Release late
+                    // VOLT and VF ownership only after retirement succeeds.
                     if let Some(slot) = self.take_cancelled(sequence) {
                         self.retire(io, slot)?;
-                        self.release_cancelled_voltage(sequence);
+                        self.release_cancelled_after_retire(sequence);
                         continue;
                     }
                     return Err(NOT_SUPPORTED);
@@ -1167,6 +1180,11 @@ impl Transport {
                 active.reply_copy = reply_copy;
             }
             let retired = self.retire(io, pending.slot);
+            if retired.is_err() && pending.fixed_surface == Some(FixedSurface::ClkVfPointStatus) {
+                // Retirement may have partially released the command slot.
+                // Keep VF output unavailable for the rest of this session.
+                self.set_fixed_surface_owner(FixedSurface::ClkVfPointStatus, sequence);
+            }
             // The copy failed first, so its status is the one to report.
             copied.map(|_| ()).and(retired)?;
         }
@@ -1290,6 +1308,43 @@ impl Transport {
     /// evidence alongside the transport status without duplicating dispatch.
     pub fn execute_outcome<S: Io>(&mut self, io: &mut S, request: &mut [u8]) -> ExecuteOutcome {
         self.execute_with_scratch_outcome(io, Queue::Low, request, 0, None)
+    }
+
+    /// Read the full GV100 VF status window in a single synchronous operation.
+    /// The pending command scopes the window until retirement. The exclusive
+    /// transport and I/O borrows continue through the copy, so no second
+    /// submission on this transport can intervene. A timed-out command holds
+    /// the window until a clean matching late reply retires it or teardown
+    /// clears the transport's bookkeeping.
+    ///
+    /// A caller must hold the current mapping stable for the entire call and
+    /// establish VFE readiness and queue freshness separately. Use `out` only
+    /// on success. A failed I/O copy may have modified part of it.
+    pub fn read_gv100_vf_status<S: Io>(
+        &mut self,
+        io: &mut S,
+        out: &mut [u8; super::pmu_clk_vf_status::RM_WINDOW_BYTES],
+    ) -> Result<(), NvStatus> {
+        use super::pmu_clk_vf_status::{
+            build_clk_vf_point_get_status_rpc, CLK_VF_POINT_STATUS_OFFSET, HEADER_BYTES,
+        };
+
+        let mut request = build_clk_vf_point_get_status_rpc();
+        let outcome = self.execute_with_scratch_outcome(
+            io,
+            Queue::Low,
+            &mut request,
+            HEADER_BYTES,
+            Some(FixedSurface::ClkVfPointStatus),
+        );
+        let status = outcome.status?;
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        if self.failed || !outcome.published || !outcome.has_clean_caller_reply() {
+            return Err(INVALID_STATE);
+        }
+        io.surface_read(CLK_VF_POINT_STATUS_OFFSET as u32, out)
     }
 
     /// _nv052461rm with its queue argument.
@@ -1623,7 +1678,7 @@ impl Transport {
     /// `None` when the sequence was not cancelled. Clears `cancelled_mask`
     /// immediately so a partial retirement failure cannot re-retire or
     /// double-release the slot. Fan and THERM surfaces release here, while
-    /// voltage surfaces and live-voltage tracking wait for `retire` to succeed.
+    /// voltage and VF surfaces and live-voltage tracking wait for `retire` to succeed.
     fn take_cancelled(&mut self, sequence: u8) -> Option<Slot> {
         let bit = Self::cancelled_bit(sequence)?;
         if self.cancelled_mask & bit == 0 {
@@ -1636,9 +1691,9 @@ impl Transport {
         Some(Slot::from_element_byte(element, offset))
     }
 
-    /// Releases fixed and live voltage ownership for `sequence`
+    /// Releases the remaining fixed surfaces and live-voltage ownership for `sequence`
     /// once its matching late reply has cleanly retired.
-    fn release_cancelled_voltage(&mut self, sequence: u8) {
+    fn release_cancelled_after_retire(&mut self, sequence: u8) {
         if let Some(bit) = Self::cancelled_bit(sequence) {
             self.cancelled_volt_set_mask &= !bit;
         }

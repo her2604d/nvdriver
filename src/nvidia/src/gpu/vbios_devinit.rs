@@ -282,46 +282,12 @@ fn rd32(b: &[u8], off: usize) -> Result<u32, Error> {
     crate::le::get::u32(b, off).ok_or(Error::Truncated)
 }
 
-/// Computes `(image0_len, uefi_skip)` from PCI expansion ROM headers (`_nv059989rm`).
+/// Computes `(image0_len, uefi_skip)` via [`rom_validate::walk_expansion_rom`].
 /// Logical offsets `< image0_len` live in image 0; logical offsets `>= image0_len`
 /// live in the NVIDIA firmware image after any UEFI (`code_type == 3`) image.
-fn expansion_rom_map(rom: &[u8]) -> (usize, usize) {
-    let mut off = 0usize;
-    let mut img0_len = 0usize;
-    let mut uefi_skip = 0usize;
-    let mut idx = 0usize;
-    while off.checked_add(0x1a).is_some_and(|e| e <= rom.len())
-        && rom[off] == 0x55
-        && rom[off + 1] == 0xaa
-    {
-        let pcir_rel = match rd16(rom, off + 0x18) {
-            Ok(v) => v as usize,
-            Err(_) => break,
-        };
-        let Some(pcir) = off.checked_add(pcir_rel) else {
-            break;
-        };
-        if pcir.checked_add(0x16).is_none_or(|e| e > rom.len()) || &rom[pcir..pcir + 4] != b"PCIR" {
-            break;
-        }
-        let img_len = match rd16(rom, pcir + 0x10) {
-            Ok(v) => (v as usize) * 512,
-            Err(_) => break,
-        };
-        let ctype = rom[pcir + 0x14];
-        let ind = rom[pcir + 0x15];
-        if idx == 0 {
-            img0_len = img_len;
-        } else if ctype == 3 {
-            uefi_skip = uefi_skip.saturating_add(img_len);
-        }
-        if img_len == 0 || (ind & 0x80) != 0 {
-            break;
-        }
-        off = off.saturating_add(img_len);
-        idx += 1;
-    }
-    (img0_len, uefi_skip)
+fn expansion_rom_map(rom: &[u8], honor_npde: bool) -> (usize, usize) {
+    let walk = super::rom_validate::walk_expansion_rom(rom, honor_npde);
+    (walk.img0_len, walk.uefi_skip)
 }
 
 fn logical_to_rom(logical: usize, img0_len: usize, uefi_skip: usize) -> usize {
@@ -332,9 +298,21 @@ fn logical_to_rom(logical: usize, img0_len: usize, uefi_skip: usize) -> usize {
     }
 }
 
-/// Parses the GV100 PMU Devinit HS ucode, tables, and scripts from raw PROM bytes
-/// (`_nv037435rm` + `_nv000287rm`).
+/// Parses the GV100/Pascal PMU Devinit HS ucode, tables, and scripts from raw
+/// BAR0 PROM bytes (`_nv037435rm` + `_nv000287rm`), preserving the legacy
+/// PCIR-only expansion ROM map for existing BAR0 callers.
 pub fn parse_devinit_from_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
+    parse_devinit_from_rom_impl(rom, false)
+}
+
+/// Parses the PMU Devinit HS ucode, tables, and scripts from an ACPI `_ROM`
+/// capture validated by [`rom_validate::declared_extent`], honoring the same
+/// PCI + `NPDE` image strides and termination rules.
+pub fn parse_devinit_from_acpi_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
+    parse_devinit_from_rom_impl(rom, true)
+}
+
+fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitImage, Error> {
     let bit_pos = rom
         .windows(6)
         .position(|w| w == b"\xff\xb8BIT\x00")
@@ -363,7 +341,7 @@ pub fn parse_devinit_from_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
         }
     }
     let ucode_tbl_logical = ucode_tbl_logical.ok_or(Error::NoFalconDataToken)?;
-    let (img0_len, uefi_skip) = expansion_rom_map(rom);
+    let (img0_len, uefi_skip) = expansion_rom_map(rom, honor_npde);
     let tbl_off = logical_to_rom(ucode_tbl_logical, img0_len, uefi_skip);
     if tbl_off.checked_add(6).is_none_or(|e| e > rom.len()) {
         return Err(Error::NoPmuLookupTable);
@@ -522,17 +500,48 @@ fn copy_bytes(dst: &mut [u8], src: &[u8]) {
 
 /// Exact `_nv000288rm` DMA buffer packer for `buf_code` (`vbios+0x1670`) and
 /// `buf_data` (`vbios+0x1678`).
-pub fn pack_devinit_buffers(
-    rom: &[u8],
+struct ValidatedDevinitPack<'a> {
+    code_sz: usize,
+    data_sz: usize,
+    code_dst_start: usize,
+    code_dst_end: usize,
+    dmem_end: usize,
+    tbl_end: usize,
+    scr_end: usize,
+    non_sec_code_size: u32,
+    sec_code_off: u32,
+    sec_code_size: u32,
+    imem_src: &'a [u8],
+    dmem_src: &'a [u8],
+    tables_src: &'a [u8],
+    scripts_src: &'a [u8],
+}
+
+const fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end
+}
+
+fn validate_devinit_pack_layout<'a>(
+    rom: &'a [u8],
     img: &DevinitImage,
-    code_buf: &mut [u8],
-    data_buf: &mut [u8],
-) -> Result<PackedDevinit, Error> {
-    let code_sz = ((img.imem_load_size as usize).wrapping_add(0xff)) & !0xff;
+    code_cap: usize,
+    data_cap: usize,
+) -> Result<ValidatedDevinitPack<'a>, Error> {
+    let code_sz = (img.imem_load_size as usize)
+        .checked_add(0xff)
+        .map(|v| v & !0xff)
+        .ok_or(Error::OversizedImage)?;
     let data_raw = (img.dmem_load_size as usize)
-        .saturating_add(img.tables_size as usize)
-        .saturating_add(img.scripts_size as usize);
-    let data_sz = data_raw.wrapping_add(0xff) & !0xff;
+        .checked_add(img.tables_size as usize)
+        .and_then(|v| v.checked_add(img.scripts_size as usize))
+        .ok_or(Error::OversizedImage)?;
+    let data_sz = data_raw
+        .checked_add(0xff)
+        .map(|v| v & !0xff)
+        .ok_or(Error::OversizedImage)?;
+    if code_sz == 0 || data_sz == 0 {
+        return Err(Error::BadUcodeDesc);
+    }
     if code_sz >= MAX_DEVINIT_DMA_BYTES || data_sz >= MAX_DEVINIT_DMA_BYTES {
         return Err(Error::OversizedImage);
     }
@@ -540,25 +549,81 @@ pub fn pack_devinit_buffers(
     let code_dst_end = code_dst_start
         .checked_add(img.imem_load_size as usize)
         .ok_or(Error::BufferTooSmall)?;
-    if code_buf.len() < code_sz || code_dst_end > code_buf.len() {
+    if code_cap < code_sz || code_dst_end > code_sz {
         return Err(Error::BufferTooSmall);
     }
-    let dmem_end = (img.dmem_phys_base as usize)
+    let dmem_start = img.dmem_phys_base as usize;
+    let dmem_end = dmem_start
         .checked_add(img.dmem_load_size as usize)
         .ok_or(Error::BufferTooSmall)?;
-    let tbl_end = (img.tables_dmem_off as usize)
+    let tbl_start = img.tables_dmem_off as usize;
+    let tbl_end = tbl_start
         .checked_add(img.tables_size as usize)
         .ok_or(Error::BufferTooSmall)?;
-    let scr_end = (img.scripts_dmem_off as usize)
+    let scr_start = img.scripts_dmem_off as usize;
+    let scr_end = scr_start
         .checked_add(img.scripts_size as usize)
         .ok_or(Error::BufferTooSmall)?;
-    if data_buf.len() < data_sz
-        || dmem_end > data_buf.len()
-        || tbl_end > data_buf.len()
-        || scr_end > data_buf.len()
+    if data_cap < data_sz
+        || (img.dmem_load_size != 0 && dmem_end > data_sz)
+        || (img.tables_size != 0 && tbl_end > data_sz)
+        || (img.scripts_size != 0 && scr_end > data_sz)
+        || dmem_end > data_cap
+        || tbl_end > data_cap
+        || scr_end > data_cap
     {
         return Err(Error::BufferTooSmall);
     }
+    if ranges_overlap(dmem_start, dmem_end, tbl_start, tbl_end)
+        || ranges_overlap(dmem_start, dmem_end, scr_start, scr_end)
+        || ranges_overlap(tbl_start, tbl_end, scr_start, scr_end)
+    {
+        return Err(Error::BadUcodeDesc);
+    }
+
+    // Validate the complete secure-code segment inside the loaded IMEM range
+    // `[code_dst_start .. code_dst_end]` (disjoint from the non-secure prefix
+    // `[code_dst_start .. non_sec_end]`) and the aligned `sec_code_size` upload
+    // range inside `[0 .. code_sz]` whenever `imem_sec_size > 0`. Descriptors
+    // without secure code (`imem_sec_size == 0`) upload no secure bytes, so
+    // `imem_sec_base` / `imem_virt_base` are not required to satisfy secure
+    // offset arithmetic.
+    let non_sec_code_size = img
+        .imem_load_size
+        .checked_sub(img.imem_sec_size)
+        .ok_or(Error::BadUcodeDesc)?;
+    let non_sec_end = code_dst_start
+        .checked_add(non_sec_code_size as usize)
+        .ok_or(Error::BadUcodeDesc)?;
+    let (sec_code_off, sec_code_size) = if img.imem_sec_size > 0 {
+        let sec_code_off = img
+            .imem_phys_base
+            .checked_add(img.imem_sec_base)
+            .and_then(|v| v.checked_sub(img.imem_virt_base))
+            .ok_or(Error::BadUcodeDesc)?;
+        let sec_code_size = img
+            .imem_sec_size
+            .checked_add(0xff)
+            .map(|v| v & !0xff)
+            .ok_or(Error::BadUcodeDesc)?;
+        let sec_off = sec_code_off as usize;
+        let sec_raw_end = sec_off
+            .checked_add(img.imem_sec_size as usize)
+            .ok_or(Error::BadUcodeDesc)?;
+        let sec_aligned_end = sec_off
+            .checked_add(sec_code_size as usize)
+            .ok_or(Error::BadUcodeDesc)?;
+        if sec_off < code_dst_start
+            || sec_off < non_sec_end
+            || sec_raw_end > code_dst_end
+            || sec_aligned_end > code_sz
+        {
+            return Err(Error::BadUcodeDesc);
+        }
+        (sec_code_off, sec_code_size)
+    } else {
+        (0, 0)
+    };
 
     let imem_src = img
         .ucode_rom_offset
@@ -584,40 +649,73 @@ pub fn pack_devinit_buffers(
         .and_then(|end| rom.get(img.scripts_rom_off..end))
         .ok_or(Error::Truncated)?;
 
-    zero_bytes(&mut code_buf[..code_sz]);
-    copy_bytes(&mut code_buf[code_dst_start..code_dst_end], imem_src);
-
-    zero_bytes(&mut data_buf[..data_sz]);
-    copy_bytes(
-        &mut data_buf[img.dmem_phys_base as usize..dmem_end],
+    Ok(ValidatedDevinitPack {
+        code_sz,
+        data_sz,
+        code_dst_start,
+        code_dst_end,
+        dmem_end,
+        tbl_end,
+        scr_end,
+        non_sec_code_size,
+        sec_code_off,
+        sec_code_size,
+        imem_src,
         dmem_src,
+        tables_src,
+        scripts_src,
+    })
+}
+
+/// Returns whether `img` passes the same [`validate_devinit_pack_layout`] checks
+/// (DMA size, upload-prefix destination bounds, secure-code range, and ROM slices)
+/// that [`pack_devinit_buffers`] enforces for cold POST.
+pub fn devinit_packable(rom: &[u8], img: &DevinitImage) -> bool {
+    validate_devinit_pack_layout(rom, img, MAX_DEVINIT_DMA_BYTES, MAX_DEVINIT_DMA_BYTES).is_ok()
+}
+
+pub fn pack_devinit_buffers(
+    rom: &[u8],
+    img: &DevinitImage,
+    code_buf: &mut [u8],
+    data_buf: &mut [u8],
+) -> Result<PackedDevinit, Error> {
+    let layout = validate_devinit_pack_layout(rom, img, code_buf.len(), data_buf.len())?;
+
+    zero_bytes(&mut code_buf[..layout.code_sz]);
+    copy_bytes(
+        &mut code_buf[layout.code_dst_start..layout.code_dst_end],
+        layout.imem_src,
+    );
+
+    zero_bytes(&mut data_buf[..layout.data_sz]);
+    copy_bytes(
+        &mut data_buf[img.dmem_phys_base as usize..layout.dmem_end],
+        layout.dmem_src,
     );
     if let Some(bs_off) = img.boot_status_dmem_off {
         if let Some(z) = (bs_off as usize).checked_add(8) {
-            if z.checked_add(4).is_some_and(|e| e <= data_buf.len()) {
+            if z.checked_add(4).is_some_and(|e| e <= layout.data_sz) {
                 copy_bytes(&mut data_buf[z..z + 4], &0u32.to_le_bytes());
             }
         }
     }
     copy_bytes(
-        &mut data_buf[img.tables_dmem_off as usize..tbl_end],
-        tables_src,
+        &mut data_buf[img.tables_dmem_off as usize..layout.tbl_end],
+        layout.tables_src,
     );
     copy_bytes(
-        &mut data_buf[img.scripts_dmem_off as usize..scr_end],
-        scripts_src,
+        &mut data_buf[img.scripts_dmem_off as usize..layout.scr_end],
+        layout.scripts_src,
     );
 
     Ok(PackedDevinit {
-        code_buf_size: code_sz as u32,
-        data_buf_size: data_sz as u32,
+        code_buf_size: layout.code_sz as u32,
+        data_buf_size: layout.data_sz as u32,
         non_sec_code_off: img.imem_phys_base,
-        non_sec_code_size: img.imem_load_size.wrapping_sub(img.imem_sec_size),
-        sec_code_off: img
-            .imem_phys_base
-            .wrapping_add(img.imem_sec_base)
-            .wrapping_sub(img.imem_virt_base),
-        sec_code_size: img.imem_sec_size.wrapping_add(0xff) & !0xff,
+        non_sec_code_size: layout.non_sec_code_size,
+        sec_code_off: layout.sec_code_off,
+        sec_code_size: layout.sec_code_size,
     })
 }
 
@@ -983,9 +1081,9 @@ pub fn inforom_first_nonzero_parity(words: &[u32]) -> bool {
 }
 
 /// Parses an 8-byte InfoROM object header, optionally verifying the inner object
-/// checksum byte. Flat-ROM callers must pass `verify_checksum = true`; GP100
-/// block-FS callers already verify per-block checksums and pass `false` because
-/// the block-FS format does not maintain the inner object checksum byte.
+/// checksum byte. Flat-ROM callers must pass `verify_checksum = true`; GP100/GV100
+/// block-FS callers pass `false` because that format does not maintain the byte. It has
+/// a checksum per block instead, which is not checked with state bit 3 set.
 fn parse_inforom_header_with_checksum(
     raw: &[u8],
     verify_checksum: bool,
@@ -994,6 +1092,7 @@ fn parse_inforom_header_with_checksum(
         return Err(NvStatus(0x25));
     }
     let size = crate::le::idx::u16(raw, 5);
+    // For `PBL` stock looks at the version before the size (stock divergence SD-104).
     if (size as usize) < 8 || (size as usize) > raw.len() {
         return Err(NvStatus(0x25));
     }
@@ -1172,6 +1271,9 @@ pub const INFOROM_PBL_MAX_ENTRIES: usize = 64;
 /// `_nv057676rm` serializes them into `NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS.offlined[]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PblEntries {
+    /// `OK` once a list was read, also one without pages. Otherwise what stock's
+    /// `FB_GET_OFFLINED_PAGES` returns for the reason that there is none.
+    pub status: NvStatus,
     /// Number of valid entries in each array (stock's `validEntries`).
     pub count: usize,
     /// 28-bit 4 KiB page frame numbers with ECC on (reply `+0`).
@@ -1187,7 +1289,10 @@ pub struct PblEntries {
 }
 
 impl PblEntries {
+    /// No list was read: 0x56, what `_nv037253rm` makes of every failed version lookup.
+    pub const NOT_READ: NvStatus = NvStatus::NOT_SUPPORTED;
     pub const EMPTY: Self = Self {
+        status: Self::NOT_READ,
         count: 0,
         ecc_on: [0; INFOROM_PBL_MAX_ENTRIES],
         ecc_off: [0; INFOROM_PBL_MAX_ENTRIES],
@@ -1199,11 +1304,32 @@ impl PblEntries {
     pub const fn new() -> Self {
         Self::EMPTY
     }
+    /// Forgets the list; the arrays past `count` are never read.
+    pub fn clear(&mut self) {
+        self.status = Self::NOT_READ;
+        self.count = 0;
+    }
 }
 
 impl Default for PblEntries {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Slots in each of the two page arrays of a `PBL` object. Checks in stock's order: the version
+/// (`_nv037253rm`, 0x56), the size word, which must be the size that belongs to the version, and
+/// the tag (both `_nv013828rm`, 0x25).
+fn inforom_pbl_array_slots(header: &InfoRomObjectHeader, raw: &[u8]) -> Result<u8, NvStatus> {
+    let (size, slots) = match (header.version, header.subversion) {
+        (2, 0) => (1040, 64),
+        (2, 1) => (336, 20),
+        (3, 0) => (1292, 64),
+        _ => return Err(NvStatus(0x56)),
+    };
+    match inforom_validate_object_header(b"PBL", size, raw) {
+        NvStatus::OK => Ok(slots),
+        refused => Err(refused),
     }
 }
 
@@ -1225,31 +1351,20 @@ pub fn parse_inforom_pbl_entries(
     parse_inforom_pbl_entries_with_checksum(raw, true, out)
 }
 
-/// Like [`parse_inforom_pbl_entries`], but allows callers that already validated
-/// per-block checksums (GP100/GV100 block-FS InfoROM) to skip the inner object
-/// checksum byte, which the block-FS format does not maintain.
+/// Like [`parse_inforom_pbl_entries`], but allows callers that read the object from the
+/// GP100/GV100 block-FS InfoROM to skip the inner object checksum byte, which that format
+/// does not maintain. See [`parse_inforom_header_with_checksum`].
 pub fn parse_inforom_pbl_entries_with_checksum(
     raw: &[u8],
     verify_checksum: bool,
     out: &mut PblEntries,
 ) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
     let header = parse_inforom_header_with_checksum(raw, verify_checksum)?;
-    if !crate::le::idx::eq(&header.object_type, b"PBL") || header.size < 16 {
-        return Err(NvStatus(0x25));
-    }
-    let (array_slots, max_valid) = match (header.version, header.subversion) {
-        (2, 0) => (64usize, 64usize),
-        (2, 1) => (20usize, 20usize),
-        (3, 0) => {
-            let v3_cap = usize::from(raw[10]);
-            let eff_cap = if v3_cap == 0 || v3_cap > 64 {
-                64
-            } else {
-                v3_cap
-            };
-            (64usize, eff_cap)
-        }
-        _ => return Err(NvStatus(0x56)),
+    let array_slots = usize::from(inforom_pbl_array_slots(&header, raw)?);
+    // Only the v3.00 object limits the count itself; 0 and more than 64 mean 64.
+    let max_valid = match (header.version, raw[10]) {
+        (3, cap @ 1..=64) => usize::from(cap),
+        _ => array_slots,
     };
     let ecc_on_base = 11usize;
     let ecc_off_base = ecc_on_base + array_slots * 8;
@@ -1286,6 +1401,7 @@ pub fn parse_inforom_pbl_entries_with_checksum(
         i += 1;
     }
     out.count = valid;
+    out.status = NvStatus::OK;
     Ok((header, valid))
 }
 
@@ -1293,15 +1409,7 @@ pub fn parse_inforom_pbl_entries_with_checksum(
 /// v2.01 `"3s2bwb3b40q5b"`, v3.00 `"3s2bwb3b128q64d1b"`).
 pub fn parse_inforom_pbl(raw: &[u8]) -> Result<InfoRomPbl, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"PBL" || header.size < 16 {
-        return Err(NvStatus(0x25));
-    }
-    let max_entries = match (header.version, header.subversion) {
-        (2, 0) => 128u16,
-        (2, 1) => 40u16,
-        (3, 0) => 128u16,
-        _ => return Err(NvStatus(0x56)),
-    };
+    let max_entries = 2 * u16::from(inforom_pbl_array_slots(&header, raw)?);
     let page_size_log2 = raw[8];
     let retired_count = raw[9];
     let mut sample_pages = [0u64; 8];
@@ -1816,7 +1924,7 @@ mod tests {
         assert_eq!(parsed_rrl.valid_entries, 7);
 
         // PBL v2.01
-        let mut pbl = [0u8; 40];
+        let mut pbl = [0u8; 336];
         pbl[8] = 12;
         pbl[9] = 1;
         pbl[11..19].copy_from_slice(&0x1234_5000u64.to_le_bytes());
@@ -1855,6 +1963,34 @@ mod tests {
         assert!(
             h100.gsp_rm_default && h100.confidential_compute_capable && h100.row_remapper_supported
         );
+    }
+
+    /// Stock takes a list only at the exact size of its version and with the right tag. The version
+    /// is checked first. Byte 10 limits the count, here two, in version 3.0 only.
+    #[test]
+    fn pbl_size_must_be_the_size_of_its_version() {
+        let parse = |tag: &[u8; 3], version: u8, sub: u8, size: usize| {
+            let mut pbl = [0u8; 1536];
+            pbl[9..11].copy_from_slice(&[2, 1]);
+            finalize_inforom(&mut pbl[..size], tag, version, sub);
+            let mut entries = PblEntries::new();
+            let list = parse_inforom_pbl_entries(&pbl, &mut entries).map(|(_, count)| count);
+            assert_eq!(entries.count, list.unwrap_or(0));
+            assert_eq!(parse_inforom_pbl(&pbl).map(|_| ()), list.map(|_| ()));
+            list
+        };
+        for (version, sub, size, count) in [(2, 0, 1040, 2), (2, 1, 336, 2), (3, 0, 1292, 1)] {
+            assert_eq!(parse(b"PBL", version, sub, size), Ok(count));
+            for (tag, wrong) in [
+                (b"PBL", 8),
+                (b"PBL", size - 1),
+                (b"PBL", size + 1),
+                (b"RRL", size),
+            ] {
+                assert_eq!(parse(tag, version, sub, wrong), Err(NvStatus(0x25)));
+                assert_eq!(parse(tag, version, 7, wrong), Err(NvStatus(0x56)));
+            }
+        }
     }
 
     #[test]
@@ -1911,6 +2047,153 @@ mod tests {
         let full_rom = [0u8; 0x800];
         assert_eq!(
             pack_devinit_buffers(&full_rom, &bad_dst, &mut code_buf, &mut data_buf),
+            Err(Error::BufferTooSmall)
+        );
+
+        // BAR0 and ACPI share the exact same upload-prefix bounds: a layout whose DMEM
+        // extends past `data_sz` (`dmem_phys_base=0x100`, `data_sz=0x100`) must be rejected
+        // by `pack_devinit_buffers` as well as `devinit_packable`, even with large buffers.
+        let mut past_upload = img;
+        past_upload.dmem_phys_base = 0x100;
+        past_upload.dmem_load_size = 0x80;
+        past_upload.tables_dmem_off = 0x200;
+        past_upload.scripts_dmem_off = 0x240;
+        let mut big_code = vec![0u8; MAX_DEVINIT_DMA_BYTES];
+        let mut big_data = vec![0u8; MAX_DEVINIT_DMA_BYTES];
+        assert!(!devinit_packable(&full_rom, &past_upload));
+        assert_eq!(
+            pack_devinit_buffers(&full_rom, &past_upload, &mut big_code, &mut big_data),
+            Err(Error::BufferTooSmall)
+        );
+
+        // Complete secure-code range validation: reject secure segments that start beyond
+        // loaded IMEM (`imem_load_size=0x80`, `imem_sec_base=0x100`, `imem_sec_size=0x40`),
+        // overlap the non-secure prefix (`imem_load_size=0x200`, `imem_sec_base=0x0` or
+        // `0x80`, `imem_sec_size=0x100`), exceed `imem_load_size`, or whose 256B-aligned
+        // `sec_code_size` overruns `code_sz`.
+        for (load, sec_base, sec_size) in [
+            (0x80u32, 0x100u32, 0x40u32),
+            (0x80, 0x60, 0x40),
+            (0x180, 0x101, 0x7f),
+            (0x80, 0x00, 0x100),
+            (0x200, 0x00, 0x100),
+            (0x200, 0x80, 0x100),
+        ] {
+            let mut bad_sec = img;
+            bad_sec.imem_load_size = load;
+            bad_sec.imem_sec_base = sec_base;
+            bad_sec.imem_sec_size = sec_size;
+            assert!(
+                !devinit_packable(&full_rom, &bad_sec),
+                "load={load:#x} sec_base={sec_base:#x} sec_size={sec_size:#x}"
+            );
+            assert_eq!(
+                pack_devinit_buffers(&full_rom, &bad_sec, &mut big_code, &mut big_data),
+                Err(Error::BadUcodeDesc),
+                "load={load:#x} sec_base={sec_base:#x} sec_size={sec_size:#x}"
+            );
+        }
+
+        // Overlapping DMEM / tables / scripts destination ranges must be rejected by both
+        // `devinit_packable` and `pack_devinit_buffers` so packing never overwrites DMEM.
+        for (dmem_off, dmem_len, tbl_off, tbl_len, scr_off, scr_len) in [
+            (0x00u32, 0x80u32, 0x00u32, 0x40u32, 0x00u32, 0x40u32),
+            (0x00, 0x80, 0x40, 0x40, 0x80, 0x40),
+            (0x00, 0x80, 0x80, 0x40, 0x40, 0x40),
+            (0x00, 0x80, 0x80, 0x40, 0xa0, 0x40),
+        ] {
+            let mut overlap = img;
+            overlap.dmem_phys_base = dmem_off;
+            overlap.dmem_load_size = dmem_len;
+            overlap.tables_dmem_off = tbl_off;
+            overlap.tables_size = tbl_len;
+            overlap.scripts_dmem_off = scr_off;
+            overlap.scripts_size = scr_len;
+            assert!(
+                !devinit_packable(&full_rom, &overlap),
+                "dmem={dmem_off:#x}+{dmem_len:#x} tbl={tbl_off:#x}+{tbl_len:#x} scr={scr_off:#x}+{scr_len:#x}"
+            );
+            assert_eq!(
+                pack_devinit_buffers(&full_rom, &overlap, &mut big_code, &mut big_data),
+                Err(Error::BadUcodeDesc),
+                "dmem={dmem_off:#x}+{dmem_len:#x} tbl={tbl_off:#x}+{tbl_len:#x} scr={scr_off:#x}+{scr_len:#x}"
+            );
+        }
+
+        // Valid contiguous secure-code layout (like GV100: non-sec 0..0x100, sec 0x100..0x180,
+        // aligned sec_code_size=0x100 fitting inside code_sz=0x200) succeeds cleanly.
+        let mut ok_sec = img;
+        ok_sec.imem_load_size = 0x180;
+        ok_sec.imem_sec_base = 0x100;
+        ok_sec.imem_sec_size = 0x80;
+        assert!(devinit_packable(&full_rom, &ok_sec));
+        let packed_ok =
+            pack_devinit_buffers(&full_rom, &ok_sec, &mut big_code, &mut big_data).unwrap();
+        assert_eq!(
+            (
+                packed_ok.code_buf_size,
+                packed_ok.non_sec_code_size,
+                packed_ok.sec_code_off,
+                packed_ok.sec_code_size,
+            ),
+            (0x200, 0x100, 0x100, 0x100)
+        );
+
+        // Descriptors without secure code (`imem_sec_size == 0`) must remain packable even
+        // when `imem_virt_base > imem_phys_base + imem_sec_base` (no secure segment to upload).
+        let mut no_sec = img;
+        no_sec.imem_phys_base = 0;
+        no_sec.imem_virt_base = 0x100;
+        no_sec.imem_sec_base = 0;
+        no_sec.imem_sec_size = 0;
+        assert!(devinit_packable(&full_rom, &no_sec));
+        let packed_no_sec =
+            pack_devinit_buffers(&full_rom, &no_sec, &mut big_code, &mut big_data).unwrap();
+        assert_eq!(
+            (
+                packed_no_sec.code_buf_size,
+                packed_no_sec.non_sec_code_size,
+                packed_no_sec.sec_code_off,
+                packed_no_sec.sec_code_size,
+            ),
+            (0x200, 0x200, 0, 0)
+        );
+
+        // Empty DMA upload (either `code_sz == 0` or `data_sz == 0`) must be rejected because
+        // `dma_adapter` refuses zero-byte DMA allocations with `-EINVAL`.
+        let mut zero_code = img;
+        zero_code.imem_load_size = 0;
+        zero_code.imem_sec_size = 0;
+        assert!(!devinit_packable(&full_rom, &zero_code));
+        assert_eq!(
+            pack_devinit_buffers(&full_rom, &zero_code, &mut big_code, &mut big_data),
+            Err(Error::BadUcodeDesc)
+        );
+        let mut zero_data = img;
+        zero_data.dmem_load_size = 0;
+        zero_data.tables_size = 0;
+        zero_data.scripts_size = 0;
+        assert!(!devinit_packable(&full_rom, &zero_data));
+        assert_eq!(
+            pack_devinit_buffers(&full_rom, &zero_data, &mut big_code, &mut big_data),
+            Err(Error::BadUcodeDesc)
+        );
+
+        // Empty `tables` / `scripts` regions (`size == 0`) past `data_sz` write no bytes and
+        // remain accepted as long as their offset fits inside `data_cap` (no slice panic).
+        let mut empty_tbl_past = img;
+        empty_tbl_past.tables_size = 0;
+        empty_tbl_past.tables_dmem_off = 0x300;
+        assert!(devinit_packable(&full_rom, &empty_tbl_past));
+        assert!(
+            pack_devinit_buffers(&full_rom, &empty_tbl_past, &mut big_code, &mut big_data).is_ok()
+        );
+        // Still rejected when the empty offset exceeds `data_cap`.
+        let mut empty_tbl_oob = empty_tbl_past;
+        empty_tbl_oob.tables_dmem_off = (MAX_DEVINIT_DMA_BYTES + 0x100) as u32;
+        assert!(!devinit_packable(&full_rom, &empty_tbl_oob));
+        assert_eq!(
+            pack_devinit_buffers(&full_rom, &empty_tbl_oob, &mut big_code, &mut big_data),
             Err(Error::BufferTooSmall)
         );
     }

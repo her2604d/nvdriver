@@ -576,10 +576,10 @@ struct Persist {
     second_va: Option<u64>,
     /// The kernel-side state word (PMU+b08 object, +80).
     kernel_state: u32,
+    load_attempted: bool,
     events: u32,
     service: u32,
-    /// The class's Unload asked for the reset sequence; the unmappings that
-    /// follow it wait until it ran.
+    /// Defer class Unload mappings until teardown confirms the PMU stop.
     reset_pending: bool,
     deferred: u32,
     cleanup: u32,
@@ -640,6 +640,7 @@ impl Persist {
             (&raw mut (*place).buffer_va).write(None);
             (&raw mut (*place).second_va).write(None);
             (&raw mut (*place).kernel_state).write(pmu_irq_service::STATE_NONE);
+            (&raw mut (*place).load_attempted).write(false);
             (&raw mut (*place).events).write(0);
             (&raw mut (*place).service).write(0);
             (&raw mut (*place).reset_pending).write(false);
@@ -873,10 +874,7 @@ impl PmuIo<'_, '_> {
     fn surface_at(&mut self, offset: u32, bytes: usize) -> Result<u32, NvStatus> {
         let fixed = self.parts.fixed;
         let base = field!(self, space).surface_offset().ok_or(NvStatus(0x40))?;
-        if u64::from(offset) + bytes as u64 > fixed.surface_bytes {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        Ok(base + offset)
+        pmu_surface_at(base, fixed.surface_bytes, offset, bytes)
     }
     fn pass_gate(&self) -> pmu_level::PassGate {
         let fixed = self.parts.fixed;
@@ -1752,6 +1750,7 @@ impl Between for Level<'_> {
             computed: self.computed,
             fixed: None,
             storage: None,
+            pending_cleanup: None,
             result: None,
             runtime_retirement: None,
             falcons_started: false,
@@ -1815,9 +1814,16 @@ struct Inner<'a> {
     fixed: Option<Fixed>,
     /// Storage of the `Persist`.
     storage: Option<Storage>,
+    pending_cleanup: Option<PendingCleanup>,
     result: Option<Result<(), i32>>,
     runtime_retirement: Option<RuntimeRetirement>,
     falcons_started: bool,
+}
+
+struct PendingCleanup {
+    unloaded: Unloaded,
+    steps: u32,
+    runtime_hold: Result<(), RuntimeHoldError>,
 }
 
 impl Inner<'_> {
@@ -2037,30 +2043,51 @@ impl WhileLoaded for Inner<'_> {
         }
         // What the class's Unload leaves of the PMU Falcon, for the
         // launcher of the ACR unload: bytes +3a7, +3aa and +3af clear.
+        // SAFETY: init_locked initialized Persist and the register lock is held.
         let state = unsafe { (*persist.as_ptr()).kernel_state };
         if unloaded.ran || unloaded.fallback {
             *falcon = acr_unload::PmuFalcon::default();
         }
-        // Whether the PMU is known stopped: its Unload detached it, or the
-        // reset sequence below returns 0.
-        let mut pmu_stopped = unloaded.ran && unloaded.detached && !unloaded.reset;
         if unloaded.reset {
-            // `_nv052253rm` with the ACR level's services, then the
-            // unmappings that waited for it.
+            // `_nv052253rm` with the ACR level's services.
             let mut unload = core::mem::MaybeUninit::uninit();
             acr_bringup::unload_inputs(prepared, &mut unload);
             // Written completely by `unload_inputs`.
             let unload = unsafe { unload.assume_init_ref() };
-            let status = acr_unload::pmu_reset_sequence(io, falcon, unload);
-            pmu_stopped = status == Ok(NvStatus::OK);
+            let result = acr_unload::pmu_reset_sequence(io, falcon, unload);
             notes.note(
                 NOTE_RESET,
-                match status {
-                    Ok(status) => status.0,
+                match result {
+                    Ok(reset) => reset.status.0,
                     Err(_) => 0x8000_0000,
                 },
             );
         }
+        if unloaded.ran
+            && unloaded.detached
+            && !unloaded.reset
+            && state == pmu_irq_service::STATE_NONE
+        {
+            steps |= STEP_PMU_UNLOAD;
+        }
+        self.pending_cleanup = Some(PendingCleanup { unloaded, steps, runtime_hold });
+    }
+
+    #[inline(never)]
+    fn after_unload(
+        &mut self,
+        io: &mut AcrIo<'_>,
+        prepared: &Prepared<'_>,
+        pmu_stopped: bool,
+    ) -> bool {
+        let (Some(pending), Some(fixed), Some(storage)) =
+            (self.pending_cleanup.take(), self.fixed.as_ref(), self.storage.as_ref())
+        else {
+            return false;
+        };
+        let PendingCleanup { unloaded, mut steps, runtime_hold } = pending;
+        let notes = Notes(io.registers.pci_token());
+        let persist = storage.pointer.cast::<Persist>();
         let cleaned = {
             let mut parts = Parts {
                 notes: Notes(notes.0),
@@ -2074,18 +2101,12 @@ impl WhileLoaded for Inner<'_> {
                 record: &mut io.record,
                 records: io.records,
             };
-            cleanup(&mut *io.registers, &mut parts, pmu_stopped)
+            cleanup(&mut *io.registers, &mut parts, pmu_stopped, &unloaded)
         };
-        if unloaded.ran
-            && unloaded.detached
-            && !unloaded.reset
-            && state == pmu_irq_service::STATE_NONE
-        {
-            steps |= STEP_PMU_UNLOAD;
-        }
-        if cleaned {
+        if cleaned == CleanupOutcome::Complete {
             steps |= STEP_CLEANUP;
         }
+        // SAFETY: Only run, after init_locked, constructs pending_cleanup.
         let service = unsafe { (*persist.as_ptr()).service };
         if service != 0 {
             notes.note(NOTE_SERVICE, service);
@@ -2096,6 +2117,7 @@ impl WhileLoaded for Inner<'_> {
         self.result = Some(result);
         self.runtime_retirement = retirement;
         notes.note(NOTE_STAGE, if result.is_ok() { STAGE_COMPLETED } else { STAGE_FAILED });
+        cleaned == CleanupOutcome::Retained
     }
 }
 
@@ -5649,6 +5671,7 @@ fn pmu_load(io: &mut PmuIo<'_, '_>) -> bool {
         // The traced board maps one (BAR0 lines 147407-147416).
         second_surface: true,
     };
+    *field!(io, load_attempted) = true;
     let outcome = pmu_ls_start::load(io, &load);
     let notes = &io.parts.notes;
     match outcome {
@@ -5885,6 +5908,7 @@ struct Unloaded {
 #[inline(never)]
 fn pmu_unload_step(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) -> Unloaded {
     let mut io = PmuIo { registers, parts };
+    field!(io, space).revoke_surface_claims();
     let state = *field!(io, kernel_state);
     let mut unloaded = Unloaded::default();
     if state == pmu_irq_service::STATE_NONE && !field!(io, space).in_use() {
@@ -5892,6 +5916,8 @@ fn pmu_unload_step(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) ->
         io.parts.notes.note(NOTE_PMU_UNLOAD, 0);
         return unloaded;
     }
+    // Class unload returns before ACR has fenced the PMU, even on detach.
+    *field!(io, reset_pending) = true;
     let transport = field!(io, transport);
     let result = pmu_unload::unload(
         &mut io,
@@ -5914,7 +5940,6 @@ fn pmu_unload_step(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) ->
             provider = status.0 & 0xffff;
             unloaded.fallback = true;
             unloaded.reset = true;
-            *field!(io, reset_pending) = true;
             *field!(io, deferred) = 7;
             field!(io, transport).shut_down();
             *field!(io, kernel_state) = pmu_irq_service::STATE_NONE;
@@ -5932,26 +5957,40 @@ fn pmu_unload_step(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) ->
     unloaded
 }
 
-/// The unmappings that waited for the reset sequence, the release of the
-/// address space's state and of the system memory.
-///
-/// (Review finding F2.) The two allocations are mapped in the PMU's address
-/// space. They are freed here only when the PMU is known stopped
-/// (`pmu_stopped`: detached by its Unload, or the reset sequence returned 0)
-/// and every unmapping and the release of the space completed. Otherwise
-/// they stay allocated in the ACR level's DMA context, whose cleanup frees
-/// them once bus mastering is confirmed off, or reports the leak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupOutcome {
+    Complete,
+    Incomplete,
+    Retained,
+}
+
 #[inline(never)]
-fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stopped: bool) -> bool {
+fn cleanup(
+    registers: &mut LockedGpuRegisters,
+    parts: &mut Parts<'_>,
+    pmu_stopped: bool,
+    unloaded: &Unloaded,
+) -> CleanupOutcome {
     // #136: the VBIOS image if startup ended before the power bring-up took it, and the
     // session's power copy-out shape.
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: Persist has been initialized and the level still owns its storage.
     unsafe {
         let persist = parts.persist.as_ptr();
         drop((*persist).pmu_vbios.take());
         (*persist).status_shape = None;
     }
     let mut io = PmuIo { registers, parts };
+    // InitLocked may have allocated backing before Load could publish it.
+    let never_loaded = !unloaded.ran
+        && !unloaded.fallback
+        && !*field!(io, load_attempted)
+        && *field!(io, kernel_state) == pmu_irq_service::STATE_NONE
+        && !field!(io, space).in_use();
+    let may_release = never_loaded || pmu_unload::cleanup_may_release_mappings(pmu_stopped, false);
+    if !may_release {
+        return retain_mappings(&mut io);
+    }
     *field!(io, reset_pending) = false;
     let deferred = core::mem::take(field!(io, deferred));
     let mut complete = true;
@@ -5978,20 +6017,8 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
     } else {
         complete = false;
     }
-    let reach = level_guard::Reach {
-        // The ACR level turns bus mastering off after this cleanup.
-        mastering_off: false,
-        falcons_stopped: pmu_stopped,
-        unmapped: complete,
-    };
-    if level_guard::dma_release(reach) == level_guard::Release::Leak {
-        let kept =
-            u32::from(field!(io, buffer).is_some()) | u32::from(field!(io, second).is_some()) << 1;
-        if kept != 0 {
-            io.parts.notes.note(NOTE_DMA_KEPT, kept);
-            io.parts.notes.note(NOTE_CLEANUP, *field!(io, cleanup));
-            return false;
-        }
+    if !complete {
+        return retain_mappings(&mut io);
     }
     for (bit, memory) in [
         (0x10, field!(io, buffer).take()),
@@ -6010,7 +6037,18 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
         }
     }
     io.parts.notes.note(NOTE_CLEANUP, *field!(io, cleanup));
-    complete
+    if complete {
+        CleanupOutcome::Complete
+    } else {
+        CleanupOutcome::Incomplete
+    }
+}
+
+fn retain_mappings(io: &mut PmuIo<'_, '_>) -> CleanupOutcome {
+    let kept = u32::from(field!(io, buffer).is_some()) | u32::from(field!(io, second).is_some()) << 1;
+    io.parts.notes.note(NOTE_DMA_KEPT, kept);
+    io.parts.notes.note(NOTE_CLEANUP, *field!(io, cleanup));
+    CleanupOutcome::Retained
 }
 
 /// Logs a GV100 HBM2 session outcome other than a verified unlock (which has its own lines).
@@ -7017,6 +7055,31 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
     )
 }
 
+fn pmu_surface_at(base: u32, extent: u64, offset: u32, bytes: usize) -> Result<u32, NvStatus> {
+    let invalid = NvStatus::INVALID_ARGUMENT;
+    let bytes = u32::try_from(bytes).map_err(|_| invalid)?;
+    let end = offset.checked_add(bytes).ok_or(invalid)?;
+    let at = base.checked_add(offset).ok_or(invalid)?;
+    if u64::from(end) > extent || at.checked_add(bytes).is_none() {
+        return Err(invalid);
+    }
+    Ok(at)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_read_claimed_surface(
+    io: &mut PmuIo<'_, '_>,
+    claim: pmu_bar2::SurfaceClaim,
+    offset: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    let base = field!(io, space)
+        .claimed_surface_offset(claim)
+        .ok_or(NvStatus(0x40))?;
+    let at = pmu_surface_at(base, io.parts.fixed.surface_bytes, offset, out.len())?;
+    io.bar2_read_bytes(at, out)
+}
+
 /// Queries live `VOLT_RAIL[0]` status via `BOARDOBJ_GRP_CMD` (`bCopyOut = 1`,
 /// `_nv060968rm` `0x9cafa3`, PMU `0x24d8c` -> `0x2499a`) and logs stage 9
 /// `(status, max_limit_uv, cur_uv)` so we verify `[pRail + 0x3c] != 0` before any
@@ -7027,6 +7090,11 @@ fn runtime_pmu_volt_rail_status(
     io: &mut PmuIo<'_, '_>,
     gpu_id: u32,
 ) -> (u32, Option<pmu_volt::VoltRailStatus>) {
+    let Some(claim) = field!(io, space).claim_surface() else {
+        // SAFETY: The logger only consumes scalar diagnostics.
+        unsafe { nv_rs_pmu_power_log(gpu_id, 9, 0x84, 0, 0) };
+        return (0x84, None);
+    };
     // Do not overwrite the fixed `0x1e6da0` status buffer while a previously
     // cancelled `VOLT_RAIL` `GET_STATUS` request has not retired. Run at most
     // one bounded interrupt service pass when held so a queued late reply can
@@ -7062,13 +7130,13 @@ fn runtime_pmu_volt_rail_status(
         return (st, None);
     }
     let mut entry = [0u8; pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES];
-    let read_ok = io
-        .surface_at(
-            pmu_volt::SS_OFF_VOLT_RAIL_GET_STATUS + pmu_volt::VOLT_RAIL_STATUS_HDR_BYTES as u32,
-            entry.len(),
-        )
-        .and_then(|at| io.bar2_read_bytes(at, &mut entry))
-        .is_ok();
+    let read_ok = pmu_read_claimed_surface(
+        io,
+        claim,
+        pmu_volt::SS_OFF_VOLT_RAIL_GET_STATUS + pmu_volt::VOLT_RAIL_STATUS_HDR_BYTES as u32,
+        &mut entry,
+    )
+    .is_ok();
     if !read_ok {
         unsafe { nv_rs_pmu_power_log(gpu_id, 9, 0x85, 0, 0) };
         return (0x85, None);

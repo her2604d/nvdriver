@@ -28,10 +28,25 @@ struct nv_rs_p2p_page_table {
     struct nv_rs_p2p_page **pages;
 };
 
-/* One physically contiguous piece of exported video memory, as a BAR1 bus address. */
+/* One physically contiguous piece of exported video memory. `bar1_phys` is a BAR1 bus
+ * address for a static export, or the VRAM physical offset while a deferred export is
+ * waiting for its first map. */
 struct nv_rs_dmabuf_extent {
     phys_addr_t bar1_phys;
     u64 size;
+};
+
+/* Matches the Rust DmabufRange: a BAR1 offset, or a VRAM offset while placement is deferred. */
+struct nv_rs_dmabuf_range {
+    u64 bar1_offset;
+    u64 size;
+};
+
+/* What an export's extents are, and what placing them needs (Rust BAR1_PLACED, BAR1_DEFERRED_*). */
+enum nv_rs_dmabuf_bar1 {
+    NV_RS_DMABUF_BAR1_PLACED = 0,           /* the extents are BAR1 bus addresses */
+    NV_RS_DMABUF_BAR1_DEFERRED_STATIC = 1,  /* VRAM offsets, all inside the static 1:1 window */
+    NV_RS_DMABUF_BAR1_DEFERRED_DYNAMIC = 2, /* VRAM offsets, some need the dynamic window */
 };
 
 /* The video backing of one exported RM memory object, pinned by the export (the Rust
@@ -43,7 +58,11 @@ struct nv_rs_dmabuf_pin {
     u64 offset;
     u64 bytes;
     u64 dyn_bar1_cookie;
+    u32 bar1_deferred; /* enum nv_rs_dmabuf_bar1 */
 };
+
+/* NVreg_GrdmaPciTopoCheckOverride */
+unsigned int nv_rs_dmabuf_topo_check_override(void);
 
 /* Export a single GPU BAR1/VRAM window as a mainline Linux dma-buf for P2PDMA
  * (ConnectX RDMA NICs, NVMe GPUDirect Storage / io_uring, PCIe FPGAs).
@@ -121,7 +140,9 @@ struct nv_rs_dmabuf_removal {
  * removal. Freeing exported memory needs no revoke: the export's pin keeps it. */
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal);
 void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev);
-void nv_rs_dmabuf_revoke_raw_bar1_above(struct pci_dev *pdev, u64 static_end);
+/* The static BAR1 window now ends at static_end: revoke the exports with an address above it. As
+ * with a removal, the caller then drops their pins under nv_rs_rmapi_lock. */
+void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *pdev, u64 static_end);
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev);
 void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal);
 

@@ -217,6 +217,10 @@ pub struct GpuProperties {
     pub scoped_atomics_supported: bool,
     /// `parent->replayable_faults_supported` (`uvm_pascal.c:89` true; Maxwell false).
     pub replayable_faults_supported: bool,
+    /// nvidia_rs: the driver services faults on pageable addresses on this GPU (HMM H3). Stock answers
+    /// `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` from the VA space alone, since every GPU it serves faults on can; here a GPU
+    /// whose flush is a GSP-RM control cannot, so its answer is false whatever the VA space has.
+    pub pageable_faults: bool,
 }
 
 impl GpuProperties {
@@ -235,6 +239,7 @@ impl GpuProperties {
             page_sizes: 0x1000 | 0x1_0000 | 0x20_0000,
             scoped_atomics_supported: true,
             replayable_faults_supported: true,
+            pageable_faults: true,
         }
     }
 
@@ -464,6 +469,12 @@ pub trait Backend {
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable>;
     /// `uvm_gpu_release`.
     fn release_gpu(&mut self, gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable>;
+    /// Whether the GPU still services faults on pageable addresses now: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` asks this
+    /// rather than the boolean cached in `GpuProperties` at registration, so a backend can withdraw the capability
+    /// at runtime (HMM H3: a broken UVM kernel channel) without disturbing another GPU's readiness.
+    fn gpu_pageable_faults(&mut self, gpu: &GpuProperties) -> bool {
+        gpu.pageable_faults
+    }
     /// `create_gpu_va_space`: `DupAddressSpace`, the checks of the returned information
     /// and the page tree with its directory.
     fn create_gpu_va_space(
@@ -481,6 +492,16 @@ pub trait Backend {
     /// mapping in it may reach is not freed (`semaphore_pool_free` leaves the pool allocated)
     /// until `keep_gpu_va_space` keeps it whole. Not in stock (see `channel_stop`).
     fn hold_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
+    /// HMM (H3): a VA range is about to hold `[start, end]` of this file's VA space. A page the pageable-fault
+    /// service mapped there gives its GPU PTE up first (cleared and TLB-invalidated), as stock reclaims the HMM blocks
+    /// a new range overlaps before inserting it (`uvm_va_range_initialize_reclaim` -> `uvm_hmm_va_block_reclaim`):
+    /// the range's own mappings are then never undone by a CPU invalidation of the pageable page, and no pageable
+    /// translation outlives the range's creation. An error when that retirement is not confirmed: the range is not
+    /// created. Nothing by default.
+    fn pageable_range_taken(&mut self, start: u64, end: u64) -> Result<(), NvStatus> {
+        let _ = (start, end);
+        Ok(())
+    }
     /// Instead of the teardown of a GPU VA space in which a channel was not confirmed
     /// stopped ([`ChannelStop::Unconfirmed`]): no `UnsetPageDirectory`, unmap or free. The
     /// page tree and every mapping in it stay, nothing finds or reuses the tree again, and
@@ -574,9 +595,10 @@ pub trait Backend {
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
-    /// Attaches an external memory pin (`map.pin`) to `gpu_va_space` during VA-space teardown when
-    /// per-mapping unmap aborted (`UnmapOutcome::PreUnmapFailed`), so the pin stays held while the
-    /// page tree may still be walked and is released via `unpin_external` only once
+    /// Attaches an external memory pin to `gpu_va_space` when the GPU may still reach the memory: a
+    /// per-mapping unmap aborted during VA-space teardown (`UnmapOutcome::PreUnmapFailed`), or an
+    /// unmap or the rollback of a failed map was not confirmed. The pin stays held while the page
+    /// tree may still be walked and is released via `unpin_external` only once
     /// [`Self::destroy_gpu_va_space`] confirms the tree is retired and destroyed.
     fn defer_external_pin_on_va_space_destroy(
         &mut self,
@@ -696,9 +718,10 @@ pub trait Backend {
         Ok(())
     }
     /// `bind_channel_resources` (`BindChannelResources` with one (resource id, VA) pair per
-    /// buffer).
+    /// buffer) of a channel that `add_user_channel` entered in `gpu_va_space`.
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable>;
@@ -1070,6 +1093,10 @@ pub struct VaSpace<const R: usize, const C: usize> {
     /// Latched at UVM file open when the calling process unambiguously negotiated R615+ on
     /// `/dev/nvidiactl`: selects the 16-byte `UVM_FREE_PARAMS` layout for this file only (#849).
     r615_uvm_free: bool,
+    /// The kernel side could not register the mm's MMU notifier (`uvm_va_space_mm_register`'s
+    /// `__mmu_notifier_register`, which fails stock's `UVM_INITIALIZE`): no pageable access is advertised or serviced
+    /// for this VA space ([`KernelFile::refuse_pageable`]).
+    pageable_refused: bool,
     /// The `UVM_INIT_FLAGS_MASK` that `UVM_INITIALIZE` checks, latched at UVM file open from the
     /// calling process's negotiated RM major ([`ioctl::init_flags_mask_for_rm_major`]). 0x3
     /// unless that major is R610+; independent of `r615_uvm_free`, which R595 also sets.
@@ -1268,8 +1295,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     return Ok(UnmapOutcome::PreUnmapFailed(st));
                 }
                 UnmapOutcome::PostUnmapUnconfirmed(st) => {
-                    // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory,
-                    // so it stays allocated (a leak on a TLB fault, never a reuse).
+                    // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory. It goes with the
+                    // page tree, whose end is a confirmed invalidate.
+                    if unpin
+                        && let Some(token) = token
+                        && let Err(error) =
+                            backend.defer_external_pin_on_va_space_destroy(token, map.pin)
+                    {
+                        self.remove_maps(first, index);
+                        return Err(error);
+                    }
                     if unconfirmed == status::OK {
                         unconfirmed = st;
                     }
@@ -1310,6 +1345,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             user_channel_stops_are_immediate: false,
             unstopped_gpus: 0,
             r615_uvm_free: false,
+            pageable_refused: false,
             init_flags_mask: ioctl::INIT_FLAGS_MASK,
         }
     }
@@ -1411,9 +1447,21 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// R610+ can carry that flag ([`ioctl::init_flags_mask_for_rm_major`]); R590/R595 files,
     /// which share the R615+ `UVM_FREE` layout latch, cannot.
     fn pageable_access(&self, environment: &Environment) -> bool {
-        self.mm_enabled(environment)
+        !self.pageable_refused
+            && self.mm_enabled(environment)
             && environment.pageable_memory
             && self.flags & ioctl::INIT_FLAGS_DISABLE_PAGEABLE_ACCESS == 0
+    }
+
+    /// Whether a GPU fault at `address` takes `service_fault_batch_dispatch`'s HMM path ([OGKM 615]
+    /// uvm_gpu_replayable_faults.c:1961-1974): no GMMU-mappable VA range holds it (every range kind nvidia_rs has is
+    /// one; only `UVM_VA_RANGE_TYPE_DEVICE_P2P` is not, uvm_va_range.h:789-792), the VA space has its mm (the block
+    /// context's `mm`, from `uvm_va_space_mm_or_current_retain_lock`), and HMM is enabled for it
+    /// (`uvm_hmm_is_enabled`, checked first by `hmm_va_block_find_create`, uvm_hmm.c): pageable memory access.
+    fn pageable_fault(&self, environment: &Environment, address: u64) -> bool {
+        self.pageable_access(environment)
+            && self.mm_state == MmState::Alive
+            && self.find(address).is_none()
     }
 
     pub fn ranges(&self) -> impl Iterator<Item = &Range> {
@@ -1467,6 +1515,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         {
             return Err(status::UVM_ADDRESS_IN_USE);
         }
+        backend.pageable_range_taken(start, end)?;
         self.insert_range(index, Range { start, end, kind });
         Ok(index)
     }
@@ -2238,55 +2287,57 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                             return Ok(st);
                         }
                     }
-                    // Preflight bookkeeping table capacity across all target GPUs in execution
-                    // order before preparing any tables or removing any mappings.
-                    let mut checked_gpus = 0u32;
+                    // Preflight bookkeeping table capacity, GPU VA-space readiness, deferred-pin
+                    // capacity, and page-table preparations across all target GPUs in separate
+                    // passes so an early refusal on any GPU never reserves, splits, or removes
+                    // mappings on earlier GPUs.
                     let mut projected_maps = self.map_count;
                     let mut peak_maps = self.map_count;
-                    for index in 0..count as usize {
-                        let attributes =
-                            MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
-                        let Some((gpu, _)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
-                            return Ok(status::INVALID_DEVICE);
-                        };
-                        if (checked_gpus >> gpu.id) & 1 == 0 {
-                            checked_gpus |= 1 << gpu.id;
+                    let st =
+                        self.for_each_unique_external_gpu(block, count as usize, |gpu_id, _| {
                             projected_maps = self.projected_map_count_after_replace(
                                 projected_maps,
-                                gpu.id,
+                                gpu_id,
                                 base,
                                 end,
                             );
                             if projected_maps > R {
-                                backend.external_map_table_full(gpu.id);
+                                backend.external_map_table_full(gpu_id);
                                 return Ok(status::NO_MEMORY);
                             }
                             peak_maps = peak_maps.max(projected_maps);
-                        }
+                            Ok(status::OK)
+                        })?;
+                    if st != status::OK {
+                        return Ok(st);
                     }
-                    for index in 0..count as usize {
-                        let attributes =
-                            MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
-                        let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid)
-                        else {
-                            return Ok(status::INVALID_DEVICE);
-                        };
-                        if (prepared_gpus >> gpu.id) & 1 == 0 {
-                            let reserve_status = backend.reserve_deferred_external_pins(
-                                token,
-                                peak_maps.saturating_add(2),
-                            )?;
-                            if reserve_status != status::OK {
-                                return Ok(reserve_status);
-                            }
-                            prepared_gpus |= 1 << gpu.id;
-                            let st = self.prepare_external_replace_for_gpu(
-                                backend, gpu.id, token, base, end, &memory, offset,
-                            )?;
-                            if st != status::OK {
-                                return Ok(st);
-                            }
-                        }
+                    let st =
+                        self.for_each_unique_external_gpu(block, count as usize, |_, token| {
+                            backend.flush_pending_external_rollback(token)
+                        })?;
+                    if st != status::OK {
+                        return Ok(st);
+                    }
+                    let pin_reserve = peak_maps.saturating_add(2);
+                    let st =
+                        self.for_each_unique_external_gpu(block, count as usize, |_, token| {
+                            backend.reserve_deferred_external_pins(token, pin_reserve)
+                        })?;
+                    if st != status::OK {
+                        return Ok(st);
+                    }
+                    let st = self.for_each_unique_external_gpu(
+                        block,
+                        count as usize,
+                        |gpu_id, token| {
+                            prepared_gpus |= 1 << gpu_id;
+                            self.prepare_external_replace_for_gpu(
+                                backend, gpu_id, token, base, end, &memory, offset,
+                            )
+                        },
+                    )?;
+                    if st != status::OK {
+                        return Ok(st);
                     }
                 }
             }
@@ -2309,11 +2360,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         break;
                     }
                 };
-                // Reserve deferred-pin capacity before removing or splitting any
-                // existing mappings of this GPU so a NO_MEMORY failure leaves
-                // prior records and PTEs intact.
-                let reserve_status = backend
-                    .reserve_deferred_external_pins(token, self.map_count.saturating_add(2))?;
+                // Check the GPU VA space and reserve deferred-pin capacity before
+                // removing or splitting any existing mappings of this GPU so a
+                // refusal leaves prior records and PTEs intact.
+                let reserve_status =
+                    Self::ready_external_replace(backend, token, self.map_count.saturating_add(2))?;
                 if reserve_status != status::OK {
                     result = reserve_status;
                     break;
@@ -2364,7 +2415,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     if backend.external_map_rollback_pending(token) {
                         // Rollback TLB invalidation was not confirmed: quarantine the GPU VA
                         // space and retain the pin so backing cannot be freed while cached GPU
-                        // translations may survive.
+                        // translations may survive. The page tree releases it when it is destroyed.
+                        backend.defer_external_pin_on_va_space_destroy(token, pin)?;
                         self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
                     } else {
                         backend.unpin_external(pin)?;
@@ -2630,6 +2682,45 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// Invokes `f(gpu_id, token)` once per distinct target GPU in `block[0..count]`, stopping on
+    /// the first non-OK status (or `INVALID_DEVICE` if an entry lacks a registered GPU VA space).
+    fn for_each_unique_external_gpu(
+        &self,
+        block: &[u8],
+        count: usize,
+        mut f: impl FnMut(u8, u64) -> Result<NvStatus, Unavailable>,
+    ) -> Result<NvStatus, Unavailable> {
+        let mut seen = 0u32;
+        for index in 0..count {
+            let attributes = MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
+            let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
+                return Ok(status::INVALID_DEVICE);
+            };
+            if (seen >> gpu.id) & 1 == 0 {
+                seen |= 1 << gpu.id;
+                let st = f(gpu.id, token)?;
+                if st != status::OK {
+                    return Ok(st);
+                }
+            }
+        }
+        Ok(status::OK)
+    }
+
+    /// What can refuse a replacement on `token` without looking at its range: a GPU VA space that takes no new
+    /// mapping, and room for `pins` deferred pins. Called before any old mapping is removed.
+    fn ready_external_replace(
+        backend: &mut impl Backend,
+        token: u64,
+        pins: usize,
+    ) -> Result<NvStatus, Unavailable> {
+        let ready_status = backend.flush_pending_external_rollback(token)?;
+        if ready_status != status::OK {
+            return Ok(ready_status);
+        }
+        backend.reserve_deferred_external_pins(token, pins)
     }
 
     /// Prepares boundary page-table splits for any existing external mappings of `gpu_id`
@@ -3221,7 +3312,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             result = backend.add_user_channel(token, rm, info.token)?;
             if result == status::OK {
                 *added = true;
-                result = backend.bind_channel(info.token, &bindings[..count])?;
+                result = backend.bind_channel(token, info.token, &bindings[..count])?;
             }
         }
         Ok(result)
@@ -4730,6 +4821,25 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         self.kind == 1 && self.va_space.mm_enabled(environment)
     }
 
+    /// A VA space with pageable memory access (`va_space->pageable.access_enabled`): `UVM_INITIALIZE` also registers
+    /// the MMU notifiers on its mm (`uvm_va_space_mm_register`, HMM H3a).
+    pub fn pageable_access(&self, environment: &Environment) -> bool {
+        self.kind == 1 && self.va_space.pageable_access(environment)
+    }
+
+    /// The mm's MMU notifier could not be registered: pageable access is off for this VA space from now on, in what it
+    /// reports (`UVM_PAGEABLE_MEM_ACCESS`, `_ON_GPU`) and in what it services. Stock fails `UVM_INITIALIZE` there;
+    /// here the registration runs after the ioctl, with no lock held.
+    pub fn refuse_pageable(&mut self) {
+        self.va_space.pageable_refused = true;
+    }
+
+    /// [`VaSpace::pageable_fault`]: a GPU fault at `address` in this VA space goes to HMM (H3b). False for a file
+    /// that is not a VA space.
+    pub fn pageable_fault(&self, environment: &Environment, address: u64) -> bool {
+        self.kind == 1 && self.va_space.pageable_fault(environment, address)
+    }
+
     /// The mm file bound to this VA space goes (`uvm_release_mm` -> `uvm_va_space_mm_unregister`):
     /// [`VaSpace::mm_shutdown`]. Nothing for a file that is not a VA space.
     pub fn mm_shutdown(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
@@ -4942,11 +5052,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU => {
                 // uvm_api_pageable_mem_access_on_gpu (uvm_gpu.c:3848; 620.73.04 uvm_gpu.c:4241).
-                if self.gpu_by_uuid(&uuid(block, 0)).is_none() {
-                    status::INVALID_DEVICE
-                } else {
-                    block[16] = u8::from(self.pageable_access(environment));
+                if let Some(gpu) = self.gpu_by_uuid(&uuid(block, 0)) {
+                    // the GPU must still service the faults itself now ([`GpuProperties::pageable_faults`] cached at
+                    // registration, re-checked by the backend: HMM H3 readiness can be revoked at runtime)
+                    let gpu_pageable = backend.gpu_pageable_faults(&gpu.properties);
+                    block[16] = u8::from(self.pageable_access(environment) && gpu_pageable);
                     status::OK
+                } else {
+                    status::INVALID_DEVICE
                 }
             }
             ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS | ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS => {

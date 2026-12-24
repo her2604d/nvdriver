@@ -106,6 +106,7 @@ int nv_rs_pci_bar1_zero(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *pci, u64 rel_off, u64 *value);
+int nv_rs_pci_bar1_wc_read_block(struct nv_rs_pci *pci, u64 rel_off, u64 *vals, u32 count);
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *pci, u64 rel_off, u64 value);
 int nv_rs_pci_bar1_wc_write64_batch(struct nv_rs_pci *pci, u64 rel_off,
                                     const u64 *vals, u32 count);
@@ -157,5 +158,7 @@ unsigned long nv_rs_pci_pmu_mutex_lock(struct nv_rs_pci *pci);
 void nv_rs_pci_pmu_mutex_unlock(struct nv_rs_pci *pci, unsigned long flags);
 unsigned long nv_rs_pci_pmu_dmem_lock(struct nv_rs_pci *pci);
 void nv_rs_pci_pmu_dmem_unlock(struct nv_rs_pci *pci, unsigned long flags);
+void nv_rs_pci_mmu_invalidate_lock(struct nv_rs_pci *pci);
+void nv_rs_pci_mmu_invalidate_unlock(struct nv_rs_pci *pci);
 int nv_rs_pci_flush32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 #endif
