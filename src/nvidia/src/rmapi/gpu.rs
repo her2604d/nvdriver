@@ -8410,6 +8410,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Returns `Err(status::OBJECT_NOT_FOUND)` if `va_space_handle != 0` names an explicit VA space
     /// (not `Constructed::DeviceDefault`) with no recorded page directory, so callers never fall
     /// back to the device default space (`space_pdb == 0`) for an explicit VA space.
+    /// Pre-GSP native GPUs (no GSP-RM, e.g. Pascal P100) are the exception: an internally owned
+    /// `Constructed::New` space allocates a per-space native root PDB on demand
+    /// (`Engine::native_space_pdb`) and resolves through it instead of the shared default root.
+    /// GSP-RM (Turing+) spaces keep the flag false and still require a registered directory.
     pub fn resolve_space_page_dir_checked_with_gpu(
         &self,
         client: u32,
@@ -8447,8 +8451,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         return Err(status::INVALID_ARGUMENT);
                     }
                 }
-                Some((_, Constructed::New(_))) => {
-                    return Err(status::OBJECT_NOT_FOUND);
+                Some((_, Constructed::New(space))) => {
+                    // Pre-GSP bare-metal RM manages one native page directory per VA
+                    // space (P0-3: `LiveEngine::ensure_native_space_pdb`). libEGL_nvidia
+                    // allocates an internally owned GPU_NEW FERMI_VASPACE_A (0x90f1) and
+                    // binds 0x70/0x50a0 handles to it without a SplitVAS PDB; `Bound::va_space`
+                    // marks it `native_default_root` so DMA mapping allocates its root.
+                    // GSP-RM (Turing+) spaces keep the flag false and still require a
+                    // registered directory.
+                    if !space.native_default_root {
+                        return Err(status::OBJECT_NOT_FOUND);
+                    }
                 }
                 None => return Err(status::OBJECT_NOT_FOUND),
             }
@@ -9729,6 +9742,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
                     // writes `vaspaceGetVaLimit` of it at 0x208, so on a version 1 chip the
                     // limit is 40 bits for both selectors.
                     space: device_default_space(self.gpus, &device),
+                    space_id: device.default_space_id,
                     directory: None,
                 }),
                 _ => Err(status::INVALID_STATE),
@@ -9770,6 +9784,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             space: match entry.space {
                 Constructed::New(space) | Constructed::DeviceDefault(space) => space,
             },
+            space_id: entry.space_id,
             directory: entry.directory,
         })
     }
@@ -10031,11 +10046,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let Some((format, default_space)) = self
+        let Some((format, default_space, native_gpu)) = self
             .gpus
             .facts_mut(device.gpu_id)
             .filter(|facts| facts.boot0 != 0)
-            .map(|facts| (facts.mmu_format(), facts.default_space()))
+            .map(|facts| {
+                (
+                    facts.mmu_format(),
+                    facts.default_space(),
+                    !facts.uses_gsp_rm(),
+                )
+            })
         else {
             return status::NOT_SUPPORTED;
         };
@@ -10052,6 +10073,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         ) {
             Ok(space) => space,
             Err(status) => return status,
+        };
+        let space = match space {
+            Constructed::New(mut s) => {
+                s.native_default_root = native_gpu && !s.externally_owned;
+                Constructed::New(s)
+            }
+            Constructed::DeviceDefault(s) => Constructed::DeviceDefault(s),
         };
         let space_id = if matches!(space, Constructed::DeviceDefault(_)) {
             device.default_space_id
@@ -12692,6 +12720,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let space_pdb_opt = match resolved_dir {
                         Ok(Some((_, dir))) if dir.sysmem => None,
                         Ok(Some((_, dir))) => Some(dir.address),
+                        // Destroy has no engine handle to allocate/query a native per-space
+                        // root; sparse virtual reservations are still recorded under the
+                        // default-key `(gpu, 0)` stamp, so cleanup matches allocation.
                         Ok(None) => Some(0),
                         Err(_) => None,
                     };
