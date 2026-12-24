@@ -7552,11 +7552,10 @@ unsafe fn hmm_push(
     let Some(g) = crate::ga10x::get_hmm(gpu_id) else {
         return -19; // -ENODEV
     };
-    // `Push::memcopy` and `memset_*` encode Ampere's and Ada's CE ops (DISABLE_PLC); Turing's
-    // (`uvm_hal_turing_ce_plc_mode`, uvm_turing_ce.c:217, no such bit) are not encoded yet
-    if g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing) {
-        return -95; // -EOPNOTSUPP
-    }
+    // `Push::new` takes the channel's CE class: `ce::plc_mode` is 0 up to AMPERE_DMA_COPY_A
+    // (TURING_DMA_COPY_A on TU10x; `uvm_maxwell_ce_plc_mode`, uvm_maxwell_ce.c:207-211 in 580.178.04) and
+    // DISABLE_PLC from AMPERE_DMA_COPY_B on, so `memcopy` and `memset_*` encode Turing's methods too
+    // (#2430, `uvm_push_tests::memcopy_matches_stock` / `memset_matches_stock` against the Turing vectors).
     match crate::uvm_kchan::push_wait(g, f) {
         Ok(()) => 0,
         Err(e) => e,
