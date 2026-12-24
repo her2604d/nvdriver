@@ -60,6 +60,72 @@ impl Bar0 for Mock {
     }
 }
 
+/// Registers with plain write semantics plus W1C on `NV_PFIFO_INTR_0`.
+struct FifoMock(HashMap<u32, u32>);
+impl Bar0 for FifoMock {
+    fn rd(&mut self, a: u32) -> u32 {
+        *self.0.get(&a).unwrap_or(&0)
+    }
+    fn wr(&mut self, a: u32, v: u32) {
+        if a == PFIFO_INTR_0 {
+            let cur = self.rd(a);
+            self.0.insert(a, cur & !v);
+        } else {
+            self.0.insert(a, v);
+        }
+    }
+}
+
+#[test]
+fn enable_pfifo_interrupts_writes_the_fifo_load_enables() {
+    let mut m = FifoMock(HashMap::new());
+    m.0.insert(PFIFO_CFG0, 0x3);
+    m.0.insert(PFIFO_INTR_0, u32::MAX);
+    for pbdma in 0..3u32 {
+        m.0.insert(0x4_013c + pbdma * 0x2000, u32::MAX);
+    }
+    let (before, after, pbdma_before) = enable_pfifo_interrupts(&mut m);
+    assert_eq!(
+        (before, after, pbdma_before),
+        (0, PFIFO_INTR_ENABLE_MASK, 0)
+    );
+    assert_eq!(m.rd(PFIFO_INTR_EN_0), PFIFO_INTR_ENABLE_MASK);
+    assert_eq!(m.rd(PFIFO_SCHEDULER_REG), PFIFO_SCHEDULER_MASK);
+    assert_eq!(m.rd(PFIFO_INTR_0), 0);
+    for pbdma in 0..3u32 {
+        let base = 0x40000 + pbdma * 0x2000;
+        assert_eq!(m.rd(base + 0x10c), 0xffff_f7ff);
+        assert_eq!(m.rd(base + 0x13c), 0xffff_f7ff);
+        assert_eq!(m.rd(base + 0x108), u32::MAX);
+        assert_eq!(m.rd(base + 0x148), u32::MAX);
+        assert_eq!(m.rd(base + 0x14c), u32::MAX);
+    }
+    assert_eq!(m.rd(0x40000 + 3 * 0x2000 + 0x10c), 0, "PBDMA 3 left alone");
+}
+
+#[test]
+fn enable_pfifo_interrupts_clamps_the_pbdma_count() {
+    let mut m = FifoMock(HashMap::new());
+    m.0.insert(PFIFO_CFG0, 0xff);
+    let _ = enable_pfifo_interrupts(&mut m);
+    let last = 0x40000 + 13 * 0x2000;
+    assert_eq!(m.rd(last + 0x10c), 0xffff_f7ff, "PBDMA 13 enabled");
+    assert_eq!(m.rd(last + 0x2000 + 0x10c), 0, "PBDMA 14 not touched");
+}
+
+#[test]
+fn enable_pfifo_interrupts_zero_pbdmas_leaves_pbdma_registers_alone() {
+    let mut m = FifoMock(HashMap::new());
+    m.0.insert(PFIFO_CFG0, 0);
+    let (before, after, pbdma_before) = enable_pfifo_interrupts(&mut m);
+    assert_eq!(
+        (before, after, pbdma_before),
+        (0, PFIFO_INTR_ENABLE_MASK, 0)
+    );
+    assert_eq!(m.rd(0x40000 + 0x10c), 0);
+    assert_eq!(m.rd(0x40000 + 0x13c), 0);
+}
+
 fn routing() -> Routing {
     let t = ptop();
     Routing::from_ptop(|i| t[i as usize], GP102_CE_PRESENT)
@@ -76,6 +142,7 @@ fn ptop_decodes_gr_and_gp102_present_lces_only() {
         1 << 12 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 10
     );
     assert_eq!(r.gr_stall_mask(), 1 << 12);
+    assert_eq!(r.stall_mask(), 1 << 12 | PFIFO_STALL_BIT);
 }
 
 #[test]
@@ -84,6 +151,7 @@ fn ptop_all_ones_or_empty_decodes_nothing() {
     assert_eq!(r, Routing::NONE);
     assert_eq!(r.nonstall_mask(), 0);
     assert_eq!(r.gr_stall_mask(), 0);
+    assert_eq!(r.stall_mask(), PFIFO_STALL_BIT);
     let r = Routing::from_ptop(|_| 0, GP102_CE_PRESENT);
     assert_eq!(r, Routing::NONE);
 }
@@ -146,15 +214,47 @@ fn top_ignores_bits_outside_the_mask_and_unclaimed_interrupts() {
 }
 
 #[test]
-fn top_masks_our_stall_bit_for_the_thread_and_foreign_ones_for_good() {
+fn top_masks_our_stall_bits_for_the_thread_and_foreign_ones_for_good() {
     let r = routing();
     let mut m = Mock::default();
-    m.set(PMC_INTR_STALL, 1 << 12 | 1 << 8 | 1 << 24);
-    m.set(PMC_INTR_EN_STALL, 1 << 12 | 1 << 8);
-    let t = top(&mut m, &r, r.nonstall_mask(), r.gr_stall_mask());
+    m.set(PMC_INTR_STALL, 1 << 12 | PFIFO_STALL_BIT | 1 << 24);
+    m.set(PMC_INTR_EN_STALL, 1 << 12 | PFIFO_STALL_BIT | 1 << 24);
+    let t = top(&mut m, &r, r.nonstall_mask(), r.stall_mask());
     assert!(t.claimed && t.stall);
-    assert_eq!(t.foreign, 1 << 8);
-    assert_eq!(m.wrote(PMC_INTR_EN_CLEAR_STALL), [1 << 12, 1 << 8]);
+    assert_eq!(t.foreign, 1 << 24);
+    assert_eq!(
+        m.wrote(PMC_INTR_EN_CLEAR_STALL),
+        [1 << 12 | PFIFO_STALL_BIT, 1 << 24]
+    );
+}
+
+#[test]
+fn top_services_a_pfifo_only_stall_without_pgraph() {
+    let r = routing();
+    let mut m = Mock::default();
+    m.set(PMC_INTR_STALL, PFIFO_STALL_BIT);
+    let t = top(&mut m, &r, 0, r.stall_mask());
+    assert!(t.claimed && t.stall);
+    assert_eq!(t.foreign, 0);
+    assert_eq!(m.wrote(PMC_INTR_EN_CLEAR_STALL), [r.stall_mask()]);
+}
+
+#[test]
+fn top_gr_and_ce_nonstall_still_clear_with_pfifo_stall_pending() {
+    let r = routing();
+    let mut m = Mock::default();
+    m.set(PMC_INTR_STALL, PFIFO_STALL_BIT);
+    m.set(PMC_INTR_NONSTALL, 1 << 12 | 1 << 10);
+    m.set(GR_NONSTALL_STATUS, 2);
+    m.set(CE_INTR_STATUS + 3 * CE_STRIDE, 2);
+    let t = top(&mut m, &r, r.nonstall_mask(), r.stall_mask());
+    assert!(t.claimed && t.stall);
+    assert_eq!(t.slots, 1 << SLOT_GR0 | 1 << slot_of_lce(3));
+    assert_eq!(t.stuck, 0);
+    assert_eq!(t.foreign, 0);
+    assert_eq!(m.wrote(PMC_INTR_EN_CLEAR_STALL), [r.stall_mask()]);
+    assert_eq!(m.wrote(GR_NONSTALL_STATUS), [2]);
+    assert_eq!(m.wrote(CE_INTR_STATUS + 3 * CE_STRIDE), [2]);
 }
 
 #[test]
@@ -233,11 +333,11 @@ fn packing() {
 }
 
 #[test]
-fn serves_gp102_and_gp104_only() {
+fn serves_gp102_gp104_and_gp106_only() {
     use crate::gpu::legacy_hal::chip::ChipId;
     for opt_in in [false, true] {
         assert!(serves_chip(ChipId::Gp102, opt_in));
-        assert!(!serves_chip(ChipId::Gp106, opt_in));
+        assert!(serves_chip(ChipId::Gp106, opt_in));
         assert!(!serves_chip(ChipId::Gp107, opt_in));
     }
     // GP104 reaches the signed runtime at boot clocks too; the MSI service stays opt-in there.

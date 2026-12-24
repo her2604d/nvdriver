@@ -1,15 +1,16 @@
 //! GP102 engine interrupts for the Pascal runtime on an MSI vector of the GPU's own.
 //!
 //! Adapted from dcr000's GP100 fix (`c32b2ccf`). Between `activate_legacy_runtime` and
-//! `deactivate_runtime_checked` in `adapter_start.rs` (`serve_gp107_runtime`, GP102, and GP104
-//! with `gp104_runtime_boost=1`):
+//! `deactivate_runtime_checked` in `adapter_start.rs` (`serve_gp107_runtime`, GP102, GP106 and
+//! GP104 with `gp104_runtime_boost=1`):
 //! - allocates one MSI vector (`nv_rs_irq_prepare`);
 //! - enables PMC non-stall bits for GR and CE0..3 (`0x164`) and, with `gp102_events` bit 1,
-//!   GR's PMC stall bit (`0x160`);
-//! - top half clears non-stall sources, masks GR's stall bit and foreign enabled stall bits,
-//!   and re-arms MSI (`0x88704 = 0`);
+//!   the PMC stall bits of GR and PFIFO (`0x160`), after restoring the PFIFO/PBDMA interrupt
+//!   enables the signed runtime skipped (`enable_pfifo_interrupts`);
+//! - top half clears non-stall sources, masks the GR/PFIFO stall bits and foreign enabled stall
+//!   bits, and re-arms MSI (`0x88704 = 0`);
 //! - IRQ thread runs `rmapi_node::service_gpu_interrupts` under a tried RM API node lock,
-//!   re-enables GR's stall bit once clear, and posts non-stall slots via
+//!   re-enables the stall bits once clear, and posts non-stall slots via
 //!   `nv_rs_rmapi_engine_events`.
 
 use core::cell::UnsafeCell;
@@ -482,7 +483,7 @@ pub(crate) fn start(pci: *mut c_void) {
         0
     };
     e.owned_stall = if want & mode::GR_STALL != 0 {
-        e.routing.gr_stall_mask()
+        e.routing.stall_mask()
     } else {
         0
     };
@@ -499,6 +500,16 @@ pub(crate) fn start(pci: *mut c_void) {
             note::SOURCE_ENABLES,
             ns::pack_source_enables(io.rd(ns::GR_NONSTALL_ENABLE), ce),
         );
+    }
+    // The signed Pascal runtime does not run the RM FIFO StateLoad: enable the PFIFO and PBDMA
+    // interrupt sources here so `NV_PFIFO_INTR_0` can raise `NV_PMC_INTR_0_PFIFO` (bit 8).
+    if e.owned_stall & ns::PFIFO_STALL_BIT != 0 {
+        let (pfifo_before, pfifo_after, pbdma_before) = ns::enable_pfifo_interrupts(&mut io);
+        unsafe {
+            nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_BEFORE, pfifo_before);
+            nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_AFTER, pfifo_after);
+            nv_rs_bringup_note(pci, note::PBDMA0_INTR_EN_BEFORE, pbdma_before);
+        }
     }
     if e.owned_nonstall | e.owned_stall == 0 {
         unsafe { nv_rs_bringup_note(pci, note::START, 2) };
@@ -529,7 +540,7 @@ pub(crate) fn start(pci: *mut c_void) {
     unsafe { nv_rs_bringup_note(pci, note::START, 0) };
     ga10x_gsp::note(
         pci,
-        b"gp102 events: on (GPU, non-stall mask, GR stall mask, PMC_INTR_EN(0) before)\0",
+        b"gp102 events: on (GPU, non-stall mask, stall mask, PMC_INTR_EN(0) before)\0",
         u64::from(gpu),
         u64::from(e.owned_nonstall),
         u64::from(e.owned_stall),
