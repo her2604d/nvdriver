@@ -570,6 +570,34 @@ fn gp104_cold_post_success_refreshes_devinit_posted_observation() {
 }
 
 #[test]
+fn gp104_bus_retry_refreshes_cold_post_baseline() {
+    let fixture = Fixture::new(0x1bb3, DevinitProgress::BusPending, 0, false);
+    // Latch the pre-POST baseline while the completion marker is still clear.
+    // SAFETY: the fixture retains the GPU and serializes register access.
+    unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        assert_eq!(guard.check_or_claim_gp104_recovery(), Ok(()));
+    }
+    // Simulate a cold POST that completed in hardware while the earlier call
+    // failed in bus completion and left the bus pending.
+    mmio_set(vbios_devinit::REG_DEVINIT_COMPLETED as u64, 2);
+    let result = fixture.run(0x1bb3, true);
+    assert!(result.is_ok(), "bus reconcile retry must succeed: {result:?}");
+    assert!(fixture.progress() == DevinitProgress::Idle);
+    // A recovery record created after the retry sees the refreshed baseline.
+    // SAFETY: the fixture retains the GPU and serializes register access.
+    unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let guard = lease.lock_register_io().unwrap();
+        let mut rec = gpu::Gp104PmuI2cRecovery::default();
+        rec.set_pramin_restore(Some(0x0010_0000));
+        guard.set_gp104_pmu_i2c_recovery(rec);
+        assert!(!guard.gp104_pmu_i2c_recovery().requires_reset_evidence());
+    }
+}
+
+#[test]
 fn missing_firmware_preserves_fresh_behavior_and_refuses_unconfirmed_retry() {
     for (state, expected) in [
         (DevinitProgress::Fresh, Ok(())),

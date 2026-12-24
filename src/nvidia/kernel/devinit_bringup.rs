@@ -1986,6 +1986,10 @@ pub(crate) fn gp104_runtime_vram(
         let prom = capture_gp104_prom(guard)?;
         gp104_cold_post(guard, firmware, &prom, chip)?;
     } else {
+        // The POST marker is already complete: refresh the baseline even when
+        // the earlier cold POST failed in bus completion and this call only
+        // reconciles the bus. Existing recovery records keep their own flag.
+        guard.record_gp104_devinit_posted(true);
         reconcile_gp104_bus(guard)?;
     }
     vbios_devinit::gp104_posted_vram_bytes(guard)
