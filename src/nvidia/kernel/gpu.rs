@@ -6612,4 +6612,67 @@ mod gen2_retention_tests {
         assert_eq!(PUTS.load(Ordering::SeqCst), 1);
         assert_eq!(occupied_bridge_obligations(bridge), 0);
     }
+
+    #[test]
+    fn bridge_obligation_snapshot_never_returns_both_none_across_handoff() {
+        let _serial = serial();
+        GETS.store(0, Ordering::SeqCst);
+        PUTS.store(0, Ordering::SeqCst);
+        let owner = 0x8777_2222_3333_4444u64;
+        let id_key = 0x8000_0000_0000_0000u64 | 0xa600;
+        let dsn = 0x8899_aabb_ccdd_eef0u64;
+        let boot0 = 0x0240_0400u32;
+        let bridge = 0xc000_0000_0007_0000u64;
+        let locator = 0x8000_0000_0000_2006u64;
+
+        assert!(reserve_pcie_gen2_recovery_for_owner(
+            owner, id_key, dsn, boot0, DEVICE, bridge, BRIDGE_DSN, hook_get, hook_put
+        ));
+        let mut snap = sample(bridge);
+        snap.upstream_locator = locator;
+        assert!(store_pcie_gen2_recovery_for_owner(owner, &snap));
+        assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+        let candidate = waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE)
+            .expect("waiting candidate");
+
+        // A successor reading the two tables while the handoff runs must never see
+        // neither the waiting record nor the handed-off obligation.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let reader_barrier = barrier.clone();
+        let reader_done = done.clone();
+        let reader = std::thread::spawn(move || {
+            reader_barrier.wait();
+            while !reader_done.load(Ordering::Acquire) {
+                let (table, waiting) =
+                    pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN);
+                assert!(
+                    !matches!(
+                        (table, waiting),
+                        (Gen2BridgeLookup::None, WaitingBridgeLookup::None)
+                    ),
+                    "snapshot missed both the waiting record and the handed-off obligation"
+                );
+            }
+        });
+        barrier.wait();
+        handoff_waiting_gen2_bridge(&candidate, hook_put);
+        assert!(waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE).is_none());
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+
+        assert!(matches!(
+            pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN),
+            (
+                Gen2BridgeLookup::Pending {
+                    upstream_tls: 4,
+                    orig_speed: 1
+                },
+                WaitingBridgeLookup::None
+            )
+        ));
+        assert!(complete_gen2_bridge_obligation(bridge, hook_put));
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
+    }
 }
