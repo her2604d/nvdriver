@@ -352,6 +352,20 @@ void nv_rs_uvm_fault_poll_r620(bool on)
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
+/* A DMA-leaked GPU's R620 reference: drop it without waiting for the worker (a pass may still be waiting on an
+ * invalidation that cannot finish without quiescence). The worker sees the reason cleared on its next check. */
+void nv_rs_uvm_fault_poll_r620_abandon(void)
+{
+    int active;
+
+    mutex_lock(&nv_rs_uvm_fault_poll_mutex);
+    if (nv_rs_uvm_fault_poll_r620_count > 0)
+        nv_rs_uvm_fault_poll_r620_count--;
+    active = atomic_read(&nv_rs_uvm_fault_poll_active) & ~NV_RS_UVM_FAULT_POLL_R620;
+    atomic_set(&nv_rs_uvm_fault_poll_active, active);
+    mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
+}
+
 /* Module exit: the worker stops whatever still wants it. */
 static void nv_rs_uvm_fault_poll_shutdown(void)
 {
@@ -1481,9 +1495,10 @@ void nv_rs_uvm_hmm_tree_lost(u32 gpu_id, u64 va_space)
     nv_rs_hmm_unlock();
 }
 
-/* GA10x end confirmed the GPU's DMA stopped (ga10x.rs, next to rmapi_node::on_ga10x_dma_quiesced): the pages the
- * blocks held for its lost trees go now, and orphans left without pages with them. Called under the RM API node lock;
- * takes nv_rs_uvm_lock for the handle list. */
+/* GA10x end confirmed the GPU's DMA stopped (ga10x.rs, next to rmapi_node::on_ga10x_dma_quiesced): no translation
+ * of this GPU can be used any more, so every block of it drops its pages now (also a kept tree's, and pages a CPU
+ * invalidation callback was waiting to retire: its retry then finds nothing left), and orphans left without pages
+ * go with them. Called under the RM API node lock; takes nv_rs_uvm_lock for the handle list. */
 void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)
 {
     struct nv_rs_uvm_handle *handle;
@@ -1494,17 +1509,21 @@ void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)
     nv_rs_hmm_lock();
     list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
         list_for_each_entry(block, &handle->hmm_blocks, link) {
-            if (block->gpu_id != gpu_id || !block->lost)
+            if (block->gpu_id != gpu_id)
                 continue;
             for (i = 0; i < NV_RS_HMM_BLOCK_PAGES; i++) {
-                if (block->dma[i] || test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])
+                if (test_bit(i, block->mapped))
+                    (void)nv_rs_uvm_hmm_clear_pte(&block->slot[i]);
+                if (block->dma[i] || test_bit(i, block->mapped) || test_bit(i, block->held) ||
+                    block->stale_dma[i] || block->stale_pfn[i])
                     nv_rs_uvm_hmm_page_drop(block, i);
             }
             block->lost = false;
+            block->kept = false;
         }
     }
     list_for_each_entry_safe(block, next, &nv_rs_hmm_orphans, link) {
-        if (block->gpu_id == gpu_id && block->lost)
+        if (block->gpu_id == gpu_id)
             nv_rs_uvm_hmm_orphan_free(block);
     }
     nv_rs_hmm_unlock();

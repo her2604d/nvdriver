@@ -70,6 +70,10 @@ pub(crate) struct UvmR620 {
     svc: *mut Service,
     /// Counted in [`HMM_SERVICERS`]: mode 3 services pageable faults on this GPU (H3d).
     hmm: bool,
+    /// `fault_poll_r620(true)` was called for this GPU and its matching stop is still owed. The stop is deferred
+    /// past GPU quiescence in `ga10x::end` so the last poll's `cancel_delayed_work_sync` cannot wait for a fault
+    /// worker blocked on the CPU invalidation callback that is itself waiting for that quiescence.
+    poll_on: bool,
 }
 
 /// GPUs whose replayable buffer is registered in mode 3 and whose TLB invalidate needs no GSP-RM RPC (the HMM
@@ -475,6 +479,12 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
         0,
     );
     crate::uvm_node::fault_poll_r620(true);
+    g.uvm_r620.poll_on = true;
+}
+
+/// Whether this GPU's R620 fault-poll registration is still owed its `fault_poll_r620(false)`.
+pub(crate) fn takes_fault_poll(g: &Ga10xGpu) -> bool {
+    g.uvm_r620.poll_on
 }
 
 /// One pass on every GPU with a registered buffer; the fault poll worker calls it under the RM API node lock. Returns
@@ -568,8 +578,9 @@ pub(crate) fn unlink(g: &mut Ga10xGpu) {
     if !svc.is_null() {
         // SAFETY: `svc` came from `Heap::into_raw` in `link`; `r.svc` was nulled above, so it is not used again.
         drop(unsafe { Heap::from_raw(svc) });
-        // this buffer no longer needs the fault poll worker
-        crate::uvm_node::fault_poll_r620(false);
+        /* The fault-poll stop is deferred to after GPU quiescence in ga10x::end: cancelling the worker here could
+         * wait for an HMM pass blocked on an invalidation callback that waits for that quiescence (the GPU is
+         * already ENDING, so the callback cannot complete its TLB invalidate until teardown reports the DMA stopped). */
     }
 }
 
@@ -737,6 +748,9 @@ pub(crate) fn abandon(g: &mut Ga10xGpu) {
     if !svc.is_null() {
         // SAFETY: `svc` came from `Heap::into_raw` in `link`; `r.svc` was nulled above, so it is not used again.
         drop(unsafe { Heap::from_raw(svc) });
-        crate::uvm_node::fault_poll_r620(false);
+    }
+    if r.poll_on {
+        r.poll_on = false;
+        crate::uvm_node::fault_poll_r620_abandon();
     }
 }

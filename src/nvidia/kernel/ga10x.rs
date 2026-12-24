@@ -6865,12 +6865,14 @@ fn end_with_restore(
             let mut dsn = 0u64;
             let mut gmc = false;
             let mut stopped = false;
+            let mut poll_on = false;
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 pci_raw = h.get().pci;
                 gmc = h.get().gmc();
                 dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
                 (dma_leaked, pending_hbm) = h.get().teardown();
                 stopped = true;
+                poll_on = crate::uvm_r620::takes_fault_poll(h.get());
                 if dma_leaked {
                     s.retire_gpu(h.into_raw());
                 }
@@ -6879,10 +6881,21 @@ fn end_with_restore(
             unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
             if stopped && !dma_leaked {
                 unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
-                // the pageable pages its lost trees still mapped may go now (HMM H3); without this confirmation they
+                // the pageable pages its blocks still held may go now (HMM H3); without this confirmation they
                 // stay held
                 // SAFETY: under the RM API node lock, as the caller holds; it takes `nv_rs_uvm_lock` itself.
                 unsafe { nv_rs_uvm_hmm_gpu_quiesced(gpu_id) };
+            }
+            // Stop the R620 fault poll worker only after quiescence was reported (or, for a DMA leak, without
+            // waiting for a worker that may still wait on an invalidation callback). Before this point the worker's
+            // cancel waited on a pass that could need the mmap_lock / notifier sequence held by a callback waiting
+            // for this very quiescence.
+            if poll_on {
+                if stopped && !dma_leaked {
+                    crate::uvm_node::fault_poll_r620(false);
+                } else {
+                    crate::uvm_node::fault_poll_r620_abandon();
+                }
             }
             if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
                 // One final direct BAR0 retry before releasing the device; clear quarantine if verified.

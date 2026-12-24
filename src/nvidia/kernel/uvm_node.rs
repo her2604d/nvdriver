@@ -66,6 +66,7 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_r620(on: bool);
+    fn nv_rs_uvm_fault_poll_r620_abandon();
     fn nv_rs_uvm_schedule_deferred_drain();
     fn nv_rs_uvm_write64_for_dev(
         dev_ptr: *mut c_void,
@@ -7026,6 +7027,11 @@ pub(crate) fn fault_poll_r620(on: bool) {
     // SAFETY: a plain `bool`; the C side counts registrations under `nv_rs_uvm_fault_poll_mutex` and only (re)arms or
     // stops the poll worker. It sleeps on that mutex, so callers are in process context (link and teardown are).
     unsafe { nv_rs_uvm_fault_poll_r620(on) };
+}
+
+/// Drop an R620 poll reference without `cancel_delayed_work_sync` (a DMA-leaked GPU whose callback cannot finish).
+pub(crate) fn fault_poll_r620_abandon() {
+    unsafe { nv_rs_uvm_fault_poll_r620_abandon() };
 }
 
 /// Services pending GV100 replayable MMU faults under `nv_rs_uvm_lock`, the legacy fault rings only while they want
