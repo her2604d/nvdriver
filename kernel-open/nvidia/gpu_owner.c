@@ -836,28 +836,56 @@ static u64 nv_rs_mix64(u64 value)
  * target captured at latch time; adoption and restore refuse to replay that target into a
  * different bridge, and cross-removal adoption requires bit 62 (see
  * gpu.rs::adopt_retained_pcie_gen2_verified). */
-u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *pci)
+static bool nv_rs_pci_upstream_bridge_ids(struct nv_rs_pci *pci, struct pci_dev **bridge_out,
+                                          u64 *bdf, u64 *ids)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
-    u64 bdf, ids, dsn, key;
 
     if (!device)
-        return 0;
+        return false;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
+        return false;
+    if (bridge_out)
+        *bridge_out = bridge;
+    *bdf = ((u64)pci_domain_nr(bridge->bus) << 32) | ((u64)bridge->bus->number << 16) |
+           ((u64)PCI_SLOT(bridge->devfn) << 8) | (u64)PCI_FUNC(bridge->devfn);
+    *ids = ((u64)bridge->vendor << 48) | ((u64)bridge->device << 32) |
+           ((u64)bridge->subsystem_vendor << 16) | (u64)bridge->subsystem_device;
+    return true;
+}
+
+u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *pci)
+{
+    struct pci_dev *bridge;
+    u64 bdf, ids, dsn, key;
+
+    if (!nv_rs_pci_upstream_bridge_ids(pci, &bridge, &bdf, &ids))
         return 0;
-    bdf = ((u64)pci_domain_nr(bridge->bus) << 32) | ((u64)bridge->bus->number << 16) |
-          ((u64)PCI_SLOT(bridge->devfn) << 8) | (u64)PCI_FUNC(bridge->devfn);
-    ids = ((u64)bridge->vendor << 48) | ((u64)bridge->device << 32) |
-          ((u64)bridge->subsystem_vendor << 16) | (u64)bridge->subsystem_device;
     dsn = pci_get_dsn(bridge);
     key = nv_rs_mix64(bdf ^ nv_rs_mix64(ids) ^ nv_rs_mix64(dsn));
     key &= ~(3ULL << 62);
     key |= (1ULL << 63);
     if (dsn)
         key |= (1ULL << 62);
+    return key;
+}
+
+/* Location-only identity of the upstream bridge (BDF and vendor/device/subsystem IDs,
+ * no DSN), with bit 63 marking a present bridge and bits 62 clear so it can never be
+ * confused with a DSN-verified key. Used to fail closed when a stored obligation has
+ * a verified bridge key but a transient bridge DSN read failure changes the full key. */
+u64 nv_rs_pci_upstream_bridge_locator(struct nv_rs_pci *pci)
+{
+    u64 bdf, ids, key;
+
+    if (!nv_rs_pci_upstream_bridge_ids(pci, NULL, &bdf, &ids))
+        return 0;
+    key = nv_rs_mix64(bdf ^ nv_rs_mix64(ids));
+    key &= ~(3ULL << 62);
+    key |= (1ULL << 63);
     return key;
 }
 static bool idle_pstate = true;

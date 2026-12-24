@@ -82,6 +82,7 @@ unsafe extern "C" {
         upstream_tls: u32,
     ) -> i32;
     fn nv_rs_pci_upstream_bridge_key(pci: *mut core::ffi::c_void) -> u64;
+    fn nv_rs_pci_upstream_bridge_locator(pci: *mut core::ffi::c_void) -> u64;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
@@ -2043,6 +2044,14 @@ fn apply_opt_in_pcie_gen2_unlock(
     // stored with the record so adoption/restore never replay it into another bridge.
     // SAFETY: `pci` is the lease's live PCI token; the helper only reads the bridge BDF.
     let upstream_key = unsafe { nv_rs_pci_upstream_bridge_key(pci) };
+    // Location-only identity (BDF + IDs, no DSN) stored with the record so a later
+    // obligation lookup fails closed when the bridge DSN read is transiently unreadable.
+    let upstream_locator = if upstream_key != 0 {
+        // SAFETY: `pci` is the lease's live PCI token; the helper only reads the bridge BDF/IDs.
+        unsafe { nv_rs_pci_upstream_bridge_locator(pci) }
+    } else {
+        0
+    };
     // Independent capability check: a bridge that advertises only Gen1 must not get a
     // Gen2 request (the merge-base override clamps to the bridge's LnkCap; relaxing the
     // endpoint declaration does not relax the bridge). 0 from the helper means no bridge
@@ -2106,6 +2115,8 @@ fn apply_opt_in_pcie_gen2_unlock(
         upstream_tls,
         orig_speed,
         upstream_key,
+        upstream_locator,
+        upstream_restored: false,
     }) {
         guard.cancel_pcie_gen2_recovery();
         return false;
@@ -4230,6 +4241,8 @@ mod gen2_restore_tests {
             upstream_tls: 0,
             orig_speed: 1,
             upstream_key: 0,
+            upstream_locator: 0,
+            upstream_restored: false,
         }
     }
 

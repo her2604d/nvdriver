@@ -446,6 +446,16 @@ pub struct PcieGen2Retained {
     /// (0 = no PCIe bridge existed at capture). Restore refuses to replay the bridge
     /// target into a different bridge.
     pub upstream_key: u64,
+    /// Location-only identity of that upstream bridge (BDF and vendor/device/subsystem
+    /// IDs, no DSN; 0 when unavailable). Used to fail closed while the stored bridge
+    /// key carries a DSN-verified identity and the current bridge DSN reads as
+    /// unreadable.
+    pub upstream_locator: u64,
+    /// Per-side completion: the recorded bridge target was already restored and
+    /// confirmed by readback/settlement (e.g. when only the BAR0 restore remained
+    /// pending). The captured `upstream_tls` value is retained so a later retry can
+    /// still replay/verify the port side; this flag only records that it was done.
+    pub upstream_restored: bool,
 }
 
 /// Reads the pre-change BAR0 declaration snapshot without writing any register.
