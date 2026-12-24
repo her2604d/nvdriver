@@ -2,6 +2,7 @@
 /* Character-device adapter for /dev/nvidia-rs-uvm. User memory is copied here;
  * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
 #include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
@@ -1055,6 +1056,9 @@ struct nv_rs_hmm_block {
      * unmapped by the normal retire/teardown paths (nv_rs_uvm_hmm_tree_held); a CPU invalidation still clears the
      * page's PTE and confirms the TLB invalidate before returning (nv_rs_uvm_hmm_retire_sync) */
     bool kept;
+    /* a CPU invalidation callback is retiring pages of this block and drops nv_rs_hmm_lock between retries, so the
+     * fault worker requeues its pages rather than mapping them meanwhile (nv_rs_uvm_hmm_invalidate) */
+    unsigned int invalidating;
     /* the tree lost its video memory before its GPU's DMA was confirmed stopped: its pages are held until
      * nv_rs_uvm_hmm_gpu_quiesced */
     bool lost;
@@ -1186,81 +1190,68 @@ static bool nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 l
     return confirmed;
 }
 
-/* The GPU side of a CPU invalidation of pages [first, last] of block, under nv_rs_hmm_lock: every recorded PTE in
- * the range is cleared (also for a kept tree: holding its page does not stop a GPU write while the CPU changes the
- * page's mapping, e.g. for COW) and one TLB invalidate of the GPU confirmed before returning. The pages stay
- * referenced and DMA-mapped (held, nv_rs_uvm_hmm_page_hold) while confirmation is pending; a failed clear or TLB
- * invalidate is retried rather than leaving the callback to report the invalidation done. The notifier callback may
- * sleep here (mmu_interval_notifier_ops.invalidate's contract); the pages' dma is unmapped only once the TLB
- * invalidate answered, so the GPU cannot still translate to them. */
-static void nv_rs_uvm_hmm_retire_sync(struct nv_rs_hmm_block *block, u64 first, u64 last)
+/* One attempt at the GPU side of a CPU invalidation of pages [first, last] of block, under nv_rs_hmm_lock: every
+ * recorded PTE in the range is cleared (also for a kept tree: holding its page does not stop a GPU write while the
+ * CPU changes the page's mapping, e.g. for COW) and one TLB invalidate of the GPU confirmed. Pages stay referenced
+ * and DMA-mapped (held) while confirmation is pending. True when the range has no mapped PTE and its TLB invalidate
+ * is confirmed (or was not needed). */
+static bool nv_rs_uvm_hmm_retire_pass(struct nv_rs_hmm_block *block, u64 first, u64 last)
 {
-    for (;;) {
-        DECLARE_BITMAP(cleared, NV_RS_HMM_BLOCK_PAGES);
-        bool flush_needed = false, mapped_left = false;
-        u64 i;
+    DECLARE_BITMAP(cleared, NV_RS_HMM_BLOCK_PAGES);
+    bool flush_needed = false, mapped_left = false;
+    u64 i;
 
-        bitmap_zero(cleared, NV_RS_HMM_BLOCK_PAGES);
-        for (i = first; i <= last; i++) {
-            if (!test_bit(i, block->mapped))
-                continue;
-            if (!nv_rs_uvm_hmm_clear_pte(&block->slot[i])) {
-                nv_rs_uvm_hmm_page_hold(block, i);
-                mapped_left = true;
-                continue;
-            }
-            set_bit(i, cleared);
-        }
-        for (i = first; i <= last; i++) {
-            if (test_bit(i, cleared) || test_bit(i, block->held) || block->stale_dma[i] ||
-                block->stale_pfn[i])
-                flush_needed = true;
-        }
-        if (!flush_needed) {
-            /* no PTE to clear and no held page of the range: the GPU has nothing left to translate to */
-            if (!mapped_left)
-                return;
-            cond_resched();
+    bitmap_zero(cleared, NV_RS_HMM_BLOCK_PAGES);
+    for (i = first; i <= last; i++) {
+        if (!test_bit(i, block->mapped))
+            continue;
+        if (!nv_rs_uvm_hmm_clear_pte(&block->slot[i])) {
+            nv_rs_uvm_hmm_page_hold(block, i);
+            mapped_left = true;
             continue;
         }
-        if (nv_rs_uvm_hmm_tlb_invalidate(block->gpu_id)) {
-            for (i = first; i <= last; i++) {
-                if (test_bit(i, cleared))
-                    clear_bit(i, block->mapped);
-                if (test_bit(i, cleared) ||
-                    (!test_bit(i, block->mapped) &&
-                     (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])))
-                    nv_rs_uvm_hmm_page_drop(block, i);
-            }
-            mapped_left = false;
-            for (i = first; i <= last; i++) {
-                if (test_bit(i, block->mapped)) {
-                    mapped_left = true;
-                    break;
-                }
-            }
-            if (!mapped_left)
-                return;
-        } else {
-            /* not confirmed: a cleared page is held (reference and dma stay) until a retry answers */
-            for (i = first; i <= last; i++) {
-                if (test_bit(i, cleared)) {
-                    clear_bit(i, block->mapped);
-                    nv_rs_uvm_hmm_page_hold(block, i);
-                }
-            }
-            pr_err_ratelimited("nvidia_rs: UVM: HMM invalidate: TLB invalidate of GPU %x not confirmed; retrying\n",
-                               block->gpu_id);
-        }
-        cond_resched();
+        set_bit(i, cleared);
     }
+    for (i = first; i <= last; i++) {
+        if (test_bit(i, cleared) || test_bit(i, block->held) || block->stale_dma[i] ||
+            block->stale_pfn[i])
+            flush_needed = true;
+    }
+    if (!flush_needed)
+        return !mapped_left;
+    if (!nv_rs_uvm_hmm_tlb_invalidate(block->gpu_id)) {
+        /* not confirmed: a cleared page is held (reference and dma stay) until a retry answers */
+        for (i = first; i <= last; i++) {
+            if (test_bit(i, cleared)) {
+                clear_bit(i, block->mapped);
+                nv_rs_uvm_hmm_page_hold(block, i);
+            }
+        }
+        return false;
+    }
+    for (i = first; i <= last; i++) {
+        if (test_bit(i, cleared))
+            clear_bit(i, block->mapped);
+        if (test_bit(i, cleared) ||
+            (!test_bit(i, block->mapped) &&
+             (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])))
+            nv_rs_uvm_hmm_page_drop(block, i);
+    }
+    for (i = first; i <= last; i++) {
+        if (test_bit(i, block->mapped))
+            return false;
+    }
+    return true;
 }
 
 /* hmm_invalidate's GPU side (uvm_hmm.c [OGKM 615]: the block's pages in the range unmapped from every GPU, and the
  * unmap waited for, before the callback returns): the recorded PTEs cleared, one TLB invalidate of the GPU, then the
  * pages' dma unmapped. Called by the notifier (hmm_adapter.c) under nv_rs_hmm_lock, without the UVM or RM API lock:
- * the PTE writes and the invalidate need neither (nv_rs_uvm_hmm_clear_pte, nv_rs_uvm_hmm_tlb_invalidate). It does not
- * return while the GPU may still translate to a page of the range. */
+ * the PTE writes and the invalidate need neither (nv_rs_uvm_hmm_clear_pte, nv_rs_uvm_hmm_tlb_invalidate). Does not
+ * return while the GPU may still translate to a page of the range. When an attempt is not confirmed it drops
+ * nv_rs_hmm_lock while it sleeps and retries, so GPU teardown/quiescence (nv_rs_uvm_hmm_gpu_quiesced) can proceed;
+ * block->invalidating keeps the fault worker from mapping pages of the block meanwhile, and the callback is running on
+ * its notifier so block stays alive until it returns (mmu_interval_notifier_remove waits for it). */
 void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
 {
     struct nv_rs_hmm_block *block = (struct nv_rs_hmm_block *)(uintptr_t)cookie;
@@ -1274,7 +1265,13 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
         return;
     first = (start - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
     last = (end - 1 - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
-    nv_rs_uvm_hmm_retire_sync(block, first, last);
+    block->invalidating++;
+    while (!nv_rs_uvm_hmm_retire_pass(block, first, last)) {
+        nv_rs_hmm_unlock();
+        msleep(1);
+        nv_rs_hmm_lock();
+    }
+    block->invalidating--;
 }
 
 /* No lock that the notifier's invalidate takes may be held: mmu_interval_notifier_remove waits for it. */
@@ -1345,9 +1342,13 @@ static void nv_rs_uvm_hmm_blocks_free(struct nv_rs_uvm_handle *va)
                 flushed = gpus[g].flushed;
         }
         nv_rs_uvm_hmm_retire_finish(block, 0, NV_RS_HMM_BLOCK_PAGES - 1, block->releasing, flushed);
-        /* from here on no slot of the block is written: a CPU invalidation before the notifier goes finds nothing
-         * mapped (a page still mapped is held) */
-        bitmap_zero(block->mapped, NV_RS_HMM_BLOCK_PAGES);
+        /* from here on no slot of the block is written: clear mapped only for the pages whose PTE this release
+         * cleared (retire_clear set their releasing bit); a held page whose PTE could not be cleared (or a kept
+         * tree's) keeps mapped set, so a concurrent CPU invalidation before the notifier goes clears its PTE first */
+        for (i = 0; i < NV_RS_HMM_BLOCK_PAGES; i++) {
+            if (test_bit(i, block->releasing))
+                clear_bit(i, block->mapped);
+        }
         /* the release's own list, while the block moves to the orphans below */
         block->retiring = true;
         list_add_tail(&block->retire_link, &blocks);
@@ -1817,6 +1818,12 @@ static u64 nv_rs_uvm_hmm_map(struct nv_rs_uvm_deferred *d)
     bool fresh = false;
     u32 res;
 
+    /* a CPU invalidation callback is retiring this block and has dropped nv_rs_hmm_lock between retries: do not
+     * map into it meanwhile, queue the page for the pass after it finishes */
+    if (block->invalidating) {
+        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, true, NULL);
+        return 0;
+    }
     /* the mm file's release started: the VA space is shut down (UVM_VA_SPACE_MM_STATE_RELEASED) */
     if (d->err || !d->va || !READ_ONCE(d->va->mm_alive)) {
         nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, NULL);

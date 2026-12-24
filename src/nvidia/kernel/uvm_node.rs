@@ -7346,6 +7346,12 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_next(
         // SAFETY: the caller holds `nv_rs_uvm_lock`.
         let deferred = &mut *ptr::addr_of_mut!(HMM_DEFERRED);
         while let Some((key, w)) = deferred.next_queued() {
+            // a GPU whose pageable-fault service was revoked (broken UVM kernel channel) does not map a page that
+            // was already deferred for it; resolve it as not mapped before publishing state
+            if !crate::uvm_r620::gpu_hmm(key.gpu) {
+                deferred.resolved(key, w, false);
+                continue;
+            }
             let Some((_, file)) = hmm_tree(key.gpu, key.va_space) else {
                 deferred.resolved(key, w, false);
                 continue;

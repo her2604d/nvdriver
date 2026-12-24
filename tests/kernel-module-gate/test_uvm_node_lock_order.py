@@ -2261,6 +2261,7 @@ static void *kvzalloc(unsigned long size, int gfp) { (void)gfp; return calloc(1,
 static void mmap_read_lock(struct mm_struct *mm) { (void)mm; }
 static void mmap_read_unlock(struct mm_struct *mm) { (void)mm; }
 static void cond_resched(void) { }
+static void msleep(unsigned int ms) { (void)ms; }
 static void nv_rs_hmm_lock(void) { }
 static void nv_rs_hmm_unlock(void) { }
 static u64 nv_rs_hmm_dma_map(u32 gpu, u64 pfn, void **dev) { (void)gpu; (void)pfn; (void)dev; return 0; }
