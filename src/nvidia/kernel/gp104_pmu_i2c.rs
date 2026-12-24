@@ -1130,10 +1130,16 @@ impl Session {
             };
             let mut rollback_clean = false;
             if had_session_state {
-                if let Err(stop_err) = session.stop(lease, Some(pack)) {
-                    return Err(StartError::Unresolved(stop_err));
+                let stop_res = session.stop(lease, Some(pack));
+                let obligations_clear = !has_prior_unresolved(lease);
+                if let Err(stop_err) = stop_res {
+                    if !obligations_clear {
+                        return Err(StartError::Unresolved(stop_err));
+                    }
+                } else if !obligations_clear {
+                    return Err(StartError::Unresolved(-5));
                 }
-                rollback_clean = lease.gp104_pmu_i2c_recovery().is_clean();
+                rollback_clean = obligations_clear;
             }
             lease.release_gp104_recovery_if_clean();
             return Err(if rollback_clean {
@@ -3338,6 +3344,52 @@ mod tests {
                     assert_eq!(rec.pramin_restore(), Some(0x0010_0000));
                     assert!(!rec.is_clean());
                     guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+                lease.release_gp104_recovery_if_clean();
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                assert_eq!(fixture_module_pins(), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn gp104_no_recovery_open_fails_closed_on_unreadable_devinit() {
+            let info = gp104_probe_info();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x0, 0x550, true);
+                fixture_gp104_set_fail_devinit(true);
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    // An unreadable initial Devinit word fails closed without latching,
+                    // so a session cannot create obligations before the observation.
+                    assert_eq!(guard.check_or_claim_gp104_recovery(), Err(-5));
+                    fixture_gp104_set_fail_devinit(false);
+                    assert_eq!(guard.check_or_claim_gp104_recovery(), Ok(()));
                 }
                 lease.release_gp104_recovery_if_clean();
                 drop(lease);

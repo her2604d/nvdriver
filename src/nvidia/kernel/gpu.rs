@@ -1232,10 +1232,11 @@ impl LockedGpuRegisters {
                         &mut devinit_word,
                     ) == 0
                 };
-                if read_ok && devinit_word != u32::MAX && (devinit_word >> 20) != 0xbad {
-                    // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
-                    unsafe { (*gpu).gp104_reset_checked.set(true) };
+                if !read_ok || devinit_word == u32::MAX || (devinit_word >> 20) == 0xbad {
+                    return Err(-5);
                 }
+                // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
+                unsafe { (*gpu).gp104_reset_checked.set(true) };
             }
             return Ok(());
         }
