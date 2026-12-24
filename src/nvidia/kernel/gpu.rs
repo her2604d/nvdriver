@@ -3259,7 +3259,17 @@ impl Gv100RetentionGuard {
 impl Drop for Gv100RetentionGuard {
     fn drop(&mut self) {
         RETAINED_GV100_LOCK.store(false, Ordering::Release);
+        #[cfg(test)]
+        if let Some(after_unlock) = AFTER_RETENTION_UNLOCK.take() {
+            after_unlock();
+        }
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_RETENTION_UNLOCK: core::cell::Cell<Option<std::boxed::Box<dyn FnOnce()>>> =
+        const { core::cell::Cell::new(None) };
 }
 
 unsafe fn read_or_cached_gv100_silicon_uuid(gpu: *mut KernelGpu) -> Option<[u8; 16]> {
@@ -6635,38 +6645,17 @@ mod gen2_retention_tests {
         let candidate = waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE)
             .expect("waiting candidate");
 
-        // A successor reading the two tables while the handoff runs must never see
-        // neither the waiting record nor the handed-off obligation.
-        let (checked, first_check) = std::sync::mpsc::sync_channel(0);
-        let done = std::sync::Arc::new(AtomicBool::new(false));
-        let reader_done = done.clone();
-        let reader = std::thread::spawn(move || {
-            let mut checks = 0;
-            loop {
-                let transferred = reader_done.load(Ordering::Acquire);
-                let (table, waiting) =
-                    pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN);
-                assert!(
-                    !matches!(
-                        (table, waiting),
-                        (Gen2BridgeLookup::None, WaitingBridgeLookup::None)
-                    ),
-                    "snapshot missed both the waiting record and the handed-off obligation"
-                );
-                checks += 1;
-                if checks == 1 {
-                    assert!(matches!(waiting, WaitingBridgeLookup::Pending(_)));
-                    checked.send(()).unwrap();
-                } else if transferred {
-                    assert!(matches!(table, Gen2BridgeLookup::Pending { .. }));
-                    return checks;
-                }
-            }
-        });
-        first_check.recv().unwrap();
-        handoff_waiting_gen2_bridge(&candidate, hook_put);
-        done.store(true, Ordering::Release);
-        assert!(reader.join().unwrap() >= 2);
+        // Force the transfer on the reader's first unlock. With two locks this
+        // falls exactly between the lookups, so both would return None.
+        AFTER_RETENTION_UNLOCK.set(Some(std::boxed::Box::new(move || {
+            handoff_waiting_gen2_bridge(&candidate, hook_put);
+        })));
+        let before = pending_gen2_bridge_obligations(bridge, locator, BRIDGE_DSN);
+        assert!(AFTER_RETENTION_UNLOCK.take().is_none());
+        assert!(matches!(
+            before,
+            (Gen2BridgeLookup::None, WaitingBridgeLookup::Pending(found)) if found == candidate
+        ));
         assert!(waiting_gen2_at_other_address(id_key, dsn, boot0, DEVICE).is_none());
 
         assert!(matches!(
