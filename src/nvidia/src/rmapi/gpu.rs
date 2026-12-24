@@ -3676,6 +3676,48 @@ fn put(params: &mut [u8], offset: usize, value: u32) {
     params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+/// `0x20800123` `NV2080_CTRL_CMD_GPU_GET_ENGINES` (version 1, 16 bytes plus the
+/// nested `u32[engineCount]` list): `engineCount` at `+0` is the caller's capacity and
+/// `pEngineList` at `+8` the nested pointer. The GPU's engine list is the same one
+/// `0x20800170` reports (7 engines on GP106, stock capture `count=84` with 7 written).
+#[inline(never)]
+pub(crate) fn gpu_get_engines_v1(
+    arch: [u32; 3],
+    stage: Option<Stage>,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(stage) = stage else {
+        return status::NOT_SUPPORTED;
+    };
+    let capacity = get(params, 0) as usize;
+    let ptr = u64::from_le_bytes(params[8..16].try_into().expect("16-byte header"));
+    if ptr == 0 {
+        let total = kernel_ce::engine_reports_for_arch(arch, stage).count() as u32;
+        put(params, 0, total);
+        return status::OK;
+    }
+    let room = (nested.len() / 4).min(capacity);
+    let mut total = 0usize;
+    let mut count = 0usize;
+    for value in kernel_ce::engine_reports_for_arch(arch, stage) {
+        if count < room {
+            put(nested, count * 4, value);
+            count += 1;
+        }
+        total += 1;
+    }
+    put(params, 0, count as u32);
+    if count < total {
+        status::INVALID_PARAM_STRUCT
+    } else {
+        status::OK
+    }
+}
+
 /// Serializes the InfoROM `PBL` entries as stock `_nv057676rm` answers
 /// `NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES` (`0x2080_1322`) into the 0x808-byte
 /// `NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS`: the buffer is zeroed first, then each
@@ -15045,6 +15087,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
+            ctrl_ext3::CMD_GPU_0123 => {
+                let arch = gpu.arch();
+                let stage = gpu.engine_stage();
+                gpu_get_engines_v1(arch, stage, params, self.nested)
+            }
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
                 let arch = gpu.arch();

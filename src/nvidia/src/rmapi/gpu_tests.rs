@@ -29874,6 +29874,157 @@ fn cls_9096_0106_reports_zbc_clear_table_size() {
     assert_eq!(short, [0xAA; 8]);
 }
 
+#[test]
+fn cls_9096_0107_answers_stock_zbc_clear_table_entries() {
+    use crate::rmapi::ctrl_ext10;
+    let word_at = |p: &[u8], off: usize| u32::from_le_bytes(p[off..off + 4].try_into().unwrap());
+    // Harness: 56-byte NV9096_CTRL_GET_ZBC_CLEAR_TABLE_ENTRY params. Userspace zeroes the
+    // block and sets index@0x2c and tableType@0x34; stock 580.196.11 answered OK for
+    // tableType 1..3 and index 1..0xf in all four vkstock captures.
+    for (table_type, index, payload, size_word, valid) in [
+        (1u32, 1u32, [0u32; 10], 1u32, 1u32),
+        (
+            1,
+            2,
+            [
+                0xffff_ffff,
+                0xffff_ffff,
+                0xffff_ffff,
+                0xffff_ffff,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0,
+                0,
+            ],
+            2,
+            1,
+        ),
+        (
+            1,
+            3,
+            [
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0,
+                0,
+            ],
+            4,
+            1,
+        ),
+        (2, 1, [0u32; 10], 1, 1),
+        (2, 2, [0, 0, 0, 0, 0, 0, 0, 0, 0x3f80_0000, 0], 1, 1),
+        (3, 1, [0u32; 10], 1, 1),
+        (3, 2, [0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 1, 1),
+        (3, 3, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff], 1, 1),
+        // Captured indices 4..0xf return OK with only index/tableType echoed and flags 0.
+        (1, 4, [0u32; 10], 0, 0),
+        (2, 0xf, [0u32; 10], 0, 0),
+        (3, 7, [0u32; 10], 0, 0),
+    ] {
+        let mut p = [0u8; 56];
+        p[0x2c..0x30].copy_from_slice(&index.to_le_bytes());
+        p[0x34..0x38].copy_from_slice(&table_type.to_le_bytes());
+        assert_eq!(
+            ctrl_ext10::dispatch(ctrl_ext10::CMD_CLS_9096_0107, &mut p),
+            Some(status::OK),
+            "table {table_type} index {index}"
+        );
+        for (i, expected) in payload.iter().enumerate() {
+            assert_eq!(word_at(&p, i * 4), *expected, "word {i}");
+        }
+        assert_eq!(word_at(&p, 0x28), size_word);
+        assert_eq!(word_at(&p, 0x2c), index);
+        assert_eq!(word_at(&p, 0x30), valid);
+        assert_eq!(word_at(&p, 0x34), table_type);
+    }
+    let mut short = [0xAAu8; 52];
+    assert_eq!(
+        ctrl_ext10::dispatch(ctrl_ext10::CMD_CLS_9096_0107, &mut short),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+    assert_eq!(short, [0xAA; 52]);
+}
+
+#[test]
+fn gpu_0123_v1_returns_gp106_engine_list_into_nested() {
+    use crate::rmapi::gpu::gpu_get_engines_v1;
+    use crate::rmapi::providers::class_db::DisplayFuse;
+
+    // Stock 580.196.11 on 0000:04:00.0 answers 0x20800123 count=84, pEngineList != 0 with
+    // 7 engines: [1, 9, 10, 11, 12, 34, 38] (the same list as 0x20800170).
+    let arch = [0x130, 6, 0xa1];
+    let map = CeMapping::default_for_arch(arch).unwrap();
+    let stage = kernel_ce::stage(DisplayFuse { jtag: 0, fuse: 1 }, &map);
+    let mut p = [0u8; 16];
+    p[0..4].copy_from_slice(&84u32.to_le_bytes());
+    p[8..16].copy_from_slice(&0x7fff_0000_0000u64.to_le_bytes());
+    let mut nested = [0xa5u8; 84 * 4];
+    assert_eq!(
+        gpu_get_engines_v1(arch, Some(stage), &mut p, &mut nested),
+        status::OK
+    );
+    let count = u32::from_le_bytes(p[0..4].try_into().unwrap());
+    assert_eq!(count, 7);
+    let engines: std::vec::Vec<u32> = nested[..28]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(engines, [1, 9, 10, 11, 12, 34, 38]);
+    assert!(nested[28..].iter().all(|&b| b == 0xa5));
+
+    // pEngineList == 0 writes only the count and succeeds.
+    let mut p0 = [0u8; 16];
+    p0[0..4].copy_from_slice(&84u32.to_le_bytes());
+    assert_eq!(
+        gpu_get_engines_v1(arch, Some(stage), &mut p0, &mut []),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(p0[0..4].try_into().unwrap()), 7);
+
+    // Capacity smaller than the list copies the prefix and reports the short buffer.
+    let mut psmall = [0u8; 16];
+    psmall[0..4].copy_from_slice(&3u32.to_le_bytes());
+    psmall[8..16].copy_from_slice(&0x7fff_0000_0000u64.to_le_bytes());
+    let mut shortnested = [0xa5u8; 12];
+    assert_eq!(
+        gpu_get_engines_v1(arch, Some(stage), &mut psmall, &mut shortnested),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(u32::from_le_bytes(psmall[0..4].try_into().unwrap()), 3);
+    assert_eq!(
+        shortnested
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect::<std::vec::Vec<u32>>(),
+        [1, 9, 10]
+    );
+
+    let mut short_params = [0xa5u8; 12];
+    assert_eq!(
+        gpu_get_engines_v1(arch, Some(stage), &mut short_params, &mut []),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short_params, [0xa5; 12]);
+    let mut p_unknown = [0x55u8; 16];
+    assert_eq!(
+        gpu_get_engines_v1(arch, None, &mut p_unknown, &mut []),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(p_unknown, [0x55; 16]);
+}
+
 const STOCK_1320_904: &str = concat!(
     "01000000000000000000000000000000ffff407b0100000000000000000000000600000001010000",
     "00000000000000000000000000000000000000000000000000000000000000000000000000000000",

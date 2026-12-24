@@ -557,6 +557,72 @@ fn cls_9096_0106(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// `0x90960107` `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_ENTRY` (56 bytes).
+///
+/// Stock 580.196.11 replies (all status 0): fields are `tableType@0x34` and `index@0x2c`;
+/// the reply returns the entry payload at `0x00..0x28`, a per-table word at `0x28` and a
+/// valid flag at `0x30` for populated entries. The observed table contents are:
+/// table 1 (color): index 2 = four `0xffffffff` then four `0x3f800000`, `@0x28 = 2`;
+/// index 3 = eight `0x3f800000`, `@0x28 = 4`; index 1 = empty, `@0x28 = 1`.
+/// table 2 (depth): index 2 = `u32@0x20 = 0x3f800000`, `@0x28 = 1`; index 1 = empty.
+/// table 3 (stencil): index 2 = `u32@0x24 = 1`; index 3 = `u32@0x24 = 0xff`; index 1 empty.
+/// Every populated entry sets `u32@0x30 = 1`; indices outside 1..3 in the captured
+/// 1..0xf range return the echoed index/tableType with zero payload and flags.
+#[inline(never)]
+fn cls_9096_0107(params: &mut [u8]) -> NvStatus {
+    if params.len() < 56 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let index = le::get::u32(params, 0x2c).unwrap_or(0);
+    let table_type = le::get::u32(params, 0x34).unwrap_or(0);
+    for off in (0..40).step_by(4) {
+        le::set::u32(params, off, 0);
+    }
+    le::set::u32(params, 0x28, 0);
+    le::set::u32(params, 0x30, 0);
+    let (payload, size_word): (&[u32], u32) = match (table_type, index) {
+        (1, 1) => (&[], 1),
+        (1, 2) => (
+            &[
+                0xffff_ffff,
+                0xffff_ffff,
+                0xffff_ffff,
+                0xffff_ffff,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+            ],
+            2,
+        ),
+        (1, 3) => (
+            &[
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+                0x3f80_0000,
+            ],
+            4,
+        ),
+        (2, 1) => (&[], 1),
+        (2, 2) => (&[0, 0, 0, 0, 0, 0, 0, 0, 0x3f80_0000], 1),
+        (3, 1) => (&[], 1),
+        (3, 2) => (&[0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 1),
+        (3, 3) => (&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff], 1),
+        _ => return status::OK,
+    };
+    for (i, word) in payload.iter().enumerate() {
+        le::set::u32(params, i * 4, *word);
+    }
+    le::set::u32(params, 0x28, size_word);
+    le::set::u32(params, 0x30, 1);
+    status::OK
+}
+
 /// Dispatch a Batch-10 class RM control.
 #[inline(never)]
 pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
@@ -567,6 +633,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_CLS_2082_0101 => cls_2082_0101(params),
         CMD_CLS_C365_0105 => cls_c365_0105(params),
         CMD_CLS_9096_0106 => cls_9096_0106(params),
+        CMD_CLS_9096_0107 => cls_9096_0107(params),
         CMD_CLS_0100_0102 | CMD_CLS_0100_0104 | CMD_CLS_90E0_0101 | CMD_CLS_90E0_0102
         | CMD_CLS_90E0_0103 | CMD_CLS_90E1_0101 | CMD_CLS_90E1_0102 | CMD_CLS_90E1_0105
         | CMD_CLS_90E1_0106 | CMD_CLS_90E1_0107 | CMD_CLS_90E1_0108 | CMD_CLS_90E7_0119
@@ -606,27 +673,27 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         | CMD_CLS_906F_0102 | CMD_CLS_906F_0106 | CMD_CLS_9072_0101 | CMD_CLS_9074_0101
         | CMD_CLS_9074_0102 | CMD_CLS_9074_0103 | CMD_CLS_907F_0104 | CMD_CLS_907F_0105
         | CMD_CLS_9096_0101 | CMD_CLS_9096_0102 | CMD_CLS_9096_0103 | CMD_CLS_9096_0104
-        | CMD_CLS_9096_0105 | CMD_CLS_9096_0107 | CMD_CLS_90CD_0101 | CMD_CLS_90CD_0105
-        | CMD_CLS_90E6_0102 | CMD_CLS_90E8_0102 | CMD_CLS_90E8_0103 | CMD_CLS_90EC_0101
-        | CMD_CLS_90EC_0102 | CMD_CLS_90F1_0101 | CMD_CLS_90F1_0103 | CMD_CLS_90F1_0104
-        | CMD_CLS_90F1_0106 | CMD_CLS_90F1_0107 | CMD_CLS_A06F_0103 | CMD_CLS_A06F_0108
-        | CMD_CLS_A06F_0109 | CMD_CLS_A06F_0111 | CMD_CLS_A06F_0112 | CMD_CLS_A06F_0113
-        | CMD_CLS_A06F_0301 | CMD_CLS_A06F_0303 | CMD_CLS_A080_0103 | CMD_CLS_A080_0104
-        | CMD_CLS_A080_0301 | CMD_CLS_A080_0302 | CMD_CLS_A083_0101 | CMD_CLS_A083_0102
-        | CMD_CLS_A083_0103 | CMD_CLS_A083_0104 | CMD_CLS_A083_0105 | CMD_CLS_A083_0106
-        | CMD_CLS_A0BC_0101 | CMD_CLS_A0BC_0102 | CMD_CLS_A0BD_0101 | CMD_CLS_A0E1_0108
-        | CMD_CLS_B069_0105 | CMD_CLS_B069_0106 | CMD_CLS_B06F_010C | CMD_CLS_B06F_010D
-        | CMD_CLS_B06F_010E | CMD_CLS_B06F_0111 | CMD_CLS_B06F_0112 | CMD_CLS_C365_0101
-        | CMD_CLS_C365_0102 | CMD_CLS_C365_0103 | CMD_CLS_C365_0104 | CMD_CLS_C365_0106
-        | CMD_CLS_C365_0107 | CMD_CLS_C365_0108 | CMD_CLS_C365_0109 | CMD_CLS_C365_010B
-        | CMD_CLS_C369_0101 | CMD_CLS_C369_0102 | CMD_CLS_C369_0103 | CMD_CLS_C369_0104
-        | CMD_CLS_C36F_0109 | CMD_CLS_C36F_010A | CMD_CLS_C370_0101 | CMD_CLS_C370_0102
-        | CMD_CLS_C370_0103 | CMD_CLS_C370_0104 | CMD_CLS_C370_0105 | CMD_CLS_C370_0201
-        | CMD_CLS_C370_0202 | CMD_CLS_C370_0602 | CMD_CLS_C370_0901 | CMD_CLS_C372_0101
-        | CMD_CLS_C372_0102 | CMD_CLS_C372_0103 | CMD_CLS_C56F_010B | CMD_CLS_C56F_010C
-        | CMD_CLS_C637_0101 | CMD_CLS_C637_0102 | CMD_CLS_C637_0103 | CMD_CLS_C637_0104
-        | CMD_CLS_C637_0105 | CMD_CLS_C637_0106 | CMD_CLS_C637_01A9 | CMD_CLS_C637_01AA
-        | CMD_CLS_C638_0101 | CMD_CLS_C763_0103 | CMD_CLS_CBCB_0101 => status::NOT_SUPPORTED,
+        | CMD_CLS_9096_0105 | CMD_CLS_90CD_0101 | CMD_CLS_90CD_0105 | CMD_CLS_90E6_0102
+        | CMD_CLS_90E8_0102 | CMD_CLS_90E8_0103 | CMD_CLS_90EC_0101 | CMD_CLS_90EC_0102
+        | CMD_CLS_90F1_0101 | CMD_CLS_90F1_0103 | CMD_CLS_90F1_0104 | CMD_CLS_90F1_0106
+        | CMD_CLS_90F1_0107 | CMD_CLS_A06F_0103 | CMD_CLS_A06F_0108 | CMD_CLS_A06F_0109
+        | CMD_CLS_A06F_0111 | CMD_CLS_A06F_0112 | CMD_CLS_A06F_0113 | CMD_CLS_A06F_0301
+        | CMD_CLS_A06F_0303 | CMD_CLS_A080_0103 | CMD_CLS_A080_0104 | CMD_CLS_A080_0301
+        | CMD_CLS_A080_0302 | CMD_CLS_A083_0101 | CMD_CLS_A083_0102 | CMD_CLS_A083_0103
+        | CMD_CLS_A083_0104 | CMD_CLS_A083_0105 | CMD_CLS_A083_0106 | CMD_CLS_A0BC_0101
+        | CMD_CLS_A0BC_0102 | CMD_CLS_A0BD_0101 | CMD_CLS_A0E1_0108 | CMD_CLS_B069_0105
+        | CMD_CLS_B069_0106 | CMD_CLS_B06F_010C | CMD_CLS_B06F_010D | CMD_CLS_B06F_010E
+        | CMD_CLS_B06F_0111 | CMD_CLS_B06F_0112 | CMD_CLS_C365_0101 | CMD_CLS_C365_0102
+        | CMD_CLS_C365_0103 | CMD_CLS_C365_0104 | CMD_CLS_C365_0106 | CMD_CLS_C365_0107
+        | CMD_CLS_C365_0108 | CMD_CLS_C365_0109 | CMD_CLS_C365_010B | CMD_CLS_C369_0101
+        | CMD_CLS_C369_0102 | CMD_CLS_C369_0103 | CMD_CLS_C369_0104 | CMD_CLS_C36F_0109
+        | CMD_CLS_C36F_010A | CMD_CLS_C370_0101 | CMD_CLS_C370_0102 | CMD_CLS_C370_0103
+        | CMD_CLS_C370_0104 | CMD_CLS_C370_0105 | CMD_CLS_C370_0201 | CMD_CLS_C370_0202
+        | CMD_CLS_C370_0602 | CMD_CLS_C370_0901 | CMD_CLS_C372_0101 | CMD_CLS_C372_0102
+        | CMD_CLS_C372_0103 | CMD_CLS_C56F_010B | CMD_CLS_C56F_010C | CMD_CLS_C637_0101
+        | CMD_CLS_C637_0102 | CMD_CLS_C637_0103 | CMD_CLS_C637_0104 | CMD_CLS_C637_0105
+        | CMD_CLS_C637_0106 | CMD_CLS_C637_01A9 | CMD_CLS_C637_01AA | CMD_CLS_C638_0101
+        | CMD_CLS_C763_0103 | CMD_CLS_CBCB_0101 => status::NOT_SUPPORTED,
         CMD_CLS_000F_0101 | CMD_CLS_000F_0102 | CMD_CLS_0076_0101 | CMD_CLS_00E0_0103
         | CMD_CLS_00F1_0001 | CMD_CLS_00F1_0003 | CMD_CLS_00F9_0101 | CMD_CLS_00FD_0101
         | CMD_CLS_90CD_0104 | CMD_CLS_CBCA_0102 => status::OK,

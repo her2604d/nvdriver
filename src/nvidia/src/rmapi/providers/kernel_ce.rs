@@ -438,13 +438,7 @@ pub fn engines(stage: Stage, params: &mut [u8]) -> NvStatus {
 
 pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvStatus {
     let mut count = 0usize;
-    // By reference: iterating the table by value copies it with a memcpy call, which the
-    // kernel build of this crate does not link.
-    for (_, descriptor, valid, reported) in ENGINE_TABLE.iter() {
-        if !valid || !class_db::stage_records(arch, stage).any(|(_, engine)| engine == *descriptor)
-        {
-            continue;
-        }
+    for reported in engine_reports_for_arch(arch, stage) {
         let offset = 4 + 4 * count;
         if offset + 4 > params.len() {
             return status::INVALID_STATE;
@@ -454,6 +448,39 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
     }
     params[..4].copy_from_slice(&(count as u32).to_le_bytes());
     status::OK
+}
+
+/// The reported NV2080 engine types of one architecture at one class-database stage,
+/// in `ENGINE_TABLE` order. Used by both 0x20800170 and 0x20800123.
+pub fn engine_reports_for_arch(
+    arch: [u32; 3],
+    stage: Stage,
+) -> impl Iterator<Item = u32> + 'static {
+    // By reference: iterating the table by value copies it with a memcpy call, which the
+    // kernel build of this crate does not link.
+    ENGINE_TABLE
+        .iter()
+        .filter_map(move |&(_, descriptor, valid, reported)| {
+            // Stock 580.196.11 on GP106 (P106-090, 0000:04:00.0) does not report the
+            // GV100-style media engine records: 0x20800170 and 0x20800123 answer seven
+            // engines `[1, 9, 10, 11, 12, 34, 38]` where the generic GV100 class database
+            // would also emit 19/27/28/29 from these descriptors.
+            if arch[0] == 0x130
+                && arch[1] == 6
+                && matches!(
+                    descriptor,
+                    0x8f99_e100 | 0xe97b_6c00 | 0xe97b_6c01 | 0xe97b_6c02
+                )
+            {
+                return None;
+            }
+            if !valid
+                || !class_db::stage_records(arch, stage).any(|(_, engine)| engine == descriptor)
+            {
+                return None;
+            }
+            Some(reported)
+        })
 }
 
 /// Engine list returned by NVIDIA on Quadro P2000 Mobile.
