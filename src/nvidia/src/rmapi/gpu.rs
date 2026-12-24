@@ -11219,13 +11219,27 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     fn channel_device(&mut self, object: &ObjectRef) -> Result<Entry, NvStatus> {
         // deviceGetByHandle of the constructors.
         let Some(device) = self.classes.ancestor_device(object.client, object.parent) else {
+            self.engine.ch_diag(
+                0x1020,
+                object.class,
+                object.parent,
+                object.client,
+                0xffff_fffe,
+            );
             return Err(status::INVALID_ARGUMENT);
         };
-        if !self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.boot0 != 0)
-        {
+        let (boot0, devid) = match self.gpus.facts(device.gpu_id) {
+            Some(facts) => (facts.boot0, facts.pci_device_id),
+            None => (0xffff_ffff, 0),
+        };
+        if boot0 == 0 || boot0 == 0xffff_ffff {
+            self.engine.ch_diag(
+                device.gpu_id,
+                0x1021,
+                boot0,
+                devid,
+                self.gpus.attached_device(0).unwrap_or(0xffff_ffff),
+            );
             return Err(status::NOT_SUPPORTED);
         }
         Ok(device)

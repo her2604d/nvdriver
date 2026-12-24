@@ -14021,6 +14021,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         return -ENODEV;
     if (!desc)
         return -EINVAL;
+    pr_info("nvidia_rs: rmapi gpu add bdf=%04x:%02x:%02x.%u boot0=0x%08x\n",
+            desc->domain, desc->bus, desc->slot, desc->function, desc->boot0);
     gpu = (struct nv_rs_rmapi_gpu){
         .domain = desc->domain, .bus = desc->bus,
         .slot = desc->slot, .function = desc->function,

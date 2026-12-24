@@ -2676,7 +2676,10 @@ impl<A: RmAlloc> Table<A> {
         let space = if request.va_mode != 2 || space_handle != 0 {
             match resolver.space(request.client, space_handle) {
                 Ok(space) => Some(space.handle),
-                Err(status) => return status,
+                Err(status) => {
+                    engine.ch_diag(request.gpu, 0x100d, status.0, request.client, space_handle);
+                    return status;
+                }
             }
         } else {
             None
@@ -3022,6 +3025,7 @@ impl<A: RmAlloc> Table<A> {
                 },
             );
             if result != status::OK {
+                engine.ch_diag(request.gpu, 0x100e, result.0, rm_group, request.class);
                 return result;
             }
             (rm_group, rm_group)
