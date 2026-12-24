@@ -1783,6 +1783,21 @@ pub mod pre_gsp_boot {
         ]
     }
 
+    /// FECS golden context size discovery for Maxwell/Pascal pre-GSP bring-up. Pushes
+    /// `FECS_METHOD_DISCOVER_IMAGE_SIZE` through `exec` (which returns the last read) and no
+    /// other method: stock 580.178.04 does not follow it with `FECS_METHOD_HALT_PIPELINE`
+    /// (#1918). Returns `0x18_0000` when FECS gives no plausible size.
+    pub fn discover_fecs_ctx_size<E>(
+        mut exec: impl FnMut(&[MmioOp]) -> Result<u32, E>,
+    ) -> Result<u64, E> {
+        let size = exec(&fecs_method_push_mmio(FECS_METHOD_DISCOVER_IMAGE_SIZE, 0))?;
+        if size >= 0x1000 && size != u32::MAX && (size & 0xffff_0000) != 0xbadf_0000 {
+            Ok(u64::from(size))
+        } else {
+            Ok(0x18_0000)
+        }
+    }
+
     /// Poll iterations for `exec_mmio_ops`. Matches the kernel bring-up loops
     /// (10_000 x 1 us); a poll that never matches must fail loudly, never
     /// silently continue with the last observed value.
@@ -3384,6 +3399,281 @@ mod tests {
             bp_pos < acr_pos,
             "GM10x big-page mode init must run before ACR / engine bring-up"
         );
+    }
+
+    #[test]
+    fn fecs_ctx_size_discovery_pushes_only_discover_image_size() {
+        use super::MmioOp;
+
+        // `(FECS readback, context size)`: a plausible size is kept, anything else falls back.
+        for (readback, expected) in [
+            (0x0001_a900, 0x0001_a900),
+            (0x1000, 0x1000),
+            (0x0fff, 0x18_0000),
+            (0, 0x18_0000),
+            (0xbadf_1234, 0x18_0000),
+            (u32::MAX, 0x18_0000),
+        ] {
+            let mut writes = Vec::new();
+            let size = pre_gsp_boot::discover_fecs_ctx_size(|ops| {
+                pre_gsp_boot::exec_mmio_ops(
+                    |op| match op {
+                        MmioOp::Write32 { reg, val } => {
+                            writes.push((reg, val));
+                            Ok(0)
+                        }
+                        MmioOp::Read32 { reg } => {
+                            assert_eq!(reg, pre_gsp_boot::NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0);
+                            Ok(readback)
+                        }
+                        MmioOp::Poll32 { .. } => Err(-22),
+                    },
+                    ops,
+                    || {},
+                )
+            });
+            assert_eq!(size, Ok(expected), "readback {readback:#x}");
+            // Every register write, so a halt_pipeline (0x04) push fails here however it is
+            // spelled (#1918).
+            assert_eq!(
+                writes,
+                [
+                    (pre_gsp_boot::NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0, 0),
+                    (pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_DATA, 0),
+                    (pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_PUSH, 0x10),
+                ],
+                "readback {readback:#x}"
+            );
+        }
+
+        assert_eq!(
+            pre_gsp_boot::discover_fecs_ctx_size(|_| Err::<u32, i32>(-5)),
+            Err(-5)
+        );
+
+        // adapter_start.rs is not built for host tests: strip comments before checking that it
+        // goes through the helper and rejects direct pushes or raw writes to the push register.
+        let src = include_str!("../../kernel/adapter_start.rs");
+        assert_eq!(check_adapter_fecs_wiring(src), Ok(()));
+    }
+
+    fn strip_rust_comments(src: &str) -> std::string::String {
+        let b = src.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        let mut keep_from = 0;
+        while i < b.len() {
+            match b[i] {
+                b'/' if b.get(i + 1) == Some(&b'/') => {
+                    out.extend_from_slice(&b[keep_from..i]);
+                    i += 2;
+                    while i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
+                    keep_from = i;
+                }
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    out.extend_from_slice(&b[keep_from..i]);
+                    out.push(b' ');
+                    i += 2;
+                    let mut depth = 1usize;
+                    while i < b.len() && depth > 0 {
+                        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                            depth += 1;
+                            i += 2;
+                        } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    keep_from = i;
+                }
+                b'"' => {
+                    i += 1;
+                    while i < b.len() {
+                        if b[i] == b'\\' {
+                            i = (i + 2).min(b.len());
+                        } else if b[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'r' if {
+                    let prev = i.checked_sub(1).map(|p| b[p]);
+                    let prev2 = i.checked_sub(2).map(|p| b[p]);
+                    match prev {
+                        None => true,
+                        Some(p) if !(p.is_ascii_alphanumeric() || p == b'_') => true,
+                        Some(b'b' | b'c') => {
+                            !matches!(prev2, Some(p) if p.is_ascii_alphanumeric() || p == b'_')
+                        }
+                        _ => false,
+                    }
+                } =>
+                {
+                    let mut j = i + 1;
+                    while j < b.len() && b[j] == b'#' {
+                        j += 1;
+                    }
+                    if b.get(j) == Some(&b'"') {
+                        let hashes = j - (i + 1);
+                        i = j + 1;
+                        while i < b.len() {
+                            if b[i] == b'"'
+                                && i + 1 + hashes <= b.len()
+                                && b[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#')
+                            {
+                                i += 1 + hashes;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'\'' => {
+                    if b.get(i + 1) == Some(&b'\\') && i + 3 <= b.len() {
+                        if let Some(end) = b[i + 3..].iter().position(|&c| c == b'\'') {
+                            if end <= 8 {
+                                i += 3 + end + 1;
+                                continue;
+                            }
+                        }
+                    } else if let Some(&ch) = b.get(i + 1) {
+                        if ch.is_ascii() && b.get(i + 2) == Some(&b'\'') {
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        out.extend_from_slice(&b[keep_from..]);
+        std::string::String::from_utf8(out).expect("ASCII-delimited slice of valid UTF-8")
+    }
+
+    fn contains_hex_u32_literal(code: &str, target: u32) -> bool {
+        let b = code.as_bytes();
+        let target = u64::from(target);
+        let mut i = 0;
+        while i + 2 < b.len() {
+            let prev_is_ident = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+            if !prev_is_ident && b[i] == b'0' && (b[i + 1] == b'x' || b[i + 1] == b'X') {
+                let mut j = i + 2;
+                let mut val = 0u64;
+                let mut digits = false;
+                let mut overflow = false;
+                while j < b.len() {
+                    let c = b[j];
+                    let d = match c {
+                        b'0'..=b'9' => u64::from(c - b'0'),
+                        b'a'..=b'f' => u64::from(c - b'a' + 10),
+                        b'A'..=b'F' => u64::from(c - b'A' + 10),
+                        b'_' => {
+                            j += 1;
+                            continue;
+                        }
+                        _ => break,
+                    };
+                    digits = true;
+                    if !overflow {
+                        val = (val << 4) | d;
+                        if val > u64::from(u32::MAX) {
+                            overflow = true;
+                        }
+                    }
+                    j += 1;
+                }
+                if digits && !overflow && val == target {
+                    return true;
+                }
+                i = j;
+                continue;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn check_adapter_fecs_wiring(src: &str) -> Result<(), &'static str> {
+        let code = strip_rust_comments(src);
+        if !code.contains("pre_gsp_boot::discover_fecs_ctx_size(") {
+            return Err("missing discover_fecs_ctx_size call");
+        }
+        if code.contains("fecs_method_push_mmio") {
+            return Err("direct fecs_method_push_mmio call");
+        }
+        if code.contains("NV_PGRAPH_PRI_FECS_METHOD_PUSH")
+            || contains_hex_u32_literal(&code, pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_PUSH)
+        {
+            return Err("direct NV_PGRAPH_PRI_FECS_METHOD_PUSH reference");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adapter_fecs_wiring_guard_rejects_comments_and_raw_pushes() {
+        let ok_with_comments = r##"
+            // Avoid fecs_method_push_mmio, NV_PGRAPH_PRI_FECS_METHOD_PUSH, and 0x409504.
+            /* nested /* 0x0040_9504 */ block comment */
+            let _s = "http://example.invalid // keep quote";
+            let _r = r#"keep /* raw */ literal"#;
+            let _c = '/';
+            let _q = '\'';
+            let _sz = pre_gsp_boot::discover_fecs_ctx_size(exec)?;
+        "##;
+        assert_eq!(check_adapter_fecs_wiring(ok_with_comments), Ok(()));
+
+        let ok_other_hex = r#"
+            let _a = 0x4095040;
+            let _b = 0x1409504;
+            let _sz = pre_gsp_boot::discover_fecs_ctx_size(exec)?;
+        "#;
+        assert_eq!(check_adapter_fecs_wiring(ok_other_hex), Ok(()));
+
+        for commented in [
+            "// pre_gsp_boot::discover_fecs_ctx_size(exec)?;\n",
+            "/* pre_gsp_boot::discover_fecs_ctx_size(exec)?; */",
+        ] {
+            assert_eq!(
+                check_adapter_fecs_wiring(commented),
+                Err("missing discover_fecs_ctx_size call"),
+                "{commented:?}"
+            );
+        }
+
+        assert_eq!(
+            check_adapter_fecs_wiring(
+                "let _sz = pre_gsp_boot::discover_fecs_ctx_size(exec)?;\n\
+                 let _ = pre_gsp_boot::fecs_method_push_mmio(4, 0);"
+            ),
+            Err("direct fecs_method_push_mmio call")
+        );
+
+        for raw_push in [
+            "MmioOp::Write32 { reg: NV_PGRAPH_PRI_FECS_METHOD_PUSH, val: 4 }",
+            "MmioOp::Write32 { reg: 0x409504, val: 4 }",
+            "MmioOp::Write32 { reg: 0x0040_9504, val: 4 }",
+            "MmioOp::Write32 { reg: 0x0000_0040_9504u32, val: 4 }",
+            "MmioOp::Write32 { reg: 0X409504, val: 4 }",
+        ] {
+            let src = std::format!(
+                "let _sz = pre_gsp_boot::discover_fecs_ctx_size(exec)?;\nlet _ = {raw_push};"
+            );
+            assert_eq!(
+                check_adapter_fecs_wiring(&src),
+                Err("direct NV_PGRAPH_PRI_FECS_METHOD_PUSH reference"),
+                "{raw_push}"
+            );
+        }
     }
 
     #[test]

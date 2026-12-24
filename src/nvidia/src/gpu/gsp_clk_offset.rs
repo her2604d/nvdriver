@@ -1097,4 +1097,237 @@ mod tests {
         set::u32(&mut rst_buf, 0, 1);
         assert!(!is_nvml_locked_clocks_control(&rst_buf));
     }
+
+    #[test]
+    fn parse_masks_domains_by_obj_mask_and_drops_unusable_slots() {
+        // objMask admits only domain 0; progMask names both 0 and 1. The MCLK entry at
+        // index 1 is present in the buffer but must not be discovered or patched.
+        let mut info = [0u8; GET_INFO_BYTES];
+        set::u32(&mut info, 0x00, 0x1);
+        set::u32(&mut info, 0x04, 0x3);
+        set::u32(&mut info, 0x0c, CLK_DOMAIN_GPCCLK);
+        set::u32(&mut info, 0x18, 500_000);
+        set::u32(&mut info, 0x1c, (-500_000i32) as u32);
+        set::u32(&mut info, 0x28, CLK_DOMAIN_MCLK);
+        set::u32(&mut info, 0x34, 3_000_000);
+        set::u32(&mut info, 0x38, (-1_000_000i32) as u32);
+        let domains = parse_prog_domains(&info).expect("valid 904-byte info");
+        assert_eq!(domains.prog_mask, 0x1);
+        assert_eq!(
+            domains.gpc,
+            Some(DomainRange {
+                index: 0,
+                min_khz: -500_000,
+                max_khz: 500_000,
+            })
+        );
+        assert_eq!(domains.mclk, None);
+        let mut req = [0xffu8; CONTROL_BYTES];
+        prepare_get_control(&domains, &mut req);
+        assert_eq!(get::u32(&req, 4), Some(0x1));
+
+        // Even a control buffer naming domain 1 in both masks cannot patch it.
+        let mut ctrl = [0u8; CONTROL_BYTES];
+        set::u32(&mut ctrl, 0, 0x3);
+        set::u32(&mut ctrl, 4, 0x3);
+        set::u32(&mut ctrl, 8 + CTRL_STRIDE + 0x08, 0x1111_2222);
+        let applied = patch_control_offsets(&domains, &mut ctrl, 200, 500);
+        assert_eq!(applied.gpc_khz, 200_000);
+        assert_eq!(applied.mclk_khz, 0);
+        assert_eq!(applied.patched_mask, 1);
+        assert_eq!(get::u32(&ctrl, 0x10), Some(200_000));
+        assert_eq!(get::u32(&ctrl, 8 + CTRL_STRIDE + 0x08), Some(0x1111_2222));
+
+        // min > max is unusable: the slot is skipped, and clamp_khz itself returns 0.
+        let mut inverted = [0u8; GET_INFO_BYTES];
+        set::u32(&mut inverted, 0x00, 0xff);
+        set::u32(&mut inverted, 0x04, 0x1);
+        set::u32(&mut inverted, 0x0c, CLK_DOMAIN_GPCCLK);
+        set::u32(&mut inverted, 0x18, 100_000);
+        set::u32(&mut inverted, 0x1c, 200_000);
+        let bad = parse_prog_domains(&inverted).expect("valid 904-byte info");
+        assert_eq!(bad.prog_mask, 1);
+        assert_eq!(bad.gpc, None);
+        assert_eq!(
+            DomainRange {
+                index: 0,
+                min_khz: 200_000,
+                max_khz: 100_000,
+            }
+            .clamp_khz(150_000),
+            0
+        );
+        let mut ctrl = rtx4060_ctrl_fixture();
+        let before = ctrl;
+        assert_eq!(
+            patch_control_offsets(&bad, &mut ctrl, 100, 500),
+            AppliedOffsets::default()
+        );
+        assert_eq!(ctrl, before);
+
+        // Only the first valid slot of each domain type is kept.
+        let mut duplicate = [0u8; GET_INFO_BYTES];
+        set::u32(&mut duplicate, 0x00, 0x7);
+        set::u32(&mut duplicate, 0x04, 0x7);
+        let slot = |i: usize| HEADER_BYTES + i * INFO_STRIDE;
+        for (i, domain, max_khz) in [
+            (0, CLK_DOMAIN_GPCCLK, 100_000u32),
+            (1, CLK_DOMAIN_MCLK, 100_000),
+            (2, CLK_DOMAIN_GPCCLK, 500_000),
+        ] {
+            let base = slot(i);
+            set::u32(&mut duplicate, base + 0x04, domain);
+            set::u32(&mut duplicate, base + 0x10, max_khz);
+            set::u32(&mut duplicate, base + 0x14, 0);
+        }
+        let first = parse_prog_domains(&duplicate).expect("valid 904-byte info");
+        assert_eq!(first.prog_mask, 0x7);
+        assert_eq!(
+            first.gpc,
+            Some(DomainRange {
+                index: 0,
+                min_khz: 0,
+                max_khz: 100_000,
+            })
+        );
+        assert_eq!(
+            first.mclk,
+            Some(DomainRange {
+                index: 1,
+                min_khz: 0,
+                max_khz: 100_000,
+            })
+        );
+    }
+
+    #[test]
+    fn last_slot_domains_patch_only_their_delta_fields() {
+        // Index 31 is the last 28-byte GET_INFO descriptor and the last 48-byte control
+        // record that still fits: 8 + 31*48 + 8 = 1504 (4 bytes through 1507 < 1544).
+        let mut info = [0u8; GET_INFO_BYTES];
+        set::u32(&mut info, 0x00, 0xc000_0000);
+        set::u32(&mut info, 0x04, 0xc000_0000);
+        let info_base_31 = HEADER_BYTES + 31 * INFO_STRIDE;
+        assert_eq!(info_base_31 + INFO_STRIDE, GET_INFO_BYTES);
+        assert_eq!(info_base_31 + 0x14 + 4, GET_INFO_BYTES - 4);
+        set::u32(&mut info, info_base_31 + 0x04, CLK_DOMAIN_GPCCLK);
+        set::u32(&mut info, info_base_31 + 0x10, 200_000);
+        set::u32(&mut info, info_base_31 + 0x14, (-100_000i32) as u32);
+        let info_base_30 = HEADER_BYTES + 30 * INFO_STRIDE;
+        set::u32(&mut info, info_base_30 + 0x04, CLK_DOMAIN_MCLK);
+        set::u32(&mut info, info_base_30 + 0x10, 400_000);
+        set::u32(&mut info, info_base_30 + 0x14, (-200_000i32) as u32);
+        let domains = parse_prog_domains(&info).expect("valid last-slot info");
+        assert_eq!(domains.prog_mask, 0xc000_0000);
+        assert_eq!(
+            domains.gpc,
+            Some(DomainRange {
+                index: 31,
+                min_khz: -100_000,
+                max_khz: 200_000,
+            })
+        );
+        assert_eq!(
+            domains.mclk,
+            Some(DomainRange {
+                index: 30,
+                min_khz: -200_000,
+                max_khz: 400_000,
+            })
+        );
+
+        let mut ctrl = [0x5au8; CONTROL_BYTES];
+        set::u32(&mut ctrl, 0, 0xc000_0000);
+        set::u32(&mut ctrl, 4, 0xc000_0000);
+        // Snapshot the initialized request: only the two delta fields may change.
+        let before = ctrl;
+        let applied = patch_control_offsets(&domains, &mut ctrl, 125, 600);
+        assert_eq!(applied.gpc_khz, 125_000);
+        assert_eq!(applied.mclk_khz, 300_000);
+        assert_eq!(applied.patched_mask, 3);
+        let gpc_off = 8 + 31 * CTRL_STRIDE + 0x08;
+        let mclk_off = 8 + 30 * CTRL_STRIDE + 0x08;
+        assert_eq!(gpc_off + 4, 1508);
+        assert!(gpc_off >= CONTROL_BYTES - 40);
+        assert_eq!(get::u32(&ctrl, gpc_off), Some(125_000));
+        assert_eq!(get::u32(&ctrl, mclk_off), Some(300_000));
+        // The control masks (bytes 0-7) are not cleared or rewritten by the patch.
+        assert_eq!(get::u32(&ctrl, 0), Some(0xc000_0000));
+        assert_eq!(get::u32(&ctrl, 4), Some(0xc000_0000));
+        // Every byte outside the two 4-byte delta fields, masks included, stays as initialized.
+        for (i, &b) in ctrl.iter().enumerate() {
+            if (gpc_off..gpc_off + 4).contains(&i) || (mclk_off..mclk_off + 4).contains(&i) {
+                continue;
+            }
+            assert_eq!(b, before[i], "byte {i:#x}");
+        }
+    }
+
+    #[test]
+    fn control_masks_gate_patching_and_bad_inputs_are_untouched() {
+        let info = rtx4060_info_fixture();
+        let domains = parse_prog_domains(&info).unwrap();
+        let gpc_off = 0x10;
+        let mclk_off = 0x40;
+
+        // Control buffer objMask omits domain 1: MCLK is not patched even though its
+        // progMask bit is set and the discovered MCLK range is present.
+        let mut ctrl = [0u8; CONTROL_BYTES];
+        set::u32(&mut ctrl, 0, 0x1);
+        set::u32(&mut ctrl, 4, 0x3);
+        set::u32(&mut ctrl, mclk_off, 0x1111_2222);
+        let applied = patch_control_offsets(&domains, &mut ctrl, 100, 500);
+        assert_eq!(applied.patched_mask, 1);
+        assert_eq!(applied.mclk_khz, 0);
+        assert_eq!(get::u32(&ctrl, gpc_off), Some(100_000));
+        assert_eq!(get::u32(&ctrl, mclk_off), Some(0x1111_2222));
+
+        // Control buffer progMask omits domain 1: same result even with objMask = 0x3.
+        let mut ctrl = [0u8; CONTROL_BYTES];
+        set::u32(&mut ctrl, 0, 0x3);
+        set::u32(&mut ctrl, 4, 0x1);
+        set::u32(&mut ctrl, mclk_off, 0x3333_4444);
+        let applied = patch_control_offsets(&domains, &mut ctrl, 100, 500);
+        assert_eq!(applied.patched_mask, 1);
+        assert_eq!(applied.mclk_khz, 0);
+        assert_eq!(get::u32(&ctrl, gpc_off), Some(100_000));
+        assert_eq!(get::u32(&ctrl, mclk_off), Some(0x3333_4444));
+
+        // A short control buffer is refused without touching any byte.
+        let mut short = [0x5au8; CONTROL_BYTES - 1];
+        let before = short;
+        assert_eq!(
+            patch_control_offsets(&domains, &mut short, 100, 500),
+            AppliedOffsets::default()
+        );
+        assert_eq!(short, before);
+
+        // Zero offsets leave pre-existing nonzero delta bytes alone.
+        let mut ctrl = rtx4060_ctrl_fixture();
+        set::u32(&mut ctrl, gpc_off, 0x1234_5678);
+        set::u32(&mut ctrl, mclk_off, 0x9abc_def0);
+        let before = ctrl;
+        assert_eq!(
+            patch_control_offsets(&domains, &mut ctrl, 0, 0),
+            AppliedOffsets::default()
+        );
+        assert_eq!(ctrl, before);
+
+        // Saturated i32 MHz requests clamp to the advertised kHz bounds without overflow.
+        let mut ctrl = rtx4060_ctrl_fixture();
+        let applied = patch_control_offsets(&domains, &mut ctrl, i32::MAX, i32::MIN);
+        assert_eq!(applied.gpc_khz, 1_000_000);
+        assert_eq!(applied.mclk_khz, -1_000_000);
+        assert_eq!(applied.patched_mask, 3);
+
+        // prepare_get_control zeroes its whole buffer and tolerates tiny buffers.
+        let mut tiny = [0xffu8; 4];
+        prepare_get_control(&domains, &mut tiny);
+        assert_eq!(tiny, [0u8; 4]);
+        let mut big = [0xffu8; CONTROL_BYTES + 8];
+        prepare_get_control(&domains, &mut big);
+        assert_eq!(get::u32(&big, 4), Some(0x3));
+        assert!(big[..4].iter().all(|&b| b == 0));
+        assert!(big[8..].iter().all(|&b| b == 0));
+    }
 }

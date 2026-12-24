@@ -3041,24 +3041,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
 
         // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        let fecs_ops =
-            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
-        let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-        let main_ctx_size = if fecs_size >= 0x1000
-            && fecs_size != u32::MAX
-            && (fecs_size & 0xffff_0000) != 0xbadf_0000
-        {
-            // Existing pre-GSP bring-up pushes FECS method 0x04 (`halt_pipeline`, not
-            // `FECS_METHOD_WFI_GOLDEN_SAVE` 0x09) with data 0 when FECS returned a valid size.
-            // Keep the wire sequence unchanged until stock 580 evidence settles whether 0x04
-            // should be dropped (#1918); full golden-save bring-up is tracked separately.
-            let halt_ops =
-                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0);
-            let _ = exec_legacy_mmio_ops(&mut guard, &halt_ops);
-            u64::from(fecs_size)
-        } else {
-            0x18_0000
-        };
+        let main_ctx_size =
+            pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?;
         unsafe {
             nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);

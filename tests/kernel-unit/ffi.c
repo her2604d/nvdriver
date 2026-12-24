@@ -319,6 +319,27 @@ int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
+int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *dst, u32 *status)
+{
+    (void)pci; (void)offset; (void)bytes; (void)dst;
+    if (status) *status = 0xffff;
+    return -1;
+}
+void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
+{
+    (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
+}
+static u32 last_power_cap_mw;
+void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw)
+{
+    (void)gpu_id;
+    last_power_cap_mw = power_cap_mw;
+}
+u32 nv_rs_test_last_power_cap_mw(void) { return last_power_cap_mw; }
+void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff)
+{
+    (void)gpu_id; (void)gc6; (void)gcoff;
+}
 
 struct nv_rs_fast_nonstall_entry {
     u32 gpu_id;
@@ -927,7 +948,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_ready, u32, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_clear, u32)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_drop_revoked_dmabuf_pins, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u64 *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u32 *, u64 *)
 static _Thread_local bool test_page_dma_batch;
 void nv_rs_test_page_dma_batch(bool on) { test_page_dma_batch = on; }
 u32 nv_rs_rmapi_os_page_dma_batch(u32, u64 token, u64 start, u64 count, u64 *out)
@@ -954,8 +975,6 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_mem_pin_atomic, u32, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_mem_unpin_atomic, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_release_cap, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_release_retained, u64)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_set_power_cap_mw, u32, u32)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_hwmon_set_limits, u32, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_retain_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unlock_user_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)

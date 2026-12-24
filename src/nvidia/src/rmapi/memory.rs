@@ -410,21 +410,28 @@ fn resources_for_arch(
     if (space == Space::System || backing_is_system) && compr_req == 1 {
         return Err(status::NOT_SUPPORTED);
     }
+    // `memmgrChooseKind_TU102` has no kind for FONT (4), INSTANCE (7) and ZCULL (9): it leaves
+    // NV_MMU_PTE_KIND_INVALID, logs that and succeeds. Not compressible, so COMPR becomes NONE.
+    let no_kind = turing_plus && matches!(params.kind, 4 | 7 | 9);
     // Turing+ (`memmgrAllocHal_GM107` + `memmgrChooseKind_TU102` + `kmemsysAllocComprResources_KERNEL`):
     // 1:1 physical-address CBC compression is backed by GSP-RM for non-4 KiB FB/Virtual surfaces.
-    let effective_compr =
-        if turing_plus && !backing_is_system && space != Space::System && compr_req != 0 {
-            if page == PAGE_4K {
-                if compr_req == 1 {
-                    return Err(status::NOT_SUPPORTED);
-                }
-                0
-            } else {
-                compr_req
+    let effective_compr = if turing_plus
+        && !no_kind
+        && !backing_is_system
+        && space != Space::System
+        && compr_req != 0
+    {
+        if page == PAGE_4K {
+            if compr_req == 1 {
+                return Err(status::NOT_SUPPORTED);
             }
-        } else {
             0
-        };
+        } else {
+            compr_req
+        }
+    } else {
+        0
+    };
     // Pre-Turing (`580.196.07` `_nv043849rm` -> `_nv043847rm` -> `_nv043846rm`):
     // BLOCK_LINEAR (`(attr >> 16) & 3 == 2`) DEPTH (1) / STENCIL (16) selects a Fermi–Volta
     // Z/S PTE kind (`S8` 0x2a, `Z16` 0x01, `S8Z24` 0x11, `Z24S8` 0x46, `ZF32` 0x7b,
@@ -433,7 +440,9 @@ fn resources_for_arch(
     // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102`)
     // selects uncompressed or compressible Z/S kinds for DEPTH (1) / STENCIL (16) and
     // GENERIC_MEMORY (0x06) / GENERIC_MEMORY_COMPRESSIBLE (0x08) / DISABLE_PLC (0x09) otherwise.
-    params.format = if turing_plus && matches!(params.kind, 1 | 16) {
+    params.format = if no_kind {
+        0x07 // NV_MMU_PTE_KIND_INVALID
+    } else if turing_plus && matches!(params.kind, 1 | 16) {
         let depth = params.attr & 7;
         let zformat = (params.attr >> 18) & 1;
         let zspacking = (params.attr >> 19) & 7;
@@ -472,7 +481,7 @@ fn resources_for_arch(
         }
     } else if !turing_plus && matches!(params.kind, 1 | 16) && ((params.attr >> 16) & 3) == 2 {
         choose_legacy_z_kind(params.attr).ok_or(status::INVALID_ARGUMENT)?
-    } else if turing_plus && space != Space::System && !backing_is_system {
+    } else if turing_plus {
         match effective_compr {
             0 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY
             3 => 0x09, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC
@@ -486,11 +495,6 @@ fn resources_for_arch(
     if effective_compr != 0 && space == Space::Framebuffer {
         // kmemsysAllocComprResources_KERNEL: granted compression returns COMPR_REQUIRED (1).
         params.attr = (params.attr & !(3 << 12)) | (1 << 12);
-    } else if effective_compr == 1 && space == Space::Virtual {
-        // Virtual allocations reserve VA space without physical backing or CBC comptags;
-        // actual compression at map time is conditional on the mapped backing
-        // (`virtual_mem.c:1264-1299`), so report COMPR_ANY (2) instead of COMPR_REQUIRED (1).
-        params.attr = (params.attr & !(3 << 12)) | (2 << 12);
     } else if effective_compr == 0 {
         params.attr &= !(3 << 12);
     }
@@ -8989,14 +8993,13 @@ mod tests {
             Err(status::INVALID_ARGUMENT)
         );
 
-        // Turing+ Virtual allocation with COMPR_REQUIRED (1) downgrades the returned attr
-        // field to COMPR_ANY (2) because compression is conditional on the mapped backing,
-        // while keeping the compressible virtual PTE kind (0x08).
+        // A Turing+ virtual allocation keeps COMPR_REQUIRED (1) as sent: memmgrAllocHal_GM107
+        // skips the compression resources, and with them the attr update, for FLAG_VIRTUAL.
         let mut virt_req = make_video_block(PAGE_64K, 1, FLAG_VIRTUAL, 0);
         let mut virt_params = Params::read(&virt_req);
         virt_params.attr = (2 << 23) | (1 << 12); // PAGE_64K + COMPR_REQUIRED (1)
         let _ = resources_for_arch(&mut virt_params, Space::Virtual, true, false).unwrap();
-        assert_eq!((virt_params.attr >> 12) & 3, 2);
+        assert_eq!((virt_params.attr >> 12) & 3, 1);
         assert_eq!(virt_params.format, 0x08);
         virt_params.write(&mut virt_req);
     }

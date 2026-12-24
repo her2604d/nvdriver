@@ -275,7 +275,10 @@ impl LoadedFirmware {
     ) -> Result<(Self, Option<Self>, GspAbiVersion, GspFwRelease), i32> {
         let abi = gsp_abi();
         let mut ver_buf = [0u8; 64];
-        let ver_len = nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver_buf);
+        let ver_len = {
+            let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+            nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver_buf)
+        };
         Self::request_gsp_with(abi, family, &ver_buf[..ver_len], |name| unsafe {
             Self::request_name(pci, name)
         })

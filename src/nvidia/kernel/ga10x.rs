@@ -1004,6 +1004,9 @@ pub(crate) struct Ga10xGpu {
     pub uvm_r620: crate::uvm_r620::UvmR620,
     pub ev: Events,
     pub mem_mapper_next_slot: usize,
+    /// `ga10x_gsp::now_ns()` when the boot made this GPU: the counterpart of stock's `gpuInitUptimeValueUs`, set in
+    /// `gpuStatePreInit` (620.85.02 `gpu.c` 2190), from which CPU-RM's `GPU_UPTIME` counts.
+    init_ns: u64,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
     scratch: *mut u8,
     pub gr_size: [u32; GR_ENGINE_IDS],
@@ -1246,6 +1249,12 @@ fn rm_staged_write_ambiguous(res: Result<u32, (i32, bool)>) -> bool {
 pub(crate) const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
+    /// Whole seconds since the boot made this GPU (`NV2080_CTRL_GPU_INFO_INDEX_GPU_UPTIME`, which 620's CPU-RM
+    /// answers as `(uptime - gpuInitUptimeValueUs) / 1e6`).
+    pub(crate) fn uptime_s(&self) -> u32 {
+        (ga10x_gsp::now_ns().saturating_sub(self.init_ns) / 1_000_000_000) as u32
+    }
+
     /// Returns the cached CE fault method buffer size (`0x2080_2a08`), querying GSP-RM at most once.
     #[inline(never)]
     pub(crate) fn ce_mthd_buf_size_status(&mut self) -> Result<Result<u32, u32>, i32> {
@@ -5114,6 +5123,19 @@ impl Ga10xGpu {
     fn bump_laptop_tgp_apply_retry(&mut self, fresh: bool) -> LaptopTgpSyncOutcome {
         self.laptop_tgp_apply_retries = self.laptop_tgp_apply_retries.saturating_add(1);
         if self.laptop_tgp_apply_retries >= LAPTOP_TGP_APPLY_RETRY_MAX {
+            if self.laptop_tgp_apply_retries == LAPTOP_TGP_APPLY_RETRY_MAX {
+                // Log each time the retry count runs out, so an abandoned override shows in dmesg.
+                // A successful apply or restore resets the count and can lead to another note.
+                ga10x_gsp::note(
+                    self.pci,
+                    b"laptop TGP override not confirmed, retry budget exhausted (attempts, last_status, policy_idx)\0",
+                    u64::from(self.laptop_tgp_apply_retries),
+                    u64::from(self.laptop_tgp_last_status),
+                    self.effective_laptop_tgp_policy_idx()
+                        .map_or(u64::from(u8::MAX), u64::from),
+                    0,
+                );
+            }
             LaptopTgpSyncOutcome::Settled
         } else if fresh {
             LaptopTgpSyncOutcome::RetryApplyFresh
@@ -6259,7 +6281,10 @@ pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
     get(gpu_id).is_some()
 }
 #[inline(never)]
-fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
+fn boot(
+    pci: *mut c_void,
+    gpu_id: u32,
+) -> Result<crate::rmapi_node::Ga10xVbiosFacts, i32> {
     let suspend_gen = unsafe { nv_rs_pci_suspend_dma_gen(pci) };
     if crate::gsp_bringup::native_dma_quarantined(gpu_id) {
         ga10x_gsp::error(
@@ -6351,6 +6376,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         let g = h.get();
         g.gpu_id = gpu_id;
         g.pci = pci;
+        g.init_ns = ga10x_gsp::now_ns();
         g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
         if g.scratch.is_null() {
             return Err((ENOMEM, false, 0));
@@ -6389,6 +6415,13 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         }
         Ok((h, rm))
     })();
+    let vbios = if matches!(&r, Ok((_, Ok(())))) {
+        // GSP-RM is up ahead of the facts publication; read board PROM facts before taking
+        // the RM node lock.
+        unsafe { crate::rmapi_node::ga10x_read_vbios_facts(pci) }
+    } else {
+        Default::default()
+    };
     #[cfg(not(test))]
     let publish_guard = crate::gsp_bringup::NodeLockGuard::acquire();
     match r {
@@ -6451,10 +6484,10 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             // client alloc cannot run against a heap whose scrubber is still down.
             #[cfg(not(test))]
             {
-                publish_heap_locked(gpu_id);
+                publish_heap_locked(gpu_id, &vbios);
                 drop(publish_guard);
             }
-            Ok(())
+            Ok(vbios)
         }
         Err((e, dma_leaked, pending_hbm)) => {
             if !firmware_started && !dma_leaked {
@@ -6591,7 +6624,10 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
 /// Facts and the armed scrubber. The caller holds the RM node lock.
 /// Returns `(dyn_bar1_active, bar1_static_end)` so `publish_facts` publishes BAR1 state after
 /// releasing `nv_rs_rmapi_node_lock`.
-fn publish_heap_locked(gpu_id: u32) -> Option<(bool, u64)> {
+fn publish_heap_locked(
+    gpu_id: u32,
+    vbios: &crate::rmapi_node::Ga10xVbiosFacts,
+) -> Option<(bool, u64)> {
     if let Some(g) = get(gpu_id) {
         let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
         let (mobile, gcx) = (g.mem.info.is_mobile, g.mem.info.gcx);
@@ -6602,7 +6638,11 @@ fn publish_heap_locked(gpu_id: u32) -> Option<(bool, u64)> {
             g.mem.has_display
                 && GspFirmwareChipFamily::from_boot_id(&g.boot_id()) == GspFirmwareChipFamily::Gb20y
         });
-        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, display, gcx) };
+        unsafe {
+            crate::rmapi_node::ga10x_facts(
+                gpu_id, base, last, uuid, mobile, display, gcx, vbios,
+            )
+        };
         start_client_heap_scrub(gpu_id, g, base, last);
         Some(bar1_state)
     } else {
@@ -6612,10 +6652,10 @@ fn publish_heap_locked(gpu_id: u32) -> Option<(bool, u64)> {
 
 /// The facts nvdriver's RM API node needs about the GPU: the user video-memory range and the UUID.
 #[inline(never)]
-fn publish_facts(gpu_id: u32) {
+fn publish_facts(gpu_id: u32, vbios: &crate::rmapi_node::Ga10xVbiosFacts) {
     // the GPU is looked up and read under the lock: its removal (`end`) frees it under the same lock
     unsafe { nv_rs_rmapi_node_lock() };
-    let bar1_state = publish_heap_locked(gpu_id);
+    let bar1_state = publish_heap_locked(gpu_id, vbios);
     let mut clk_sync_ok = true;
     let mut tgp_outcome = LaptopTgpSyncOutcome::Settled;
     if let Some(g) = get(gpu_id) {
@@ -6669,12 +6709,35 @@ fn sync_acpi_power_initial(pci: *mut c_void) {
 /// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded and slot +
 /// route state cleared before returning so D3hot / PM resume cold-boots a clean GSP-RM instance.
 #[inline(never)]
+fn open_vbios(pci: *mut c_void, gpu_id: u32) -> Result<crate::rmapi_node::Ga10xVbiosFacts, i32> {
+    if get(gpu_id).is_none() {
+        return boot(pci, gpu_id);
+    }
+    let mut vbios = unsafe { crate::rmapi_node::ga10x_read_vbios_facts(pci) };
+    vbios.reopened = true;
+    Ok(vbios)
+}
+
 pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    if get(gpu_id).is_none() {
-        boot(pci, gpu_id)?;
-    }
-    publish_facts(gpu_id);
+    let vbios = open_vbios(pci, gpu_id)?;
+    ga10x_gsp::note(
+        pci,
+        b"VBIOS facts: version|OEM<<32, power min|default<<32 mW, max mW|ECC gate<<32 (0 none 1 no 2 yes), P0 MCLK kHz|SKU<<32\0",
+        u64::from(vbios.bios.map_or(0, |(v, _)| v))
+            | (u64::from(vbios.bios.map_or(0, |(_, o)| o)) << 32),
+        u64::from(vbios.pwr_limits.map_or(0, |l| l.min_mw))
+            | (u64::from(vbios.pwr_limits.map_or(0, |l| l.default_mw)) << 32),
+        u64::from(vbios.pwr_limits.map_or(0, |l| l.max_mw))
+            | (u64::from(match vbios.ecc_capable {
+                None => 0u32,
+                Some(false) => 1,
+                Some(true) => 2,
+            }) << 32),
+        u64::from(vbios.clocks.map_or(0, |c| c.p0_mclk_khz))
+            | (u64::from(u32::from_le_bytes(vbios.chip_sku)) << 32),
+    );
+    publish_facts(gpu_id, &vbios);
     sync_acpi_power_initial(pci);
     if level >= 9 {
         let park_err = unsafe {

@@ -103,6 +103,7 @@ struct Recorder {
     events: Vec<String>,
     flushes: usize,
     context_status: u32,
+    page_tables: bool,
     lock_status: u32,
 }
 
@@ -269,6 +270,9 @@ impl OsMemory for Recorder {
             .push(format!("os unregister-user-pages {pages:x} {count:x}"));
     }
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+        if self.page_tables {
+            return status::OK;
+        }
         // The oracle's fixture has no page-level pools: the original answers this.
         status::INSUFFICIENT_RESOURCES
     }
@@ -1136,4 +1140,188 @@ fn rusd_shadow_buffer_is_mapped_by_r620_userspace_only() {
         None
     );
     assert!(!node.classes.rusd.r620_caller);
+}
+
+/// `NVOS32_FUNCTION_ALLOC_SIZE` requests of the 620.73.04 GL, Vulkan and GBM libraries and the replies of the stock
+/// driver on a TU104 (ioctl captures). The offset of video and virtual memory depends on what else is allocated, so
+/// it is not compared.
+#[test]
+fn vid_heap_replies_match_the_stock_capture() {
+    const VA: (u64, u64) = (0x400_0000, 0xdf_ffff_ffff);
+    const ANY: (u64, u64) = (0, u64::MAX);
+    // type, flags, attr, attr2, size, alignment, range -> attr, format, attr2, size
+    #[rustfmt::skip]
+    let recorded = [
+        // System memory: GENERIC_MEMORY (6), although every request asks for FORMAT_PITCH.
+        (0, 0x8000, 0x0a00_0000, 0, 0x1000u64, 0u64, (0, 0), 0x0a80_0000, 6, 0x9, 0x1000u64),
+        (0, 0xc100, 0x0208_0004, 0x4_0004, 0x1fa_4000, 0x1000, (0, 0), 0x0a88_0004, 6, 0x4_0005, 0x1fa_4000),
+        (0, 0x400d, 0x4200_0000, 0x8, 0x2_0000, 0, ANY, 0x4a80_0000, 6, 0x9, 0x2_0000),
+        (0, 0x400d, 0x2200_0000, 0x8, 0x1_2180, 0, ANY, 0x2a80_0000, 6, 0x9, 0x1_3000),
+        // Video memory: plain, compressed color, compressed and plain depth.
+        (0, 0xc100, 0x000a_0004, 0x4_0004, 0x1fe_0000, 0x1000, (0, 0), 0x118a_0004, 6, 0x14_0005, 0x200_0000),
+        (0, 0xc10d, 0x0100_2000, 0x4, 0x1_0000, 0x1_0000, ANY, 0x1100_1000, 8, 0x6, 0x1_0000),
+        (1, 0xc000, 0x0022_2004, 0x4, 0x7_2000, 0, (0, 0), 0x1122_1004, 0xc, 0x6, 0x8_0000),
+        (1, 0xc000, 0x000a_0004, 0x4, 0x200, 0, (0, 0), 0x110a_0004, 3, 0x5, 0x1_0000),
+        // Virtual memory: COMPR (attr 13:12) stays as sent, ANY (2) and REQUIRED (1).
+        (0, 0xa_0000, 0x4a80_0000, 0x9, 0x2_0000, 0, VA, 0x5680_0000, 6, 0x9, 0x2_0000),
+        (2, 0x40a_c10d, 0x0102_2004, 0x4, 0x1_0000, 0x1_0000, VA, 0x1702_2004, 8, 0x5, 0x1_0000),
+        (0, 0xa_0100, 0x1100_1000, 0x6, 0x1_0000, 0x1_0000, VA, 0x1700_1000, 8, 0x5, 0x1_0000),
+        (0, 0xa_0000, 0x1182_1005, 0x10_0006, 0xa0_0000, 0, VA, 0x1782_1005, 8, 0x10_0005, 0xa0_0000),
+    ];
+    let (mut node, who, client) = tu104_node();
+    for (kind, flags, attr, attr2, size, align, range, out_attr, format, out_attr2, out_size) in
+        recorded
+    {
+        let mut request = [0u8; 0xb8];
+        for (at, value) in [
+            (8, 2u32),
+            (0x28, 0x474c_0000), // owner
+            (0x30, kind),
+            (0x34, flags & !0x4000), // no handle of its own: the server picks one
+            (0x38, attr),
+            (0x90, attr2),
+        ] {
+            request[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, value) in [
+            (0x58, size),
+            (0x60, align),
+            (0x80, range.0),
+            (0x88, range.1),
+        ] {
+            request[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut expected = request;
+        for (at, value) in [
+            (0x38, out_attr),
+            (0x3c, format),
+            (0x48, 256), // partitionStride
+            (0x90, out_attr2),
+        ] {
+            expected[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+        }
+        expected[0x58..0x60].copy_from_slice(&out_size.to_le_bytes());
+        expected[0x70..0x78].copy_from_slice(&(out_size - 1).to_le_bytes());
+
+        let mut reply = vid_heap(&mut node, who, client, &request);
+        let system = flags & 0x8_0000 == 0 && attr >> 25 & 3 == 1;
+        if system {
+            assert_eq!(reply[0x68..0x70], [0; 8], "attr {attr:#x}: offset");
+        }
+        reply[0x68..0x70].fill(0);
+        assert_eq!(word(&reply, 0x14), 0, "attr {attr:#x}: status");
+        assert_eq!(
+            reply[0x30..],
+            expected[0x30..],
+            "type {kind} flags {flags:#x} attr {attr:#x}"
+        );
+    }
+}
+
+/// `memmgrChooseKind_TU102` (580.178.04 and 620.73.04, read, not recorded) knows no kind for three memory types.
+#[test]
+fn types_without_a_kind_reply_the_invalid_kind_uncompressed() {
+    let (mut node, who, client) = tu104_node();
+    // system memory; video memory with 64 KiB pages and COMPR_ANY; with 4 KiB pages and COMPR_REQUIRED, which
+    // `memmgrAllocHal_GM107` refuses for a type with a compressible kind; and the status for VIDEO (3)
+    for (attr, video) in [
+        (0x0a00_0000u32, 0),
+        (0x0100_2000, 0),
+        (0x0080_1000, status::NOT_SUPPORTED.0),
+    ] {
+        for (kind, format) in [(4u32, 7), (7, 7), (9, 7), (3, 0)] {
+            let mut request = [0u8; 0xb8];
+            for (at, value) in [
+                (8, 2),
+                (0x28, 0x474c_0000),
+                (0x30, kind),
+                (0x34, 0x8000),
+                (0x38, attr),
+            ] {
+                request[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+            }
+            request[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            let reply = vid_heap(&mut node, who, client, &request);
+            let expected = if format != 0 { 0 } else { video };
+            assert_eq!(
+                word(&reply, 0x14),
+                expected,
+                "type {kind} attr {attr:#x}: status"
+            );
+            if format != 0 {
+                assert_eq!(word(&reply, 0x3c), format, "type {kind} attr {attr:#x}");
+                assert_eq!(
+                    word(&reply, 0x38) >> 12 & 3,
+                    0,
+                    "type {kind} attr {attr:#x}: COMPR"
+                );
+            } else {
+                assert_ne!(word(&reply, 0x3c), 7, "VIDEO has a kind, attr {attr:#x}");
+            }
+        }
+    }
+}
+
+/// A TU104 with 7.5 GiB of client video memory, a client of it and its device, handle 0x101.
+fn tu104_node() -> (Box<Node>, Caller, u32) {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100();
+    let mut facts = GpuFacts::new(0x1640_00a1, 0x1e87_10de, 0x1e87_10de, 0xa1);
+    facts.video = Some(VideoRegion {
+        base: 0x80_0000,
+        last: 0x1_dfff_ffff,
+    });
+    gpu.facts = Some(facts);
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = Caller {
+        owner: 0x1001,
+        pid: 0,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let call = Call {
+        caller: who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let mut os = Recorder::default();
+    let (rc, top) = run(&mut node, &mut os, &call, &[0; 0x30], &mut Vec::new());
+    assert_eq!((rc, word(&top, 40)), (0, 0));
+    let client = word(&top, 8);
+    let mut request = [0u8; 0x30];
+    for (at, value) in [
+        (0, client),
+        (4, client),
+        (8, 0x101),
+        (12, 0x80),
+        (16, 0x1000),
+    ] {
+        request[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+    }
+    let mut params = std::vec![0u8; 56];
+    params[4..8].copy_from_slice(&client.to_le_bytes());
+    let (rc, top) = run(&mut node, &mut os, &call, &request, &mut params);
+    assert_eq!((rc, word(&top, 40)), (0, 0));
+    (node, who, client)
+}
+
+/// The reply to an `NVOS32_PARAMETERS` block, sent by `client` for its device 0x101.
+fn vid_heap(node: &mut Node, who: Caller, client: u32, request: &[u8]) -> Vec<u8> {
+    let mut top = request.to_vec();
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_VID_HEAP_CONTROL,
+        control_node: true,
+    };
+    let mut os = Recorder {
+        page_tables: true,
+        ..Default::default()
+    };
+    let (rc, reply) = run(node, &mut os, &call, &top, &mut Vec::new());
+    assert_eq!(rc, 0);
+    reply
 }

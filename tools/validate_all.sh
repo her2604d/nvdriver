@@ -136,6 +136,7 @@ step evidence_json python3 tests/offline/test_evidence_json.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
 step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
+step test_drm_bar1_wc python3 tests/modeset/test_drm_bar1_wc.py
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py

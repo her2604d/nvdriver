@@ -244,6 +244,15 @@ echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
 sudo rmmod nvidia_rs
 ```
 
+> [!WARNING]
+> Unbind before `rmmod`. While the card is bound, the driver can hold module references, and
+> `sudo rmmod nvidia_rs` then fails with `Module nvidia_rs is in use` without calling
+> `nv_rs_remove`. The card stays bound, so run the `unbind` above and retry `rmmod`.
+>
+> On GV100, `rmmod` can still fail after `unbind`: the driver keeps its module reference while the
+> card's P0 clock or PMU VOLT state has not been restored. Check `dmesg` and do not force the
+> unload. A host reboot clears this state.
+
 ### Stage 3b — Persistent Runtime Engines (Only After `bringup=0..9` All Succeed)
 
 Run this stage in a root shell — `sudo bash`, which keeps your working directory

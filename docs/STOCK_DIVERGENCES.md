@@ -119,6 +119,22 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
 - **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
 
+### SD-95 — GV100 VF status copy requires clean command retirement
+
+- **Stock.** `_nv052433rm` reports a bad checksum or unexpected message number
+  and can still finish the matched command. `_nv020035rm` describes the
+  `0x50110`-byte VF status window, separate from `0x110` bytes of command scratch.
+- **Ours.** The scoped VF status read requires successful retirement and a
+  clean full caller reply before copying the window. An irregular matching
+  reply leaves the window reserved for a clean late retirement. A failed
+  retirement leaves it reserved until software teardown.
+- **Why and symptom.** The host declines the copy and can refuse another
+  request with `STATE_IN_USE` while firmware ownership is unresolved. Stock
+  preserves the transport's report-and-continue behavior on these frames.
+- **Status.** Offline transport primitive with no runtime caller. The caller
+  still needs VFE admission and a stable mapping with a fresh firmware queue.
+- **Code.** `src/nvidia/src/gpu/pmu_fbq.rs`.
+
 ## GSP-RM events and RC
 
 ### SD-32 — A busy error notifier holds the GPU's later RC records
@@ -692,6 +708,26 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
 - **Status:** open.
 
+### SD-98: teardown stops the display FE by clearing the instance memory pointer, and the next session writes it back
+- **Stock:** RM writes the display instance memory pointer (FE `0x610010` enable and aperture, `0x610014` address >> 16)
+  once, at GPU state init, through `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (620.85.02
+  `disp_inst_mem.c:362-399`, `instmemStateInitLocked`); it is not written on a channel allocation. nvidia-modeset
+  never touches the FE: it frees its channels through RM.
+- **nvdriver:** when the last NVKMS client of a GPU closes, teardown clears both registers before it detaches the
+  channels from their push buffers (#1181), and keeps the values it read per GPU. The next display session on that GPU
+  writes them back, address first, before its first RM object, but only while both registers still read 0.
+- **Why:** the clearing keeps the FE from polling channel memory that is being freed, so the next driver can allocate
+  its core channel (on TU106 stock's core channel alloc failed with `NV_ERR_TIMEOUT` after a session that scanned
+  out). Without the write-back every later session in the same load fails: `[O]` on an RTX 3090 the new core channel
+  stopped at GET `0x50` of PUT 200 ("core channel init did not complete", no windows, ALLOC_DEVICE `-EIO`).
+- **Stock's likely reason:** RM owns the register for the GPU's lifetime and nothing else writes it.
+- **Suspect it when:** a display session after the first one in a load logs "core channel init did not complete", or
+  "display instance memory pointer restored" is followed by display faults (the kept pointer no longer matches RM's
+  instance memory, for example after a GPU reinit that left both registers 0).
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_put_device_locked`, `kms_save_disp_instmem`,
+  `kms_restore_disp_instmem`).
+- **Status:** open.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
@@ -708,6 +744,16 @@ a new entry starts at SD-26.
 - **Suspect it when:** not expected to matter.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_ioctl_semsurf_export_to_syncobj_point`,
   `nv_rs_ioctl_syncobj_get_syncfd`).
+- **Status:** open.
+
+### SD-95: another device's DMA-BUF attach fails for memory without system pages
+- **Stock:** 580.178.04 `nvidia-drm-gem.c` sets no `.pin` in its GEM object functions, so another device's attach
+  succeeds and `nv_drm_gem_prime_get_sg_table` fails when the importer maps the buffer.
+- **nvdriver:** `nv_rs_gem_pin` refuses the attach. An import by the same device does not attach and still works.
+- **Why:** i915 imports without mapping, so the failure otherwise comes from the importer's later GPU work.
+- **Stock's likely reason:** none known.
+- **Suspect it when:** another driver cannot import a video memory DMA-BUF that it never maps.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_gem_pin`).
 - **Status:** open.
 
 ### SD-89: a head is detached with two updates, the window first
@@ -856,6 +902,15 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
 - **Status**: Open.
 
+### SD-94 — Fan Policy ROM inspection preflights the last token and entire table
+
+- **Stock**: 580.178.04 `_nv037435rm` updates the Fan Policy pointer after successful token unpack. `_nv013030rm` walks v1 rows individually, skipping types other than 1.
+- **nvdriver**: The host view requires an admissible final BIT P v2 entry and the full declared table extent before inspecting a policy. Candidates are limited to E32 slots and references. The normal stock construction and controller checks are outside this view.
+- **Why**: A malformed final token or truncated declaration cannot supply an authoritative policy candidate. Keeping raw references bounded lets callers check them independently.
+- **Suspect it when**: The checked host view refuses a malformed token or table whose earlier bytes contain a type-1 policy.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::gv100_fan_policy_candidates`).
+- **Status**: Open.
+
 ## VBIOS thermal channel admission
 
 ### SD-91 — Thermal ROM selection requires disjoint, complete table rows
@@ -865,7 +920,7 @@ a new entry starts at SD-26.
 - **Why**: The slot selector must establish each row's byte span before using it as a source of GPU bounds and calibration.
 - **Stock's likely reason**: The existing firmware reader checks individual format reads as objects are constructed.
 - **Suspect it when**: A truncated or overlapping thermal table makes checked device-0 slot selection unavailable.
-- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::thermal_rows`).
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::p_v1_rows`).
 - **Status**: Open.
 
 ## PMGR power policy
