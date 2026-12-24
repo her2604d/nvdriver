@@ -53,6 +53,15 @@ use nv_rs_core::uvm::replayable_faults::{
     CoalescedFault, FaultPageMapper, ReplayType, ReplayableFaultRing, ServiceSummary,
 };
 
+fn ch_diag_log(code: u32, a: u32, b: u32, c: u32, d: u32) {
+    #[cfg(not(test))]
+    unsafe {
+        nv_rs_rmapi_ch_diag(code, a, b, c, d)
+    };
+    #[cfg(test)]
+    let _ = (code, a, b, c, d);
+}
+
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -13930,7 +13939,37 @@ impl Engine for LiveEngine {
         ) {
             return Ok(None);
         }
-        let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
+        if self.pascal_userd_bar1.is_none() {
+            ch_diag_log(
+                0x1011,
+                u32::from(self.active),
+                channel,
+                self.num_channels,
+                0,
+            );
+            return Err(status::NOT_SUPPORTED);
+        }
+        let binding = match self.live_pascal_userd() {
+            Some(binding) => binding,
+            None => {
+                let b = self.pascal_userd_bar1.unwrap();
+                let cur_block = self
+                    .read_pri_register(nv_rs_core::mmu::bar1_setup::BAR1_BLOCK)
+                    .unwrap_or(0xffff_ffff);
+                let cur_userd = self
+                    .read_pri_register(nv_rs_core::fifo::load::BAR1_USERD_BASE)
+                    .unwrap_or(0xffff_ffff);
+                ch_diag_log(
+                    0x1012,
+                    u32::from(b.ready),
+                    b.programmed_block,
+                    cur_block,
+                    b.programmed_userd,
+                );
+                ch_diag_log(0x1013, cur_userd, u32::from(self.active), channel, 0);
+                return Err(status::NOT_SUPPORTED);
+            }
+        };
         let offset = u64::from(channel) * nv_rs_core::fifo::USERD_BYTES as u64;
         if channel >= self.num_channels || offset >= binding.bytes {
             return Err(status::INVALID_ADDRESS);

@@ -2703,7 +2703,10 @@ impl<A: RmAlloc> Table<A> {
         };
         let method_buffers = match engine.method_buffers_alloc(request.gpu, id) {
             Ok(buffers) => buffers,
-            Err(status) => return status,
+            Err(status) => {
+                engine.ch_diag(request.gpu, 0x100c, status.0, id, request.handle);
+                return status;
+            }
         };
         // kfifoGetDefaultRunlist of a NULL engine type is the graphics runlist.
         let runlist = engine
@@ -3232,6 +3235,7 @@ impl<A: RmAlloc> Table<A> {
                             }
                             Ok(None) => (slot_off, slot_off),
                             Err(error) => {
+                                engine.ch_diag(request.gpu, 0x1009, error.0, id, userd_memory);
                                 cleanup_rm_group(self, engine);
                                 return error;
                             }
@@ -3343,6 +3347,7 @@ impl<A: RmAlloc> Table<A> {
         {
             let cleared = engine.clear_pascal_userd_block(request.gpu, userd);
             if cleared != status::OK {
+                engine.ch_diag(request.gpu, 0x100a, cleared.0, id, 0);
                 cleanup_rm_group(self, engine);
                 return cleared;
             }
@@ -3358,6 +3363,7 @@ impl<A: RmAlloc> Table<A> {
         let instance = match engine.instance_alloc(request.gpu, id) {
             Ok(instance) => instance,
             Err(status) => {
+                engine.ch_diag(request.gpu, 0x100b, status.0, id, 0);
                 cleanup_rm_group(self, engine);
                 return status;
             }
@@ -3416,6 +3422,7 @@ impl<A: RmAlloc> Table<A> {
         let roots = match built {
             Ok(roots) => roots,
             Err(error) => {
+                engine.ch_diag(request.gpu, 0x1008, error.0, id, 0);
                 engine.instance_free(request.gpu, id, instance);
                 cleanup_rm_group(self, engine);
                 return error;
