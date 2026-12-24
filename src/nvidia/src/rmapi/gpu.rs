@@ -4494,6 +4494,20 @@ pub fn fb_info_v2_with_usable(
     fb_info_v2_with_heap(bars, usable_vram_bytes, None, allocated_vram_bytes, params)
 }
 
+/// `(usable_vram_bytes, explicit_heap_bytes)` for `FB_GET_INFO_V2`: when the total VRAM is
+/// known and a video region is published, the client heap is exactly that published region
+/// (`last - base + 1`), which is what the memory allocator hands out.
+pub fn fb_info_usable_and_heap(gpu: &GpuFacts) -> (u64, Option<u64>) {
+    let usable = gpu.usable_vram_bytes();
+    let heap = if gpu.vram_total_bytes != 0 {
+        gpu.video
+            .map(|v| v.last.saturating_sub(v.base).saturating_add(1))
+    } else {
+        None
+    };
+    (usable, heap)
+}
+
 fn fb_topology_from_geometry(geo: FbGeometry) -> FbTopology {
     let ltc_mask = if geo.ltc_count < 32 {
         (1u32 << geo.ltc_count) - 1
@@ -4529,15 +4543,7 @@ fn dispatch_fb_info<A: RmAlloc>(
     let Some(bars) = &gpu.bars else {
         return status::NOT_SUPPORTED;
     };
-    let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
-        (
-            gpu.usable_vram_bytes(),
-            gpu.video
-                .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
-        )
-    } else {
-        (gpu.usable_vram_bytes(), None)
-    };
+    let (usable_vram, explicit_heap) = fb_info_usable_and_heap(gpu);
     let stats = match gpu.video {
         Some(v) => memory_table
             .video_heap_stats_with_base_and_engine(
@@ -4666,6 +4672,29 @@ pub fn fb_info_v2_for_gpu_with_heap(
         None,
         allocated_vram_bytes,
         heap_stats,
+        None,
+        params,
+    )
+}
+
+/// Architecture-aware `0x20801303` handler with an explicit client heap size, for callers
+/// that already know the published video region and need `HEAP_SIZE` to agree with it.
+pub fn fb_info_v2_for_gpu_with_explicit_heap(
+    gpu: &GpuFacts,
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
+    allocated_vram_bytes: u64,
+    params: &mut [u8],
+) -> NvStatus {
+    fb_info_v2_for_gpu_with_explicit_heap_and_stats(
+        gpu,
+        bars,
+        gpu.fb_geo,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        None,
         None,
         params,
     )
