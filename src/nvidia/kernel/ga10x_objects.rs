@@ -2721,7 +2721,7 @@ fn map_ctx_buf(
 /// 29 MB/s on a Thunderbolt-attached GA102, holding the RM API lock for each 1.6 MiB buffer. `None`: no room, or the zeroing failed; then the pages stay
 /// allocated, since a CE write may still be in flight to them.
 fn alloc_ctx_zeroed(g: &mut Ga10xGpu, size: u64) -> Option<u64> {
-    let pa = g.mem.alloc_unzeroed(size, 0x1000)?;
+    let pa = g.mem.alloc_ctx(size, 0x1000)?;
     let bytes = size.next_multiple_of(0x1000);
     if crate::ga10x_scrub::zero_vram(g, pa, bytes).is_err() {
         ga10x_gsp::error(g.pci, b"context buffer not zeroed, kept out of use (address, bytes)\0", pa, bytes, 0, 0);

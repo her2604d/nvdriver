@@ -179,6 +179,57 @@ pub(crate) fn test_double_free_calls() -> u64 {
 /// (`GB10B`/`GB20B`/`GB20C`) where dedicated VRAM and BAR1 are absent (`<= 64 MiB` DMA cap).
 pub(crate) const ZERO_FB_INTERNAL_POOL_BYTES: u64 = 32 << 20;
 
+/// Client-heap video memory lent to the kernel-side area in chunks of this size when the area runs short of
+/// room for context buffers (#2489). Stock CPU-RM places those buffers anywhere in the FB heap (PMA); only
+/// [`Ga10xMem::alloc_ctx`] callers use a chunk, so page tables, instance blocks and USERD stay in the area
+/// (stock divergence SD-102).
+pub(crate) const SPILL_CHUNK: u64 = 32 << 20;
+const SPILL_PAGES: usize = (SPILL_CHUNK >> 12) as usize;
+/// At most this many chunks are lent at once (256 MiB).
+pub(crate) const SPILL_SLOTS: usize = 8;
+
+/// Zeroes `words` one store at a time: the kernel object may not call `memset`.
+fn clear_words(words: &mut [u64]) {
+    for w in words {
+        *w = core::hint::black_box(0);
+    }
+}
+
+/// One lent chunk; `base == 0` is a free slot. Valid all-zero.
+#[derive(Clone, Copy)]
+struct SpillChunk {
+    base: u64,
+    /// The lender's handle for it (`rmapi_node::spill_lend`).
+    token: u64,
+    used: u64,
+    map: [u64; SPILL_PAGES / 64],
+}
+
+impl SpillChunk {
+    /// The first free run of `n` pages in the chunk at a multiple of `step` pages.
+    fn find_run(&self, n: usize, step: usize) -> Option<usize> {
+        let bit = |k: usize| self.map[k / 64] >> (k % 64) & 1 != 0;
+        let mut i = 0usize;
+        while i + n <= SPILL_PAGES {
+            match (i..i + n).find(|&k| bit(k)) {
+                None => return Some(i),
+                Some(used) => i = (used + 1).next_multiple_of(step),
+            }
+        }
+        None
+    }
+
+    fn mark(&mut self, start: usize, n: usize, on: bool) {
+        for k in start..start + n {
+            if on {
+                self.map[k / 64] |= 1 << (k % 64);
+            } else {
+                self.map[k / 64] &= !(1 << (k % 64));
+            }
+        }
+    }
+}
+
 /// The memory side of one GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xMem {
     pub regs: Regs,
@@ -248,6 +299,10 @@ pub(crate) struct Ga10xMem {
     vas_pages: crate::kernel_vec::KernelVec<VasPageList>,
     /// Which `init` of any GPU this allocator is (never 0): a table it handed out goes back only to it.
     pub generation: u32,
+    /// Client-heap chunks lent for context buffers ([`SPILL_CHUNK`]). Valid all-zero.
+    spill: [SpillChunk; SPILL_SLOTS],
+    pub spill_used: u64,
+    pub spill_peak: u64,
 }
 
 /// The last [`Ga10xMem::generation`] handed out.
@@ -672,6 +727,23 @@ impl Ga10xMem {
                 (self.int_pages as u64) << 12,
                 0,
             );
+            if self.spill_peak != 0 {
+                crate::ga10x_gsp::note(
+                    self.regs.0,
+                    b"kernel-side video memory lent by the client heap: peak, in use at teardown\0",
+                    self.spill_peak,
+                    self.spill_used,
+                    0,
+                    0,
+                );
+            }
+            // The lender takes the chunks back once GSP-RM has stopped (`rmapi_node::on_ga10x_dma_quiesced`)
+            // or with the GPU; nothing here uses them again.
+            for c in &mut self.spill {
+                c.used = 0;
+                clear_words(&mut c.map);
+            }
+            self.spill_used = 0;
             crate::ga10x_gsp::free(self.map.cast());
             self.map = core::ptr::null_mut();
         }
@@ -1179,14 +1251,42 @@ impl Ga10xMem {
     /// `size` bytes at an address aligned to `align` (a power of two), zeroed; `None` when the area is full.
     #[inline(never)]
     pub fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
-        self.alloc_inner(size, align, false, true)
+        self.alloc_inner(size, align, false, true, true)
     }
 
-    /// Like [`Self::alloc`], but not zeroed: for a caller that zeroes it faster itself (GR and falcon context
-    /// buffers, through the CE scrubber in `ga10x_objects::alloc_ctx_zeroed`).
+    /// A context buffer: from a lent client-heap chunk ([`Self::spill_add`]) when one has room, else from the area,
+    /// but while chunks are lent only above [`Self::ctx_headroom`]: page tables, instance blocks and USERD can go
+    /// nowhere else, and context buffers that filled the area failed them (#2489). Not zeroed: the caller zeroes it
+    /// faster itself (`ga10x_objects::alloc_ctx_zeroed`, through the CE scrubber). Free it with [`Self::free`].
     #[inline(never)]
-    pub fn alloc_unzeroed(&mut self, size: u64, align: u64) -> Option<u64> {
-        self.alloc_inner(size, align, false, false)
+    pub fn alloc_ctx(&mut self, size: u64, align: u64) -> Option<u64> {
+        if let Some(pa) = self.spill_alloc(size, align) {
+            return Some(pa);
+        }
+        let bytes = fw::align_up(size.min(1 << 40), 0x1000);
+        if !self.any_lent() || self.int_free() >= bytes.saturating_add(self.ctx_headroom()) {
+            if let Some(pa) = self.alloc_inner(size, align, false, false, false) {
+                return Some(pa);
+            }
+        }
+        crate::ga10x_gsp::error(
+            self.regs.0,
+            b"kernel-side video memory full (in use, wanted, lent in use, chunks lent)\0",
+            self.int_used,
+            size,
+            self.spill_used,
+            self.spill.iter().filter(|c| c.base != 0).count() as u64,
+        );
+        None
+    }
+
+    /// Room the area keeps for what only it can hold while context buffers have lent chunks to go to: an eighth.
+    pub fn ctx_headroom(&self) -> u64 {
+        ((self.int_pages as u64) << 12) / 8
+    }
+
+    pub fn any_lent(&self) -> bool {
+        self.spill.iter().any(|c| c.base != 0)
     }
 
     /// Like [`Self::alloc`], but places the allocation as high as possible in `[int_floor, int_top)`
@@ -1195,7 +1295,7 @@ impl Ga10xMem {
     /// boundary.
     #[inline(never)]
     fn alloc_top(&mut self, size: u64, align: u64) -> Option<u64> {
-        self.alloc_inner(size, align, true, true)
+        self.alloc_inner(size, align, true, true, true)
     }
 
     /// A zeroed 4 KiB page table inside [`Self::pt_window`], the highest free page; `None` when it is full.
@@ -1229,7 +1329,33 @@ impl Ga10xMem {
     }
 
     #[inline(never)]
-    fn alloc_inner(&mut self, size: u64, align: u64, top_down: bool, zero: bool) -> Option<u64> {
+    /// The first free run of `n` pages in the area whose address is a multiple of `step` pages.
+    fn find_run(&self, n: usize, step: usize) -> Option<usize> {
+        let floor_page = (self.int_floor >> 12) as usize;
+        let r = (step - floor_page % step) % step;
+        let mut i = r;
+        while i + n <= self.int_pages {
+            if step == 1 && (i & 63) == 0 && i + 64 <= self.int_pages {
+                // SAFETY: `i + 64 <= int_pages`, so word `i / 64` lies inside the area's bitmap.
+                let w = unsafe { *self.map.add(i / 64) };
+                if w == u64::MAX {
+                    i += 64;
+                    continue;
+                }
+            }
+            match (i..i + n).find(|&k| self.bit(k)) {
+                None => return Some(i),
+                Some(used) => {
+                    // the first aligned index past the used page
+                    let next = used + 1;
+                    i = next + (r + step - next % step) % step;
+                }
+            }
+        }
+        None
+    }
+
+    fn alloc_inner(&mut self, size: u64, align: u64, top_down: bool, zero: bool, log_full: bool) -> Option<u64> {
         if self.map.is_null() || size == 0 {
             return None;
         }
@@ -1239,29 +1365,7 @@ impl Ga10xMem {
         let floor_page = (self.int_floor >> 12) as usize;
         let r = (step - floor_page % step) % step;
         let found = if !top_down {
-            let mut i = r;
-            let mut res = None;
-            while i + n <= self.int_pages {
-                if step == 1 && (i & 63) == 0 && i + 64 <= self.int_pages {
-                    let w = unsafe { *self.map.add(i / 64) };
-                    if w == u64::MAX {
-                        i += 64;
-                        continue;
-                    }
-                }
-                match (i..i + n).find(|&k| self.bit(k)) {
-                    None => {
-                        res = Some(i);
-                        break;
-                    }
-                    Some(used) => {
-                        // the first aligned index past the used page
-                        let next = used + 1;
-                        i = next + (r + step - next % step) % step;
-                    }
-                }
-            }
-            res
+            self.find_run(n, step)
         } else if n <= self.int_pages && self.int_pages - n >= r {
             let max_start = self.int_pages - n;
             let mut i = max_start - (max_start - r) % step;
@@ -1299,15 +1403,194 @@ impl Ga10xMem {
             }
             return Some(pa);
         }
-        crate::ga10x_gsp::error(
-            self.regs.0,
-            b"kernel-side video memory full (in use, wanted)\0",
-            self.int_used,
-            size,
-            0,
-            0,
-        );
+        if log_full {
+            crate::ga10x_gsp::error(
+                self.regs.0,
+                b"kernel-side video memory full (in use, wanted)\0",
+                self.int_used,
+                size,
+                0,
+                0,
+            );
+        }
         None
+    }
+
+    /// Bytes of the area not in use (fragmentation aside).
+    pub fn int_free(&self) -> u64 {
+        ((self.int_pages as u64) << 12).saturating_sub(self.int_used)
+    }
+
+    /// Whether every buffer of `sizes` (4 KiB aligned, placed one after another, first fit) has room the way
+    /// [`Self::alloc_ctx`] would place it: with `chunks` in a lent chunk first, and in the area while it keeps
+    /// [`Self::ctx_headroom`] free. Free room alone does not say: a fragmented area with megabytes
+    /// free can still have no run for one context buffer. The caller holds the lock; nothing is left marked.
+    pub fn fits(&mut self, sizes: &[u64], chunks: bool) -> bool {
+        const MAX: usize = 12;
+        // where each placed buffer went: (chunk index or usize::MAX for the area, first page, pages)
+        // written before read, so no zero fill (the kernel object may not call memset)
+        let mut placed = [core::mem::MaybeUninit::<(usize, usize, usize)>::uninit(); MAX];
+        let mut count = 0usize;
+        let mut area_taken = 0u64;
+        let mut ok = !self.map.is_null() && sizes.len() <= MAX;
+        for &size in sizes.iter().take(MAX) {
+            if !ok {
+                break;
+            }
+            let n = (fw::align_up(size.min(1 << 40), 0x1000) >> 12) as usize;
+            if n == 0 {
+                continue;
+            }
+            // as `alloc_ctx`: a lent chunk first, then the area while it keeps its headroom
+            let in_chunk = if chunks {
+                (0..SPILL_SLOTS)
+                    .filter(|&ci| self.spill[ci].base != 0)
+                    .find_map(|ci| self.spill[ci].find_run(n, 1).map(|i| (ci, i)))
+            } else {
+                None
+            };
+            let bytes = (n as u64) << 12;
+            let spot = in_chunk.or_else(|| {
+                let room = self.int_free().saturating_sub(area_taken);
+                (room >= bytes.saturating_add(self.ctx_headroom()))
+                    .then(|| self.find_run(n, 1))
+                    .flatten()
+                    .map(|i| (usize::MAX, i))
+            });
+            match spot {
+                Some((usize::MAX, i)) => {
+                    self.set_bits(i, n, true);
+                    area_taken += bytes;
+                }
+                Some((ci, i)) => self.spill[ci].mark(i, n, true),
+                None => {
+                    ok = false;
+                    continue;
+                }
+            }
+            placed[count].write((spot.map_or(0, |s| s.0), spot.map_or(0, |s| s.1), n));
+            count += 1;
+        }
+        for p in placed[..count].iter() {
+            // SAFETY: entries below `count` were written above.
+            let (where_, i, n) = unsafe { p.assume_init() };
+            if where_ == usize::MAX {
+                self.set_bits(i, n, false);
+            } else {
+                self.spill[where_].mark(i, n, false);
+            }
+        }
+        ok
+    }
+
+    /// Whether to lend another chunk before an allocation that may take buffers of `sizes`: they would not all
+    /// fit in the area and the chunks already lent, and a slot is free.
+    pub fn spill_wanted(&mut self, sizes: &[u64]) -> bool {
+        let lent = self.spill.iter().filter(|c| c.base != 0).count();
+        !self.map.is_null() && !self.zero_fb && lent < SPILL_SLOTS && !self.fits(sizes, true)
+    }
+
+    /// Takes a [`SPILL_CHUNK`] of video memory at `base` (2 MiB aligned, outside the area); false: no free slot
+    /// or a bad base, and the caller keeps it.
+    pub fn spill_add(&mut self, base: u64, token: u64) -> bool {
+        let bad = base == 0
+            || base & 0x1f_ffff != 0
+            || base.checked_add(SPILL_CHUNK).is_none_or(|end| end > self.int_floor && base < self.int_top);
+        let Some(slot) = self.spill.iter_mut().find(|c| c.base == 0).filter(|_| !bad) else {
+            return false;
+        };
+        slot.base = base;
+        slot.token = token;
+        slot.used = 0;
+        clear_words(&mut slot.map);
+        true
+    }
+
+    /// An empty lent chunk to give back (its token) once the area alone, keeping its headroom, has room for every
+    /// buffer of `keep_fitting`.
+    pub fn spill_take_empty(&mut self, keep_fitting: &[u64]) -> Option<u64> {
+        if !self.spill.iter().any(|c| c.base != 0 && c.used == 0) || !self.fits(keep_fitting, false) {
+            return None;
+        }
+        let slot = self.spill.iter_mut().find(|c| c.base != 0 && c.used == 0)?;
+        let token = slot.token;
+        slot.base = 0;
+        slot.token = 0;
+        Some(token)
+    }
+
+    /// Every lent chunk's token, in use or not, emptying the slots: at teardown, when the lender takes back all
+    /// of this GPU's chunks at once.
+    pub fn spill_take_all(&mut self) -> [u64; SPILL_SLOTS] {
+        let mut out = [0u64; SPILL_SLOTS];
+        for (o, c) in out.iter_mut().zip(self.spill.iter_mut()) {
+            if c.base != 0 {
+                *o = c.token;
+                c.base = 0;
+                c.token = 0;
+                c.used = 0;
+            }
+        }
+        self.spill_used = 0;
+        out
+    }
+
+    #[inline(never)]
+    fn spill_alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        if size == 0 || size > SPILL_CHUNK {
+            return None;
+        }
+        let n = (fw::align_up(size, 0x1000) >> 12) as usize;
+        // chunk bases are 2 MiB aligned, so any alignment up to that is an index step
+        let step = (align.max(0x1000).next_power_of_two().min(0x20_0000) >> 12) as usize;
+        for ci in 0..SPILL_SLOTS {
+            if self.spill[ci].base == 0 || SPILL_CHUNK - self.spill[ci].used < (n as u64) << 12 {
+                continue;
+            }
+            let Some(i) = self.spill[ci].find_run(n, step) else { continue };
+            let c = &mut self.spill[ci];
+            c.mark(i, n, true);
+            c.used += (n as u64) << 12;
+            let pa = c.base + ((i as u64) << 12);
+            self.spill_used += (n as u64) << 12;
+            self.spill_peak = self.spill_peak.max(self.spill_used);
+            return Some(pa);
+        }
+        None
+    }
+
+    /// Returns pages of a lent chunk; false: `pa` is in none.
+    fn spill_free(&mut self, pa: u64, size: u64) -> bool {
+        let Some(ci) = self
+            .spill
+            .iter()
+            .position(|c| c.base != 0 && pa >= c.base && pa - c.base < SPILL_CHUNK)
+        else {
+            return false;
+        };
+        let c = &mut self.spill[ci];
+        let start = ((pa - c.base) >> 12) as usize;
+        let n = (size >> 12) as usize;
+        if pa & 0xfff != 0
+            || start + n > SPILL_PAGES
+            || (start..start + n).any(|k| c.map[k / 64] >> (k % 64) & 1 == 0)
+        {
+            crate::ga10x_gsp::error(
+                self.regs.0,
+                b"kernel-side free of lent pages not allocated (pa, size)\0",
+                pa,
+                size,
+                0,
+                0,
+            );
+            return true;
+        }
+        for k in start..start + n {
+            c.map[k / 64] &= !(1 << (k % 64));
+        }
+        c.used -= size;
+        self.spill_used -= size;
+        true
     }
 
     /// After channel retirement, a new owner may immediately zero the same
@@ -1340,6 +1623,9 @@ impl Ga10xMem {
             return;
         }
         let size = fw::align_up(size, 0x1000);
+        if (pa < self.int_floor || pa >= self.int_top) && self.spill_free(pa, size) {
+            return;
+        }
         if pa < self.int_floor || pa + size > self.int_top || pa & 0xfff != 0 {
             crate::ga10x_gsp::error(
                 self.regs.0,
@@ -3157,6 +3443,130 @@ mod tests {
             assert_eq!(ok, fail_at == expected.len());
             assert_eq!(i, (fail_at + 1).min(expected.len()));
         }
+    }
+
+    unsafe extern "C" {
+        /// The kernel-unit fixture's register window on or off (`tests/kernel-unit`).
+        fn fixture_gsp_regs(on: bool);
+    }
+
+    /// A 64 KiB area at 16 MiB (16 pages, one bitmap word, 8 KiB headroom) with nothing lent.
+    fn small_area() -> Ga10xMem {
+        // SAFETY: an all-zero Ga10xMem is valid (no area, no chunks); the fields the tests use are set here.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.map = crate::ga10x_gsp::alloc_zeroed(8).cast();
+        assert!(!mem.map.is_null());
+        mem.int_floor = 16 << 20;
+        mem.int_top = mem.int_floor + 0x1_0000;
+        mem.int_pages = 16;
+        assert_eq!(mem.ctx_headroom(), 0x2000);
+        mem
+    }
+
+    #[test]
+    fn context_buffers_go_to_lent_chunks_first_and_leave_the_area_its_headroom() {
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        let mut mem = small_area();
+        let lent = 1u64 << 30;
+
+        // Nothing lent: the area serves context buffers to its last page, and a chunk is wanted.
+        assert!(mem.spill_wanted(&[1 << 20]));
+        assert_eq!(mem.alloc_ctx(0x2_0000, 0x1000), None);
+        let whole = mem.alloc_ctx(0x1_0000, 0x1000).unwrap();
+        assert_eq!(whole, mem.int_floor);
+        mem.free(whole, 0x1_0000);
+        // Chunks must be 2 MiB aligned and outside the area.
+        assert!(!mem.spill_add(lent + 0x1000, 1));
+        assert!(!mem.spill_add(mem.int_floor - 0x20_0000, 1));
+        assert!(!mem.spill_add(0, 1));
+        assert!(mem.spill_add(lent, 7));
+        assert!(!mem.spill_wanted(&[1 << 20]));
+
+        // With a chunk lent, context buffers go there, zeroed and aligned; everything else stays in the area.
+        let small = mem.alloc_ctx(0x8000, 0x1000).unwrap();
+        assert_eq!(small, lent);
+        let big = mem.alloc_ctx(0x2_0000, 0x1000).unwrap();
+        assert_eq!(big, lent + 0x8000);
+        let aligned = mem.alloc_ctx(0x1000, 0x1_0000).unwrap();
+        assert_eq!(aligned, lent + 0x3_0000);
+        let table = mem.alloc(0x1000, 0x1000).unwrap();
+        assert_eq!(table, mem.int_floor);
+        assert_eq!(mem.spill_used, 0x2_9000);
+        assert_eq!(mem.int_used, 0x1000);
+
+        // A chunk in use is never taken back; freed pages return to it, a double free changes nothing.
+        assert_eq!(mem.spill_take_empty(&[]), None);
+        mem.free(big, 0x2_0000);
+        mem.free(big, 0x2_0000);
+        assert_eq!(mem.spill_used, 0x9000);
+        assert_eq!(mem.alloc_ctx(0x1_0000, 0x1000), Some(lent + 0x8000));
+        mem.free(lent + 0x8000, 0x1_0000);
+        mem.free(aligned, 0x1000);
+        mem.free(small, 0x8000);
+        assert_eq!(mem.spill_used, 0);
+        // Empty: given back only once the area alone holds the buffers and keeps its headroom
+        // (15 pages free: 16 + 2 do not fit, 4 + 2 do).
+        assert_eq!(mem.spill_take_empty(&[0x1_0000]), None);
+        assert_eq!(mem.spill_take_empty(&[0x4000]), Some(7));
+        assert_eq!(mem.spill_take_empty(&[]), None);
+
+        // A full chunk: context buffers take the area only down to its headroom; page tables still get it.
+        assert!(mem.spill_add(lent, 8));
+        assert_eq!(mem.alloc_ctx(SPILL_CHUNK, 0x1000), Some(lent));
+        let a = mem.alloc_ctx(0xc000, 0x1000).unwrap();
+        assert_eq!(a, mem.int_floor + 0x1000);
+        assert_eq!(mem.int_free(), 0x3000);
+        assert_eq!(mem.alloc_ctx(0x2000, 0x1000), None);
+        assert!(mem.alloc(0x2000, 0x1000).is_some());
+
+        // At most SPILL_SLOTS chunks; spill_take_all hands every token back.
+        assert_eq!(mem.spill_take_all()[0], 8);
+        for i in 0..SPILL_SLOTS as u64 {
+            assert!(mem.spill_add(lent + i * SPILL_CHUNK, 100 + i));
+        }
+        assert!(!mem.spill_add(lent + 8 * SPILL_CHUNK, 200));
+        assert!(!mem.spill_wanted(&[u64::MAX]));
+        assert_eq!(mem.alloc_ctx(SPILL_CHUNK, 0x1000), Some(lent));
+        let tokens = mem.spill_take_all();
+        assert_eq!(tokens, core::array::from_fn(|i| 100 + i as u64));
+        assert_eq!(mem.spill_used, 0);
+        mem.fini();
+        // SAFETY: as above.
+        unsafe { fixture_gsp_regs(false) };
+    }
+
+    #[test]
+    fn a_fragmented_area_wants_a_chunk_though_its_free_bytes_would_do() {
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        let mut mem = small_area();
+        // fill the area a page at a time, then free two of every four: 8 pages (32 KiB) free, in runs of two
+        let held: [u64; 16] = core::array::from_fn(|_| mem.alloc(0x1000, 0x1000).unwrap());
+        for (i, &pa) in held.iter().enumerate() {
+            if i % 4 < 2 {
+                mem.free(pa, 0x1000);
+            }
+        }
+        assert_eq!(mem.int_free(), 0x8000);
+        // SAFETY: `map` points at the area's one bitmap word, allocated in `small_area`.
+        let before = unsafe { *mem.map };
+        // three runs of two fit above the two-page headroom; a fourth would eat into it, a four-page run is nowhere
+        assert!(mem.fits(&[0x2000, 0x2000, 0x2000], false));
+        assert!(!mem.fits(&[0x2000; 4], false));
+        assert!(!mem.fits(&[0x4000], false));
+        // SAFETY: as above.
+        assert_eq!(unsafe { *mem.map }, before, "a trial placement leaves nothing marked");
+        assert!(mem.spill_wanted(&[0x4000]));
+        assert!(mem.spill_add(1 << 30, 9));
+        assert!(!mem.spill_wanted(&[0x4000, 0x4000]));
+        assert!(mem.fits(&[0x4000, 0x2000], true));
+        // empty, but the area alone still cannot hold the buffer: kept
+        assert_eq!(mem.spill_take_empty(&[0x4000]), None);
+        assert_eq!(mem.spill_take_empty(&[0x2000]), Some(9));
+        mem.fini();
+        // SAFETY: as above.
+        unsafe { fixture_gsp_regs(false) };
     }
 
     #[test]

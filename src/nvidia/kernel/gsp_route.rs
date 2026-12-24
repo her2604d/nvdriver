@@ -4201,6 +4201,7 @@ pub(crate) fn pre(
                 let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
                 let compute_res = ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
                 node.gpu_nice.record_channel_preempt_result(
+                    m.gpu,
                     client,
                     h_channel,
                     gfx_res,
@@ -4214,6 +4215,7 @@ pub(crate) fn pre(
                     flags, gfxp_mode, cilp_mode,
                 );
                 node.gpu_nice.observe_channel_preempt_ioctl(
+                    m.gpu,
                     client,
                     h_channel,
                     obs_gfx,
@@ -5657,6 +5659,8 @@ pub(crate) fn post(
                     ga10x::each_active(|g| unbind_freed_ctxdmas(g, node, root));
                 }
             }
+            // the free may have emptied a client-heap chunk lent for context buffers (#2489)
+            crate::rmapi_node::spill_after_free(node);
             clear_pre_unmapped_dma();
         }
         0x34 if top.len() >= 28 => {
@@ -7789,6 +7793,14 @@ fn post_alloc(
             let g = ga10x::get(par.gpu)?;
             if !has_mirror_slots(1) {
                 return Some(ST_NO_MEMORY);
+            }
+            // Context buffers of a GR or media object may outgrow the kernel-side area (#2489): lend it client-heap
+            // video memory first, room for two GR context sets.
+            if is_gsp_gr_class(class)
+                || matches!(class, 0x902d | 0xa040 | 0xa140)
+                || is_gsp_media_class(class)
+            {
+                crate::rmapi_node::spill_top_up(node, g, par.gpu, g.ctx_sizes());
             }
             let len = params.len().min(0x400);
             let p = scratch(len);
