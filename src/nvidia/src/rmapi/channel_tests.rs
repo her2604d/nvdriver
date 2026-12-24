@@ -6386,6 +6386,131 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
 }
 
 #[test]
+fn pascal_3d_and_i2m_are_gr_classes() {
+    for class in [
+        channel::CLASS_COMPUTE,
+        channel::CLASS_COMPUTE_MAXWELL_A,
+        channel::CLASS_COMPUTE_MAXWELL_B,
+        channel::CLASS_COMPUTE_PASCAL_A,
+        channel::CLASS_COMPUTE_PASCAL_B,
+        channel::CLASS_3D_VOLTA,
+        channel::CLASS_3D_PASCAL,
+        channel::CLASS_TWOD,
+        channel::CLASS_I2M,
+    ] {
+        assert!(channel::is_gr_class(class), "{class:#x}");
+    }
+    for class in [
+        0xc097u32, // GP100 3D: deliberately not admitted in this slice.
+        0xa197,    // Kepler 3D
+        0xb097,    // Maxwell 3D
+        channel::CLASS_NVDEC_GP104,
+        channel::CLASS_COPY_PASCAL_A,
+        channel::CLASS_CHANNEL_PASCAL,
+        channel::CLASS_GROUP,
+        channel::CLASS_SHARE,
+        0x79,
+    ] {
+        assert!(!channel::is_gr_class(class), "{class:#x}");
+    }
+}
+
+#[test]
+fn gp106_pascal_3d_and_i2m_share_gr_group_lifecycle() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1360_00a1, 0x1c09_10de, 0x1c09_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    facts.swept = true;
+    facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 1 });
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 1)
+            )
+            .0,
+        0
+    );
+    let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
+            .0,
+        0
+    );
+    world.engine.take();
+    let obj_3d = 0x5c00_0060;
+    let obj_i2m = 0x5c00_0061;
+    let obj_compute = 0x5c00_0062;
+    let obj_non_gr = 0x5c00_0063;
+    assert_eq!(world.alloc(CH0, obj_3d, channel::CLASS_3D_PASCAL, &[]).0, 0);
+    assert_eq!(world.alloc(CH0, obj_i2m, channel::CLASS_I2M, &[]).0, 0);
+    assert_eq!(
+        world
+            .alloc(CH0, obj_compute, channel::CLASS_COMPUTE_PASCAL_B, &[0; 16])
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, obj_non_gr, channel::CLASS_NVDEC_GP104, &[0; 12])
+            .0,
+        status::INVALID_CLASS.0
+    );
+
+    let gr_allocs: Vec<bool> = world
+        .engine
+        .take()
+        .into_iter()
+        .filter(|s| s.starts_with("gr-alloc "))
+        .map(|s| s.ends_with("first=1"))
+        .collect();
+    assert_eq!(gr_allocs, vec![true, false, false]);
+
+    let table = &world.node.classes.channels;
+    for (handle, class) in [
+        (obj_3d, channel::CLASS_3D_PASCAL),
+        (obj_i2m, channel::CLASS_I2M),
+    ] {
+        let object = table.object(world.client, handle).expect("engine object");
+        assert_eq!(
+            (object.class, object.engine_descriptor, object.engine),
+            (class, channel::ENGDESC_GR0, channel::ENGINE_GR0)
+        );
+    }
+    for (handle, class) in [
+        (obj_3d, channel::CLASS_3D_PASCAL),
+        (obj_i2m, channel::CLASS_I2M),
+    ] {
+        let mut query = [0u8; 16];
+        put(&mut query, 0, handle);
+        let (rc, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &query);
+        assert_eq!(
+            (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+            (0, class, class, 1)
+        );
+    }
+
+    assert_eq!(world.free(obj_3d), 0);
+    assert_eq!(world.free(obj_i2m), 0);
+    assert_eq!(world.free(obj_compute), 0);
+    let gr_frees: Vec<bool> = world
+        .engine
+        .take()
+        .into_iter()
+        .filter(|s| s.starts_with("gr-free "))
+        .map(|s| s.ends_with("last=1"))
+        .collect();
+    assert_eq!(gr_frees, vec![false, false, true]);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
 fn gv11b_sysmem_userd_channel_lifecycle_succeeds() {
     let mut gpu = gv11b();
     gpu.card.fb_size = 0;

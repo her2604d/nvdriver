@@ -19529,6 +19529,105 @@ mod pr10_tests {
     }
 
     #[test]
+    fn gp106_pre_gsp_pascal_3d_and_i2m_classes_allocate_under_a_pascal_channel() {
+        use crate::rmapi::channel::{self, CHANNEL_PARAMS};
+        use crate::rmapi::channel_tests::RecordingEngine;
+
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        let mut facts = GpuFacts::new(0x1360_00a1, 0x1c09_10de, 0x1c09_10de, 0xa1);
+        facts.swept = true;
+        facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 1 });
+        gpu.facts = Some(facts);
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(2, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = RecordingEngine::default();
+        eng.dummy = Some(0x7_fdf6_4000);
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0; // device default VA space
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                cl,
+                0x10,
+                CLASS_DEVICE,
+                &mut dev_p
+            ),
+            0
+        );
+        let mut ch_p = [0u8; CHANNEL_PARAMS];
+        ch_p[8..16].copy_from_slice(&0x2_0040_0000u64.to_le_bytes());
+        ch_p[16..20].copy_from_slice(&0x400u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x10,
+                0x5001,
+                channel::CLASS_CHANNEL_PASCAL,
+                &mut ch_p
+            ),
+            0,
+            "0xc06f Pascal channel on GP106"
+        );
+        for (handle, class) in [
+            (0x6001u32, channel::CLASS_3D_PASCAL),
+            (0x6002u32, channel::CLASS_I2M),
+        ] {
+            let mut obj_p = [0u8; 16];
+            assert_eq!(
+                alloc_with(
+                    &mut node, &mut os, &mut eng, who, cl, 0x5001, handle, class, &mut obj_p
+                ),
+                0,
+                "class {class:#x}"
+            );
+            let object = node
+                .classes
+                .channels
+                .object(cl, handle)
+                .expect("engine object");
+            assert_eq!(
+                (object.class, object.engine_descriptor, object.engine),
+                (class, channel::ENGDESC_GR0, channel::ENGINE_GR0)
+            );
+        }
+        let gr_allocs: Vec<bool> = eng
+            .take()
+            .into_iter()
+            .filter(|s| s.starts_with("gr-alloc "))
+            .map(|s| s.ends_with("first=1"))
+            .collect();
+        assert_eq!(gr_allocs, vec![true, false]);
+        // Existing refusal of a non-GR class on GP106 stays unchanged.
+        let mut bad_p = [0u8; 12];
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x5001,
+                0x6003,
+                channel::CLASS_NVDEC_GP104,
+                &mut bad_p
+            ),
+            status::INVALID_CLASS.0
+        );
+    }
+
+    #[test]
     fn r3_unconfirmed_exact_remap_retires_live_record_and_wildcard_unmap_frees_va_table() {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1081u32;
