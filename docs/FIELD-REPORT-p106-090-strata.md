@@ -42,7 +42,7 @@ this card has no CUDA context (`cuCtxCreate` 999, #1593), so nothing here is a `
 | Check (all inside the namespace) | Result |
 |---|---|
 | `nvidia-smi -L` | `GPU 0: NVIDIA P106-090` (UUID redacted) — **works in the namespace** |
-| `nvidia-smi --query-gpu=index,name,uuid,memory.total,driver_version,compute_cap` | `0, NVIDIA P106-090, …, 6144 MiB, 580.196.11, 6.1` |
+| `nvidia-smi --query-gpu=index,name,uuid,memory.total,driver_version,compute_cap --format=csv,noheader` | `0, NVIDIA P106-090, …, 6144 MiB, 580.196.11, 6.1` |
 | CUDA bench (`--runs 1`) | context create/destroy ok; D2D **79.243 GB/s**, memset **173.807 GB/s** (one run; 156 on other runs), FMA **2.02 TFLOP/s**, `total_mib=6068` |
 | Parity suite (82 keys) | 30 `true`; all digests equal to stock; `cuDeviceProp` = stock (see below); `false` only for the optional cuBLAS/cuFFT/cuRAND/cuBLASLt/NVRTC/cuSPARSE/cuSOLVER keys whose libraries are absent on the host, plus the informational `uvm_advise_prefetch_skipped` / `ipc_unsupported` keys |
 | hwmon during the run | `gpc_clock_mhz 1873`, `mem_clock_mhz 4006`, `in0 1062 mV`, 38.7 W in a request → 71.7 W after two, 40 °C |
@@ -89,7 +89,7 @@ using ~7.6 cores), so it is not a valid baseline for the `nvidia_rs` run above, 
 the desktop stopped. **No driver claim is made from these Strata tok/s**; the fair A/B
 (stock 1 card, desktop stopped) is still to be run.
 
-## Multi-card: 2 and 3 cards hang in bring-up (not in Strata)
+## Multi-card: launch stalls with 2 and 3 cards
 
 - **3 cards** (`pci_target=01,02,04`; roles helper/helper/main): namespace `nvidia-smi` query and
   telemetry work; engine start stops after its `memory guard` log line (never reaches the layer
@@ -133,5 +133,5 @@ the desktop stopped. **No driver claim is made from these Strata tok/s**; the fa
 
 Artifacts (logs, JSON, hwmon samples) are kept locally; no host-identifying content is included
 above. Related upstream threads: #1593 (P106-090 CUDA on master), #2037/#1754 (pre-GSP Pascal
-fault/RC recovery), #2476 (VRAM reserve), #1930 (PCIe Gen2 unlock), #7466 (pinned-arena limits);
+fault/RC recovery), #2476 (VRAM reserve), #1930 (PCIe Gen2 unlock);
 stack PRs: #1483, `tillo88/nvdriver#5`.

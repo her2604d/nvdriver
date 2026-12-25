@@ -54,8 +54,8 @@ along the way. Host identifiers redacted.
 Strata engine 0.1.89 (Qwen4-35B-A3B Compact, 128K context, int8 KV, MTP, CPU vision) served on `nvidia_rs`
 through the namespace launcher, single card: `nvidia-smi` in the namespace, CUDA parity (digests and attributes
 equal to stock), 11.34 GiB of pinned host memory, CUDA graphs and 13.6–15.3 tok/s decode. Two and three cards in
-one instance hang in bring-up: the CUDA index-0 card takes a PMGR `GET_STATUS` timeout (`0x65`), and stopping
-after that leaves the card in `GP107 retirement failed` until reboot.
+one instance hang in bring-up: the CUDA index-0 card takes a PMGR `GET_STATUS` timeout (`0x65`) in both runs.
+In the two-card run, stopping the workload also produced `GP107 retirement failed` and required a reboot.
 
 ## GeForce RTX 2060 Mobile (TU106M, 6 GiB, 256 MiB BAR1), bare-metal hybrid Optimus laptop, Omarchy kernel 7.3.10 (`580.178.04` GSP-RM) — [full report](FIELD-REPORT-rtx2060m-tu106m-optimus.md)
 
