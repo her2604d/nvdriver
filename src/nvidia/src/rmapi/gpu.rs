@@ -3100,9 +3100,9 @@ pub struct GpuFacts {
     /// The active GPCs, from the last good read of `0x22430` and `0x21c1c`. Unlike `gr_fs` it does not need
     /// the TPC words: the clock tables of the Tesla P40 and P4 use only this mask.
     pub gpc_mask: Option<u32>,
-    /// Pascal: the PES masks the graphics bring-up read and numbered the SMs from
-    /// (`gpu::pascal_sm_order`); `0x2080121b` answers that order. `None` until a Pascal
-    /// runtime publishes them, and on every other chip.
+    /// Pascal: the PES masks the SMs are numbered from (`gpu::pascal_sm_order`); `0x2080120f` and
+    /// `0x2080121b` answer that order. The runtime of a GP100 reads them at activation. `None`
+    /// without a runtime, and on every other chip.
     pub gr_pes: Option<crate::gpu::pascal_sm_order::PesMasks>,
     /// The loaded GV100 runtime has published KernelGraphics static information.
     pub gv100_gr_static_info_loaded: bool,
@@ -14343,8 +14343,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COPY_PASCAL_B
             | channel::CLASS_NVDEC_GM107
             | channel::CLASS_NVENC_GM107
+            | channel::CLASS_NVDEC_GP100
             | channel::CLASS_NVDEC_GP104
             | channel::CLASS_NVDEC
+            | channel::CLASS_NVENC_GP100
             | channel::CLASS_NVENC_GP104
             | channel::CLASS_NVENC => self.engine_object(object, params),
             event::CLASS_OS_EVENT
@@ -17414,8 +17416,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctrl_ext7::CMD_SUBDEV_901A if gpu.is_gv100() => {
                 super::gv100_clock_steps::reply(gpu.vbios_clocks, params)
             }
+            ctrl_ext7::CMD_SUBDEV_901A if is_gp100_recorded_board(gpu) => {
+                super::gv100_clock_steps::reply_p100(params)
+            }
             // `nvidia-smi -ac`: nothing here applies such a clock (stock divergence SD-158).
-            ctrl_ext2::CMD_PERF_E0_E0A6 if gpu.is_gv100() => status::NOT_SUPPORTED,
+            ctrl_ext2::CMD_PERF_E0_E0A6 if gpu.is_gv100() || is_gp100_recorded_board(gpu) => {
+                status::NOT_SUPPORTED
+            }
             // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())

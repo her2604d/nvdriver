@@ -2264,18 +2264,22 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/server.rs` (`Server::share_callback`, comment `stock divergence SD-115`).
 - **Status:** open.
 
-### SD-117: GM107, GP102, GP106, GP107 and GP108 list some classes that their stock list does not have
+### SD-117: GM107, GP100, GP102, GP106, GP107 and GP108 list some classes that their stock list does not have
 - **Stock:** lists `0xa0e0` and `0xa0e1` on these chips, and `0xc0e1` on GP102 too (`_nv030504rm`, `_nv030505rm`,
-  `_nv030506rm`). `0xc3e0` and `0xc3e1` are only in the tables of later chips. GM107 has none of these five
-  (`_nv030499rm`). It lists the channel classes `0xa06f` and `0xa16f`, and with a display `0x9470`, `0x9471`, `0x947d`,
-  `0x917a`, `0x917b`, `0x917e` and `0x927c`.
-- **nvdriver:** the four Pascal chips list `0xc3e0` and `0xc3e1` in the places of `0xa0e0` and `0xa0e1`, and leave out
-  `0xc0e1`. All other classes in the list are those of stock. `0xa083` is not listed either: stock's PreInit
+  `_nv030506rm`), and `0xa0e0`, `0xa0e1`, `0xc0e0` and `0xc0e1` on GP100 (recorded on two Tesla P100). `0xc3e0` and
+  `0xc3e1` are only in the tables of later chips. GM107 has none of these six (`_nv030499rm`). It lists the channel
+  classes `0xa06f` and `0xa16f`, and with a display `0x9470`, `0x9471`, `0x947d`, `0x917a`, `0x917b`, `0x917e` and
+  `0x927c`.
+- **nvdriver:** these five Pascal chips list `0xc3e0` and `0xc3e1` in the places of `0xa0e0` and `0xa0e1`, and leave out
+  `0xc0e0` and `0xc0e1`. All other classes in the list are those of stock; for a GP100 with a display engine the display
+  classes are not known, and it lists GV100's. `0xa083` is not listed either: stock's PreInit
   deletes it on boards without virtual heads (`_nv030928rm`). GP104 has the stock list, also for these classes. GM107 lists
   `0xc3e0` and `0xc3e1` too, `0xb06f` as the only channel class, and of the display classes only `0x73`. A Tesla M10 lists `0xa083`;
   whether stock lists it there is not settled.
 - **Why:** NVML picks its ECC code from the class list and takes the first of `0xc3e0`/`0xc3e1`, `0xc0e0`/`0xc0e1` and
-  `0xa0e0`/`0xa0e1` that it finds (580.178.04 `libnvidia-ml.so`, disassembly). Our allocator accepts only the first pair.
+  `0xa0e0`/`0xa0e1` that it finds (580.178.04 `libnvidia-ml.so`, disassembly). Our allocator accepts only the first pair,
+  and `0xc0e1` alone of the second. With stock's list NVML would take the second pair on GP100: `0xc0e0` cannot be made,
+  and with ECC on `0xc0e10101` is refused (SD-148), while `0xc3e10101` answers with the live DRAM counts.
   After these NVML takes `0x90e0`/`0x90e1`, which stock GM107 has; ours accepts them, but not their counter controls.
   CUDA takes the channel class from the list, and our allocator has no `0xa06f` or `0xa16f`. The display classes would
   be accepted without display hardware behind them.
@@ -2284,7 +2288,7 @@ a new entry starts at SD-26.
   are missing where another GP10x shows them, or a client finds no display or no known channel class on a GM107.
 - **Code:** `src/nvidia/src/rmapi/providers/class_db.rs` (`listed_ecc_class`, `map_class_for_arch`),
   `src/nvidia/src/rmapi/gpu.rs` (`lists_displayless_class`).
-- **Status:** open, until the allocator has the stock classes.
+- **Status:** open, until the allocator has the stock classes and, for GP100, `0xc0e10101` answers with ECC on.
 
 ## Failed teardown
 
@@ -2589,7 +2593,7 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
 - **Status:** open.
 
-### SD-248: the utilisation samples of Maxwell and Pascal are the driver's own readings, about five per second
+### SD-254: the utilisation samples of Maxwell and Pascal are the driver's own readings, about five per second
 
 - **Stock:** `0x20802096` returns a ring of 72 samples. A sample has a time in ns and, for each of FB, GR, NVENC, NVDEC,
   NVJPG and NVOFA, the share of time that the engine was busy, the scale of a vGPU and the process on it
@@ -2606,7 +2610,7 @@ a new entry starts at SD-26.
 - **Why:** the readings exist, and the tools that ask for samples get the numbers of the plain query.
 - **Stock's likely reason:** guess: a sample per process needs the PMU's own sampling.
 - **Suspect it when:** the samples of one GPU show no process, no video engine, or a memory share of 0 under load.
-- **Code:** `src/nvidia/src/rmapi/util_log.rs` (`UtilLog`, comment `stock divergence SD-248`),
+- **Code:** `src/nvidia/src/rmapi/util_log.rs` (`UtilLog`, comment `stock divergence SD-254`),
   `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
 - **Status:** open.
 
@@ -2923,20 +2927,23 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/rmapi_node.rs`, `CMD_PERF_GET_CAPS` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 
-### SD-158: the clock steps of GV100 are fixed values, and an application clock is refused
+### SD-158: the clock steps of GV100 and of a Tesla P100 are fixed values, and an application clock is refused
 - **Stock:** `_nv057526rm` (`0x2080901a`) takes the top clock of each domain from the clock programs of the VBIOS
   (`_nv012515rm`, `_nv012729rm`). `_nv058556rm` (`0x2080e0a6`) sets the clocks of a virtual P-state, which
   `nvidia-smi -ac` and `-rac` use.
 - **nvdriver:** on GV100 the top is 1912 MHz for GPC, and 95, 93 and 90 % of it for XBAR, SYS and NVD. Only the memory
   clock comes from the VBIOS of the board, with the factory offset if the VBIOS has one. Without VBIOS clocks the
   answer is `NOT_SUPPORTED`. The domain at position 8 has steps on a Titan V (1, 2 and 3), but gets `NOT_SUPPORTED` on
-  every board. `0x2080e0a6` always gives `NOT_SUPPORTED`.
+  every board. On a Tesla P100 PCIe 16 GB (`10de:15f8`) only position 0 (GPC2CLK, twice the GPC clock) has steps, the
+  150 that stock gave, up to 3822 MHz; the other positions and the other GP100 boards get `NOT_SUPPORTED`.
+  `0x2080e0a6` always gives `NOT_SUPPORTED` on GV100 and on this P100.
 - **Why:** all nine GV100 images that we have (V100, Titan V, Quadro GV100) hold the same four values. `0x20809019`
   gives the clock domains of a V100 on every GV100 board, so position 8 has the V100 answer too. No program was found
-  that asks for it. Nothing in nvdriver applies an application clock, so OK would be false.
+  that asks for it. The P100 steps were recorded on two boards, with the same answer; only position 0 was asked for.
+  Nothing in nvdriver applies an application clock, so OK would be false.
 - **Stock's likely reason:** not applicable.
-- **Suspect it when:** `nvidia-smi -q -d SUPPORTED_CLOCKS` differs from stock on a GV100 board with other clock
-  programs, or `nvidia-smi -ac` or `-rac` says that this is not supported on a V100.
+- **Suspect it when:** `nvidia-smi -q -d SUPPORTED_CLOCKS` differs from stock on a GV100 board or a P100 with
+  other clock programs, or `nvidia-smi -ac` or `-rac` says that this is not supported on a V100 or a P100.
 - **Code:** `src/nvidia/src/rmapi/gv100_clock_steps.rs`, `CMD_PERF_E0_E0A6` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 
