@@ -5,7 +5,7 @@ use core::{
     ffi::c_void,
     mem,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
@@ -7291,6 +7291,7 @@ mod pm_tests {
 #[cfg(test)]
 mod gen2_retention_tests {
     use super::*;
+    use core::sync::atomic::AtomicUsize;
 
     // These tests share the module-lifetime retention table and the GETS/PUTS counters;
     // serialize them so one test's reservation/release cannot race another's asserts.
