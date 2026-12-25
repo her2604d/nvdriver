@@ -535,9 +535,15 @@ static int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t 
 }
 /* only for a pageable UVM_MIGRATE, which this fixture's ioctl never defers */
 static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size, bool to_gpu,
-                                     u64 serial)
+                                     bool have_gpu_target, u32 gpu_id, u64 gpu_va_space, u64 serial)
 {
-    (void)handle; (void)buf; (void)size; (void)to_gpu; (void)serial;
+    (void)handle; (void)buf; (void)size; (void)to_gpu; (void)have_gpu_target; (void)gpu_id;
+    (void)gpu_va_space; (void)serial;
+    abort();
+}
+static bool nv_rs_uvm_hmm_migrate_target(void *file, u32 *gpu_id, u64 *gpu_va_space)
+{
+    (void)file; (void)gpu_id; (void)gpu_va_space;
     abort();
 }
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *handle, const u8 *buf, size_t size)

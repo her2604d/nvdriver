@@ -4720,6 +4720,10 @@ fn release_semaphore(
 }
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
+/// HMM H4f-2: the GPU a deferred pageable `UVM_MIGRATE` goes to, published by [`nv_rs_uvm_file_ioctl`] with its
+/// `PAGEABLE_MIGRATE_GPU` return and read by [`nv_rs_uvm_hmm_migrate_target`] under `nv_rs_uvm_lock`: the file that
+/// deferred it, the GPU id and its VA space token. `None` otherwise.
+static mut PAGEABLE_MIGRATE_TARGET: Option<(usize, u32, u64)> = None;
 /// Global UVM parent indices and which of their GPUs have `/proc/driver/nvidia-uvm` entries,
 /// protected by `nv_rs_uvm_lock`. Changed by [`retain_parent_slot`] and [`release_parent_slot`].
 static mut PARENT_GPU_SLOTS: GpuSlots = GpuSlots::new();
@@ -5119,8 +5123,9 @@ struct KernelUvmBackend {
     diagnostic: ExternalMapDiagnostic,
     last_map_cached_sysmem: bool,
     releasing_file: bool,
-    /// [`Backend::defer_pageable_migrate`]: whether the migration goes to a GPU.
-    pageable_migrate: Option<bool>,
+    /// [`Backend::defer_pageable_migrate`]: the GPU destination (`gpu_id`, GPU VA space token) when the migration
+    /// goes to one, `None` for the CPU; `Some` once the ioctl deferred a pageable `UVM_MIGRATE`.
+    pageable_migrate: Option<Option<(u32, u64)>>,
 }
 
 impl KernelUvmBackend {
@@ -6472,8 +6477,14 @@ impl Backend for KernelUvmBackend {
         Ok(close_eager_range(owner, start, end))
     }
 
-    fn defer_pageable_migrate(&mut self, to_gpu: bool) {
-        self.pageable_migrate = Some(to_gpu);
+    fn defer_pageable_migrate(&mut self, gpu: Option<(u8, u64)>) {
+        // `gpu`'s id is `GpuProperties::id` (the device minor), while the HMM kernel side (H4c/H4f-2) names a GPU by
+        // its RM id (what the page trees and device memory use); a GPU that went meanwhile leaves the CPU destination.
+        self.pageable_migrate = Some(gpu.and_then(|(minor, va_space)| {
+            // SAFETY: the ioctl holds the RM API node lock and `nv_rs_uvm_lock` for the whole deferral.
+            let gpu_id = unsafe { rmapi_node::gpu_id_of_minor(minor) }?;
+            Some((gpu_id, va_space))
+        }));
     }
 
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
@@ -8698,6 +8709,8 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         };
         let mut backend = KernelUvmBackend::default();
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        // a target an earlier call left unread never answers for this one
+        *ptr::addr_of_mut!(PAGEABLE_MIGRATE_TARGET) = None;
         // Safe on the pass without the RM node lock too: the profile and the module parameters are set
         // before `/dev/nvidia-uvm` exists, and each file's negotiated major is latched before its open
         // returns (`nv_rs_uvm_file_init`, under the RM node lock); nothing changes them afterwards. Whether a
@@ -8747,10 +8760,48 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         ptr::write(diagnostic, backend.diagnostic);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         match backend.pageable_migrate {
-            Some(true) if rc == 0 => PAGEABLE_MIGRATE_GPU,
-            Some(false) if rc == 0 => PAGEABLE_MIGRATE_CPU,
+            Some(Some((gpu_id, va_space))) if rc == 0 => {
+                // HMM H4f-2: the C side reads the GPU destination through [`nv_rs_uvm_hmm_migrate_target`] before
+                // `nv_rs_uvm_lock` goes.
+                *ptr::addr_of_mut!(PAGEABLE_MIGRATE_TARGET) =
+                    Some((file as usize, gpu_id, va_space));
+                PAGEABLE_MIGRATE_GPU
+            }
+            Some(None) if rc == 0 => PAGEABLE_MIGRATE_CPU,
             _ => rc,
         }
+    }
+}
+
+/// HMM H4f-2: the GPU a deferred pageable `UVM_MIGRATE` of `file` goes to — its id and its GPU VA space token —
+/// read by the C side under `nv_rs_uvm_lock` right after [`nv_rs_uvm_file_ioctl`] returned
+/// `PAGEABLE_MIGRATE_GPU`; `false` when the last ioctl deferred no migration to a GPU of `file`.
+///
+/// # Safety
+/// `file` was initialized and stays open; the caller holds `nv_rs_uvm_lock`, which guards the static; `gpu_id` and
+/// `va_space` are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_migrate_target(
+    file: *mut UvmFile,
+    gpu_id: *mut u32,
+    va_space: *mut u64,
+) -> bool {
+    if file.is_null() || gpu_id.is_null() || va_space.is_null() {
+        return false;
+    }
+    // SAFETY: the caller holds `nv_rs_uvm_lock` (`# Safety`), which guards the published target.
+    let target = unsafe { *ptr::addr_of_mut!(PAGEABLE_MIGRATE_TARGET) };
+    unsafe { *ptr::addr_of_mut!(PAGEABLE_MIGRATE_TARGET) = None; };
+    match target {
+        Some((owner, id, token)) if owner == file as usize => {
+            // SAFETY: the caller passes writable out pointers (`# Safety`).
+            unsafe {
+                ptr::write(gpu_id, id);
+                ptr::write(va_space, token);
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -24908,6 +24959,29 @@ mod tests {
                     }
                 });
             });
+        }
+    }
+
+    /// HMM H4f-2: the GPU target a deferred pageable `UVM_MIGRATE` publishes is read once under `nv_rs_uvm_lock`
+    /// by the file that deferred it (GPU 0 included), and another file gets nothing.
+    #[test]
+    fn a_pageable_migrate_target_is_read_once_by_its_file() {
+        let mut owner_mem = core::mem::MaybeUninit::<UvmFile>::uninit();
+        let mut other_mem = core::mem::MaybeUninit::<UvmFile>::uninit();
+        let owner = owner_mem.as_mut_ptr();
+        let other = other_mem.as_mut_ptr();
+        let mut gpu_id = 9u32;
+        let mut va_space = 9u64;
+        // SAFETY: only this test publishes the target, no other thread runs an ioctl that would; the files are never
+        // dereferenced by `nv_rs_uvm_hmm_migrate_target`, which only compares their addresses.
+        unsafe {
+            *ptr::addr_of_mut!(PAGEABLE_MIGRATE_TARGET) = Some((owner as usize, 0, 0x101));
+            assert!(!nv_rs_uvm_hmm_migrate_target(other, &mut gpu_id, &mut va_space));
+            assert_eq!((gpu_id, va_space), (9, 9));
+            *ptr::addr_of_mut!(PAGEABLE_MIGRATE_TARGET) = Some((owner as usize, 0, 0x101));
+            assert!(nv_rs_uvm_hmm_migrate_target(owner, &mut gpu_id, &mut va_space));
+            assert_eq!((gpu_id, va_space), (0, 0x101));
+            assert!(!nv_rs_uvm_hmm_migrate_target(owner, &mut gpu_id, &mut va_space));
         }
     }
 }

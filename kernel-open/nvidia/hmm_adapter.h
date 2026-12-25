@@ -49,12 +49,6 @@ bool nv_rs_hmm_vma_range_valid(struct mm_struct *mm, u64 start, u64 length);
  * -EFAULT. Caller holds the mmap_lock for read and none of the driver's locks: a migrate_to_ram takes them. */
 int nv_rs_hmm_make_resident_cpu(struct mm_struct *mm, u64 start, u64 length);
 
-/* The VMA half of hmm_va_block_find_create's refusal (uvm_hmm_vma_is_valid, uvm_hmm.c:573-589 [OGKM 615]) over
- * [start, start + length) without populating a page: -EFAULT at the first address nv_rs_hmm_make_resident_cpu would
- * refuse, else 0. For a GPU destination whose pages move at their GPU fault (stock divergence SD-172). Caller holds
- * the mmap_lock for read. */
-int nv_rs_hmm_vma_eligible_range(struct mm_struct *mm, u64 start, u64 length);
-
 /* hmm_make_resident_cpu's hmm_range_fault (uvm_hmm.c:2479-2541) over npages pages from start, write access when
  * write: pfns[] receives the HMM pfns, *seq the notifier sequence to check with nv_rs_hmm_read_retry before the pages
  * are used. -EBUSY means a concurrent invalidation: retry. Caller holds the mmap_lock for read. */

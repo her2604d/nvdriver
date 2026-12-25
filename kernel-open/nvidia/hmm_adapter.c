@@ -264,11 +264,6 @@ int nv_rs_hmm_make_resident_cpu(struct mm_struct *mm, u64 start, u64 length)
     return nv_rs_hmm_vma_walk(mm, start, length, true);
 }
 
-int nv_rs_hmm_vma_eligible_range(struct mm_struct *mm, u64 start, u64 length)
-{
-    return nv_rs_hmm_vma_walk(mm, start, length, false);
-}
-
 int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *notifier, u64 start, u64 npages, bool write, u64 *pfns,
                           unsigned long *seq)
 {
@@ -391,11 +386,6 @@ int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *vm_start, u64 *vm_e
 }
 
 int nv_rs_hmm_make_resident_cpu(struct mm_struct *mm, u64 start, u64 length)
-{
-    return -EOPNOTSUPP;
-}
-
-int nv_rs_hmm_vma_eligible_range(struct mm_struct *mm, u64 start, u64 length)
 {
     return -EOPNOTSUPP;
 }

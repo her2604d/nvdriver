@@ -3452,8 +3452,14 @@ static int nv_rs_uvm_file_tools_copy(void *st, u32 cmd, u8 *buf, size_t sz) {{
     (void)st; (void)cmd; (void)buf; (void)sz; return 0;
 }}
 /* only for a pageable UVM_MIGRATE, which the mock ioctl never defers */
-static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz, bool to_gpu, u64 serial) {{
-    (void)h; (void)buf; (void)sz; (void)to_gpu; (void)serial;
+static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz, bool to_gpu,
+                                     bool have_gpu_target, u32 gpu_id, u64 gpu_va_space, u64 serial) {{
+    (void)h; (void)buf; (void)sz; (void)to_gpu; (void)have_gpu_target; (void)gpu_id; (void)gpu_va_space;
+    (void)serial;
+    abort();
+}}
+static bool nv_rs_uvm_hmm_migrate_target(void *file, u32 *gpu_id, u64 *gpu_va_space) {{
+    (void)file; (void)gpu_id; (void)gpu_va_space;
     abort();
 }}
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *h, const u8 *buf, size_t sz) {{
@@ -8439,6 +8445,37 @@ int main(void) {{
             probe_under_lock_errors(unrelated_drop_alias_ctrl),
             [],
             "aliased `GuardDrop` on unrelated types, braced local shadowing structs, or nested unrelated `use` rebinds must not false-positive",
+        )
+
+    def test_pageable_migrate_target_is_read_under_locks_and_work_runs_after_them(self):
+        uvm_c = without_comments(
+            (ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8"),
+            nested_block_comments=False,
+        )
+        body = c_body(uvm_c, "nv_rs_uvm_ioctl")
+        last_uvm_unlock = list(re.finditer(r"\bmutex_unlock\s*\(\s*&nv_rs_uvm_lock\s*\)", body))[-1]
+        last_rm_unlock = list(re.finditer(r"\bnv_rs_rmapi_node_unlock\s*\(\s*\)", body))[-1]
+        for name in ("nv_rs_uvm_hmm_migrate_serial", "nv_rs_uvm_hmm_migrate_target"):
+            calls = list(re.finditer(rf"\b{name}\s*\(", body))
+            self.assertTrue(calls, f"{name} must be called by nv_rs_uvm_ioctl")
+            self.assertLess(
+                calls[0].start(),
+                last_uvm_unlock.start(),
+                f"{name} must run while nv_rs_uvm_lock is still held",
+            )
+            self.assertLess(
+                calls[0].start(),
+                last_rm_unlock.start(),
+                f"{name} must run while the RM API node lock is still held",
+            )
+        api = list(re.finditer(r"\bnv_rs_uvm_hmm_migrate_api\s*\(", body))
+        self.assertTrue(api)
+        self.assertGreater(api[0].start(), last_uvm_unlock.end())
+        self.assertGreater(api[0].start(), last_rm_unlock.end())
+        self.assertRegex(
+            body,
+            r"(?s)\bnv_rs_uvm_hmm_migrate_api\s*\([^;]*\bhave_migrate_target\b",
+            "the API must get the target-valid flag, not gpu id 0 as absence",
         )
 
 
