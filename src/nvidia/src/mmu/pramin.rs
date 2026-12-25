@@ -30,6 +30,15 @@ impl Window {
     pub fn recovery_required(&self) -> bool {
         self.restore.is_some()
     }
+    pub fn pending_restore(&self) -> Option<u64> {
+        self.restore
+    }
+    pub fn set_pending_restore(&mut self, base: Option<u64>) {
+        self.restore = base;
+        if base.is_some() {
+            self.cached_base = 0;
+        }
+    }
     /// Refresh from an actual serialized1700 read before another owner uses
     /// this software cache. Non-VID windows are refused, never repurposed as an
     /// unowned SYS mapping. Pending recovery must be completed first.
@@ -316,5 +325,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pending_restore_import_clears_cache_and_recovers_before_access() {
+        let mut io = io();
+        let mut window = Window::new();
+        assert_eq!(window.base(&mut io).unwrap(), 0x20_0000);
+        assert_eq!(window.pending_restore(), None);
+
+        window.set_pending_restore(Some(0x5678_0000));
+        assert!(window.recovery_required());
+        assert_eq!(window.pending_restore(), Some(0x5678_0000));
+        assert_eq!(window.base(&mut io), Err(Error::Busy));
+        assert_eq!(window.observe_window(0x0000_1234), Err(Error::Busy));
+
+        window.recover(&mut io).unwrap();
+        assert!(!window.recovery_required());
+        assert_eq!(window.pending_restore(), None);
+        assert_eq!(io.raw & 0x00ff_ffff, 0x0000_5678);
+        assert_eq!(window.base(&mut io).unwrap(), 0x5678_0000);
     }
 }

@@ -106,6 +106,8 @@ clock_gating_oracle() {
 optional_step gpu_clock_gating_gv100 clock_gating_oracle 0x23
 optional_step gpu_clock_gating_gm200 clock_gating_oracle 0x1a
 step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
+step generation_contributor_map python3 -B tools/generate_generation_guide.py --check
+step test_generation_contributor_map python3 -B tests/offline/test_generation_contributor_map.py
 step generation_integration env NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 step generation_readiness python3 tools/verify_generation_readiness.py
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
@@ -134,7 +136,7 @@ step desktop_smoke_args python3 tests/vm/test_desktop_smoke_args.py
 step desktop_crc python3 tests/vm/test_desktop_crc.py
 step desktop_gl_probe_gate python3 tests/offline/test_verify_desktop_gl_probe.py
 step desktop_acceptance_script python3 tests/offline/test_verify_desktop_acceptance.py
-for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
+for t in device_software entry_gate software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_unit sh tools/test_kernel_unit.sh
 step test_kernel_make_flags python3 tests/offline/test_kernel_make_flags.py

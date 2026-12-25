@@ -11,6 +11,7 @@
 #include <linux/magic.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/pci.h>
 #include <linux/sched.h>
@@ -50,6 +51,19 @@ static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees, and each cancel the UVM R620 servicer issues, with one representative fault for a cancel that covers several (default: 0)");
 
+/* Off by default, as stock: on, failures stock RM only logs stop the GMCAPI boot or transport at their cause. */
+static bool gsp_strict;
+module_param(gsp_strict, bool, 0444);
+MODULE_PARM_DESC(gsp_strict,
+                 "GMCAPI GSP-RM: fail where stock only logs: an OOMRPT region that cannot be set up fails the boot "
+                 "(default: 0, as stock)");
+
+bool nv_rs_gsp_strict_enabled(void);
+bool nv_rs_gsp_strict_enabled(void)
+{
+    return gsp_strict;
+}
+
 static char *ga10x_gsp_rm = "580";
 module_param(ga10x_gsp_rm, charp, 0444);
 MODULE_PARM_DESC(ga10x_gsp_rm, "GA10x path: GSP-RM release to boot. 580 (580.178.04, default); a release with a "
@@ -67,6 +81,22 @@ bool nv_rs_uvm_kchan_enabled(void);
 bool nv_rs_uvm_kchan_enabled(void)
 {
     return uvm_kchan;
+}
+
+/* The UVM kernel channel's producer mutex (uvm_kchan.rs): held for each push's submit and wait, and while a channel's
+ * push port is published or withdrawn. A leaf: nothing holding it takes another lock that may wait. */
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex);
+
+void nv_rs_uvm_kchan_lock(void);
+void nv_rs_uvm_kchan_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_kchan_mutex);
+}
+
+void nv_rs_uvm_kchan_unlock(void);
+void nv_rs_uvm_kchan_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_kchan_mutex);
 }
 
 bool nv_rs_ga10x_gsp_enabled(void);

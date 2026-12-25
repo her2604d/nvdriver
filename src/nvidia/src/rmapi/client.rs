@@ -17,6 +17,7 @@
 //! | 0x136 | `_nv019698rm` | [`fabric_status`] |
 //! | 0x216 | `_nv019619rm` -> `_nv031389rm` | [`detach_ids`] |
 //! | 0x27b | `_nv019630rm` | [`memop_enable`] |
+//! | 0x274 | `cliresCtrlCmdGpuGetUuidInfo_IMPL` | [`gpu_uuid_info`] |
 //!
 //! The handlers read the GPU manager's probed table, its attached-GPU table and a few
 //! fields of each attached GPU object; [`SystemView`] supplies exactly those inputs.
@@ -39,8 +40,16 @@ pub const CMD_SYSTEM_CPU_INFO: u32 = 0x102;
 pub const CMD_P2P_GET_CAPS_V2: u32 = 0x127;
 pub const CMD_P2P_GET_CAPS_V2_EXT: u32 = 0x12b;
 pub const CMD_BUILD_VERSION_V2: u32 = 0x13e;
+/// `NV0000_CTRL_CMD_GPU_GET_UUID_INFO`.
+pub const CMD_GPU_UUID_INFO: u32 = 0x274;
 pub const CMD_FABRIC_STATUS: u32 = 0x136;
 pub const CMD_P2P_CAPS_MATRIX: u32 = 0x13a;
+/// `NV0000_CTRL_CMD_SYSTEM_GET_PRIVILEGED_STATUS` (1 byte).
+pub const CMD_PRIVILEGED_STATUS: u32 = 0x135;
+/// `NV0000_CTRL_CMD_CLIENT_GET_HANDLE_INFO` (16 bytes).
+pub const CMD_CLIENT_GET_HANDLE_INFO: u32 = 0xd02;
+/// `NV0000_CTRL_CMD_CLIENT_GET_CHILD_HANDLE` (12 bytes).
+pub const CMD_CLIENT_GET_CHILD_HANDLE: u32 = 0xd05;
 pub const CMD_FEATURES: u32 = 0x1f0;
 pub const CMD_ATTACHED_IDS: u32 = 0x201;
 pub const CMD_ID_INFO: u32 = 0x202;
@@ -652,8 +661,9 @@ pub struct IdFlags {
     pub mobile: bool,
     /// GPU+0x90f: bit 3 (BOOT_MASTER).
     pub primary: bool,
-    /// `_nv030277rm(gpu)` is 1 or 2: bit 4. The bit has no public name; the original set
-    /// it for every V100 of the capture.
+    /// `_nv030277rm(gpu)` is 1 or 2 (a Quadro that is not an NVS): bit 4. The bit has no public
+    /// name; the original set it for every V100 of the capture. `GpuTable::attached` sets it
+    /// from [`super::brand_caps::QUADRO`].
     pub bit4: bool,
     /// GPU+0xc98 or GPU+0x92b: bit 5 (SOC).
     pub soc: bool,
@@ -765,9 +775,17 @@ pub trait SystemView {
     fn memop(&self) -> bool {
         false
     }
+    /// `OBJSYS::rmInstanceId`, reported by 0x139.
+    fn rm_instance_id(&self) -> u64 {
+        0
+    }
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` adds P2P Atomics).
     fn force_p2p(&self) -> u32 {
         FORCE_P2P_DEFAULT
+    }
+    /// Whether the GPU's chip has no PCIe P2P mailbox; a GPU whose chip is not known has one.
+    fn lacks_p2p_mailbox(&self, _gpu_id: u32) -> bool {
+        false
     }
     /// Whether raw-BAR PCIe P2P is permitted between `gpu_a` and `gpu_b` (`force_p2p` enabled
     /// and neither peer sits behind a translating IOMMU).
@@ -787,6 +805,10 @@ pub trait SystemView {
     /// System properties +0x6c, +0x6d and +0x6e, which select the fabric status of 0x136.
     fn fabric(&self) -> [bool; 3] {
         [false; 3]
+    }
+    /// The GID bytes of GPU `gpu_id` ([`crate::rmapi::gpu::GpuFacts::gid_uuid`]), `None` for a GPU without them.
+    fn gid_uuid(&self, _gpu_id: u32) -> Option<[u8; 16]> {
+        None
     }
     /// PCI `(domain, bus, slot)` for a probed GPU (`_nv031429rm`, 0x21b).
     fn pci_info(&self, gpu_id: u32) -> Option<(u32, u16, u16)> {
@@ -817,6 +839,49 @@ pub fn get_pci_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     params[8..10].copy_from_slice(&bus.to_le_bytes());
     params[10..12].copy_from_slice(&slot.to_le_bytes());
     status::OK
+}
+
+/// 0x274 `NV0000_CTRL_CMD_GPU_GET_UUID_INFO` (272 bytes): `gpuUuid[256]` (+0) and `flags` (+0x100) in, `gpuId`
+/// (+0x104), `deviceInstance` (+0x108) and `subdeviceInstance` (+0x10c) out.
+///
+/// `cliresCtrlCmdGpuGetUuidInfo_IMPL` (620.85.02 `client_resource.c:5180-5197`; 580.178.04 `:4587-4605`) takes the
+/// GPU from `gpumgrGetGpuFromUuid` (620.85.02 `gpu_mgr.c:2484-2527`; 580.178.04 `:2424-2467`), which walks the
+/// attached GPUs in GPU-instance order and asks each for its GID in the caller's format (`gpuGetGidInfo`,
+/// `gpu.c:5391-5455`). That call refuses a SHA-256 type (flags bit 2), and a refusal ends the walk with no GPU, so
+/// such a query finds nothing while any GPU is attached. A GID equal to the leading bytes of `gpuUuid` names the GPU:
+/// 16 bytes for FORMAT BINARY (flags bits 1:0 == 2), otherwise the 41-byte `GPU-` text with its NUL
+/// (`NV_UUID_STR_LEN`, `transformGidToUserFriendlyString`). No GPU is OBJECT_NOT_FOUND, with the outputs untouched.
+pub fn gpu_uuid_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 272 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let flags = get(params, 0x100);
+    for index in 0..MAX_GPUS {
+        let Some(gpu) = system.attached(index) else {
+            break;
+        };
+        if flags & 4 != 0 {
+            return status::OBJECT_NOT_FOUND;
+        }
+        let Some(uuid) = system.gid_uuid(gpu.gpu_id) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        // the text form's NUL is the zero byte after it
+        let mut gid = [0u8; 41];
+        let len = if flags & 3 == 2 {
+            crate::le::idx::copy(&mut gid[..16], &uuid);
+            16
+        } else {
+            crate::rmapi::gpu::write_uuid_text(&mut gid, b"GPU-", &uuid) + 1
+        };
+        if crate::le::idx::eq(&params[..len], &gid[..len]) {
+            put(params, 0x104, gpu.gpu_id);
+            put(params, 0x108, gpu.device_instance);
+            put(params, 0x10c, gpu.subdevice_instance);
+            return status::OK;
+        }
+    }
+    status::OBJECT_NOT_FOUND
 }
 
 /// 0x279 `NV0000_CTRL_CMD_GPU_QUERY_DRAIN_STATE` (`_nv019647rm` -> `_nv031472rm`, 12 bytes):
@@ -1120,6 +1185,30 @@ pub fn attached_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` (1152 bytes).
+pub const CMD_GPU_GET_VIDEO_LINKS: u32 = 0x219;
+
+/// 0x219 `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` (1152 bytes): 32 rows of `gpuId` and `connectedGpuIds[8]`.
+/// `cliresCtrlCmdGpuGetVideoLinks_IMPL` (620.85.02 `client_resource_sli.c:44-53`) is `gpumgrGetSliLinks`
+/// (`gpu_mgr_sli.c:497-586`; 580.178.04 `gpu_mgr_sli.c:496`, the same code), which first sets every word to
+/// `NV0000_CTRL_GPU_INVALID_ID` and returns OK with fewer than two attached GPUs. With two or more it writes a row per
+/// attached GPU, and its peers are those of the SLI link routes that `RmInitScalability` found between NVLink P2P peers
+/// at attach (`kern_gpu_gp100.c:213-306`, `sli.c:183-264`); nvdriver keeps no such routes, so it refuses that case
+/// as before (stock divergence SD-204).
+pub fn video_links<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    const WORDS: usize = MAX_GPUS * (1 + 8);
+    if params.len() < 4 * WORDS {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if system.attached(1).is_some() {
+        return status::NOT_SUPPORTED;
+    }
+    for word in 0..WORDS {
+        crate::le::idx::put_u32_opaque(params, 4 * word, INVALID_ID);
+    }
+    status::OK
+}
+
 fn find_attached<S: SystemView>(system: &S, gpu_id: u32) -> Option<AttachedGpu> {
     (0..MAX_GPUS)
         .map_while(|index| system.attached(index))
@@ -1288,10 +1377,63 @@ pub fn boost_group_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// `NV0000_CTRL_CMD_SYSTEM_GET_RM_INSTANCE_ID`.
+pub const CMD_RM_INSTANCE_ID: u32 = 0x139;
+
+/// 0x139 `NV0000_CTRL_CMD_SYSTEM_GET_RM_INSTANCE_ID` (8 bytes): `rm_instance_id` (+0).
+/// `cliresCtrlCmdSystemGetRmInstanceId_IMPL` (620.85.02 `client_resource.c:1444-1454`) returns `OBJSYS::rmInstanceId`,
+/// which `sysConstruct` sets once, when the module loads, from `osGetSystemTime` as seconds * 1000000 + microseconds
+/// (`system.c:202-204`; on Linux `os_get_system_time`, `ktime_get_real_ts64`, `os-interface.c:773-786`).
+pub fn rm_instance_id<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    crate::le::idx::put_u64(params, 0, system.rm_instance_id());
+    status::OK
+}
+
+/// The value [`rm_instance_id`] reports for a load at `seconds` and `microseconds` of wall-clock time: `sysConstruct`'s
+/// `(NvU64)sec * 1000000 + (NvU64)uSec`.
+pub const fn rm_instance_id_at(seconds: u32, microseconds: u32) -> u64 {
+    seconds as u64 * 1_000_000 + microseconds as u64
+}
+
+/// `NV0000_CTRL_CMD_NVD_GET_TIMESTAMP`.
+pub const CMD_NVD_GET_TIMESTAMP: u32 = 0x603;
+
+/// 0x603 `NV0000_CTRL_CMD_NVD_GET_TIMESTAMP` (16 bytes): `timestamp` (+0, u64), `cpuClkId` (+8, u8).
+/// `cliresCtrlCmdNvdGetTimestamp_IMPL` (620.85.02 `client_resource.c:4121-4165`, 580.178.04 `client_resource.c:3528`,
+/// the same code) switches on `cpuClkId` first: DEFAULT (0) and OSTIME (1) are `osGetSystemTime` as seconds * 1000000 +
+/// microseconds (`os_get_system_time`, `ktime_get_real_ts64`, `os-interface.c:773-786`), TSC (2) the CPU's time stamp
+/// counter (`portUtilExReadTimestampCounter`), PLATFORM_API (3) `osGetPerformanceCounter` (`os.c:125-129`,
+/// `ktime_get_raw_ns`); any other id is INVALID_ARGUMENT and leaves `timestamp`. The ids are those of
+/// [`crate::rmapi::channel::Engine::cpu_clock`] (1 OS time in microseconds, 2 TSC, 3 monotonic raw nanoseconds), which
+/// `cpu_clock` reads. A clock it does not have is NOT_SUPPORTED, stock's answer for TSC without
+/// `portUtilExReadTimestampCounter`; the kernel's adapter has no TSC off x86 (stock divergence SD-201).
+pub fn nvd_timestamp(params: &mut [u8], mut cpu_clock: impl FnMut(u8) -> Option<u64>) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let clock = match params[8] {
+        0 | 1 => 1,
+        id @ (2 | 3) => id,
+        _ => return status::INVALID_ARGUMENT,
+    };
+    match cpu_clock(clock) {
+        Some(time) => {
+            crate::le::idx::put_u64(params, 0, time);
+            status::OK
+        }
+        None => status::NOT_SUPPORTED,
+    }
+}
+
 /// 0x13a `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX` (`_nv019705rm`, 1352 bytes):
 /// `grpACount` (+0), `grpBCount` (+4), `gpuIdGrpA[8]` (+8), `gpuIdGrpB[8]` (+40),
 /// `p2pCaps[8][8]` (+72), `p2pOptimalReadCEs[8][8]` (+328), `p2pOptimalWriteCEs[8][8]` (+584),
-/// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps (`0x67` on GV100).
+/// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps (`0x67` on GV100), and 0 on a
+/// chip without the P2P mailbox: there stock's KernelBif turns P2P reads and writes off
+/// (`_nv005789rm`), and `_nv049874rm` then gives no caps.
 pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
     if params.len() < 1352 {
         return status::INVALID_PARAM_STRUCT;
@@ -1332,7 +1474,12 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
             };
             let idx = a * 8 + b;
             if id_a == id_b {
-                put(params, 72 + 4 * idx, 0x67);
+                let loopback = if system.lacks_p2p_mailbox(id_a) {
+                    0
+                } else {
+                    0x67
+                };
+                put(params, 72 + 4 * idx, loopback);
             } else {
                 let nvl_mask = if system.has_reciprocal_nvlink(id_a, id_b) {
                     system.nvlink_link_mask(id_a, id_b)
@@ -1454,6 +1601,62 @@ pub fn build_version_v2_with_version(
     put_string(params, 768, id.title);
     put(params, 1024, id.changelist);
     put(params, 1028, id.official_changelist);
+    status::OK
+}
+
+/// `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` (16 bytes).
+pub const CMD_VGPU_GET_VGPU_VERSION: u32 = 0x137;
+
+/// Client-object controls whose reply depends on the release the caller is served: the issuing file's negotiated
+/// version, else the driver's ([`VersionStore::copy_effective`]). The control node loads the negotiated version only
+/// for these, and the kernel adapter takes the version lock around them.
+pub const fn serves_negotiated_version(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        CMD_BUILD_VERSION | CMD_BUILD_VERSION_V2 | CMD_VGPU_GET_VGPU_VERSION
+    )
+}
+
+/// The host's supported vGPU range of each release whose source was read: `GRIDSW_VERSION_EXTERNAL(major, minor)`
+/// (major in bits 31:16, minor in 15:0) of `NV_VGPU_MIN/MAX_SUPPORTED_GRIDSW_VERSION_EXTERNAL_*`
+/// (580.178.04 `src/nvidia/inc/kernel/vgpu/vgpu_version.h:106-121`: 0x12.1 to 0x1a.1; 620.85.02 `vgpu_version.h:108-123`:
+/// 0x1a.1 to 0x1f.1).
+const VGPU_VERSION_RANGES: [(&[u8], u32, u32); 2] = [
+    (b"580.178.04", 0x0012_0001, 0x001a_0001),
+    (b"620.85.02", 0x001a_0001, 0x001f_0001),
+];
+
+/// 0x137 `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` (16 bytes): `host_min_supported_version` (+0),
+/// `host_max_supported_version` (+4), `user_min_supported_version` (+8), `user_max_supported_version` (+12).
+/// `cliresCtrlCmdVgpuGetVgpuVersion_IMPL` (620.85.02 `client_resource.c:5509-5528`, 580.178.04 `client_resource.c:4918-4937`)
+/// writes the release's host range and the user range of `KernelVgpuMgr` (`kvgpumgrGetHostVgpuVersion`,
+/// `kernel_vgpu_mgr.c:1992-2003`, 580.178.04 `:1950`), which `kvgpumgrConstruct_IMPL` (`kernel_vgpu_mgr.c:80-85`) sets to the
+/// host range.
+/// Only `NV0000_CTRL_CMD_VGPU_SET_VGPU_VERSION` (0x138) and the registry overrides of a vGPU host or guest
+/// (`vgpuInitRegistryOverWrite`, `objvgpu.c:226-253`, called from `gpu.c:530-533`) change it; nvdriver has neither, so
+/// both ranges are the host's. The range is that of the release the caller is served (the version `0x101` reports:
+/// the negotiated one, else the driver's); a release whose range was not read is refused as before
+/// (stock divergence SD-244).
+pub fn vgpu_version(
+    params: &mut [u8],
+    store: &VersionStore,
+    negotiated: Option<&[u8]>,
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mut ver = [0u8; 64];
+    let len = store.copy_effective(&mut ver, negotiated);
+    let Some(&(_, min, max)) = VGPU_VERSION_RANGES
+        .iter()
+        .find(|(release, _, _)| crate::le::idx::eq(release, &ver[..len]))
+    else {
+        return status::NOT_SUPPORTED;
+    };
+    put(params, 0, min);
+    put(params, 4, max);
+    put(params, 8, min);
+    put(params, 12, max);
     status::OK
 }
 
@@ -1840,6 +2043,62 @@ pub(crate) mod tests {
         attached: &[],
         imex: 0,
     };
+    /// `gpumgrGetSliLinks` (620.85.02 `gpu_mgr_sli.c:497-586`): every word INVALID_ID and OK with no or one attached
+    /// GPU, whatever the caller's buffer held (0xa5 in the control sweep); two attached GPUs need SLI link routes
+    /// nvdriver does not keep, so it stays NOT_SUPPORTED (SD-204) and the buffer is left.
+    #[test]
+    fn video_links_are_all_invalid_with_fewer_than_two_attached_gpus() {
+        const fn gpu(gpu_id: u32, gpu_instance: u32) -> AttachedGpu {
+            AttachedGpu {
+                gpu_id,
+                gpu_instance,
+                device_instance: gpu_instance,
+                subdevice_instance: 0,
+                board_id: 0,
+                numa_id: INVALID_ID,
+                sli_status: 0,
+                flags: IdFlags {
+                    ats: false,
+                    in_use: false,
+                    sli_linked: false,
+                    mobile: false,
+                    primary: false,
+                    bit4: false,
+                    soc: false,
+                    zero_fb: false,
+                    soc_display: false,
+                    soc_display_igpu: false,
+                },
+            }
+        }
+        const ATTACHED: [AttachedGpu; 2] = [gpu(0xb300, 0), gpu(0x1700, 1)];
+        for attached in [&ATTACHED[..0], &ATTACHED[..1]] {
+            let table = Table {
+                probed: &[],
+                attached,
+                imex: 0,
+            };
+            let mut links = [0xa5u8; 1152];
+            assert_eq!(video_links(&table, &mut links), status::OK);
+            assert!(links.iter().all(|byte| *byte == 0xff));
+            let mut links = [0u8; 1152];
+            assert_eq!(video_links(&table, &mut links), status::OK);
+            assert!(links.iter().all(|byte| *byte == 0xff));
+            assert_eq!(
+                video_links(&table, &mut [0u8; 1151]),
+                status::INVALID_PARAM_STRUCT
+            );
+        }
+        let two = Table {
+            probed: &[],
+            attached: &ATTACHED,
+            imex: 0,
+        };
+        let mut links = [0xa5u8; 1152];
+        assert_eq!(video_links(&two, &mut links), status::NOT_SUPPORTED);
+        assert!(links.iter().all(|byte| *byte == 0xa5));
+    }
+
     #[test]
     fn one_probed_gpu_that_is_not_attached() {
         let mut block = [0xa5u8; 384];
@@ -2460,6 +2719,92 @@ pub(crate) mod tests {
         );
     }
 
+    /// `cliresCtrlCmdGpuGetUuidInfo_IMPL` / `gpumgrGetGpuFromUuid` (620.85.02 `client_resource.c:5180`,
+    /// `gpu_mgr.c:2484`): attached GPUs in instance order, each GID in the caller's format compared with the leading
+    /// bytes of `gpuUuid`; a SHA-256 type or no match is OBJECT_NOT_FOUND with the outputs untouched.
+    #[test]
+    fn gpu_uuid_info_finds_the_attached_gpu_by_its_gid() {
+        struct TwoAttached;
+        const UUIDS: [[u8; 16]; 2] = [
+            [
+                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+                0x1e, 0x1f,
+            ],
+            [
+                0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad,
+                0xae, 0xaf,
+            ],
+        ];
+        const IDS: [u32; 2] = [0x0100, 0x4200];
+        impl SystemView for TwoAttached {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                (i < 2).then(|| AttachedGpu {
+                    gpu_id: IDS[i],
+                    gpu_instance: i as u32,
+                    device_instance: 3 + i as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn gid_uuid(&self, gpu_id: u32) -> Option<[u8; 16]> {
+                IDS.iter().position(|&id| id == gpu_id).map(|i| UUIDS[i])
+            }
+        }
+        let query = |uuid: &[u8], flags: u32| {
+            let mut p = [0xa5u8; 272];
+            p[..uuid.len()].copy_from_slice(uuid);
+            put(&mut p, 0x100, flags);
+            let st = gpu_uuid_info(&TwoAttached, &mut p);
+            (st, p)
+        };
+        // binary: the second GPU's 16 bytes; whatever follows them in gpuUuid is not compared
+        let (st, p) = query(&UUIDS[1], 2);
+        assert_eq!(st, status::OK);
+        assert_eq!(
+            [get(&p, 0x104), get(&p, 0x108), get(&p, 0x10c)],
+            [0x4200, 4, 0]
+        );
+        // ASCII (format 0, and 1 and 3, which are not BINARY): the text with its NUL
+        let mut text = [0u8; 41];
+        crate::rmapi::gpu::write_uuid_text(&mut text, b"GPU-", &UUIDS[0]);
+        for flags in [0, 1, 3] {
+            let (st, p) = query(&text, flags);
+            assert_eq!(st, status::OK, "flags {flags}");
+            assert_eq!(
+                [get(&p, 0x104), get(&p, 0x108), get(&p, 0x10c)],
+                [0x0100, 3, 0]
+            );
+        }
+        // the text without its NUL does not match
+        let (st, p) = query(&text[..40], 0);
+        assert_eq!(st, status::OBJECT_NOT_FOUND);
+        assert!(p[0x104..].iter().all(|&b| b == 0xa5));
+        // binary bytes asked for as text, and SHA-256 (bit 2) even with a matching GID
+        assert_eq!(query(&UUIDS[0], 0).0, status::OBJECT_NOT_FOUND);
+        assert_eq!(query(&UUIDS[0], 6).0, status::OBJECT_NOT_FOUND);
+        assert_eq!(query(&text, 4).0, status::OBJECT_NOT_FOUND);
+        // the sweep's input: every byte 0xa5
+        let mut p = [0xa5u8; 272];
+        assert_eq!(
+            gpu_uuid_info(&TwoAttached, &mut p),
+            status::OBJECT_NOT_FOUND
+        );
+        assert!(p.iter().all(|&b| b == 0xa5));
+        assert_eq!(
+            gpu_uuid_info(&TwoAttached, &mut [0u8; 271]),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
     fn make_version_ioctl(cmd: u32, text: &[u8]) -> [u8; 72] {
         use nv_rs_abi::{RmApiVersion, Wire};
         let mut version_string = [0u8; 64];
@@ -2805,6 +3150,73 @@ pub(crate) mod tests {
         });
     }
 
+    /// `cliresCtrlCmdSystemGetRmInstanceId_IMPL` (620.85.02 `client_resource.c:1444`): the 8-byte load-time id,
+    /// `sec * 1000000 + uSec` (`system.c:204`).
+    #[test]
+    fn rm_instance_id_is_the_load_time_in_microseconds() {
+        struct Loaded;
+        impl SystemView for Loaded {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, _: usize) -> Option<AttachedGpu> {
+                None
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn rm_instance_id(&self) -> u64 {
+                rm_instance_id_at(0xffff_ffff, 999_999)
+            }
+        }
+        assert_eq!(rm_instance_id_at(7, 8), 7_000_008);
+        let mut p = [0xa5u8; 8];
+        assert_eq!(rm_instance_id(&Loaded, &mut p), status::OK);
+        assert_eq!(u64::from_le_bytes(p), 0xffff_ffff * 1_000_000 + 999_999);
+        assert_eq!(
+            rm_instance_id(&Loaded, &mut [0u8; 7]),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
+    /// `cliresCtrlCmdNvdGetTimestamp_IMPL` (620.85.02 `client_resource.c:4121-4165`): DEFAULT and OSTIME read the OS
+    /// time, TSC and PLATFORM_API their own clocks; any other id is INVALID_ARGUMENT before a clock is read, and the
+    /// buffer is left as it was.
+    #[test]
+    fn nvd_timestamp_maps_the_clock_ids_like_stock() {
+        for (id, clock) in [(0u8, 1u8), (1, 1), (2, 2), (3, 3)] {
+            let mut p = [0xa5u8; 16];
+            p[8] = id;
+            let mut asked = (0, 0u8);
+            let st = nvd_timestamp(&mut p, |c| {
+                asked = (asked.0 + 1, c);
+                Some(0x1122_3344_5566_7700 | u64::from(c))
+            });
+            assert_eq!(st, status::OK, "id {id}");
+            assert_eq!(asked, (1, clock), "id {id}");
+            assert_eq!(
+                u64::from_le_bytes(p[..8].try_into().unwrap()),
+                0x1122_3344_5566_7700 | u64::from(clock)
+            );
+            assert_eq!(p[8..], [id, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]);
+        }
+        for id in [4u8, 0x7f, 0xa5, 0xff] {
+            let mut p = [0xa5u8; 16];
+            p[8] = id;
+            let st = nvd_timestamp(&mut p, |_| panic!("no clock is read for id {id:#x}"));
+            assert_eq!(st, status::INVALID_ARGUMENT);
+            assert_eq!(p[..8], [0xa5; 8]);
+        }
+        let mut p = [0xa5u8; 16];
+        p[8] = 2;
+        assert_eq!(nvd_timestamp(&mut p, |_| None), status::NOT_SUPPORTED);
+        assert_eq!(p[..8], [0xa5; 8]);
+        assert_eq!(
+            nvd_timestamp(&mut [0u8; 15], |_| Some(1)),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
     #[test]
     fn configured_version_is_isolated_from_negotiated_overrides() {
         let store = VersionStore::new();
@@ -2864,6 +3276,53 @@ pub(crate) mod tests {
             // Control byte 0x01 at index 20 (past active_ver NUL at 10) must be sanitized to '?'.
             assert_eq!(dec.version_string[20], b'?');
         }
+    }
+
+    /// `cliresCtrlCmdVgpuGetVgpuVersion_IMPL` (620.85.02 `client_resource.c:5509-5528`, 580.178.04
+    /// `client_resource.c:4918-4937`): the host range of the release and the user range, which is the host range until
+    /// SET_VGPU_VERSION. The caller's 0xa5 input is overwritten. The release is the one the caller is served: the
+    /// negotiated version, else the driver's; one whose range was not read stays NOT_SUPPORTED (SD-244).
+    #[test]
+    fn vgpu_version_is_the_served_release_host_range() {
+        let words = |p: &[u8; 16]| [get(p, 0), get(p, 4), get(p, 8), get(p, 12)];
+        let store = VersionStore::new();
+        store.set_strict_check(false);
+        let r580 = [0x0012_0001, 0x001a_0001, 0x0012_0001, 0x001a_0001];
+        let r620 = [0x001a_0001, 0x001f_0001, 0x001a_0001, 0x001f_0001];
+        let cases: [(&[u8], Option<&[u8]>, Option<[u32; 4]>); 6] = [
+            (b"580.178.04", None, Some(r580)),
+            (b"620.85.02", None, Some(r620)),
+            (b"580.178.04", Some(b"620.85.02\0\xa5"), Some(r620)),
+            (b"620.85.02", Some(b"580.178.04"), Some(r580)),
+            (b"620.73.04", None, None),
+            (b"580.178.04", Some(b"615.71.09"), None),
+        ];
+        for (configured, negotiated, want) in cases {
+            store.set_override(configured);
+            let mut p = [0xa5u8; 16];
+            let st = vgpu_version(&mut p, &store, negotiated);
+            match want {
+                Some(want) => {
+                    assert_eq!(st, status::OK, "{negotiated:?}");
+                    assert_eq!(words(&p), want, "{negotiated:?}");
+                }
+                None => {
+                    assert_eq!(st, status::NOT_SUPPORTED, "{negotiated:?}");
+                    assert_eq!(p, [0xa5; 16]);
+                }
+            }
+        }
+        // The prefix of a known release is not that release.
+        store.set_override(b"620.85.0");
+        assert_eq!(
+            vgpu_version(&mut [0u8; 16], &store, None),
+            status::NOT_SUPPORTED
+        );
+        store.set_override(DRIVER_VERSION);
+        assert_eq!(
+            vgpu_version(&mut [0u8; 15], &store, None),
+            status::INVALID_PARAM_STRUCT
+        );
     }
 
     #[test]

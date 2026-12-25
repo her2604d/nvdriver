@@ -27,8 +27,11 @@ pub const PAGE_SIZE: u64 = 0x1000;
 pub const PAGE_SIZE_4K: u64 = 0x1000;
 /// Registered GPUs of one VA space (`UVM_PARENT_ID_MAX_GPUS`; no SMC partitions here).
 pub const MAX_GPUS: usize = 32;
-/// `UVM_GPU_CHANNEL_MAX_RESOURCES`.
+/// `UVM_GPU_CHANNEL_MAX_RESOURCES` (13 on 580, 14 on 620).
+#[cfg(not(nv_rs_uvm_abi_620))]
 pub const MAX_CHANNEL_RESOURCES: usize = 13;
+#[cfg(nv_rs_uvm_abi_620)]
+pub const MAX_CHANNEL_RESOURCES: usize = 14;
 /// Capacity `R` of the kernel's UVM file (`kernel/uvm_node.rs` `UvmFile`): ranges, external
 /// mappings and range groups each. The adapter `kvzalloc`s one file per open and refuses a
 /// file over 4 MiB (`uvm_node.c` `nv_rs_uvm_open`).
@@ -547,6 +550,13 @@ pub trait Backend {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable>;
+    /// Whether the last [`Self::map_external`], failed or not, was of system memory through the GPU's L2 cache.
+    fn last_map_cached_sysmem(&self) -> bool {
+        false
+    }
+    /// `uvm_mmu_l2_invalidate` for system memory, on a GPU whose RM sets `bNeedL2InvalidateAtUnmap` for such a
+    /// mapping. Stock ignores its status in release builds, so none is returned.
+    fn invalidate_l2_after_unmap(&mut self, _gpu_va_space: u64) {}
     /// Pre-splits any huge/large page-table entries covering the partial boundaries of the exact
     /// interval `[base, base + length)` so an immediate `unmap_external` of that exact interval
     /// (with no intervening mapping changes) cannot fail on split OOM. Preparing a larger aligned
@@ -801,6 +811,11 @@ pub trait Backend {
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
+    /// `UVM_MIGRATE` over pageable memory (`uvm_api_migrate`'s `UVM_API_RANGE_TYPE_CDMM`, [OGKM 615]
+    /// `uvm_migrate.c:991-1006`): the checks the VA space makes passed, and the kernel side finishes the call
+    /// without the ioctl's locks (the VMA half of the type check, the migration, the semaphore), to a GPU when
+    /// `to_gpu`, else to the CPU.
+    fn defer_pageable_migrate(&mut self, _to_gpu: bool) {}
     /// Release a 32-bit UVM semaphore in a semaphore pool (`uvm_migrate.c:semaphore_release`).
     fn semaphore_pool_release(
         &mut self,
@@ -1003,6 +1018,29 @@ struct ExternalMap {
     /// nvidia_rs: the reference [`Backend::pin_external`] gave for this mapping, so freeing
     /// the user's handle does not free memory the GPU still maps.
     pin: u32,
+    /// `need_l2_invalidate_at_unmap`; a split copies it to both pieces (`uvm_ext_gpu_map_split`, 620.73.04
+    /// `uvm_map_external.c:738`).
+    cached_sysmem: bool,
+}
+
+impl ExternalMap {
+    /// Unmaps `[base, end]` of this mapping, then invalidates the L2 if system memory was cached there, as
+    /// `uvm_ext_gpu_map_destroy` does (580.178.04 `uvm_map_external.c:1279-1295`). Stock invalidates before it clears
+    /// the PTEs; here the TLB invalidate is confirmed first, so no line can come back (stock divergence SD-25). An
+    /// unconfirmed unmap keeps the memory until the page tree goes ([`Backend::destroy_gpu_va_space`]).
+    fn unmap_piece(
+        &self,
+        backend: &mut impl Backend,
+        token: u64,
+        base: u64,
+        end: u64,
+    ) -> Result<UnmapOutcome, Unavailable> {
+        let outcome = backend.unmap_external_checked(token, base, end - base + 1)?;
+        if outcome == UnmapOutcome::Ok && self.cached_sysmem {
+            backend.invalidate_l2_after_unmap(token);
+        }
+        Ok(outcome)
+    }
 }
 
 const NO_MAP: ExternalMap = ExternalMap {
@@ -1013,6 +1051,7 @@ const NO_MAP: ExternalMap = ExternalMap {
     object: 0,
     offset: 0,
     pin: 0,
+    cached_sysmem: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1268,7 +1307,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         for index in first..last {
             let map = self.maps[index];
             let outcome = if let Some(token) = token {
-                match backend.unmap_external_checked(token, map.start, map.end - map.start + 1) {
+                match map.unmap_piece(backend, token, map.start, map.end) {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         self.remove_maps(first, index);
@@ -1453,15 +1492,28 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             && self.flags & ioctl::INIT_FLAGS_DISABLE_PAGEABLE_ACCESS == 0
     }
 
+    /// `va_space->pageable.migrations_enabled` as far as the VA space decides it ([OGKM 615]
+    /// `uvm_va_space_init_pageable_migrations_enabled`, `uvm_va_space.c:205-217`): pageable access and no
+    /// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS`. The module switch (stock's `uvm_disable_sam_migration`,
+    /// nvidia_rs's `uvm_hmm_migration`) is the kernel side's.
+    fn pageable_migrations(&self, environment: &Environment) -> bool {
+        self.pageable_access(environment)
+            && self.flags & ioctl::INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS == 0
+    }
+
     /// Whether a GPU fault at `address` takes `service_fault_batch_dispatch`'s HMM path ([OGKM 615]
     /// uvm_gpu_replayable_faults.c:1961-1974): no GMMU-mappable VA range holds it (every range kind nvidia_rs has is
     /// one; only `UVM_VA_RANGE_TYPE_DEVICE_P2P` is not, uvm_va_range.h:789-792), the VA space has its mm (the block
     /// context's `mm`, from `uvm_va_space_mm_or_current_retain_lock`), and HMM is enabled for it
     /// (`uvm_hmm_is_enabled`, checked first by `hmm_va_block_find_create`, uvm_hmm.c): pageable memory access.
     fn pageable_fault(&self, environment: &Environment, address: u64) -> bool {
-        self.pageable_access(environment)
-            && self.mm_state == MmState::Alive
-            && self.find(address).is_none()
+        self.pageable_mm(environment) && self.find(address).is_none()
+    }
+
+    /// HMM is enabled for the VA space (pageable memory access) and it has its mm: what
+    /// `uvm_va_space_mm_or_current_retain_lock` gives the pageable paths when the mm is the VA space's.
+    fn pageable_mm(&self, environment: &Environment) -> bool {
+        self.pageable_access(environment) && self.mm_state == MmState::Alive
     }
 
     pub fn ranges(&self) -> impl Iterator<Item = &Range> {
@@ -2465,6 +2517,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     }
                 };
                 result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
+                let cached_sysmem = backend.last_map_cached_sysmem();
                 if result != status::OK {
                     if backend.external_map_rollback_pending(token) {
                         // Rollback TLB invalidation was not confirmed: quarantine the GPU VA
@@ -2473,6 +2526,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         backend.defer_external_pin_on_va_space_destroy(token, pin)?;
                         self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
                     } else {
+                        if cached_sysmem {
+                            backend.invalidate_l2_after_unmap(token);
+                        }
                         backend.unpin_external(pin)?;
                     }
                     break;
@@ -2489,6 +2545,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         object: memory.object,
                         offset,
                         pin,
+                        cached_sysmem,
                     },
                 );
                 mapped |= 1 << gpu.id;
@@ -2975,7 +3032,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 Ok(pin) => pin,
                 Err(failed) => return Ok(failed),
             };
-            let outcome = match backend.unmap_external_checked(token, base, end - base + 1) {
+            let outcome = match head.unmap_piece(backend, token, base, end) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     // The tail piece is not stored: drop its reference, keep the first error.
@@ -3020,7 +3077,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut unconfirmed = status::OK;
         if head.start < base {
             // Trim right tail: keep [head.start, base - 1].
-            match backend.unmap_external_checked(token, base, head.end - base + 1)? {
+            match head.unmap_piece(backend, token, base, head.end)? {
                 UnmapOutcome::Ok => {}
                 UnmapOutcome::PreUnmapFailed(st) => return Ok(st),
                 UnmapOutcome::PostUnmapUnconfirmed(st) => unconfirmed = st,
@@ -3048,7 +3105,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if trim_tail {
             // Trim left head: keep [end + 1, tail.end]. The removal moved it to `whole`.
-            match backend.unmap_external_checked(token, tail.start, end - tail.start + 1)? {
+            match tail.unmap_piece(backend, token, tail.start, end)? {
                 UnmapOutcome::Ok => {}
                 UnmapOutcome::PreUnmapFailed(st) => {
                     if unconfirmed != status::OK {
@@ -3475,6 +3532,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `create_va_range`: the range of a group's buffer is shared by its channels;
     /// otherwise the first hole of the caller's window that fits (`find_va_in_range`).
+    /// Out of line: inlined, it takes `register_channel` past the 1,024-byte frame limit with the 620 layouts.
+    #[inline(never)]
     fn channel_range(
         &mut self,
         backend: &mut impl Backend,
@@ -3682,18 +3741,21 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if self.is_managed_byte_range(base, length) {
             return ApiRangeType::Managed;
         }
-        let Some(last) = base.checked_add(length - 1) else {
-            return ApiRangeType::Invalid;
-        };
-        let has_overlap = self.ranges[..self.range_count]
-            .iter()
-            .flatten()
-            .any(|r| r.overlaps(base, last));
-        if !has_overlap && ats_enabled {
+        if self.range_empty(base, length) && ats_enabled {
             ApiRangeType::Ats
         } else {
             ApiRangeType::Invalid
         }
+    }
+
+    /// `uvm_va_space_range_empty`: no VA range overlaps `[base, base + length - 1]`, which does not wrap.
+    fn range_empty(&self, base: u64, length: u64) -> bool {
+        base.checked_add(length - 1).is_some_and(|last| {
+            !self.ranges[..self.range_count]
+                .iter()
+                .flatten()
+                .any(|r| r.overlaps(base, last))
+        })
     }
 
     /// True iff `[base, base + length - 1]` is valid, page-aligned, and completely covered
@@ -4333,7 +4395,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         if length > 0 {
             if !self.is_managed_range(base, length) {
-                return Ok(status::INVALID_ADDRESS);
+                // `uvm_api_range_type_check` ([OGKM 615] `uvm_policy.c:60-104`): no VA range in the span, pageable
+                // access and an mm make it `UVM_API_RANGE_TYPE_CDMM` (`pageable.cdmm_enabled` holds for every GPU
+                // without a NUMA node, `uvm_va_space.c:318` and `:845`) once the kernel side has found VMAs over it.
+                // That side migrates it after the ioctl's locks and releases the semaphore then.
+                if !self.range_empty(base, length) || !self.pageable_mm(environment) {
+                    return Ok(status::INVALID_ADDRESS);
+                }
+                // a GPU destination with pageable migrations off goes to the CPU (`uvm_migrate.c:984-987` and
+                // `:992-995`: `dest_gpu && !va_space->pageable.migrations_enabled`)
+                backend.defer_pageable_migrate(
+                    dest_gpu.is_some() && self.pageable_migrations(environment),
+                );
+                return Ok(status::OK);
             }
             let end = base + length - 1;
             let dest_proc = match dest_gpu {
@@ -4993,6 +5067,12 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
     /// the MMU notifiers on its mm (`uvm_va_space_mm_register`, HMM H3a).
     pub fn pageable_access(&self, environment: &Environment) -> bool {
         self.kind == 1 && self.va_space.pageable_access(environment)
+    }
+
+    /// [`VaSpace::pageable_migrations`]: the VA space allows its pageable memory to move (no
+    /// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS`).
+    pub fn pageable_migrations(&self, environment: &Environment) -> bool {
+        self.kind == 1 && self.va_space.pageable_migrations(environment)
     }
 
     /// The mm's MMU notifier could not be registered: pageable access is off for this VA space from now on, in what it

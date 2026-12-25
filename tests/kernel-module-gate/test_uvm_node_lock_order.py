@@ -1010,10 +1010,17 @@ class TestNodeLockOrder(unittest.TestCase):
             ["mutex_lock", "close", "gpu_release", "mutex_unlock"],
         )
 
+    def test_every_wait_for_the_node_mutex_is_counted(self):
+        # nv_rs_rmapi_lock_is_contended() ends the spin for a GSP-RM reply after 50 us; it sees only the waits of
+        # nv_rs_rmapi_lock_acquire() and nv_rs_rmapi_lock_acquire_interruptible()
+        code = without_comments(RMAPI_C.read_text(encoding="utf-8"), nested_block_comments=False)
+        waits = re.findall(r"\b(mutex_lock\w*)\s*\(\s*&nv_rs_rmapi_lock\s*[,)]", code)
+        self.assertEqual(waits, ["mutex_lock", "mutex_lock_interruptible"])
+
     def test_a_guard_before_rm_read(self):
         checked, offenders = check_read_order(self.source)
         required = set(SETUP) | {
-            "dup_memory", "retain_channel", "get_external_alloc_ptes",
+            "dup_memory", "retain_channel_instance", "get_external_alloc_ptes",
             "get_external_alloc_phys_addrs",
         }
         self.assertFalse(required - checked, f"Missing RM reads in {sorted(required - checked)}")
@@ -1858,7 +1865,11 @@ static bool nv_rs_runtime_engines(void) { return false; }
 /* The references a VA space's mm file holds. The last mmput() runs exit_mmap() and the last fput() runs
  * .release, both of which take nv_rs_uvm_lock themselves: neither may be called with a lock held. */
 static void (*g_exit_mmap)(struct mm_struct *mm);
-static int nv_rs_uvm_release(struct inode *inode, struct file *file);
+static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file);
+/* The entry gate (entry_gate.h): a task may sleep there, so it comes with no lock held. */
+static int g_gate_depth;
+static void nv_rs_gate_enter_release(void) { assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock); g_gate_depth++; }
+static void nv_rs_gate_exit(void) { assert(g_gate_depth > 0); g_gate_depth--; }
 static void mmdrop(struct mm_struct *mm) {
     assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && mm->mm_count > 0);
     mm->mm_count--;
@@ -1871,7 +1882,7 @@ static void mmput(struct mm_struct *mm) {
 static void fput(struct file *file) {
     assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && file->f_count > 0);
     if (--file->f_count == 0)
-        assert(nv_rs_uvm_release(NULL, file) == 0);
+        assert(nv_rs_uvm_release_entry(NULL, file) == 0);
 }
 
 static int g_kalloc_live;
@@ -2303,15 +2314,16 @@ static int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *start, u64 *
     (void)mm; (void)addr; (void)start; (void)end; (void)writable; (void)io_pfnmap; return -EFAULT;
 }
 static int nv_rs_rmapi_node_trylock(void) { if (g_rmapi_lock) return 0; g_rmapi_lock = 1; return 1; }
-bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot) { (void)slot; return false; }
+bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot, u32 gpu_id) { (void)slot; (void)gpu_id; return false; }
 bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id) { (void)gpu_id; return false; }
 bool nv_rs_uvm_hmm_gpu_ending(u32 gpu_id) { (void)gpu_id; return false; }
 void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address) {
     (void)gpu_id; (void)va_space; (void)address;
 }
 void nv_rs_uvm_file_refuse_pageable(void *file) { (void)file; }
-bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write) {
-    (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; return false;
+bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write,
+                        bool *migrations) {
+    (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; (void)migrations; return false;
 }
 u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma, bool video,
                            bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot) {
@@ -2343,6 +2355,8 @@ static bool nv_rs_hmm_devmem_has_roots(struct nv_rs_hmm_devmem *devmem) { (void)
 static struct nv_rs_hmm_root *nv_rs_hmm_root_alloc(void) { return NULL; }
 static void nv_rs_hmm_root_free(struct nv_rs_hmm_root *root) { (void)root; }
 static void nv_rs_hmm_kept_release(u32 gpu_id) { (void)gpu_id; }
+static u32 g_stopped_gpu;
+static void nv_rs_uvm_lost_trees_stopped(u32 gpu_id) { assert(nv_rs_uvm_lock.locked); g_stopped_gpu = gpu_id; }
 static int nv_rs_hmm_devmem_get(u32 gpu_id, u64 size, struct nv_rs_hmm_devmem **out) {
     (void)gpu_id; (void)size; (void)out; return -EFAULT;
 }
@@ -3113,11 +3127,15 @@ int main(void) {
     }
     g_file_init_rc = 0;
 
+    /* 14. The confirmed stop of a GPU tells its lost page trees, under nv_rs_uvm_lock. */
+    nv_rs_uvm_hmm_gpu_quiesced(7);
+    assert(g_stopped_gpu == 7 && !nv_rs_uvm_lock.locked);
+
     reset_trace();
-    assert(nv_rs_uvm_release(&inode, &f1) == 0);
-    assert(nv_rs_uvm_release(&inode, &f2) == 0);
+    assert(nv_rs_uvm_release_entry(&inode, &f1) == 0);
+    assert(nv_rs_uvm_release_entry(&inode, &f2) == 0);
     assert(g_release_calls == 2);
-    assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock);
+    assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && g_gate_depth == 0);
     assert(g_kalloc_live == 0);
     return 0;
 }
@@ -3185,7 +3203,8 @@ int main(void) {
         macro_defs = "\n".join(
             m.group(0)
             for m in re.finditer(
-                r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|REGISTER_GPU|MIGRATE|MAP_EXTERNAL_ALLOCATION|EXPORT_DMABUF)\b[^\n]*",
+                r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|REGISTER_GPU|MIGRATE|MAP_EXTERNAL_ALLOCATION"
+                r"|EXPORT_DMABUF|PAGEABLE_MIGRATE_(?:CPU|GPU))\b[^\n]*",
                 raw_uvm_c,
                 flags=re.M,
             )
@@ -3431,6 +3450,15 @@ static int nv_rs_uvm_file_route_status_offset(void *st, u32 cmd, size_t *off) {{
 }}
 static int nv_rs_uvm_file_tools_copy(void *st, u32 cmd, u8 *buf, size_t sz) {{
     (void)st; (void)cmd; (void)buf; (void)sz; return 0;
+}}
+/* only for a pageable UVM_MIGRATE, which the mock ioctl never defers */
+static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz, bool to_gpu, u64 serial) {{
+    (void)h; (void)buf; (void)sz; (void)to_gpu; (void)serial;
+    abort();
+}}
+static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *h, const u8 *buf, size_t sz) {{
+    (void)h; (void)buf; (void)sz;
+    abort();
 }}
 static bool nv_rs_uvm_file_is_mm(void *st) {{ return ((struct mock_state *)st)->kind == 2; }}
 static bool nv_rs_uvm_file_mm_enabled(void *st) {{ return ((struct mock_state *)st)->kind == 1; }}
@@ -5318,7 +5346,6 @@ int main(void) {{
                 errs.extend(publish_helper_errors(fn_bodies, pub_src))
             return errs
 
-        all_funcs = list(rust_functions(rmapi))
         fn_bodies = fn_bodies_map(rmapi)
         self.assertEqual(direct_store_errors(rmapi), [])
 
@@ -6942,7 +6969,7 @@ int main(void) {{
         # Mutation 19: optional guard binding (`if cond { Some(VersionLockGuard::acquire()) } else { None }`)
         # as used in production ioctl dispatch must still be tracked as held across a following probe.
         prod_opt_anchor = (
-            "let _ver_guard = if is_build_version_escape(escape, top) {\n"
+            "let _ver_guard = if serves_negotiated_version_escape(escape, top) {\n"
             "            Some(VersionLockGuard::acquire())\n"
             "        } else {\n"
             "            None\n"

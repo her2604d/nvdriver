@@ -93,6 +93,8 @@ pub struct ClkProgMasterRatio<'a> {
     /// Source selector from flags[6:4] (PLL, ONE_SRC, NAFLL = 0, 1, 2).
     pub source: u8,
     pub max_mhz: u16,
+    /// The VFE equation of the program's V/F curve (first byte of its first V/F record).
+    pub vf_equation: Option<u8>,
     slaves: &'a [u8],
     slave_size: usize,
 }
@@ -163,6 +165,7 @@ pub fn parse_clk_prog_master_ratio(
     Some(ClkProgMasterRatio {
         source,
         max_mhz: crate::le::idx::u16(table, record + 1),
+        vf_equation: (vfs != 0).then(|| table[first_slave + slave_bytes]),
         slaves: &table[first_slave..first_slave + slave_bytes],
         slave_size,
     })
@@ -772,11 +775,12 @@ pub const GV100_FAN_COOLER_SET_ROW_BYTES: usize = 0x50;
 /// Size of one class-0x17 SET row.
 pub const GV100_FAN_POLICY_SET_ROW_BYTES: usize = 0x70;
 
-const FAN_SET_HEADER_BYTES: usize = 0x10;
+/// Size of the header of a fan group, SET or status.
+pub const GV100_FAN_HEADER_BYTES: usize = 0x10;
 
 /// Size of the class-0x17 E32 super-surface image.
 pub const GV100_FAN_POLICY_GROUP_BYTES: usize =
-    FAN_SET_HEADER_BYTES + u32::BITS as usize * GV100_FAN_POLICY_SET_ROW_BYTES;
+    GV100_FAN_HEADER_BYTES + u32::BITS as usize * GV100_FAN_POLICY_SET_ROW_BYTES;
 
 /// Class 0x16 group (`_nv027043rm` `0x4631c0..0x4631ee`).
 pub const GV100_FAN_COOLER_GROUP: Group = Group {
@@ -791,6 +795,45 @@ pub const GV100_FAN_POLICY_GROUP: Group = Group {
     surface: 0x11060,
     region: GV100_FAN_POLICY_GROUP_BYTES as u32,
 };
+
+/// Status area of class 0x16 (`_nv027043rm` `0x463260..0x463286`, PMU `0x6269`).
+pub const GV100_FAN_COOLER_STATUS_GROUP: Group = Group {
+    class: 0x16,
+    surface: 0x12280,
+    region: 0x610,
+};
+
+/// Size of one class-0x16 status row, also what stock asks for as scratch memory.
+pub const GV100_FAN_COOLER_STATUS_ROW_BYTES: usize = 0x30;
+
+/// What the PMU reports about one type-2 cooler. Duties are UFXP16.16, 0x10000 is 100 %.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100FanCoolerStatus {
+    pub rpm: u32,
+    pub pwm_current: u32,
+    pub pwm_requested: u32,
+    pub max_fan: bool,
+    pub pwm_actual: u32,
+    pub rpm_target: u32,
+    pub rpm_last: u32,
+}
+
+impl Gv100FanCoolerStatus {
+    /// Reads a status row at the offsets of `_nv027021rm` (`0x464d94`), `_nv027022rm`
+    /// (`0x465aee`) and `_nv013269rm` (`0x46619e`). The PMU (`0x17b40`, `0x628c`) copies the
+    /// type of the SET row, always 2 here, to `+0`. A row without it was not written.
+    pub fn from_row(row: &[u8; GV100_FAN_COOLER_STATUS_ROW_BYTES]) -> Option<Self> {
+        (row[0] == 2).then(|| Self {
+            rpm: le::idx::u32(row, 0x0c),
+            pwm_current: le::idx::u32(row, 0x10),
+            pwm_requested: le::idx::u32(row, 0x14),
+            max_fan: row[0x18] != 0,
+            pwm_actual: le::idx::u32(row, 0x1c),
+            rpm_target: le::idx::u32(row, 0x20),
+            rpm_last: le::idx::u32(row, 0x24),
+        })
+    }
+}
 
 /// The registers behind the cooler rows as read at open. Answers the row encoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -824,18 +867,35 @@ impl RegisterIo for Gv100FanCoolerWords {
 /// Proof that a sink took every write of the group. Only [`stage_fan_group`] makes one, so code
 /// that sends a fan SET must ask for it and keep it with the surface that sink wrote to.
 #[must_use]
-pub struct Gv100StagedFanGroup(Group);
+pub struct Gv100StagedFanGroup {
+    group: Group,
+    mask: u32,
+}
 
 impl Gv100StagedFanGroup {
     pub fn group(&self) -> Group {
-        self.0
+        self.group
+    }
+
+    /// The slots that have an object.
+    pub fn mask(&self) -> u32 {
+        self.mask
     }
 
     /// Size of one row, which stock asks for as scratch memory with the SET
     /// (`_nv027043rm` `0x4631d4`, `_nv012207rm` `0x941d40`).
     pub fn row_bytes(&self) -> usize {
-        (self.0.region as usize - FAN_SET_HEADER_BYTES) / u32::BITS as usize
+        (self.group.region as usize - GV100_FAN_HEADER_BYTES) / u32::BITS as usize
     }
+}
+
+/// The E32 header of a fan group with objects in the slots of `mask`. The status request
+/// has the same (`_nv017939rm` `0x942da0`, `_nv017941rm` `0x940eb0`).
+pub fn gv100_fan_group_header(class: u8, mask: u32) -> [u8; GV100_FAN_HEADER_BYTES] {
+    let mut header = [0; GV100_FAN_HEADER_BYTES];
+    let span = e32_slot_span(mask) as u8;
+    super::pmu_pmgr::write_boardobjgrp_e32_header(&mut header, class, span, mask);
+    header
 }
 
 fn is_fan_cooler(row: &[u8]) -> bool {
@@ -872,15 +932,13 @@ fn stage_fan_group<const ROW: usize>(
         if (mask >> slot) & 1 != 0 {
             encode(slot as u8, &mut row)?;
         }
-        let at = FAN_SET_HEADER_BYTES + slot as usize * ROW;
+        let at = GV100_FAN_HEADER_BYTES + slot as usize * ROW;
         sink(group.surface + at as u32, &row)?;
     }
-    let mut header = [0; FAN_SET_HEADER_BYTES];
-    let span = e32_slot_span(mask) as u8;
-    super::pmu_pmgr::write_boardobjgrp_e32_header(&mut header, group.class, span, mask);
+    let mut header = gv100_fan_group_header(group.class, mask);
     header[0x0c] = header_byte;
     sink(group.surface, &header)?;
-    Some(Gv100StagedFanGroup(group))
+    Some(Gv100StagedFanGroup { group, mask })
 }
 
 /// Header mode for an image of the ROM-derived policies.
@@ -956,6 +1014,7 @@ impl Gv100ThermalDeviceCandidates<'_> {
         self.resolve(slot).map(|(device, _)| device)
     }
 
+    #[cfg(not(target_os = "none"))]
     fn rom_device_missing(&self, slot: u8) -> bool {
         // _nv013051rm leaves holes for out-of-table ordinals and kinds with
         // no mapped class (.rodata+0x4c4bd40). Mapped drop kinds need platform
@@ -2441,21 +2500,59 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
 /// (`0x1bcf0`: `tgpPolicyIdx = 2`, `100_000 / 250_000 / 250_000` mW). Returns `None` if
 /// the table is absent, `tgpPolicyIdx` is unset/out-of-range, or limits fail sanity bounds.
 pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
+    let (t, first, es, n) = pwr_policy_rows(vb)?;
+    let tgp_idx = usize::from(vb.b(t + 0x0a)?);
+    if tgp_idx >= n {
+        return None;
+    }
+    validate_tgp_limits(pwr_policy_limits_at(vb, first + tgp_idx * es)?)
+}
+
+/// Offset of the Power Policy Table, and offset, size and number of its rows.
+fn pwr_policy_rows(vb: &Vbios<'_>) -> Option<(usize, usize, usize, usize)> {
     let t = vb.table(0x2c)?;
     let (hs, es, n) = (
         usize::from(vb.b(t + 1)?),
         usize::from(vb.b(t + 2)?),
         usize::from(vb.b(t + 3)?),
     );
-    if hs <= 0x0a || es < 14 || n > 32 {
-        return None;
+    (hs > 0x0a && es >= 14 && n <= 32).then_some((t, t + hs, es, n))
+}
+
+/// The limit in mW of one power channel. 0: no limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PwrInputLimit {
+    pub channel: u8,
+    pub limit_mw: u32,
+}
+
+/// [V] The GV100 ROMs have two of these limits. A fifth one is left out.
+pub type PwrInputLimits = [PwrInputLimit; 4];
+
+/// Less than this is not taken for the limit of a power input (stock divergence SD-186).
+const MIN_INPUT_LIMIT_MW: u32 = 25_000;
+
+/// The VBIOS limits of single power inputs: the policy rows of class 4 (`_nv013040rm`), each for the
+/// channel in byte 1. The PMU works with the rated value. A row is left out if bit 4 of byte 0 is
+/// set (its limits are in mA), or if its limits are out of order or not plausible. That includes
+/// the 1,001 W row of the GV100 ROMs, which limits nothing.
+pub fn pwr_policy_input_limits(vb: &Vbios<'_>) -> PwrInputLimits {
+    let mut limits = PwrInputLimits::default();
+    let Some((_, first, es, n)) = pwr_policy_rows(vb) else {
+        return limits;
+    };
+    let rows = (0..n).filter_map(|i| {
+        let row = first + i * es;
+        let ty = vb.b(row)?;
+        let (_, limit_mw, _) = validate_tgp_limits(pwr_policy_limits_at(vb, row)?)?;
+        let channel = vb.b(row + 1)?;
+        (pwr_policy_class(ty) == 4 && ty & 0x10 == 0 && limit_mw >= MIN_INPUT_LIMIT_MW)
+            .then_some(PwrInputLimit { channel, limit_mw })
+    });
+    for (slot, row) in limits.iter_mut().zip(rows) {
+        *slot = row;
     }
-    let tgp_idx = usize::from(vb.b(t + 0x0a)?);
-    if tgp_idx >= n {
-        return None;
-    }
-    let v = t + hs + tgp_idx * es;
-    validate_tgp_limits(pwr_policy_limits_at(vb, v)?)
+    limits
 }
 
 /// SKU-specific GV100 V/F, clock, and voltage envelope parsed directly from the card's own
@@ -2607,7 +2704,7 @@ fn validate_tgp_limits(limits: (u32, u32, u32)) -> Option<(u32, u32, u32)> {
     (min != 0 && min <= rated && rated <= max && max <= 1_000_000).then_some(limits)
 }
 
-fn e32_contains(mask: u32, index: u8) -> bool {
+pub fn e32_contains(mask: u32, index: u8) -> bool {
     mask.checked_shr(u32::from(index))
         .is_some_and(|bits| bits & 1 != 0)
 }
@@ -3081,6 +3178,12 @@ pub const COPY_OUT: Group = Group {
     region: 0xe20,
 };
 
+/// Where in the super-surface the PMU puts the power of a `channel` (0..=31) in mW, then its current
+/// in mA: one record of 0x60 bytes for each channel.
+pub fn copy_out_power_at(channel: u8) -> u32 {
+    COPY_OUT.surface + 0x1c + 0x60 * u32::from(channel)
+}
+
 /// Index of the copy-out in [`request_len`] / [`request_byte`] (0..=8 are the SETs).
 pub const COPY_OUT_CMD: usize = 9;
 
@@ -3447,6 +3550,9 @@ pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
     }
     found
 }
+
+#[path = "gv100_card_rail.rs"]
+pub mod card_rail;
 
 #[cfg(test)]
 #[path = "gv100_pmu_tables_tests.rs"]

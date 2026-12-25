@@ -85,6 +85,8 @@ const CLASS_INTERNAL_ONLY: u32 = 0x80;
 const ALLOC_FLAG_SERIALIZED: u32 = 1;
 const CONTROL_FLAGS_REJECTED: u32 = 3;
 pub const CONTROL_FLAG_SERIALIZED: u32 = 4;
+/// `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (620.85.02 `control.h:263`): a failed control still copies its parameters out.
+pub const RMCTRL_COPYOUT_ON_ERROR: u32 = 0x800;
 
 /// Owner tag for in-kernel RM API callers (`rm_kernel_rmapi_op` / `nvidia-modeset`).
 pub const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;
@@ -259,8 +261,12 @@ pub enum ControlPlan {
 /// `NV9010_VBLANK_CALLBACK` inherits `resCanCopy_IMPL`, 615 `g_vblank_callback_nvoc.c:231`,
 /// `rs_resource.c:335`), so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
 /// (`rmobjexportimport.c:499-506`) reject duplication/export with `NV_ERR_INVALID_ARGUMENT`.
+/// So do the graphics and compute objects (`KernelGraphicsObject`) and the debugger session (`0x83de`):
+/// 580.178.04 has `_nv054049rm`, which returns 0, in that slot of both. A copy of either would give
+/// its new owner the debugger's view of a context without `RS_ACCESS_DEBUG` on it.
 pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
-    matches!(class, 0xc639 | 0xc640 | 0x9010)
+    matches!(class, 0xc639 | 0xc640 | 0x9010 | super::gpu::CLASS_DEBUGGER)
+        || super::channel::is_gr_class(class)
 }
 
 /// Classes that take no child objects here. `NV9010_VBLANK_CALLBACK` is a CPU-only reservation whose release must
@@ -298,6 +304,9 @@ const MAX_CLIENT_GPUS: usize = 8;
 #[derive(Clone, Copy)]
 struct Client {
     handle: u32,
+    /// The root class it was allocated with (`NV01_ROOT` 0x0, `NV01_ROOT_NON_PRIV` 0x1, `NV01_ROOT_CLIENT` 0x41):
+    /// the client resource's external class.
+    class: u32,
     owner: u64,
     pid: u32,
     /// The effective uid of the client's OS security token (`osGetSecurityToken` at `rmclientConstruct_IMPL`,
@@ -966,6 +975,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
     }
+    /// The root class a client was allocated with: its client resource's external class.
+    fn client_class(&self, handle: u32) -> Option<u32> {
+        let slot = self.client_slot(handle)?;
+        self.clients[slot].map(|client| client.class)
+    }
     /// The process a client was allocated by (`RmClient::ProcID`); 0 for a client the kernel made.
     pub fn client_pid(&self, handle: u32) -> Option<u32> {
         let slot = self.client_slot(handle)?;
@@ -1441,7 +1455,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// Allocates an internal duplicated resource handle (e.g. `semsurfCtrlCmdRefMemory_IMPL`
     /// `0x00da_0001`) under `(dst_client, dst_parent)` without requiring an active source
-    /// handle in another client.
+    /// handle in another client. Stock's is a `DupObject` (620.85.02 `sem_surf.c:1005-1030`), whose object keeps
+    /// the source's NVOC class: the resource records the one the descriptors give `class`, as every other
+    /// insertion does, and a class without a descriptor is INVALID_CLASS.
     pub fn alloc_internal_resource(
         &mut self,
         dst_client: u32,
@@ -1458,6 +1474,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return Err(status::INVALID_OBJECT_PARENT);
         }
+        let Some(descriptor) = resources::lookup(class) else {
+            return Err(status::INVALID_CLASS);
+        };
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {
@@ -1475,7 +1494,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
-        let res = Resource::new(dst_client, handle, dst_parent, class, class, false);
+        let res = Resource::new(
+            dst_client,
+            handle,
+            dst_parent,
+            class,
+            descriptor.internal_class,
+            false,
+        );
         self.insert_resource_at(slot, res);
         Ok(res.object())
     }
@@ -1486,6 +1512,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if let Some(slot) = self.resource_slot(client, handle) {
             let _ = self.remove_resource_at(slot);
         }
+    }
+
+    fn needs_client_target(share_type: u16, action: u16) -> bool {
+        share_type == client::SHARE_TYPE_CLIENT
+            && action & u16::from(client::SHARE_ACTION_REVOKE) == 0
+    }
+
+    /// Validates `NV_ESC_RM_SHARE` policy arguments (`action`, `share_type`, and zero
+    /// non-revoke `RS_SHARE_TYPE_CLIENT` target) without inspecting handle existence or
+    /// mutating server state.
+    pub(crate) fn validate_share_args(target: u32, share_type: u16, action: u16) -> NvStatus {
+        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1), _COMPOSE = NVBIT(2)
+        if action & !0x7 != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        // `serverShareResourceAccess` (rs_server.c:1908-1910): any type below RS_SHARE_TYPE_MAX
+        if share_type >= client::SHARE_TYPE_MAX {
+            return status::INVALID_ARGUMENT;
+        }
+        if Self::needs_client_target(share_type, action) && target == 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        status::OK
     }
 
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`.
@@ -1502,6 +1551,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.client_owned_by(client, caller) {
             return status::INVALID_CLIENT;
         }
+        let st = Self::validate_share_args(target, share_type, action);
+        if st != status::OK {
+            return st;
+        }
         // the client object has no resource here: its list is the one 0xd04 sets
         let slot = if handle == client {
             None
@@ -1511,22 +1564,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 _ => return status::OBJECT_NOT_FOUND,
             }
         };
-        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1), _COMPOSE = NVBIT(2)
-        if action & !0x7 != 0 {
-            return status::INVALID_ARGUMENT;
-        }
-        // `serverShareResourceAccess` (rs_server.c:1908-1910): any type below RS_SHARE_TYPE_MAX
-        if share_type >= client::SHARE_TYPE_MAX {
-            return status::INVALID_ARGUMENT;
-        }
-        let revoke = action & u16::from(client::SHARE_ACTION_REVOKE) != 0;
-        if share_type == client::SHARE_TYPE_CLIENT && !revoke {
-            if target == 0 {
-                return status::INVALID_ARGUMENT;
-            }
-            if !self.client_exists(target) {
-                return status::INVALID_OBJECT_HANDLE;
-            }
+        if Self::needs_client_target(share_type, action) && !self.client_exists(target) {
+            return status::INVALID_OBJECT_HANDLE;
         }
         let policy = SharePolicy {
             target,
@@ -1642,9 +1681,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         mut f: impl FnMut(&SharePolicy),
     ) {
         match list {
-            ActiveShareList::Resource(s) => self.resource_share_policies(s).for_each(|p| f(&p)),
+            ActiveShareList::Resource(s) => {
+                for p in self.resource_share_policies(s) {
+                    f(&p);
+                }
+            }
             ActiveShareList::Client => match self.share_list(client) {
-                Some(share) => share.active().for_each(|p| f(&p)),
+                Some(share) => {
+                    for p in share.active() {
+                        f(&p);
+                    }
+                }
                 None => f(&client::DEFAULT_SHARE_POLICY),
             },
         }
@@ -1878,6 +1925,88 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle == client || self.resource_slot(client, handle).is_some()
     }
 
+    /// 0x135 `NV0000_CTRL_CMD_SYSTEM_GET_PRIVILEGED_STATUS` (1 byte), `cliresCtrlCmdSystemGetPrivilegedStatus_IMPL`
+    /// (620.85.02 `client_resource.c:5116-5146`): KERNEL_HANDLE (2) for a kernel caller, PRIV_USER (1) from
+    /// administrator up, and PRIV_HANDLE (4) when `rmclientIsAdmin` (`client.c:430-440`): administrator up and a
+    /// client not allocated as `NV01_ROOT_NON_PRIV`.
+    fn privileged_status(&self, caller: &Caller, client: u32, params: &mut [u8]) -> NvStatus {
+        let Some(class) = self.client_class(client) else {
+            return status::INVALID_CLIENT;
+        };
+        let Some(flags) = params.first_mut() else {
+            return status::INVALID_PARAM_STRUCT;
+        };
+        let level = caller.priv_level();
+        let privileged = level != PrivLevel::User;
+        *flags = u8::from(privileged)
+            | (u8::from(level == PrivLevel::Kernel) << 1)
+            | (u8::from(privileged && class != escape::ROOT_NON_PRIV_CLASS) << 2);
+        status::OK
+    }
+
+    /// 0xd02 `NV0000_CTRL_CMD_CLIENT_GET_HANDLE_INFO` (16 bytes): `hObject` (+0), `index` (+4), `data` (+8).
+    /// `cliresCtrlCmdClientGetHandleInfo_IMPL` (620.85.02 `client_resource.c:5620-5649`) looks `hObject` up in the
+    /// calling client (OBJECT_NOT_FOUND, `clientGetResourceRef`, `rs_client.c:382`); the client's own handle names
+    /// the client resource. Index PARENT (1) writes the parent's handle (0 for the client) to `hResult`, the low
+    /// word of `data`; CLASSID (2) writes the external class to `iResult`; any other index is INVALID_ARGUMENT.
+    fn handle_info(&self, client: u32, params: &mut [u8]) -> NvStatus {
+        if params.len() < 16 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let object = crate::le::idx::u32(params, 0);
+        let (parent, class) = if object == client {
+            match self.client_class(client) {
+                Some(class) => (0, class),
+                None => return status::OBJECT_NOT_FOUND,
+            }
+        } else {
+            match self
+                .resource_slot(client, object)
+                .and_then(|slot| self.resources[slot])
+            {
+                Some(resource) => (resource.parent, resource.class),
+                None => return status::OBJECT_NOT_FOUND,
+            }
+        };
+        match crate::le::idx::u32(params, 4) {
+            1 => crate::le::idx::put_u32(params, 8, parent),
+            2 => crate::le::idx::put_u64(params, 8, u64::from(class)),
+            _ => return status::INVALID_ARGUMENT,
+        }
+        status::OK
+    }
+
+    /// 0xd05 `NV0000_CTRL_CMD_CLIENT_GET_CHILD_HANDLE` (12 bytes): `hParent` (+0), `classId` (+4), `hObject` (+8).
+    /// `cliresCtrlCmdClientGetChildHandle_IMPL` (620.85.02 `client_resource.c:5757-5780`) looks `hParent` up in the
+    /// calling client, then `refFindChildOfType` with an exact match (`rs_resource.c:440`; `childRefFindClass`,
+    /// `rs_client.c:1528`) takes the first child of NVOC class `classId` in the child map's (class, handle) order:
+    /// the lowest handle. None is OBJECT_NOT_FOUND and leaves `hObject`.
+    fn child_handle(&self, client: u32, params: &mut [u8]) -> NvStatus {
+        if params.len() < 12 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let parent = crate::le::idx::u32(params, 0);
+        if !self.object_exists(client, parent) {
+            return status::OBJECT_NOT_FOUND;
+        }
+        let class_id = crate::le::idx::u32(params, 4);
+        let child = self
+            .resources
+            .iter()
+            .flatten()
+            .filter(|r| r.client == client && r.parent == parent)
+            .filter(|r| active_internal_class(r.class, r.internal_class) == class_id)
+            .map(|r| r.handle)
+            .min();
+        match child {
+            Some(handle) => {
+                crate::le::idx::put_u32(params, 8, handle);
+                status::OK
+            }
+            None => status::OBJECT_NOT_FOUND,
+        }
+    }
+
     /// Whether `(client, parent)` is a resource of a class that takes no children ([`is_childless_class`]).
     fn childless_parent(&self, client: u32, parent: u32) -> bool {
         self.resource_slot(client, parent)
@@ -1944,10 +2073,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         self.clients[slot] = Some(Client {
             handle,
+            class: request.class,
             owner: caller.owner,
             pid: caller.pid,
             // `rmclientConstruct_IMPL` takes the token for a user client and for an NV01_ROOT_NON_PRIV (0x1) one
-            euid: if caller.is_kernel() && request.class != 1 {
+            euid: if caller.is_kernel() && request.class != escape::ROOT_NON_PRIV_CLASS {
                 NO_EUID
             } else {
                 euid
@@ -3048,11 +3178,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // e.g. the event classes', differ between 580 and 615)
         let active = abi::current();
         let tables = abi::tables(active);
-        let internal = match active {
-            abi::Abi::R580 => object.internal_class,
-            abi::Abi::Gmc => abi::resource_in(active, object.class)
-                .map_or(object.internal_class, |d| d.internal_class),
-        };
+        let internal = active_internal_class(object.class, object.internal_class);
         let method = if let Some(method) = object_method(&tables, internal, request.cmd) {
             method
         } else if request.cmd == 0x0000_3d0f
@@ -3143,6 +3269,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             {
                 return status::INSUFFICIENT_PERMISSIONS;
             }
+            if let Err(status) = method.test_only_check(system.test_only_code()) {
+                return status;
+            }
         }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);
@@ -3150,6 +3279,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         match request.cmd {
             client::CMD_BUILD_VERSION_V2 => {
                 client::build_version_v2_with_version(params, version_store, negotiated_version)
+            }
+            client::CMD_VGPU_GET_VGPU_VERSION => {
+                client::vgpu_version(params, version_store, negotiated_version)
             }
             client::CMD_SYSTEM_CPU_INFO => client::system_cpu_info(system, params),
             client::CMD_FEATURES => client::features(system, params),
@@ -3161,6 +3293,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_ATTACH_IDS => client::attach_ids(system, params),
             client::CMD_ACTIVE_DEVICE_IDS => client::active_device_ids(system, params),
             client::CMD_GSYNC_ATTACHED_IDS => client::gsync_attached_ids(params),
+            client::CMD_GPU_UUID_INFO => client::gpu_uuid_info(system, params),
             client::CMD_BOOST_GROUP_INFO => client::boost_group_info(params),
             client::CMD_GET_ACCOUNTING_STATE => client::get_accounting_state(system, params),
             client::CMD_GET_ACCOUNTING_PIDS => client::get_accounting_pids(system, params),
@@ -3173,6 +3306,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 client::p2p_get_caps_v2(system, params)
             }
             client::CMD_P2P_CAPS_MATRIX => client::p2p_caps_matrix(system, params),
+            client::CMD_RM_INSTANCE_ID => client::rm_instance_id(system, params),
+            client::CMD_GPU_GET_VIDEO_LINKS => client::video_links(system, params),
             client::CMD_DETACH_IDS => client::detach_ids(system, params),
             client::CMD_GET_PCI_INFO => client::get_pci_info(system, params),
             client::CMD_QUERY_DRAIN_STATE => client::query_drain_state(system, params),
@@ -3200,9 +3335,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 params[0..4].copy_from_slice(&0u32.to_le_bytes());
                 status::OK
             }
+            client::CMD_PRIVILEGED_STATUS => self.privileged_status(caller, request.client, params),
+            client::CMD_CLIENT_GET_HANDLE_INFO => self.handle_info(request.client, params),
+            client::CMD_CLIENT_GET_CHILD_HANDLE => self.child_handle(request.client, params),
             // The other RmClientResource commands have no body yet, unless the class
             // table answers them from its objects.
             _ => objects.client_control(request.client, request.cmd, params),
+        }
+    }
+}
+
+/// An object's NVOC class in the active interface's tables, named by its external class: a few NVOC ids (e.g. the
+/// event classes') differ between 580 and 615, and an object records its 580 id.
+fn active_internal_class(class: u32, internal_class: u32) -> u32 {
+    let active = abi::current();
+    match active {
+        abi::Abi::R580 => internal_class,
+        abi::Abi::Gmc => {
+            abi::resource_in(active, class).map_or(internal_class, |d| d.internal_class)
         }
     }
 }

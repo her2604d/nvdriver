@@ -430,7 +430,7 @@ pub const CMD_SUBDEV_900B: u32 = 0x2080_900b;
 pub const CMD_SUBDEV_900F: u32 = 0x2080_900f;
 /// `_nv057577rm` (12 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_9011: u32 = 0x2080_9011;
-/// `_nv057526rm` (2052 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
+/// `_nv057526rm` (2052 B): not supported here. GV100 answers it in `gv100_clock_steps`.
 pub const CMD_SUBDEV_901A: u32 = 0x2080_901a;
 /// `_nv057521rm` (804 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_902A: u32 = 0x2080_902a;
@@ -440,7 +440,8 @@ pub const CMD_SUBDEV_902B: u32 = 0x2080_902b;
 pub const CMD_SUBDEV_902C: u32 = 0x2080_902c;
 /// `_nv057527rm` (28 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_9032: u32 = 0x2080_9032;
-/// `_nv057543rm` (4808 B): GV100 REA-verified [T4_GV100_GW] (`st0=0x40`).
+/// `_nv057543rm` (4808 B): 0x40 without a log buffer [T4_GV100_GW]. Maxwell and GP102 to GP108
+/// answer from [`super::clock_log::ClockLog`] before this table is asked.
 pub const CMD_SUBDEV_9040: u32 = 0x2080_9040;
 /// `_nv057528rm` (520 B): GV100 REA-verified [T4_GV100_GW] (`st0=0x0`).
 pub const CMD_SUBDEV_9067: u32 = 0x2080_9067;
