@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from test_bar_resources import function
@@ -58,6 +59,11 @@ def main():
     receipt["passed"] = result == 0
     (out / "result.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return result
+
+
+class DsnCapabilityWalkTest(unittest.TestCase):
+    def test_fixture_passes(self):
+        self.assertEqual(main(), 0)
 
 
 if __name__ == "__main__":

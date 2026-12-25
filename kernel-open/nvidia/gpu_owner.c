@@ -922,11 +922,13 @@ static int nv_rs_pci_ext_capability_present(struct pci_dev *dev, int cap)
             return 1;
         pos = PCI_EXT_CAP_NEXT(header);
         if (pos < PCI_CFG_SPACE_SIZE)
-            break;
+            return 0;
         if (pci_read_config_dword(dev, pos, &header) != PCIBIOS_SUCCESSFUL)
             return -1;
     }
-    return 0;
+    /* TTL exhausted before the chain ended (cyclic or overlong chain): the walk
+     * did not complete, so absence is not proven. */
+    return -1;
 }
 
 /* Whether the device exposes a PCIe Device Serial Number extended capability:

@@ -161,11 +161,13 @@ int main(void)
     script(0x140, PCIBIOS_SUCCESSFUL, (0x000u << 20) | 0x0010u);
     assert(nv_rs_pci_dsn_capable(&pci) == 0);
 
-    /* Cyclic next pointers terminate at the config-space-derived TTL bound. */
+    /* Cyclic next pointers terminate at the config-space-derived TTL bound;
+     * exhausting the TTL without reaching the end of the chain is unreadable,
+     * not proven absence. */
     reset_script();
     endpoint.cfg_size = PCI_CFG_SPACE_SIZE + 16;
     script(0x100, PCIBIOS_SUCCESSFUL, (0x100u << 20) | 0x0002u);
-    assert(nv_rs_pci_dsn_capable(&pci) == 0);
+    assert(nv_rs_pci_dsn_capable(&pci) == -1);
     assert(read_count == 3);
 
     /* Missing bridge and missing endpoint are absent. */
