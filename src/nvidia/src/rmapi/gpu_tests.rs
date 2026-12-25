@@ -11428,6 +11428,9 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         (0x2080_853a, 15_352),
         (0x2080_8536, 24_532),
         (0x2080_a0f1, 9_216),
+        (0x2080_853a, 17_392),
+        (0x2080_853b, 76_540),
+        (0x2080_a61a, 13_876),
     ] {
         assert!(crate::rmapi::server::resized_control_matches(
             cmd,

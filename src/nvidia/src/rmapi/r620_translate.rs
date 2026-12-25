@@ -308,7 +308,7 @@ pub const SIZE_610_THERMAL_CHANNEL_INFO: usize = 15_352;
 /// 620.85.02 `0x2080_853a` (registered by `nvidia-smi -q` on a CMP 50HX): the 0x34 header with
 /// 255 entries of `0x44` B, `0x34 + 255*0x44 = 17,392`. 620 NVML reads a channel's `valid` at
 /// entry `+0x00`, channel type at `+0x01`, S24.8 range at `+0x08`/`+0x0c` (all 580 offsets), a
-/// readable-temperature bit (`0x40`) at `+0x21`, scaling at `+0x20`, the provider byte at `+0x25`
+/// readable-temperature bit (`0x40`) at `+0x21`, scaling at `+0x20`, the provider byte at `+0x35`
 /// and the thermal device index at `+0x34` (580's `+0x24`): the 580 `0x10..0x2c` tail sits at
 /// `+0x20..0x3c` (`+0x10..0x20` are 610/620 fields the 580 reply does not have; `+0x3c..0x44`
 /// 620-only tail).
