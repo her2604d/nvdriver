@@ -729,6 +729,9 @@ impl Backend for Mock {
     fn defer_pageable_migrate(&mut self, to_gpu: bool) {
         self.log.push(format!("defer_pageable_migrate {to_gpu}"));
     }
+    fn defer_pageable_read_duplication(&mut self) {
+        self.log.push("defer_pageable_read_duplication".into());
+    }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
         Ok(self.step(
             "semaphore_pool_release",
@@ -1548,6 +1551,133 @@ fn a_pageable_migrate_to_a_gpu_without_pageable_migrations_goes_to_the_cpu() {
         0
     );
     assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
+}
+
+/// HMM H4f-3: `UVM_ENABLE_READ_DUPLICATION` / `UVM_DISABLE_READ_DUPLICATION` over memory no VA range covers is
+/// `UVM_API_RANGE_TYPE_CDMM` with pageable access and the VA space's mm, and `read_duplication_set` hands it to
+/// `uvm_hmm_set_read_duplication`, which answers `NV_OK` and stores no policy for HMM (615.71.09 `uvm_hmm.h:212-220`,
+/// TODO Bug 3660922): the kernel side checks the VMAs and writes the status after the locks. Without pageable access
+/// and mm, over an unmanaged range, or for an invalid span it stays `NV_ERR_INVALID_ADDRESS`.
+fn pageable_read_duplication(
+    file: &mut KernelFile<16, 4>,
+    mock: &mut Mock,
+    env: &Environment,
+    cmd: u32,
+    block: &mut [u8],
+) -> u32 {
+    assert_eq!(
+        file.ioctl(env, mock, cmd, block, false, None, None, false),
+        Ok(0)
+    );
+    ioctl::get32(block, 0x10)
+}
+
+#[test]
+fn a_pageable_read_duplication_needs_the_mm_pageable_access_and_no_range() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    mock.taken();
+    const OUT: u64 = 0x5500_0000_0000;
+    let mut block = [0u8; 0x18];
+    for cmd in [
+        ioctl::UVM_ENABLE_READ_DUPLICATION,
+        ioctl::UVM_DISABLE_READ_DUPLICATION,
+    ] {
+        // an unaligned, empty or overflowed span stays invalid
+        for (base, len) in [
+            (OUT + 8, 0x20_0000u64),
+            (OUT, 0),
+            (OUT, 8),
+            (u64::MAX - 0xfff, 0x2000),
+        ] {
+            put64(&mut block, 0, base);
+            put64(&mut block, 8, len);
+            assert_eq!(
+                pageable_read_duplication(&mut target, &mut mock, &MM_ENV, cmd, &mut block),
+                status::INVALID_ADDRESS.0
+            );
+        }
+        put64(&mut block, 0, OUT);
+        put64(&mut block, 8, 0x20_0000);
+        // no mm bound yet
+        assert_eq!(
+            pageable_read_duplication(&mut target, &mut mock, &MM_ENV, cmd, &mut block),
+            status::INVALID_ADDRESS.0
+        );
+        assert!(mock.taken().is_empty());
+    }
+    bind_mm(&mut target, &mut mock);
+    for cmd in [
+        ioctl::UVM_ENABLE_READ_DUPLICATION,
+        ioctl::UVM_DISABLE_READ_DUPLICATION,
+    ] {
+        assert_eq!(
+            pageable_read_duplication(&mut target, &mut mock, &MM_ENV, cmd, &mut block),
+            0
+        );
+        assert_eq!(mock.taken(), ["defer_pageable_read_duplication"]);
+    }
+    // without pageable access (the 580 environment)
+    assert_eq!(
+        pageable_read_duplication(
+            &mut target,
+            &mut mock,
+            &ENV,
+            ioctl::UVM_ENABLE_READ_DUPLICATION,
+            &mut block
+        ),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
+    // a span that a VA range overlaps without being managed
+    let mut range = [0u8; 0x18];
+    put64(&mut range, 0, 0x20_0000);
+    put64(&mut range, 8, 0x40_0000);
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), 0);
+    mock.taken();
+    put64(&mut block, 0, 0x40_0000);
+    put64(&mut block, 8, 0x40_0000);
+    assert_eq!(
+        pageable_read_duplication(
+            &mut target,
+            &mut mock,
+            &MM_ENV,
+            ioctl::UVM_ENABLE_READ_DUPLICATION,
+            &mut block
+        ),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
+    // the mm released: no HMM any more
+    put64(&mut block, 0, OUT);
+    put64(&mut block, 8, 0x20_0000);
+    target.mm_shutdown(&mut mock).unwrap();
+    mock.taken();
+    assert_eq!(
+        pageable_read_duplication(
+            &mut target,
+            &mut mock,
+            &MM_ENV,
+            ioctl::UVM_ENABLE_READ_DUPLICATION,
+            &mut block
+        ),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
 }
 
 /// nvidia_rs (HMM H3): a page deferred to the pageable-fault service, then covered by a 2 MiB external range before the

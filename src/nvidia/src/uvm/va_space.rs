@@ -833,6 +833,10 @@ pub trait Backend {
     /// without the ioctl's locks (the VMA half of the type check, the migration, the semaphore), to a GPU when
     /// `to_gpu`, else to the CPU.
     fn defer_pageable_migrate(&mut self, _to_gpu: bool) {}
+    /// `UVM_ENABLE_READ_DUPLICATION` / `UVM_DISABLE_READ_DUPLICATION` over pageable memory (`uvm_policy.c:799-878`
+    /// with `uvm_api_range_type_check`'s `UVM_API_RANGE_TYPE_CDMM`): the checks the VA space makes passed, and the
+    /// kernel side finishes the call without the ioctl's locks (the VMA half of the type check, the status).
+    fn defer_pageable_read_duplication(&mut self) {}
     /// Release a 32-bit UVM semaphore in a semaphore pool (`uvm_migrate.c:semaphore_release`).
     fn semaphore_pool_release(
         &mut self,
@@ -4400,18 +4404,30 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         status::OK
     }
 
-    /// `uvm_api_enable_read_duplication` / `uvm_api_disable_read_duplication` (`uvm_policy.c:863-961`).
+    /// `uvm_api_enable_read_duplication` / `uvm_api_disable_read_duplication` (`uvm_policy.c:799-878`): `UVM`
+    /// managed ranges take the policy; a span no VA range covers is `UVM_API_RANGE_TYPE_CDMM` with pageable access
+    /// and the VA space's mm, and `read_duplication_set` hands it to `uvm_hmm_set_read_duplication`, which answers
+    /// `NV_OK` and stores nothing for HMM yet (615.71.09 `uvm_hmm.h:212-220`, TODO Bug 3660922) — the kernel side
+    /// checks the VMAs after the ioctl's locks. Anything else is `NV_ERR_INVALID_ADDRESS`.
     #[inline(never)]
     fn set_read_duplication(
         &mut self,
+        environment: &Environment,
         backend: &mut impl Backend,
         block: &[u8],
         enable: bool,
     ) -> NvStatus {
         let base = get64(block, 0);
         let length = get64(block, 8);
-        if !self.is_managed_range(base, length) {
+        if range_invalid(base, length, 0x1000) {
             return status::INVALID_ADDRESS;
+        }
+        if !self.is_managed_range(base, length) {
+            if !self.range_empty(base, length) || !self.pageable_mm(environment) {
+                return status::INVALID_ADDRESS;
+            }
+            backend.defer_pageable_read_duplication();
+            return status::OK;
         }
         let new_policy = if enable {
             ReadDuplicationPolicy::Enabled
@@ -5621,8 +5637,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_ENABLE_PEER_ACCESS => self.set_peer_access(block, true),
             ioctl::UVM_DISABLE_PEER_ACCESS => self.set_peer_access(block, false),
             // uvm_policy.c:66..961: uvm_api_range_type_check precedes processor lookup.
-            ioctl::UVM_ENABLE_READ_DUPLICATION => self.set_read_duplication(backend, block, true),
-            ioctl::UVM_DISABLE_READ_DUPLICATION => self.set_read_duplication(backend, block, false),
+            ioctl::UVM_ENABLE_READ_DUPLICATION => {
+                self.set_read_duplication(environment, backend, block, true)
+            }
+            ioctl::UVM_DISABLE_READ_DUPLICATION => {
+                self.set_read_duplication(environment, backend, block, false)
+            }
             ioctl::UVM_SET_PREFERRED_LOCATION => {
                 self.set_preferred_location(environment, backend, block)
             }

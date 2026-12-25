@@ -179,6 +179,10 @@ const EOPNOTSUPP: i32 = -95;
 /// ioctl's locks (`nv_rs_uvm_hmm_migrate_api`, `NV_RS_UVM_PAGEABLE_MIGRATE_CPU` / `_GPU`), to the CPU or to a GPU.
 const PAGEABLE_MIGRATE_CPU: i32 = 2;
 const PAGEABLE_MIGRATE_GPU: i32 = 3;
+/// [`nv_rs_uvm_file_ioctl`]'s return for a `UVM_ENABLE_READ_DUPLICATION` / `UVM_DISABLE_READ_DUPLICATION` over
+/// pageable memory that the C side finishes after the ioctl's locks (`nv_rs_uvm_hmm_read_duplication_api`,
+/// `NV_RS_UVM_PAGEABLE_READ_DUPLICATION`).
+const PAGEABLE_READ_DUPLICATION: i32 = 4;
 
 #[derive(Clone, Copy)]
 struct PtPage {
@@ -5123,6 +5127,9 @@ struct KernelUvmBackend {
     releasing_file: bool,
     /// [`Backend::defer_pageable_migrate`]: whether the migration goes to a GPU.
     pageable_migrate: Option<bool>,
+    /// [`Backend::defer_pageable_read_duplication`]: the `UVM_ENABLE/DISABLE_READ_DUPLICATION` over pageable memory
+    /// the C side finishes.
+    pageable_read_duplication: bool,
 }
 
 impl KernelUvmBackend {
@@ -6476,6 +6483,10 @@ impl Backend for KernelUvmBackend {
 
     fn defer_pageable_migrate(&mut self, to_gpu: bool) {
         self.pageable_migrate = Some(to_gpu);
+    }
+
+    fn defer_pageable_read_duplication(&mut self) {
+        self.pageable_read_duplication = true;
     }
 
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
@@ -8788,6 +8799,9 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         };
         ptr::write(diagnostic, backend.diagnostic);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+        if backend.pageable_read_duplication && rc == 0 {
+            return PAGEABLE_READ_DUPLICATION;
+        }
         match backend.pageable_migrate {
             Some(true) if rc == 0 => PAGEABLE_MIGRATE_GPU,
             Some(false) if rc == 0 => PAGEABLE_MIGRATE_CPU,
