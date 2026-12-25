@@ -26,6 +26,13 @@ fn put(buf: &mut [u8], offset: usize, value: u32) {
     buf[offset + 3] = bytes[3];
 }
 
+#[inline(always)]
+fn put16(buf: &mut [u8], offset: usize, value: u16) {
+    let bytes = value.to_le_bytes();
+    buf[offset] = bytes[0];
+    buf[offset + 1] = bytes[1];
+}
+
 #[inline(never)]
 fn zero_slice(buf: &mut [u8]) {
     for b in buf.iter_mut() {
@@ -186,6 +193,492 @@ pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<b
     } else {
         None
     }
+}
+
+/// BIT header dimensions whose directory extent and 8-bit checksum are valid.
+#[derive(Clone, Copy)]
+struct VerifiedBitHeader {
+    offset: u32,
+    header_size: u32,
+    token_size: u32,
+    token_count: u32,
+}
+
+/// Scans the first 4 KiB for a BIT header with valid sizes, full directory extent
+/// inside the PROM window and a wrapping header checksum of zero.
+fn prom_bit_header_verified(rd32: &mut impl FnMut(u64) -> u32) -> Option<VerifiedBitHeader> {
+    let mut off = 0u32;
+    while off + 12 <= 0x1000 {
+        if prom_u8(rd32, off) == 0xff
+            && prom_u8(rd32, off + 1) == 0xb8
+            && prom_u8(rd32, off + 2) == b'B'
+            && prom_u8(rd32, off + 3) == b'I'
+            && prom_u8(rd32, off + 4) == b'T'
+            && prom_u8(rd32, off + 5) == 0x00
+        {
+            let hdr_sz = u32::from(prom_u8(rd32, off + 8));
+            let tok_sz = u32::from(prom_u8(rd32, off + 9));
+            let tok_cnt = u32::from(prom_u8(rd32, off + 10));
+            if hdr_sz < 12 || tok_sz < 6 || tok_cnt == 0 || tok_cnt > 64 {
+                off += 1;
+                continue;
+            }
+            let Some(extent) = off
+                .checked_add(hdr_sz)
+                .and_then(|v| v.checked_add(tok_sz.checked_mul(tok_cnt)?))
+            else {
+                off += 1;
+                continue;
+            };
+            if extent > PROM_BYTES {
+                off += 1;
+                continue;
+            }
+            let mut sum = 0u8;
+            let mut i = 0u32;
+            while i < hdr_sz {
+                sum = sum.wrapping_add(prom_u8(rd32, off + i));
+                i += 1;
+            }
+            if sum == 0 {
+                return Some(VerifiedBitHeader {
+                    offset: off,
+                    header_size: hdr_sz,
+                    token_size: tok_sz,
+                    token_count: tok_cnt,
+                });
+            }
+        }
+        off += 1;
+    }
+    None
+}
+
+/// Finds the last BIT token matching `(id, version)` whose declared payload fits and
+/// carries at least `min_size` bytes, matching the stock reverse directory walk.
+fn prom_find_token(
+    rd32: &mut impl FnMut(u64) -> u32,
+    header: VerifiedBitHeader,
+    id: u8,
+    version: u8,
+    min_size: u32,
+) -> Option<(u32, u32)> {
+    let dir = header.offset + header.header_size;
+    let mut index = header.token_count;
+    while index > 0 {
+        index -= 1;
+        let entry = dir + index * header.token_size;
+        if prom_u8(rd32, entry) != id || prom_u8(rd32, entry + 1) != version {
+            continue;
+        }
+        let size = u32::from(prom_u16(rd32, entry + 2));
+        if size < min_size {
+            continue;
+        }
+        let ptr = prom_bit_token_pointer(rd32, entry, header.token_size);
+        if ptr != 0 && ptr < PROM_BYTES && size <= PROM_BYTES - ptr {
+            return Some((ptr, size));
+        }
+    }
+    None
+}
+
+/// Per-board P0 / Boost / CUDA_MAX clock ratings (kHz) parsed from the GPU's PROM VBIOS
+/// (`BIT 'C'` Clock Domains 3.0/3.5 + `BIT 'P'` P-state 5.0 / Virtual P-state 2.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosP0Clocks {
+    pub base_gpc_khz: u32,
+    /// Clock for virtual P-state 0x400: the TURBO_BOOST entry (header byte 7).
+    pub boost_gpc_khz: u32,
+    pub cuda_max_gpc_khz: u32,
+    /// P-state Table 5.0 P0 GPCCLK ceiling in kHz (`0` when unavailable).
+    pub p0_gpc_max_khz: u32,
+    pub p0_mclk_khz: u32,
+}
+
+#[inline(always)]
+fn prom_u16(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u16 {
+    u16::from_le_bytes([prom_u8(rd32, off), prom_u8(rd32, off + 1)])
+}
+
+#[inline(always)]
+fn prom_u32(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u32 {
+    u32::from_le_bytes([
+        prom_u8(rd32, off),
+        prom_u8(rd32, off + 1),
+        prom_u8(rd32, off + 2),
+        prom_u8(rd32, off + 3),
+    ])
+}
+
+/// Computes `(image0_end, expansion_delta)` from the PCI ROM `PCIR` chain: BIT pointers
+/// past `image0_end` are shifted by the total UEFI/expansion image length.
+fn prom_expansion_rom_delta(rd32: &mut impl FnMut(u64) -> u32) -> (u32, u32) {
+    let mut off = 0u32;
+    let mut image0_end = 0u32;
+    let mut expansion_delta = 0u32;
+    let mut idx = 0u32;
+    while idx < 4 && off + 0x1c <= PROM_BYTES {
+        if prom_u8(rd32, off) != 0x55 || prom_u8(rd32, off + 1) != 0xaa {
+            break;
+        }
+        let pcir_off = u32::from(prom_u16(rd32, off + 0x18));
+        let Some(pcir) = off.checked_add(pcir_off) else {
+            break;
+        };
+        if pcir + 0x18 > PROM_BYTES {
+            break;
+        }
+        if prom_u8(rd32, pcir) != b'P'
+            || prom_u8(rd32, pcir + 1) != b'C'
+            || prom_u8(rd32, pcir + 2) != b'I'
+            || prom_u8(rd32, pcir + 3) != b'R'
+        {
+            break;
+        }
+        let img_len = u32::from(prom_u16(rd32, pcir + 0x10)).saturating_mul(512);
+        if img_len == 0 {
+            break;
+        }
+        let code_type = prom_u8(rd32, pcir + 0x14);
+        let indicator = prom_u8(rd32, pcir + 0x15);
+        if off == 0 {
+            image0_end = img_len;
+        } else if code_type == 0x03 {
+            expansion_delta = expansion_delta.saturating_add(img_len);
+        }
+        if (indicator & 0x80) != 0 {
+            break;
+        }
+        let Some(next) = off.checked_add(img_len) else {
+            break;
+        };
+        off = next;
+        idx += 1;
+    }
+    (image0_end, expansion_delta)
+}
+
+#[inline(always)]
+fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Option<u32> {
+    if raw_ptr == 0 {
+        return None;
+    }
+    let ptr = if image0_end != 0 && raw_ptr >= image0_end {
+        raw_ptr.checked_add(expansion_delta)?
+    } else {
+        raw_ptr
+    };
+    (ptr < PROM_BYTES).then_some(ptr)
+}
+
+/// P0 memory clock (kHz) from the VBIOS P-state Table 4.0 (`0x40`, Maxwell).
+#[inline(never)]
+fn prom_pstate40_p0_mclk_khz(
+    rd32: &mut impl FnMut(u64) -> u32,
+    perf_table_raw: u32,
+    image0_end: u32,
+    expansion_delta: u32,
+) -> Option<u32> {
+    const MCLK_DOMAIN: u32 = 3;
+    const P0: u8 = 0x0f;
+
+    let pptr = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta)?;
+    if pptr.checked_add(6)? > PROM_BYTES || prom_u8(rd32, pptr) != 0x40 {
+        return None;
+    }
+    let header_bytes = u32::from(prom_u8(rd32, pptr + 1));
+    let base_bytes = u32::from(prom_u8(rd32, pptr + 2));
+    let clock_bytes = u32::from(prom_u8(rd32, pptr + 3));
+    let clock_count = u32::from(prom_u8(rd32, pptr + 4));
+    let entry_count = u32::from(prom_u8(rd32, pptr + 5));
+    if header_bytes < 6 || base_bytes == 0 || clock_bytes < 2 || clock_count <= MCLK_DOMAIN {
+        return None;
+    }
+    let stride = base_bytes.checked_add(clock_bytes.checked_mul(clock_count)?)?;
+    let mut entry = pptr.checked_add(header_bytes)?;
+    for _ in 0..entry_count {
+        if entry.checked_add(stride)? > PROM_BYTES {
+            return None;
+        }
+        if prom_u8(rd32, entry) == P0 {
+            let clock = entry + base_bytes + MCLK_DOMAIN * clock_bytes;
+            let khz = (u32::from(prom_u16(rd32, clock)) & 0x3fff).saturating_mul(1000);
+            return (100_000..=10_000_000).contains(&khz).then_some(khz);
+        }
+        entry += stride;
+    }
+    None
+}
+
+const VBIOS_GPC_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=3_500_000;
+const VBIOS_MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_000;
+
+struct PromPerfTables {
+    clocks_table_raw: u32,
+    perf_table_raw: u32,
+    vpstate_raw: u32,
+    image0_end: u32,
+    expansion_delta: u32,
+}
+
+#[inline(never)]
+fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32, perf_min: u32) -> Option<PromPerfTables> {
+    let header = prom_bit_header_verified(rd32)?;
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(rd32);
+    let clocks_table_raw =
+        prom_find_token(rd32, header, 0x43, 2, 12).map_or(0, |(ptr, _)| prom_u32(rd32, ptr + 0x08));
+    let perf_table_raw =
+        prom_find_token(rd32, header, 0x50, 2, perf_min).map_or(0, |(ptr, _)| prom_u32(rd32, ptr));
+    let vpstate_raw = prom_find_token(rd32, header, 0x50, 2, 0x3c)
+        .map_or(0, |(ptr, _)| prom_u32(rd32, ptr + 0x38));
+    Some(PromPerfTables {
+        clocks_table_raw,
+        perf_table_raw,
+        vpstate_raw,
+        image0_end,
+        expansion_delta,
+    })
+}
+
+/// Decodes the Clock Domains 3.0/3.5 header (`BIT 'C'[2]`, `clocksHAL` at `+4`),
+/// returning `(cptr, gpc_idx, gpc_div2, mclk_idx)`.
+fn prom_clocks_domain_map(
+    rd32: &mut impl FnMut(u64) -> u32,
+    clocks_table_raw: u32,
+    image0_end: u32,
+    expansion_delta: u32,
+) -> Option<(u32, u32, bool, u32)> {
+    let cptr = adjust_prom_ptr(clocks_table_raw, image0_end, expansion_delta)?;
+    if cptr + 5 > PROM_BYTES {
+        return None;
+    }
+    let cver = prom_u8(rd32, cptr);
+    let chsz = prom_u8(rd32, cptr + 1);
+    if !matches!(cver, 0x10 | 0x35) || chsz < 5 {
+        return None;
+    }
+    let clocks_hal = prom_u8(rd32, cptr + 4);
+    let (gpc_idx, gpc_div2, mclk_idx) = match clocks_hal {
+        0 | 1 => (0u32, true, 3u32),  // GP100/GP102/GP104/GP106
+        2 => (0u32, true, 2u32),      // GP102/GP104/GP107/GP108
+        3..=9 => (0u32, false, 2u32), // GV100+
+        _ => return None,
+    };
+    Some((cptr, gpc_idx, gpc_div2, mclk_idx))
+}
+
+/// Reads per-board `(base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz, p0_mclk_khz)`
+/// from PROM VBIOS tables (`BIT 'C'` Clock Domains 3.0/3.5, `BIT 'P'` P-state 5.0 and
+/// Virtual P-state 2.0) through 32-bit BAR0 reads with no stack ROM buffer.
+#[inline(never)]
+pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP0Clocks> {
+    let PromPerfTables {
+        clocks_table_raw,
+        perf_table_raw,
+        vpstate_raw,
+        image0_end,
+        expansion_delta,
+    } = prom_perf_tables(&mut rd32, 4)?;
+
+    if let Some(p0_mclk_khz) =
+        prom_pstate40_p0_mclk_khz(&mut rd32, perf_table_raw, image0_end, expansion_delta)
+    {
+        return Some(VbiosP0Clocks {
+            base_gpc_khz: 0,
+            boost_gpc_khz: 0,
+            cuda_max_gpc_khz: 0,
+            p0_gpc_max_khz: 0,
+            p0_mclk_khz,
+        });
+    }
+
+    let (_cptr, gpc_idx, gpc_div2, mclk_idx) =
+        prom_clocks_domain_map(&mut rd32, clocks_table_raw, image0_end, expansion_delta)?;
+    let gpc_scale = if gpc_div2 { 500u32 } else { 1000u32 };
+
+    let mut p0_gpc_nom = 0u32;
+    let mut p0_gpc_max = 0u32;
+    let mut p0_mclk_mhz = 0u32;
+    if let Some(pptr) = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta) {
+        if pptr < PROM_BYTES && prom_u8(&mut rd32, pptr) == 0x40 {
+            return None;
+        }
+        if pptr + 10 <= PROM_BYTES && prom_u8(&mut rd32, pptr) == 0x50 {
+            let phsz = u32::from(prom_u8(&mut rd32, pptr + 1));
+            let bsz = u32::from(prom_u8(&mut rd32, pptr + 2));
+            let bcnt = u32::from(prom_u8(&mut rd32, pptr + 3));
+            let csz = u32::from(prom_u8(&mut rd32, pptr + 4));
+            let ccnt = u32::from(prom_u8(&mut rd32, pptr + 5));
+            let entry_stride = bsz.saturating_add(csz.saturating_mul(ccnt));
+            if phsz >= 10
+                && bsz >= 2
+                && bcnt <= 16
+                && csz >= 6
+                && ccnt <= 32
+                && gpc_idx < ccnt
+                && mclk_idx < ccnt
+            {
+                let mut pi = 0u32;
+                while pi < bcnt {
+                    let eo = pptr
+                        .saturating_add(phsz)
+                        .saturating_add(pi.saturating_mul(entry_stride));
+                    if eo.saturating_add(entry_stride) > PROM_BYTES {
+                        break;
+                    }
+                    if prom_u8(&mut rd32, eo) == 0x0f {
+                        let gpc_off = eo + bsz + gpc_idx * csz;
+                        let gpc_w0 = u32::from(prom_u16(&mut rd32, gpc_off)) & 0x3fff;
+                        let gpc_d1 = prom_u32(&mut rd32, gpc_off + 2);
+                        p0_gpc_nom = gpc_w0;
+                        p0_gpc_max = (gpc_d1 >> 14) & 0x3fff;
+
+                        let mclk_off = eo + bsz + mclk_idx * csz;
+                        let mclk_w0 = u32::from(prom_u16(&mut rd32, mclk_off)) & 0x3fff;
+                        let mclk_d1 = prom_u32(&mut rd32, mclk_off + 2);
+                        p0_mclk_mhz = mclk_w0.max((mclk_d1 >> 14) & 0x3fff);
+                        break;
+                    }
+                    pi += 1;
+                }
+            }
+        }
+    }
+
+    let mut vp_base_gpc = 0u32;
+    let mut vp_boost_gpc = 0u32;
+    let mut vp_cuda_gpc = 0u32;
+    let mut vp_mclk_mhz = 0u32;
+    if let Some(vptr) = adjust_prom_ptr(vpstate_raw, image0_end, expansion_delta) {
+        if vptr + 11 <= PROM_BYTES {
+            let vver = prom_u8(&mut rd32, vptr);
+            let vhsz = u32::from(prom_u8(&mut rd32, vptr + 1));
+            let vbsz = u32::from(prom_u8(&mut rd32, vptr + 2));
+            let vbcnt = u32::from(prom_u8(&mut rd32, vptr + 3));
+            let vcsz = u32::from(prom_u8(&mut rd32, vptr + 4));
+            let vccnt = u32::from(prom_u8(&mut rd32, vptr + 5));
+            let vstride = vbsz.saturating_add(vcsz.saturating_mul(vccnt));
+            if matches!(vver, 0x20 | 0x21)
+                && vhsz >= 11
+                && vptr.saturating_add(vhsz) <= PROM_BYTES
+                && vbsz >= 1
+                && vcsz >= 4
+                && vbcnt <= 32
+                && vccnt <= 32
+            {
+                let rated_idx = prom_u8(&mut rd32, vptr + 6);
+                let turbo_idx = prom_u8(&mut rd32, vptr + 7);
+                let boost_idx = prom_u8(&mut rd32, vptr + 8);
+                let cuda_idx = if vhsz >= 12 {
+                    prom_u8(&mut rd32, vptr + 11)
+                } else {
+                    0xff
+                };
+                let pascal_vpstate = vver == 0x20 && gpc_div2;
+                let mut read_vp_clk = |idx: u8, clk_idx: u32| -> u32 {
+                    let idx_u32 = u32::from(idx);
+                    if idx_u32 >= vbcnt || clk_idx >= vccnt {
+                        return 0;
+                    }
+                    let entry = vptr
+                        .saturating_add(vhsz)
+                        .saturating_add(idx_u32.saturating_mul(vstride));
+                    let co = entry
+                        .saturating_add(vbsz)
+                        .saturating_add(clk_idx.saturating_mul(vcsz));
+                    if co.saturating_add(4) > PROM_BYTES
+                        || (pascal_vpstate && !(1..=0x0f).contains(&prom_u8(&mut rd32, entry)))
+                    {
+                        return 0;
+                    }
+                    prom_u32(&mut rd32, co) & 0x3fff
+                };
+                let raw_rated = read_vp_clk(rated_idx, gpc_idx);
+                let mut raw_turbo = read_vp_clk(turbo_idx, gpc_idx);
+                let raw_boost = read_vp_clk(boost_idx, gpc_idx);
+                let raw_cuda = read_vp_clk(cuda_idx, gpc_idx);
+                if pascal_vpstate
+                    && !VBIOS_GPC_KHZ_RANGE.contains(&raw_turbo.saturating_mul(gpc_scale))
+                {
+                    raw_turbo = 0;
+                }
+
+                vp_base_gpc = if raw_rated != 0 { raw_rated } else { raw_boost };
+                vp_boost_gpc = if raw_turbo != 0 {
+                    raw_turbo
+                } else if raw_boost != 0 {
+                    raw_boost
+                } else {
+                    raw_cuda
+                };
+                vp_cuda_gpc = if raw_cuda != 0 {
+                    raw_cuda
+                } else if raw_turbo != 0 {
+                    raw_turbo
+                } else {
+                    raw_boost
+                };
+                vp_mclk_mhz = read_vp_clk(rated_idx, mclk_idx);
+                if vp_mclk_mhz == 0 {
+                    vp_mclk_mhz = read_vp_clk(cuda_idx, mclk_idx);
+                }
+                if vp_mclk_mhz == 0 {
+                    vp_mclk_mhz = read_vp_clk(turbo_idx, mclk_idx);
+                }
+            }
+        }
+    }
+
+    let base_gpc_mhz = if vp_base_gpc != 0 {
+        vp_base_gpc
+    } else if p0_gpc_nom != 0 {
+        p0_gpc_nom
+    } else {
+        p0_gpc_max
+    };
+    let boost_gpc_mhz = if vp_boost_gpc != 0 {
+        vp_boost_gpc
+    } else {
+        p0_gpc_max
+    };
+    let cuda_max_gpc_mhz = if vp_cuda_gpc != 0 {
+        vp_cuda_gpc
+    } else {
+        p0_gpc_max
+    };
+    let mclk_mhz = if p0_mclk_mhz != 0 {
+        p0_mclk_mhz
+    } else {
+        vp_mclk_mhz
+    };
+
+    let base_gpc_khz = base_gpc_mhz.saturating_mul(gpc_scale);
+    let boost_gpc_khz = boost_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
+    let cuda_max_gpc_khz = cuda_max_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
+    let p0_gpc_max_raw = p0_gpc_max.saturating_mul(gpc_scale);
+    let p0_gpc_max_khz = if VBIOS_GPC_KHZ_RANGE.contains(&p0_gpc_max_raw) {
+        p0_gpc_max_raw
+    } else {
+        0
+    };
+    let p0_mclk_khz = mclk_mhz.saturating_mul(1000);
+
+    if !VBIOS_GPC_KHZ_RANGE.contains(&base_gpc_khz)
+        || !VBIOS_GPC_KHZ_RANGE.contains(&boost_gpc_khz)
+        || !VBIOS_GPC_KHZ_RANGE.contains(&cuda_max_gpc_khz)
+        || !VBIOS_MCLK_KHZ_RANGE.contains(&p0_mclk_khz)
+    {
+        return None;
+    }
+
+    Some(VbiosP0Clocks {
+        base_gpc_khz,
+        boost_gpc_khz,
+        cuda_max_gpc_khz,
+        p0_gpc_max_khz,
+        p0_mclk_khz,
+    })
 }
 
 /// 0x20800802 `NV2080_CTRL_CMD_BIOS_GET_INFO` (v1 converter, 16-byte top params +
@@ -1564,6 +2057,172 @@ pub fn perf_pstates20_boost(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+fn resolve_p0_clock_khz(clocks: Option<VbiosP0Clocks>) -> (u32, u32, u32, u32) {
+    const DEFAULT_MIN_KHZ: u32 = 0x2_0f58; // 135 MHz
+    const DEFAULT_MAX_KHZ: u32 = 0x17_5890; // 1530 MHz
+    const DEFAULT_NOM_KHZ: u32 = 0x8_77f8; // 555 MHz
+    const DEFAULT_MCLK_KHZ: u32 = 0xd_61c8; // 877 MHz
+
+    let Some(c) = clocks else {
+        return (
+            DEFAULT_MIN_KHZ,
+            DEFAULT_MAX_KHZ,
+            DEFAULT_NOM_KHZ,
+            DEFAULT_MCLK_KHZ,
+        );
+    };
+    let gpc_max_khz = if c.p0_gpc_max_khz != 0 {
+        c.p0_gpc_max_khz
+            .max(c.boost_gpc_khz)
+            .max(c.cuda_max_gpc_khz)
+    } else if c.boost_gpc_khz != 0 || c.cuda_max_gpc_khz != 0 {
+        c.boost_gpc_khz.max(c.cuda_max_gpc_khz)
+    } else {
+        DEFAULT_MAX_KHZ
+    };
+    let gpc_min_khz = DEFAULT_MIN_KHZ.min(gpc_max_khz);
+    let gpc_nom_khz = DEFAULT_NOM_KHZ.clamp(gpc_min_khz, gpc_max_khz);
+    let mclk_khz = if c.p0_mclk_khz != 0 {
+        c.p0_mclk_khz
+    } else {
+        DEFAULT_MCLK_KHZ
+    };
+    (gpc_min_khz, gpc_max_khz, gpc_nom_khz, mclk_khz)
+}
+
+fn khz_to_mhz_u16(khz: u32, fallback: u16) -> u16 {
+    if khz == 0 {
+        return fallback;
+    }
+    u16::try_from(khz / 1000)
+        .ok()
+        .filter(|&mhz| mhz != 0)
+        .unwrap_or(fallback)
+}
+
+fn resolve_vpstate_mhz(clocks: Option<VbiosP0Clocks>) -> (u16, u16, u16, u16) {
+    let Some(c) = clocks else {
+        return (1290, 1530, 1530, 877);
+    };
+    let (_, gpc_max_khz, _, mclk_khz) = resolve_p0_clock_khz(Some(c));
+    let base_khz = if c.base_gpc_khz != 0 {
+        c.base_gpc_khz
+    } else {
+        c.boost_gpc_khz
+    };
+    let boost_khz = if c.boost_gpc_khz != 0 {
+        c.boost_gpc_khz
+    } else {
+        base_khz
+    };
+    let base_mhz = khz_to_mhz_u16(base_khz, 1290);
+    let boost_mhz = khz_to_mhz_u16(boost_khz, 1530);
+    let max_mhz = khz_to_mhz_u16(gpc_max_khz, boost_mhz)
+        .max(boost_mhz)
+        .max(base_mhz);
+    let mclk_mhz = khz_to_mhz_u16(mclk_khz, 877);
+    (base_mhz, boost_mhz, max_mhz, mclk_mhz)
+}
+
+fn write_pstate_p0_clocks(params: &mut [u8], gpc_base: usize, clocks: VbiosP0Clocks) {
+    let (gpc_min_khz, gpc_max_khz, gpc_nom_khz, mclk_khz) = resolve_p0_clock_khz(Some(clocks));
+    put(params, gpc_base, gpc_min_khz);
+    put(params, gpc_base + 4, gpc_min_khz);
+    put(params, gpc_base + 8, gpc_max_khz);
+    put(params, gpc_base + 12, gpc_max_khz);
+    put(params, gpc_base + 16, gpc_nom_khz);
+    put(params, gpc_base + 20, gpc_nom_khz);
+    let mclk_base = gpc_base + 0x38;
+    for i in 0..6 {
+        put(params, mclk_base + i * 4, mclk_khz);
+    }
+}
+
+fn write_vpstate_clocks(
+    params: &mut [u8],
+    first_entry: usize,
+    entry_stride: usize,
+    slot_stride: usize,
+    value_count: usize,
+    clocks: VbiosP0Clocks,
+) {
+    let (base_mhz, boost_mhz, max_mhz, mclk_mhz) = resolve_vpstate_mhz(Some(clocks));
+    let targets = [
+        (0usize, 0usize, base_mhz),
+        (0usize, 2usize, mclk_mhz),
+        (1usize, 0usize, boost_mhz),
+        (2usize, 0usize, base_mhz),
+        (3usize, 0usize, max_mhz),
+    ];
+    for &(entry, slot, mhz) in &targets {
+        let base = first_entry + entry * entry_stride + 6 + slot * slot_stride;
+        for k in 0..value_count {
+            put16(params, base + k * 2, mhz);
+        }
+    }
+}
+
+/// `0x2080a0a7` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_INFO`, 14988 bytes) scaled to parsed
+/// PROM VBIOS P0/VPSTATE clocks when available, falling back to `perf_pstates_info`.
+#[inline(never)]
+pub fn perf_pstates_info_with_clocks(clocks: Option<VbiosP0Clocks>, params: &mut [u8]) -> NvStatus {
+    let st = perf_pstates_info(params);
+    if st == status::OK {
+        if let Some(c) = clocks {
+            write_pstate_p0_clocks(params, 0x5a0, c);
+        }
+    }
+    st
+}
+
+/// `0x2080a0a8` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_STATUS`, 19724 bytes) scaled to parsed
+/// PROM VBIOS P0/VPSTATE clocks when available, falling back to `perf_pstates_status`.
+#[inline(never)]
+pub fn perf_pstates_status_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
+    let st = perf_pstates_status(params);
+    if st == status::OK {
+        if let Some(c) = clocks {
+            write_pstate_p0_clocks(params, 0x750, c);
+        }
+    }
+    st
+}
+
+/// `0x2080a0a4` (`NV2080_CTRL_CMD_PERF_VPSTATES_GET_INFO`, 67396 bytes) scaled to parsed
+/// PROM VBIOS P0/VPSTATE clocks when available, falling back to `perf_vpstates_info`.
+#[inline(never)]
+pub fn perf_vpstates_info_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
+    let st = perf_vpstates_info(params);
+    if st == status::OK {
+        if let Some(c) = clocks {
+            write_vpstate_clocks(params, 0x4c, 0x108, 8, 4, c);
+        }
+    }
+    st
+}
+
+/// `0x2080a0a6` (`NV2080_CTRL_CMD_PERF_VPSTATES_GET_CONTROL`, 34720 bytes) scaled to parsed
+/// PROM VBIOS P0/VPSTATE clocks when available, falling back to `perf_vpstates_control`.
+#[inline(never)]
+pub fn perf_vpstates_control_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
+    let st = perf_vpstates_control(params);
+    if st == status::OK {
+        if let Some(c) = clocks {
+            write_vpstate_clocks(params, 0x28, 0x88, 4, 2, c);
+        }
+    }
+    st
+}
+
 /// Extracts live GPU temperature in degrees C from a successful
 /// `0x2080_0513` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`) reply.
 pub fn parse_thermal_system_execute_v2_temp_c(params: &[u8]) -> Option<u32> {
@@ -2035,5 +2694,308 @@ mod tests {
         assert!(is_gv11b_arch([0x150, 0xb, 0]));
         assert!(!is_gv11b_arch([0x150, 0x0, 0]));
         assert!(!is_gv11b_arch([0x140, 0xb, 0]));
+    }
+
+    fn p106_090_rom() -> [u8; 0x1000] {
+        let mut rom = [0u8; 0x1000];
+        // BIT header at 0x100: C and P tokens, then undersized decoys later in the directory.
+        rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        rom[0x108] = 12;
+        rom[0x109] = 6;
+        rom[0x10a] = 4;
+        let cksum = rom[0x100..0x10b]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[0x10b] = 0u8.wrapping_sub(cksum);
+        // Token 0: 'C' v2 size 12 ptr 0x200.
+        rom[0x10c..0x112].copy_from_slice(&[0x43, 2, 12, 0, 0x00, 0x02]);
+        // Token 1: 'P' v2 size 0x40 ptr 0x220.
+        rom[0x112..0x118].copy_from_slice(&[0x50, 2, 0x40, 0, 0x20, 0x02]);
+        // Token 2: undersized 'C' decoy (below the 12-byte Clock Domains minimum).
+        rom[0x118..0x11e].copy_from_slice(&[0x43, 2, 11, 0, 0x40, 0x02]);
+        // Token 3: undersized 'P' decoy (below the 4-byte P-state minimum).
+        rom[0x11e..0x124].copy_from_slice(&[0x50, 2, 3, 0, 0x50, 0x02]);
+
+        // BIT 'C' record at 0x200: clock tables pointer at +0x08 = 0x400.
+        rom[0x208..0x20c].copy_from_slice(&0x400u32.to_le_bytes());
+        // BIT 'P' record at 0x220: P-state 5.0 at +0x00 = 0x600, VPSTATE 2.0 at +0x38 = 0x800.
+        rom[0x220..0x224].copy_from_slice(&0x600u32.to_le_bytes());
+        rom[0x258..0x25c].copy_from_slice(&0x800u32.to_le_bytes());
+
+        // Clock Domains 3.0, clocksHAL=1: GPC2CLK at clk[0] (/2), MCLK at clk[3].
+        rom[0x400] = 0x10;
+        rom[0x401] = 7;
+        rom[0x402] = 9;
+        rom[0x403] = 10;
+        rom[0x404] = 1;
+
+        // P-state Table 5.0: one P0 entry with GPC2CLK 3062 MHz and MCLK 4004 MHz.
+        let p5 = 0x600usize;
+        rom[p5] = 0x50;
+        rom[p5 + 1] = 10;
+        rom[p5 + 2] = 3;
+        rom[p5 + 3] = 1;
+        rom[p5 + 4] = 6;
+        rom[p5 + 5] = 10;
+        let p0 = p5 + 10;
+        rom[p0] = 0x0f;
+        let gpc = p0 + 3;
+        rom[gpc..gpc + 2].copy_from_slice(&3062u16.to_le_bytes());
+        let gpc_d1 = (3062u32 << 14) | 3062;
+        rom[gpc + 2..gpc + 6].copy_from_slice(&gpc_d1.to_le_bytes());
+        let mclk = p0 + 3 + 3 * 6;
+        rom[mclk..mclk + 2].copy_from_slice(&4004u16.to_le_bytes());
+        let mclk_d1 = (4004u32 << 14) | 4004;
+        rom[mclk + 2..mclk + 6].copy_from_slice(&mclk_d1.to_le_bytes());
+
+        // Virtual P-state 2.0: rated/base, turbo/boost and CUDA_MAX all 3062 MHz GPC2CLK,
+        // rated entry carries MCLK 4004 MHz.
+        let vp = 0x800usize;
+        rom[vp] = 0x20;
+        rom[vp + 1] = 18;
+        rom[vp + 2] = 1;
+        rom[vp + 3] = 2;
+        rom[vp + 4] = 4;
+        rom[vp + 5] = 10;
+        rom[vp + 6] = 0; // RATED_TDP
+        rom[vp + 7] = 1; // TURBO_BOOST
+        rom[vp + 8] = 0; // BOOST
+        rom[vp + 11] = 1; // CUDA_MAX
+        let stride = 1 + 4 * 10;
+        for (entry, gpc, mclk) in [
+            (vp + 18, 3062u32, 4004u32),
+            (vp + 18 + stride, 3062u32, 0u32),
+        ] {
+            rom[entry] = 0x0f;
+            rom[entry + 1..entry + 5].copy_from_slice(&gpc.to_le_bytes());
+            if mclk != 0 {
+                rom[entry + 1 + 4 * 3..entry + 1 + 4 * 3 + 4].copy_from_slice(&mclk.to_le_bytes());
+            }
+        }
+        rom
+    }
+
+    #[test]
+    fn read_prom_vbios_p0_clocks_parses_p106_090_ratings() {
+        let rom = p106_090_rom();
+        let read_rom = |rom: &[u8]| {
+            read_prom_vbios_p0_clocks(|addr| {
+                let off = (addr - PROM_BASE) as usize;
+                if off + 4 <= rom.len() {
+                    u32::from_le_bytes([rom[off], rom[off + 1], rom[off + 2], rom[off + 3]])
+                } else {
+                    0xffff_ffff
+                }
+            })
+        };
+        assert_eq!(
+            read_rom(&rom),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_531_000,
+                boost_gpc_khz: 1_531_000,
+                cuda_max_gpc_khz: 1_531_000,
+                p0_gpc_max_khz: 1_531_000,
+                p0_mclk_khz: 4_004_000,
+            })
+        );
+
+        // A corrupt BIT header checksum invalidates the whole table.
+        let mut bad_cksum = rom;
+        bad_cksum[0x10b] ^= 1;
+        assert_eq!(read_rom(&bad_cksum), None);
+
+        // An unknown Clock Domains HAL selector is rejected rather than guessed.
+        let mut bad_hal = rom;
+        bad_hal[0x404] = 0xff;
+        assert_eq!(read_rom(&bad_hal), None);
+
+        // An empty / un-POSTed PROM returns None.
+        assert_eq!(read_prom_vbios_p0_clocks(|_| 0xffff_ffff), None);
+        assert_eq!(read_prom_vbios_p0_clocks(|_| 0), None);
+        assert_eq!(read_prom_vbios_p0_clocks(|_| 0xbadf_0000), None);
+    }
+
+    #[test]
+    fn read_prom_vbios_p0_clocks_rejects_malformed_and_truncated_tables() {
+        let rom = p106_090_rom();
+        let read_rom = |rom: &[u8]| {
+            read_prom_vbios_p0_clocks(|addr| {
+                let off = (addr - PROM_BASE) as usize;
+                if off + 4 <= rom.len() {
+                    u32::from_le_bytes([rom[off], rom[off + 1], rom[off + 2], rom[off + 3]])
+                } else {
+                    0xffff_ffff
+                }
+            })
+        };
+
+        // No BIT header: a PROM of zeros or 0xff never yields a record.
+        assert_eq!(read_rom(&[0u8; 0x1000]), None);
+        assert_eq!(read_rom(&[0xffu8; 0x1000]), None);
+
+        // Missing Clock Domains token (`'C'`) leaves the domain map unavailable.
+        let mut no_c = rom;
+        no_c[0x10c] = b'X';
+        assert_eq!(read_rom(&no_c), None);
+
+        // Missing P-state/VP-state token (`'P'`) leaves the P0/mclk tables unavailable.
+        let mut no_p = rom;
+        no_p[0x112] = b'X';
+        assert_eq!(read_rom(&no_p), None);
+
+        // Out-of-window table pointer is rejected, not wrapped or read past the PROM.
+        let mut bad_ptr = rom;
+        bad_ptr[0x208..0x20c].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+        assert_eq!(read_rom(&bad_ptr), None);
+        bad_ptr[0x208..0x20c].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        assert_eq!(read_rom(&bad_ptr), None);
+
+        // A truncated/unknown virtual P-state version is ignored; the valid P-state 5.0
+        // values are still returned.
+        let mut bad_vp_ver = rom;
+        bad_vp_ver[0x800] = 0xff;
+        let got = read_rom(&bad_vp_ver).unwrap();
+        assert_eq!(got.base_gpc_khz, 1_531_000);
+        assert_eq!(got.boost_gpc_khz, 1_531_000);
+        assert_eq!(got.cuda_max_gpc_khz, 1_531_000);
+        assert_eq!(got.p0_mclk_khz, 4_004_000);
+
+        // Out-of-window P-state and VP-state pointers are ignored without panicking.
+        let mut bad_p_ptr = rom;
+        bad_p_ptr[0x220..0x224].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        bad_p_ptr[0x258..0x25c].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        assert_eq!(read_rom(&bad_p_ptr), None);
+
+        // A P-state 5.0 header that claims a header/entry size running past the PROM
+        // is skipped (the virtual table alone still yields the three GPC ratings).
+        let mut bad_p5 = rom;
+        bad_p5[0x600 + 1] = 0xff;
+        let got = read_rom(&bad_p5).unwrap();
+        assert_eq!(got.base_gpc_khz, 1_531_000);
+        assert_eq!(got.boost_gpc_khz, 1_531_000);
+        assert_eq!(got.cuda_max_gpc_khz, 1_531_000);
+        assert_eq!(got.p0_gpc_max_khz, 0);
+        assert_eq!(got.p0_mclk_khz, 4_004_000);
+    }
+
+    #[test]
+    fn perf_pstate_and_vpstate_with_clocks_scale_to_vbios_and_keep_gv100_baseline() {
+        extern crate std;
+        let word =
+            |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let half = |buf: &[u8], off: usize| u16::from_le_bytes([buf[off], buf[off + 1]]);
+
+        // 1. None preserves the four GV100 baseline tables byte-for-byte.
+        let mut p_info_base = std::vec![0u8; 14988];
+        let mut p_info_none = std::vec![0u8; 14988];
+        assert_eq!(perf_pstates_info(&mut p_info_base), status::OK);
+        assert_eq!(
+            perf_pstates_info_with_clocks(None, &mut p_info_none),
+            status::OK
+        );
+        assert_eq!(p_info_base, p_info_none);
+
+        let mut p_stat_base = std::vec![0u8; 19724];
+        let mut p_stat_none = std::vec![0u8; 19724];
+        assert_eq!(perf_pstates_status(&mut p_stat_base), status::OK);
+        assert_eq!(
+            perf_pstates_status_with_clocks(None, &mut p_stat_none),
+            status::OK
+        );
+        assert_eq!(p_stat_base, p_stat_none);
+
+        let mut vp_info_base = std::vec![0u8; 67396];
+        let mut vp_info_none = std::vec![0u8; 67396];
+        assert_eq!(perf_vpstates_info(&mut vp_info_base), status::OK);
+        assert_eq!(
+            perf_vpstates_info_with_clocks(None, &mut vp_info_none),
+            status::OK
+        );
+        assert_eq!(vp_info_base, vp_info_none);
+
+        let mut vp_ctrl_base = std::vec![0u8; 34720];
+        let mut vp_ctrl_none = std::vec![0u8; 34720];
+        assert_eq!(perf_vpstates_control(&mut vp_ctrl_base), status::OK);
+        assert_eq!(
+            perf_vpstates_control_with_clocks(None, &mut vp_ctrl_none),
+            status::OK
+        );
+        assert_eq!(vp_ctrl_base, vp_ctrl_none);
+
+        // 2. P106-090 VBIOS ratings (1531 MHz GPC, 4004 MHz MCLK) drive every table.
+        let p106 = Some(VbiosP0Clocks {
+            base_gpc_khz: 1_531_000,
+            boost_gpc_khz: 1_531_000,
+            cuda_max_gpc_khz: 1_531_000,
+            p0_gpc_max_khz: 1_531_000,
+            p0_mclk_khz: 4_004_000,
+        });
+        let mut p_info = std::vec![0u8; 14988];
+        let mut p_stat = std::vec![0u8; 19724];
+        let mut vp_info = std::vec![0u8; 67396];
+        let mut vp_ctrl = std::vec![0u8; 34720];
+        assert_eq!(perf_pstates_info_with_clocks(p106, &mut p_info), status::OK);
+        assert_eq!(
+            perf_pstates_status_with_clocks(p106, &mut p_stat),
+            status::OK
+        );
+        assert_eq!(
+            perf_vpstates_info_with_clocks(p106, &mut vp_info),
+            status::OK
+        );
+        assert_eq!(
+            perf_vpstates_control_with_clocks(p106, &mut vp_ctrl),
+            status::OK
+        );
+        for (buf, gpc_base) in [(&p_info, 0x5a0usize), (&p_stat, 0x750usize)] {
+            assert_eq!(word(buf, gpc_base), 135_000);
+            assert_eq!(word(buf, gpc_base + 4), 135_000);
+            assert_eq!(word(buf, gpc_base + 8), 1_531_000);
+            assert_eq!(word(buf, gpc_base + 12), 1_531_000);
+            assert_eq!(word(buf, gpc_base + 16), 555_000);
+            assert_eq!(word(buf, gpc_base + 20), 555_000);
+            for i in 0..6 {
+                assert_eq!(word(buf, gpc_base + 0x38 + i * 4), 4_004_000);
+            }
+        }
+        for k in 0..4 {
+            assert_eq!(half(&vp_info, 0x4c + 6 + k * 2), 1531);
+            assert_eq!(half(&vp_info, 0x4c + 6 + 16 + k * 2), 4004);
+            assert_eq!(half(&vp_info, 0x154 + 6 + k * 2), 1531);
+            assert_eq!(half(&vp_info, 0x25c + 6 + k * 2), 1531);
+            assert_eq!(half(&vp_info, 0x364 + 6 + k * 2), 1531);
+        }
+        for k in 0..2 {
+            assert_eq!(half(&vp_ctrl, 0x28 + 6 + k * 2), 1531);
+            assert_eq!(half(&vp_ctrl, 0x28 + 6 + 8 + k * 2), 4004);
+            assert_eq!(half(&vp_ctrl, 0xb0 + 6 + k * 2), 1531);
+            assert_eq!(half(&vp_ctrl, 0x138 + 6 + k * 2), 1531);
+            assert_eq!(half(&vp_ctrl, 0x1c0 + 6 + k * 2), 1531);
+        }
+
+        // 3. Maxwell partial ratings: missing fields fall back to the GV100 baseline.
+        let maxwell = Some(VbiosP0Clocks {
+            base_gpc_khz: 0,
+            boost_gpc_khz: 1_178_000,
+            cuda_max_gpc_khz: 0,
+            p0_gpc_max_khz: 0,
+            p0_mclk_khz: 3_505_000,
+        });
+        assert_eq!(
+            perf_pstates_info_with_clocks(maxwell, &mut p_info),
+            status::OK
+        );
+        assert_eq!(word(&p_info, 0x5a0), 135_000);
+        assert_eq!(word(&p_info, 0x5a8), 1_178_000);
+        assert_eq!(word(&p_info, 0x5b0), 555_000);
+        assert_eq!(word(&p_info, 0x5d8), 3_505_000);
+        assert_eq!(
+            perf_vpstates_info_with_clocks(maxwell, &mut vp_info),
+            status::OK
+        );
+        assert_eq!(half(&vp_info, 0x4c + 6), 1178);
+        assert_eq!(half(&vp_info, 0x4c + 6 + 16), 3505);
+        assert_eq!(half(&vp_info, 0x154 + 6), 1178);
+        assert_eq!(half(&vp_info, 0x364 + 6), 1178);
     }
 }

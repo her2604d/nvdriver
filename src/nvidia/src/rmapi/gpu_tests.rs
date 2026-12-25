@@ -9258,3 +9258,284 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         ]
     );
 }
+
+#[test]
+fn fb_geometry_decodes_p106_090_and_rejects_malformed_reads() {
+    // P106-090 (GP106): 3 FBPs / 3 FBPAs, 6 32-bit GDDR5 subpartitions = 192-bit bus,
+    // 4 LTCs * 3 slices * 128 KiB = 1.5 MiB L2 cache.
+    let p106_words: [u32; 11] = [
+        3,               // 0x22438 NUM_FBPS
+        3,               // 0x2243c NUM_FBPAS
+        0,               // 0x21d38 OPT_FBP
+        0,               // 0x21c14 OPT_FBIO
+        0,               // 0x21c00 OPT_HALF_FBPA
+        4,               // 0x12006c ENUMERATE_RESULTS_L2
+        3 << 28,         // 0x17e480 CBC_PARAM
+        (3 << 16) | 128, // 0x14058c LTC0 TSTG_INFO_1
+        (3 << 16) | 128, // 0x17e58c LTCS TSTG_INFO_1
+        4,               // 0x9a0590 FBIO_BROADCAST DDR_MODE=4 (GDDR5)
+        0xbadf_0000,     // 0x10f590 Maxwell-only register
+    ];
+    let geo = FbGeometry::from_registers(0x1360_00a1, &p106_words).unwrap();
+    assert_eq!(geo.bus_width, 192);
+    assert_eq!(geo.ram_type, 0x08);
+    assert_eq!(geo.fbp_count, 3);
+    assert_eq!(geo.fbp_mask, 0x07);
+    assert_eq!(geo.partition_mask, 0x07);
+    assert_eq!(geo.l2_cache_bytes, 1_572_864);
+    assert_eq!(geo.ltc_count, 4);
+    assert_eq!(geo.lts_count, 12);
+
+    // Tesla V100 (GV100) full HBM2 geometry remains the fallback default.
+    let v100_words: [u32; 11] = [
+        8,
+        16,
+        0,
+        0,
+        0,
+        16,
+        4 << 28,
+        (4 << 16) | 96,
+        (4 << 16) | 96,
+        7,
+        0xbadf_0000,
+    ];
+    assert_eq!(
+        FbGeometry::from_registers(0x1400_00a1, &v100_words),
+        Some(FbGeometry::gv100_default())
+    );
+
+    // One FBP fused off reduces fbp_count, while the L2 register still gives LTC size.
+    let mut one_fewer = p106_words;
+    one_fewer[2] = 0x04; // FBPA 2 fused off in OPT_FBP? active FBP mask 0x03
+    let geo = FbGeometry::from_registers(0x1360_00a1, &one_fewer).unwrap();
+    assert_eq!(geo.fbp_count, 2);
+    assert_eq!(geo.fbp_mask, 0x03);
+    assert_eq!(geo.l2_cache_bytes, 1_572_864);
+
+    // One FBPA floorswept through FBIO reduces the bus to 128 bits.
+    let mut one_fbpa_off = p106_words;
+    one_fbpa_off[3] = 0x04; // FBIO fuse disables FBPA 2
+    let geo = FbGeometry::from_registers(0x1360_00a1, &one_fbpa_off).unwrap();
+    assert_eq!(geo.bus_width, 128);
+    assert_eq!(geo.partition_mask, 0x03);
+    assert_eq!(geo.fbp_mask, 0x07);
+
+    // Malformed or un-POSTed reads are rejected, never panic:
+    assert_eq!(FbGeometry::from_registers(0x1360_00a1, &[0; 11]), None);
+    assert_eq!(
+        FbGeometry::from_registers(0x1360_00a1, &[0xbadf_3000; 11]),
+        None
+    );
+    for failed in 0..11usize {
+        let mut words = p106_words;
+        words[failed] = 0xbadf_3000;
+        let still_valid = matches!(failed, 6 | 7 | 8 | 10);
+        assert_eq!(
+            FbGeometry::from_registers(0x1360_00a1, &words).is_some(),
+            still_valid,
+            "word {failed} PRI error"
+        );
+    }
+    // Out-of-range FBP/FBPA counts and unsupported architectures.
+    let mut bad = p106_words;
+    bad[0] = 0;
+    assert_eq!(FbGeometry::from_registers(0x1360_00a1, &bad), None);
+    bad = p106_words;
+    bad[0] = 17;
+    assert_eq!(FbGeometry::from_registers(0x1360_00a1, &bad), None);
+    bad = p106_words;
+    bad[1] = 32;
+    assert_eq!(FbGeometry::from_registers(0x1360_00a1, &bad), None);
+    assert_eq!(FbGeometry::from_registers(0x1720_00a1, &p106_words), None);
+    assert_eq!(FbGeometry::from_registers(0x1100_00a1, &p106_words), None);
+    // Unknown DDR mode is rejected rather than guessed.
+    let mut bad_ddr = p106_words;
+    bad_ddr[9] = 0;
+    assert_eq!(FbGeometry::from_registers(0x1360_00a1, &bad_ddr), None);
+}
+
+#[test]
+fn fb_info_and_virtual_pstate_use_geometry_and_vbios_clocks_with_fallbacks() {
+    fn node_with_facts(facts: GpuFacts) -> (Box<Node>, Caller, u32, u32) {
+        let mut node = Box::new(Node::new());
+        let mut g = v100(0);
+        g.facts = Some(facts);
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let block = device_block(client);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+        assert_eq!(st, 0);
+        let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        (node, who, client, subdevice)
+    }
+
+    fn run_ctrl(
+        node: &mut Node,
+        who: Caller,
+        client: u32,
+        subdevice: u32,
+        cmd: u32,
+        params: &mut Vec<u8>,
+    ) -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    }
+
+    let p106_words: [u32; 11] = [
+        3,
+        3,
+        0,
+        0,
+        0,
+        4,
+        3 << 28,
+        (3 << 16) | 128,
+        (3 << 16) | 128,
+        4,
+        0xbadf_0000,
+    ];
+    let p106_clocks = crate::rmapi::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 1_531_000,
+        boost_gpc_khz: 1_531_000,
+        cuda_max_gpc_khz: 1_531_000,
+        p0_gpc_max_khz: 1_531_000,
+        p0_mclk_khz: 4_004_000,
+    };
+    let boot0 = 0x1360_00a1;
+
+    // 1. Available path: live geometry and VBIOS P0 ratings drive CUDA's attributes.
+    let mut facts = GpuFacts::new(boot0, 0x1c09_10de, 0, 0xa1);
+    facts.bars = Some(PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 256 << 20,
+        bar2: 0,
+        bar2_size: 32 << 20,
+    });
+    facts.vram_total_bytes = 6u64 << 30;
+    facts.fb_geo = FbGeometry::from_registers(boot0, &p106_words);
+    facts.vbios_clocks = Some(p106_clocks);
+    // Even an idle P8 seed below the VBIOS P0 rating is not reported before a live sample.
+    facts.live_mclk_khz = 405_000;
+    let (mut node, who, client, subdevice) = node_with_facts(facts);
+
+    let mut fb = std::vec![0u8; 1028];
+    fb[0..4].copy_from_slice(&7u32.to_le_bytes());
+    for (i, &idx) in [0xbu32, 0xd, 0x19, 0x1a, 0x1b, 0x22, 0x23]
+        .iter()
+        .enumerate()
+    {
+        fb[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+    }
+    assert_eq!(
+        run_ctrl(&mut node, who, client, subdevice, CMD_FB_INFO_V2, &mut fb),
+        status::OK.0
+    );
+    let got: [u32; 7] = core::array::from_fn(|i| word(&fb, 8 + 8 * i));
+    assert_eq!(got, [192, 0x08, 3, 0x07, 1_572_864, 4, 12]);
+
+    let query_vp = |node: &mut Node, vp_id: u32| -> (u32, u32) {
+        let mut p = std::vec![0u8; 532];
+        p[0..4].copy_from_slice(&vp_id.to_le_bytes());
+        p[16..20].copy_from_slice(&2u32.to_le_bytes());
+        p[20..24].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // GPCCLK
+        p[36..40].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // MCLK
+        assert_eq!(
+            run_ctrl(
+                node,
+                who,
+                client,
+                subdevice,
+                CMD_PERF_GET_VIRTUAL_PSTATE_INFO,
+                &mut p
+            ),
+            status::OK.0
+        );
+        (word(&p, 28), word(&p, 44))
+    };
+    // clock_rate / memory_clock_rate CUDA attributes: 1531000 kHz / 4004000 kHz.
+    assert_eq!(query_vp(&mut node, 0x0001_0000), (1_531_000, 4_004_000));
+    assert_eq!(query_vp(&mut node, 0x0000_0400), (1_531_000, 4_004_000));
+    assert_eq!(query_vp(&mut node, 0x0000_0800), (1_531_000, 4_004_000));
+    // After a live P0 overclock is observed above the rating, the live clock is reported.
+    {
+        let f = node.gpus.facts_mut(0xb300).unwrap();
+        f.live_mclk_khz = 4_104_000;
+        f.live_mclk_observed = true;
+    }
+    assert_eq!(query_vp(&mut node, 0x0001_0000), (1_531_000, 4_104_000));
+
+    // 2. Fallback path: no geometry/VBIOS data keeps the existing GV100/GP10x defaults.
+    let mut facts = GpuFacts::new(boot0, 0x1c09_10de, 0, 0xa1);
+    facts.bars = Some(PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 256 << 20,
+        bar2: 0,
+        bar2_size: 32 << 20,
+    });
+    facts.vram_total_bytes = 6u64 << 30;
+    facts.live_mclk_khz = 1_251_000;
+    facts.live_mclk_observed = false;
+    let (mut node, who, client, subdevice) = node_with_facts(facts);
+    let mut fb = std::vec![0u8; 1028];
+    fb[0..4].copy_from_slice(&7u32.to_le_bytes());
+    for (i, &idx) in [0xbu32, 0xd, 0x19, 0x1a, 0x1b, 0x22, 0x23]
+        .iter()
+        .enumerate()
+    {
+        fb[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+    }
+    assert_eq!(
+        run_ctrl(&mut node, who, client, subdevice, CMD_FB_INFO_V2, &mut fb),
+        status::OK.0
+    );
+    let got: [u32; 7] = core::array::from_fn(|i| word(&fb, 8 + 8 * i));
+    assert_eq!(got, [0x1000, 0x0f, 8, 0xff, 0x60_0000, 0x10, 0x40]);
+
+    let query_vp = |node: &mut Node, vp_id: u32| -> (u32, u32) {
+        let mut p = std::vec![0u8; 532];
+        p[0..4].copy_from_slice(&vp_id.to_le_bytes());
+        p[16..20].copy_from_slice(&2u32.to_le_bytes());
+        p[20..24].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+        p[36..40].copy_from_slice(&0x0000_0010u32.to_le_bytes());
+        assert_eq!(
+            run_ctrl(
+                node,
+                who,
+                client,
+                subdevice,
+                CMD_PERF_GET_VIRTUAL_PSTATE_INFO,
+                &mut p
+            ),
+            status::OK.0
+        );
+        (word(&p, 28), word(&p, 44))
+    };
+    // Generic GP102..GP108 defaults: 1480500 base / 1582000 boost / 1251000 MCLK.
+    assert_eq!(query_vp(&mut node, 0x0001_0000), (1_582_000, 1_251_000));
+    assert_eq!(query_vp(&mut node, 0x0000_0800), (1_480_500, 1_251_000));
+
+    // A malformed register snapshot yields no geometry and therefore the same fallback.
+    let mut bad = p106_words;
+    bad[0] = 0;
+    assert_eq!(FbGeometry::from_registers(boot0, &bad), None);
+}

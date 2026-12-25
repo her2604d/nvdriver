@@ -339,6 +339,7 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         }
         if let Some(khz) = mclk_khz {
             f.live_mclk_khz = khz;
+            f.live_mclk_observed = true;
         }
         if let Some(pct) = gpu_util_pct {
             f.live_gpu_util_pct = pct;
@@ -1859,6 +1860,28 @@ unsafe fn populate_live_inforom(
     props.populate_inforom_from_prom(&mut regs, scratch);
 }
 
+/// Refreshes pre-GSP framebuffer, L2 cache, and DRAM bus geometry from BAR0 after
+/// Devinit/POST. A failed read keeps the geometry known before, as in the attach: a
+/// fuse word of 0 is valid, so a failed read must not count as one.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn refresh_live_fb_geometry(facts: &mut GpuFacts, try_rd: &impl Fn(u64) -> Option<u32>) {
+    let mut words = [0u32; nv_rs_core::rmapi::gpu::FbGeometry::REGISTERS.len()];
+    for (dst, &reg) in words
+        .iter_mut()
+        .zip(nv_rs_core::rmapi::gpu::FbGeometry::REGISTERS.iter())
+    {
+        let Some(word) = try_rd(u64::from(reg)) else {
+            return;
+        };
+        *dst = word;
+    }
+    if let Some(geo) = nv_rs_core::rmapi::gpu::FbGeometry::from_registers(facts.boot0, &words) {
+        facts.fb_geo = Some(geo);
+        facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_runtime(
     pci: *mut core::ffi::c_void,
@@ -1931,6 +1954,9 @@ pub(crate) unsafe fn activate_runtime(
             let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or(f.uuid);
             f.uuid = uuid;
+            refresh_live_fb_geometry(f, &try_rd);
+            f.vbios_clocks =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd);
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 f.bios_version = bver;
                 f.bios_oem_version = oem;
@@ -2179,6 +2205,7 @@ pub(crate) unsafe fn update_live_telemetry(
         }
         if mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
+            f.live_mclk_observed = true;
         } else if mclk_khz == 0 {
             // On GP100 (Tesla P100), sample live HBM2 PLL COEFF at FBPA site 2
             // (`0x901250 + 2 * 0x4000 = 0x909250`, 580.178.04 `_nv020152rm`).
@@ -2188,6 +2215,7 @@ pub(crate) unsafe fn update_live_telemetry(
                     let khz = nv_rs_core::gpu::hbm_clock::HbmCoeff(raw_coeff).khz();
                     if (400_000..=1_500_000).contains(&khz) {
                         f.live_mclk_khz = khz;
+                        f.live_mclk_observed = true;
                     }
                 }
             } else if boot_id.boot0_arch == 0x130
@@ -2215,6 +2243,7 @@ pub(crate) unsafe fn update_live_telemetry(
                     ) {
                         if (200_000..=6_500_000).contains(&khz) {
                             f.live_mclk_khz = khz;
+                            f.live_mclk_observed = true;
                         }
                     }
                 }
@@ -2390,6 +2419,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
             }
+            facts.vbios_clocks =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd);
+            refresh_live_fb_geometry(facts, &try_rd);
             facts.vbios_ecc_capable =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
             if profile.id.is_pascal() {
