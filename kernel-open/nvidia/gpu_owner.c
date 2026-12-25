@@ -898,9 +898,44 @@ static bool nv_rs_pci_upstream_bridge_ids(struct nv_rs_pci *pci, struct pci_dev 
     return true;
 }
 
-/* Whether the device exposes a PCIe Device Serial Number extended capability.
+/* Walk the PCIe extended capability list like pci_find_ext_capability(), but
+ * preserve read failures: 1 when `cap` is present, 0 only after a completed
+ * walk proves it absent, -1 when an extended-capability header or the initial
+ * capability header cannot be read. Linux's pci_find_ext_capability() returns 0
+ * for both absent and failed header reads, which callers cannot distinguish from
+ * a genuinely DSN-absent device. */
+static int nv_rs_pci_ext_capability_present(struct pci_dev *dev, int cap)
+{
+    u32 header;
+    int ttl;
+    int pos = PCI_CFG_SPACE_SIZE;
+
+    if (!dev || !pci_is_pcie(dev) || dev->cfg_size <= PCI_CFG_SPACE_SIZE)
+        return 0;
+    if (pci_read_config_dword(dev, pos, &header) != PCIBIOS_SUCCESSFUL)
+        return -1;
+    if (header == 0)
+        return 0;
+    ttl = (dev->cfg_size - PCI_CFG_SPACE_SIZE) / 8;
+    while (ttl-- > 0) {
+        if (pos != 0 && PCI_EXT_CAP_ID(header) == (u32)cap)
+            return 1;
+        pos = PCI_EXT_CAP_NEXT(header);
+        if (pos < PCI_CFG_SPACE_SIZE)
+            break;
+        if (pci_read_config_dword(dev, pos, &header) != PCIBIOS_SUCCESSFUL)
+            return -1;
+    }
+    return 0;
+}
+
+/* Whether the device exposes a PCIe Device Serial Number extended capability:
+ * 1 when present, 0 only when a completed walk proves it absent, -1 when the
+ * capability walk failed on a header read (callers treat nonzero as capable so
+ * a checked DSN value of 0 becomes unreadable rather than absent).
  * Together with nv_rs_pci_dsn_checked(), this distinguishes a card without DSN
- * capability from a DSN-capable card whose config read failed (both read back 0). */
+ * capability from a card with DSN capability whose capability or config read
+ * failed (both read back 0). */
 int nv_rs_pci_dsn_capable(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
@@ -911,7 +946,7 @@ int nv_rs_pci_dsn_capable(struct nv_rs_pci *pci)
     pdev = to_pci_dev(device);
     if (!pci_is_pcie(pdev))
         return 0;
-    return pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_DSN) != 0;
+    return nv_rs_pci_ext_capability_present(pdev, PCI_EXT_CAP_ID_DSN);
 }
 
 /* PCIe Device Serial Number with each config read checked. Linux's pci_get_dsn()
@@ -984,10 +1019,13 @@ u64 nv_rs_pci_upstream_bridge_dsn(struct nv_rs_pci *pci)
 }
 
 /* Whether the upstream bridge exposes a PCIe Device Serial Number extended
- * capability. Together with nv_rs_pci_dsn_checked(), this distinguishes a bridge
- * without DSN capability from a DSN-capable bridge whose config read failed (both
- * read back 0). Only a bridge with no DSN capability may be treated as
- * location-only; a DSN-capable bridge with an unreadable DSN is refused before
+ * capability: 1 when present, 0 only when a completed walk proves it absent,
+ * -1 when the capability walk failed on a header read (callers treat nonzero as
+ * capable so a checked DSN value of 0 becomes unreadable rather than absent).
+ * Together with nv_rs_pci_dsn_checked(), this distinguishes a bridge without DSN
+ * capability from a bridge with DSN capability whose capability or config read
+ * failed (both read back 0). Only a bridge without DSN capability may be treated
+ * as location-only; a DSN-capable bridge with an unreadable DSN is refused before
  * reservation so its key cannot change when the read recovers. */
 int nv_rs_pci_upstream_bridge_dsn_capable(struct nv_rs_pci *pci)
 {
@@ -998,7 +1036,7 @@ int nv_rs_pci_upstream_bridge_dsn_capable(struct nv_rs_pci *pci)
         return 0;
     if (!pci_is_pcie(bridge))
         return 0;
-    return pci_find_ext_capability(bridge, PCI_EXT_CAP_ID_DSN) != 0;
+    return nv_rs_pci_ext_capability_present(bridge, PCI_EXT_CAP_ID_DSN);
 }
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);
