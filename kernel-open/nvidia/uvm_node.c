@@ -58,6 +58,11 @@
  * (nv_rs_uvm_hmm_migrate_api); the same values as uvm_node.rs's PAGEABLE_MIGRATE_CPU / _GPU */
 #define NV_RS_UVM_PAGEABLE_MIGRATE_CPU 2
 #define NV_RS_UVM_PAGEABLE_MIGRATE_GPU 3
+/* nv_rs_uvm_file_ioctl's return for UVM_ENABLE_READ_DUPLICATION / UVM_DISABLE_READ_DUPLICATION over pageable memory
+ * (uvm_policy.c:799-878 with UVM_API_RANGE_TYPE_CDMM): the checks under the locks passed, and the kernel side checks
+ * the VMAs and writes the status after them (nv_rs_uvm_hmm_read_duplication_api); uvm_node.rs's
+ * PAGEABLE_READ_DUPLICATION */
+#define NV_RS_UVM_PAGEABLE_READ_DUPLICATION 4
 struct nv_rs_external_map_diagnostic {
     const char *stage;
     s32 gpu_minor;
@@ -3188,6 +3193,43 @@ static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, s
     return 0;
 }
 
+/* UVM_ENABLE_READ_DUPLICATION / UVM_DISABLE_READ_DUPLICATION_PARAMS (ioctl.rs routes 0x2c/0x2d: 0x18 bytes, rmStatus
+ * at 0x10) */
+#define NV_RS_UVM_READ_DUPLICATION_PARAMS_SIZE 0x18
+#define NV_RS_UVM_READ_DUPLICATION_STATUS 0x10
+
+/* HMM H4f-3: the rest of uvm_api_enable/disable_read_duplication for a UVM_API_RANGE_TYPE_CDMM range (uvm_policy.c:
+ * 799-878 [OGKM 615]), with neither the RM API node lock nor nv_rs_uvm_lock held. For HMM the ioctl stores no policy:
+ * read_duplication_set calls uvm_hmm_set_read_duplication, which answers NV_OK (615.71.09 uvm_hmm.h:212-220, TODO Bug
+ * 3660922). What is left is the VMA half of uvm_api_range_type_check (uvm_is_valid_vma_range, uvm_policy.c:40-58) over
+ * the span under the mmap_lock, which comes first (uvm_va_space_mm.h's lock order); the VA space's mm is retained as
+ * uvm_va_space_mm_or_current_retain_lock does it. The status replaces the one the ioctl wrote. */
+static int nv_rs_uvm_hmm_read_duplication_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size)
+{
+    struct mm_struct *mm;
+    u64 base, length;
+    u32 st;
+    int err = 0;
+
+    if (size < NV_RS_UVM_READ_DUPLICATION_PARAMS_SIZE)
+        return -EINVAL;
+    memcpy(&base, buf, sizeof(base));
+    memcpy(&length, buf + 8, sizeof(length));
+    mm = nv_rs_uvm_mm_retain(handle);
+    if (!mm) {
+        err = -EFAULT;
+    } else {
+        mmap_read_lock(mm);
+        if (!nv_rs_hmm_vma_range_valid(mm, base, length))
+            err = -EFAULT;
+        mmap_read_unlock(mm);
+        nv_rs_uvm_mm_release(handle);
+    }
+    st = nv_rs_uvm_errno_status(err);
+    memcpy(buf + NV_RS_UVM_READ_DUPLICATION_STATUS, &st, sizeof(st));
+    return 0;
+}
+
 /* Under nv_rs_uvm_lock, before the ioctl drops it: which pool allocation holds the semaphore (semaphoreAddress at 0x28)
  * of a deferred pageable UVM_MIGRATE, for nv_rs_uvm_hmm_migrate_api's release; 0 without one. */
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *handle, const u8 *buf, size_t size)
@@ -3424,6 +3466,9 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     /* and a UVM_MIGRATE over pageable memory, which takes the mmap_lock */
     if (rc == NV_RS_UVM_PAGEABLE_MIGRATE_CPU || rc == NV_RS_UVM_PAGEABLE_MIGRATE_GPU)
         rc = nv_rs_uvm_hmm_migrate_api(handle, buf, size, rc == NV_RS_UVM_PAGEABLE_MIGRATE_GPU, sema_serial);
+    /* and a pageable UVM_ENABLE/DISABLE_READ_DUPLICATION, which takes the mmap_lock */
+    if (rc == NV_RS_UVM_PAGEABLE_READ_DUPLICATION)
+        rc = nv_rs_uvm_hmm_read_duplication_api(handle, buf, size);
     if (log_runtime) {
         u32 rm_st = 0;
         if (have_status)
