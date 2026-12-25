@@ -85,6 +85,24 @@ pub const PMGR_PWR_CHANNEL_STATUS_SCRATCH: usize = 0x60;
 /// observed in mmiotrace L809692 as `0x00104ece` = 1,068,750 uV).
 pub const MAX_BOOST3_VOLTAGE_UV: u32 = 1_068_750;
 pub const MIN_BOOST3_VREL_UV: u32 = 900_000;
+
+/// Voltage ceiling applied to the Boost 3.0 ladder.
+///
+/// GP106 P106-090 stock holds its P0 top V/F point (1873 MHz, 1050 mV) at 36-37 C,
+/// while the live VFE monitor value starts at the 1.06875 V ceiling at open and
+/// drops with die temperature (to 1012.5 mV at 36 C). Capping the ladder with
+/// that live value selects the next point down (1822 MHz / 1012.5 mV) and costs
+/// ~2.7 % clock versus stock. P106-090 therefore keeps the stock hard ceiling;
+/// the power/thermal governor and the per-tick transition rail check still bound
+/// the rail. Other boards keep the live temperature-compensated V_rel limit.
+pub const fn boost3_voltage_cap_uv(board_gp106: bool, vrel_uv: u32) -> u32 {
+    if board_gp106 || vrel_uv > MAX_BOOST3_VOLTAGE_UV {
+        MAX_BOOST3_VOLTAGE_UV
+    } else {
+        vrel_uv
+    }
+}
+
 /// Hard ceiling matching stock `nvidia-smi` Max Clocks (1987 MHz SM = 3974 MHz GPC2CLK).
 pub const MAX_BOOST3_GPC2_MHZ: u16 = 3_974;
 pub const MAX_FACTORY_DELTA_KHZ: i32 = 200_000;
@@ -1290,6 +1308,10 @@ pub struct Boost3Governor {
     good_since_failure: u32,
     in_recovery: bool,
     latched_rated: bool,
+    /// P106-090 stock holds its P0 point from the first loaded sample instead of
+    /// stepping the Boost 3.0 ladder two entries per 200 ms tick: when power and
+    /// temperature are in budget, climb directly to the voltage-capped top.
+    full_step: bool,
 }
 
 impl Default for Boost3Governor {
@@ -1307,7 +1329,12 @@ impl Boost3Governor {
             good_since_failure: 0,
             in_recovery: false,
             latched_rated: false,
+            full_step: false,
         }
+    }
+
+    pub fn set_full_step(&mut self, full_step: bool) {
+        self.full_step = full_step;
     }
 
     pub const fn current_idx(&self) -> usize {
@@ -1447,15 +1474,19 @@ impl Boost3Governor {
             && temp_c <= thermal_target_c.saturating_sub(2)
             && cur < cap
         {
-            let headroom = rated_power_mw - power_mw;
-            let step_up = if headroom >= 80_000 {
-                6
-            } else if headroom >= 35_000 {
-                2
+            if self.full_step {
+                cap
             } else {
-                1
-            };
-            cur.saturating_add(step_up).min(cap)
+                let headroom = rated_power_mw - power_mw;
+                let step_up = if headroom >= 80_000 {
+                    6
+                } else if headroom >= 35_000 {
+                    2
+                } else {
+                    1
+                };
+                cur.saturating_add(step_up).min(cap)
+            }
         } else {
             cur
         };
@@ -1675,6 +1706,139 @@ mod tests {
         assert_eq!(parse_vfe_monitor_get_uv(&get_buf), None);
         get_buf[0x10..0x14].copy_from_slice(&1_500_000u32.to_le_bytes());
         assert_eq!(parse_vfe_monitor_get_uv(&get_buf), None);
+    }
+
+    #[test]
+    fn p106_boost3_cap_keeps_the_stock_voltage_ceiling() {
+        // Live VFE V_rel(T) can fall below the top P106-090 V/F point
+        // (1050 mV): 1012.5 mV must not pull the P106 ladder down.
+        assert_eq!(
+            boost3_voltage_cap_uv(true, 1_012_500),
+            MAX_BOOST3_VOLTAGE_UV
+        );
+        assert_eq!(
+            boost3_voltage_cap_uv(true, 1_068_750),
+            MAX_BOOST3_VOLTAGE_UV
+        );
+        // A higher live value still clamps to the stock hard ceiling.
+        assert_eq!(
+            boost3_voltage_cap_uv(true, 1_200_000),
+            MAX_BOOST3_VOLTAGE_UV
+        );
+        // Other GP10x boards continue to follow the live V_rel(T) limit.
+        assert_eq!(boost3_voltage_cap_uv(false, 1_012_500), 1_012_500);
+        assert_eq!(
+            boost3_voltage_cap_uv(false, 1_200_000),
+            MAX_BOOST3_VOLTAGE_UV
+        );
+    }
+
+    #[test]
+    fn p106_full_step_governor_climbs_to_the_cap_and_still_fails_closed() {
+        let mut gov = Boost3Governor::new();
+        gov.set_full_step(true);
+        // First tick inside the power/thermal budget jumps to the capped top.
+        assert_eq!(
+            gov.step_checked(
+                Some(36),
+                Some(56_507),
+                Boost3FaultKind::None,
+                29,
+                28,
+                75_000,
+                83,
+                false
+            )
+            .target_idx,
+            28
+        );
+        // Same operating point is held while under the 63 W headroom gate.
+        assert_eq!(
+            gov.step_checked(
+                Some(37),
+                Some(58_660),
+                Boost3FaultKind::None,
+                29,
+                28,
+                75_000,
+                83,
+                false
+            )
+            .target_idx,
+            28
+        );
+        // Thermal target and power overshoot still act on the full-step state.
+        assert_eq!(
+            gov.step_checked(
+                Some(83),
+                Some(58_000),
+                Boost3FaultKind::None,
+                29,
+                28,
+                75_000,
+                83,
+                false
+            )
+            .target_idx,
+            26
+        );
+        assert_eq!(
+            gov.step_checked(
+                Some(36),
+                Some(101_000),
+                Boost3FaultKind::None,
+                29,
+                28,
+                75_000,
+                83,
+                false
+            )
+            .target_idx,
+            0
+        );
+        // A telemetry fault drops to rated and recovery needs two good samples.
+        assert_eq!(
+            gov.step_checked(
+                Some(36),
+                None,
+                Boost3FaultKind::PowerRpcError,
+                29,
+                28,
+                75_000,
+                83,
+                false
+            )
+            .target_idx,
+            0
+        );
+        assert_eq!(
+            gov.step_checked(
+                Some(36),
+                Some(56_000),
+                Boost3FaultKind::None,
+                29,
+                28,
+                75_000,
+                83,
+                false
+            )
+            .target_idx,
+            0
+        );
+        assert_eq!(
+            gov.step_checked(
+                Some(36),
+                Some(56_000),
+                Boost3FaultKind::None,
+                29,
+                28,
+                75_000,
+                83,
+                false
+            )
+            .target_idx,
+            28
+        );
     }
 
     #[test]

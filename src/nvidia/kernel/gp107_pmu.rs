@@ -1666,6 +1666,7 @@ impl Session {
         status: ImageBuffer,
         rated_peak: OperatingPoint,
         initial_uv: u32,
+        gp106: bool,
     ) -> Result<Option<Boost3Box>, NvStatus> {
         if gp10x_boost3::Boost3Mode::from_param(crate::adapter_start::effective_gp10x_boost3(
             io.aperture.guard.pci_token(),
@@ -1736,7 +1737,7 @@ impl Session {
             status.bytes(),
             rated_peak,
             cfg.factory_delta_khz,
-            vrel_uv,
+            gp10x_boost3::boost3_voltage_cap_uv(gp106, vrel_uv),
         ) {
             Ok(n) if n >= 2 => n,
             _ => {
@@ -1866,7 +1867,19 @@ impl Session {
             return Err(INVALID_STATE);
         }
         let (vid_period, vid_base_uv, vid_scale_uv) = vid.calibration();
-        let boost3 = if board.gp102 || board.gp106 { Self::try_init_boost3(io, transport, tables, status, point, initial_uv)? } else { None };
+        let boost3 = if board.gp102 || board.gp106 {
+            Self::try_init_boost3(
+                io,
+                transport,
+                tables,
+                status,
+                point,
+                initial_uv,
+                board.gp106,
+            )?
+        } else {
+            None
+        };
         let mut clock = RuntimeClock::allocate(tables.fll, tables.rom, vid, baseline, open, point, levels.highest_target(), board.gp102, board.gp106, boost3);
         if board.gp102 || board.gp106 {
             let pci = io.aperture.guard.pci_token();
@@ -2347,10 +2360,12 @@ impl ClockHardware {
         }
         self.raised = true;
         self.current = self.peak;
+        let gp106 = self.gp106;
         if let Some(b3) = self.boost3.as_mut() {
             if !b3.faulted {
                 b3.rated_point = self.peak;
                 b3.gov.reset();
+                b3.gov.set_full_step(gp106);
                 b3.inject_transition_56 = false;
                 b3.last_step_ns = 0;
                 b3.last_refresh_ns = io.clock.monotonic_ns();
@@ -2863,7 +2878,14 @@ impl ClockHardware {
         let delta = b3.cfg.factory_delta_khz;
         let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
         ladder
-            .populate_from_curve(rom, fll, vf_bytes, rated_point, delta, vrel)
+            .populate_from_curve(
+                rom,
+                fll,
+                vf_bytes,
+                rated_point,
+                delta,
+                gp10x_boost3::boost3_voltage_cap_uv(self.gp106, vrel),
+            )
             .map(|_| ())
     }
 
@@ -3031,11 +3053,14 @@ impl ClockHardware {
         }
 
         let (outcome, target, live_rated, consec, sess) = {
+            let gp106 = self.gp106;
             let Some(b3) = self.boost3.as_mut() else {
                 return;
             };
             let len = b3.ladder().len();
-            let cap_idx = b3.ladder().cap_index_for_voltage(b3.vrel_uv);
+            let cap_idx = b3.ladder().cap_index_for_voltage(
+                gp10x_boost3::boost3_voltage_cap_uv(gp106, b3.vrel_uv),
+            );
             let outcome = b3.gov.step_checked(
                 temp_c,
                 power_mw,
