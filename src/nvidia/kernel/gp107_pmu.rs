@@ -42,6 +42,41 @@ const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
 // The absent base reads 0xbadfXXXX or all-ones.
 const GP106_GPC_CONTROLLERS: [(u8, u32); 2] = [(3, 0x1e0200), (4, 0x1e0600)];
 
+/// P8 idle FLL target from the VBIOS P-state table's initial (P8) record.
+///
+/// Stock's boot `clock apply target` uses the P8 record's minimum frequency for
+/// every domain (`stock_board_pstate_clock_bounds` in `gp107_clock_pstate`), and
+/// the GP107 transition fixture sends GPC 278 000 / XBAR 1 088 000 / SYS 1 088 000
+/// for P8. On P106-090 the P8 minimum GPC clock is 278 MHz in the class-0d 2x
+/// units, which is NAFLL ndiv 11 (405 MHz / 32 * 11 = 139 218 kHz) and below
+/// the GPC V/F curve's 607 MHz floor.
+#[inline(never)]
+fn p8_idle_clocks(levels: &gp107_clock_pstate::ClockPstates<'_>) -> Option<FllClocks> {
+    let state = levels.state_by_id(levels.initial_id())?;
+    if state.id != 8 {
+        return None;
+    }
+    let khz = |domain: usize| {
+        u32::from(state.clocks[domain].min_mhz)
+            .checked_mul(1000)
+            .filter(|&value| value != 0)
+    };
+    Some(FllClocks {
+        gpc_khz: khz(0)?,
+        xbar_khz: khz(1)?,
+        sys_khz: khz(3)?,
+    })
+}
+
+/// The signed runtime only lowers its idle baseline: every P8 target clock must
+/// be at or below the live boot request in the same domain.
+#[inline(never)]
+fn idle_clocks_below_live(idle: FllClocks, live: FllClocks) -> bool {
+    idle.gpc_khz <= live.gpc_khz
+        && idle.xbar_khz <= live.xbar_khz
+        && idle.sys_khz <= live.sys_khz
+}
+
 /// Which GPC FLL controller this GP106 part exposes: `(id, base)`.
 #[inline(never)]
 pub(super) fn gp106_gpc_fll_controller(
@@ -315,6 +350,9 @@ struct ClockHardware {
     rom: Option<ImageBuffer>,
     vid: gp107_voltage::ThermalVid,
     baseline: OperatingPoint,
+    /// FLL/rail state read at open; teardown must verify back to it.
+    open: OperatingPoint,
+    idle_p8_applied: bool,
     peak: OperatingPoint,
     current: OperatingPoint,
     highest_target: u32,
@@ -1804,26 +1842,43 @@ impl Session {
         {
             return Err(INVALID_STATE);
         }
-        let baseline = OperatingPoint {
+        let open = OperatingPoint {
             clocks: initial,
             rail: LogicRail {
                 target_uv: initial_uv,
                 minimum_uv: initial_uv,
             },
         };
+        let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
+        // The live boot request is the VF-floor P8 clock (P106-090: 607.5 MHz),
+        // not the VBIOS P8 idle clock stock loads (139 MHz). Use the P-state
+        // table's initial P8 minima as the idle baseline on GP106.
+        let idle_clocks = if board.gp106 {
+            p8_idle_clocks(&levels).filter(|&idle| idle_clocks_below_live(idle, initial))
+        } else {
+            None
+        };
+        let baseline = OperatingPoint {
+            clocks: idle_clocks.unwrap_or(initial),
+            rail: open.rail,
+        };
         if vid.expected_duty(initial_uv)? != duty {
             return Err(INVALID_STATE);
         }
         let (vid_period, vid_base_uv, vid_scale_uv) = vid.calibration();
-        let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
         let boost3 = if board.gp102 || board.gp106 { Self::try_init_boost3(io, transport, tables, status, point, initial_uv)? } else { None };
-        let clock = RuntimeClock::allocate(tables.fll, tables.rom, vid, baseline, point, levels.highest_target(), board.gp102, board.gp106, boost3);
+        let mut clock = RuntimeClock::allocate(tables.fll, tables.rom, vid, baseline, open, point, levels.highest_target(), board.gp102, board.gp106, boost3);
         if board.gp102 || board.gp106 {
             let pci = io.aperture.guard.pci_token();
             if clock.is_ok() {
                 crate::rmapi_node::gp10x_publish_vid_calibration(pci, vid_period, vid_base_uv, vid_scale_uv);
             } else {
                 crate::rmapi_node::gp10x_clear_vid_calibration(pci);
+            }
+        }
+        if let Ok(clock) = clock.as_mut() {
+            if idle_clocks.is_some() {
+                clock.apply_idle_p8(io, transport);
             }
         }
         clock
@@ -1848,6 +1903,15 @@ impl Session {
         }
         let latched_before = clock.data().hardware.mclk_restore_failed;
         let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
+        let transport_failed = self.transport.has_failed();
+        let restored = restored.and_then(|()| {
+            let hardware = &mut clock.data().hardware;
+            if hardware.gp106 && !hardware.mclk_restore_failed && !transport_failed {
+                hardware.restore_open_state(&mut io, &mut self.transport)
+            } else {
+                Ok(())
+            }
+        });
         let pci = io.aperture.guard.pci_token();
         if clock.data().hardware.gp102 || clock.data().hardware.gp106 {
             crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, None);
@@ -2120,6 +2184,7 @@ impl RuntimeClock {
         rom: &[u8],
         vid: gp107_voltage::ThermalVid,
         baseline: OperatingPoint,
+        open: OperatingPoint,
         peak: OperatingPoint,
         highest_target: u32,
         gp102: bool,
@@ -2151,6 +2216,8 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).rom).write(rom_image);
             core::ptr::addr_of_mut!((*hardware).vid).write(vid);
             core::ptr::addr_of_mut!((*hardware).baseline).write(baseline);
+            core::ptr::addr_of_mut!((*hardware).open).write(open);
+            core::ptr::addr_of_mut!((*hardware).idle_p8_applied).write(false);
             core::ptr::addr_of_mut!((*hardware).peak).write(peak);
             core::ptr::addr_of_mut!((*hardware).current).write(baseline);
             core::ptr::addr_of_mut!((*hardware).highest_target).write(highest_target);
@@ -2182,6 +2249,15 @@ impl RuntimeClock {
 
     fn data(&mut self) -> &mut RuntimeClockData {
         unsafe { &mut *self.storage.ptr.as_ptr().cast::<RuntimeClockData>() }
+    }
+
+    #[inline(never)]
+    pub(super) fn apply_idle_p8(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) {
+        self.data().hardware.apply_idle_p8(io, transport);
     }
 }
 
@@ -2287,6 +2363,67 @@ impl ClockHardware {
             note_pll_readback(io, 0x4c47_01af, 0x4c47_01b0);
         }
         io.note(0x4c47_01b3, self.peak.clocks.gpc_khz);
+        Ok(())
+    }
+
+    /// Apply the VBIOS P8 idle clocks once at runtime start (GP106). Best
+    /// effort: on any refusal the live boot request is put back and the old
+    /// baseline kept, so a board that cannot take the low point behaves as
+    /// before.
+    #[inline(never)]
+    fn apply_idle_p8(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) {
+        if !self.gp106 || self.idle_p8_applied || self.baseline.clocks == self.open.clocks {
+            return;
+        }
+        let idle = self.baseline;
+        let open = self.open;
+        let fll = self.fll.bytes();
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            match self.packet.bytes_mut().try_into() {
+                Ok(packet) => packet,
+                Err(_) => return,
+            };
+        let applied = BoardGroups::request_fll(io, transport, idle, false, packet)
+            .and_then(|()| BoardGroups::verify_fll(io, fll, idle.clocks, self.gp102, self.gp106))
+            .is_ok();
+        if applied {
+            self.idle_p8_applied = true;
+            self.current = idle;
+            io.note(0x4c47_0277, idle.clocks.gpc_khz);
+            return;
+        }
+        let _ = BoardGroups::request_fll(io, transport, open, false, packet);
+        let _ = BoardGroups::verify_fll(io, fll, open.clocks, self.gp102, self.gp106);
+        self.baseline = open;
+        self.current = open;
+        self.idle_p8_applied = false;
+        io.note(0x4c47_0278, idle.clocks.gpc_khz);
+    }
+
+    /// Return the FLL request to the open-time snapshot so teardown's
+    /// `verify_clock_state(pmu_baseline)` sees the pre-open registers.
+    #[inline(never)]
+    fn restore_open_state(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        if !self.gp106 || !self.idle_p8_applied {
+            return Ok(());
+        }
+        let open = self.open;
+        let fll = self.fll.bytes();
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] = self
+            .packet
+            .bytes_mut()
+            .try_into()
+            .map_err(|_| INVALID_STATE)?;
+        BoardGroups::request_fll(io, transport, open, true, packet)?;
+        BoardGroups::verify_fll(io, fll, open.clocks, self.gp102, self.gp106)?;
+        self.baseline = open;
+        self.current = open;
+        self.idle_p8_applied = false;
+        io.note(0x4c47_0279, open.clocks.gpc_khz);
         Ok(())
     }
 
@@ -4625,5 +4762,104 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
 
     fn halted(&mut self) -> Result<(), NvStatus> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+
+    fn pstate_rom(gpc: u16, xbar: u16, sys: u16, initial_level: u8) -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x800];
+        let bit = 0x100usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 1;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+        let tok = bit + 12;
+        rom[tok] = b'P';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x40u16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+        rom[0x200..0x204].copy_from_slice(&0x300u32.to_le_bytes());
+        rom[0x238..0x23c].copy_from_slice(&0x500u32.to_le_bytes());
+
+        // P-state 5.0: two records (P8 level 7, P0 level 15), initial_level.
+        rom[0x300..0x30a].copy_from_slice(&[0x50, 10, 3, 2, 6, 9, 0, initial_level, 0, 5]);
+        let mut write_pstate = |slot: usize, level: u8, clocks: [u16; 3]| {
+            let off = 0x30a + slot * 57;
+            rom[off] = level;
+            for domain in 0..9usize {
+                let mhz = match domain {
+                    0 => clocks[0],
+                    1 => clocks[1],
+                    3 => clocks[2],
+                    2 => 405,
+                    4 => 810,
+                    5 => 600,
+                    6 => 540,
+                    7 => 405,
+                    _ => 1,
+                };
+                let co = off + 3 + domain * 6;
+                rom[co..co + 2].copy_from_slice(&mhz.to_le_bytes());
+                let max = if domain == 8 { mhz } else { mhz.max(1215) };
+                let limits = u32::from(mhz) | (u32::from(max) << 14);
+                rom[co + 2..co + 6].copy_from_slice(&limits.to_le_bytes());
+            }
+        };
+        write_pstate(0, 7, [gpc, xbar, sys]);
+        write_pstate(1, 15, [3822, 2400, 2400]);
+
+        // VPState 2.0 at 0x500: 16-byte header, rows from 0x510, boost row P0.
+        rom[0x500..0x508].copy_from_slice(&[0x20, 0x10, 1, 3, 4, 10, 0, 0xff]);
+        rom[0x508..0x510].fill(0xff);
+        rom[0x510] = 15;
+        rom[0x513..0x515].copy_from_slice(&(2960u16 / 4).to_le_bytes());
+        rom
+    }
+
+    #[test]
+    fn p8_idle_clocks_use_the_vbios_p8_minimums() {
+        // P106-090-like PState 5.0: P8 GPC2CLK minimum 278 MHz (class-0d 2x
+        // units -> 139 218 kHz NAFLL ndiv 11), XBAR/SYS 1 088 MHz.
+        let rom = pstate_rom(278, 1088, 1088, 7);
+        let pstates = gp107_clock_pstate::ClockPstates::from_rom(&rom).unwrap();
+        assert_eq!(pstates.initial_id(), 8);
+        let idle = p8_idle_clocks(&pstates).unwrap();
+        assert_eq!(
+            idle,
+            FllClocks {
+                gpc_khz: 278_000,
+                xbar_khz: 1_088_000,
+                sys_khz: 1_088_000,
+            }
+        );
+        let live = FllClocks {
+            gpc_khz: 1_215_000,
+            xbar_khz: 1_215_000,
+            sys_khz: 1_215_000,
+        };
+        assert!(idle_clocks_below_live(idle, live));
+        assert!(!idle_clocks_below_live(live, idle));
+        // The GPC target is the NAFLL request word stock decodes at idle P8.
+        assert_eq!(
+            gp107_clock_fll::decode_nafll_khz(0x1360_00a1, 0x3020_00bd),
+            Some(139_218)
+        );
+    }
+
+    #[test]
+    fn p8_idle_clocks_reject_a_non_p8_initial_state() {
+        let rom = pstate_rom(278, 1088, 1088, 15);
+        let pstates = gp107_clock_pstate::ClockPstates::from_rom(&rom).unwrap();
+        assert_eq!(pstates.initial_id(), 0);
+        assert_eq!(p8_idle_clocks(&pstates), None);
     }
 }
