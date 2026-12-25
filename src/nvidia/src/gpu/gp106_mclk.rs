@@ -2228,6 +2228,94 @@ pub const fn mclk_at_p8(pll_ctrl: u32, refmpll_coeff: u32) -> bool {
     pll_ctrl == 0x9801_0002 && refmpll_coeff == 0x0004_3b01
 }
 
+/// Crystal-fed PLL registers shared by GP106 (same block as GM107/GP102/GP107).
+const CRYSTAL_STRAP: u32 = 0x0010_1000;
+const MEMORY_SOURCE: u32 = 0x0013_73f4;
+const REFERENCE_SOURCE: u32 = 0x0013_7320;
+const REFERENCE_PLL_CONTROL: u32 = 0x0013_2020;
+const REFERENCE_PLL_COEFF: u32 = 0x0013_2024;
+const REFERENCE_PLL_MODE: u32 = 0x0013_202c;
+const REFERENCE_PLL_FRACTION: u32 = 0x0013_2030;
+const MEMORY_PLL_CONTROL: u32 = 0x0013_2000;
+const MEMORY_PLL_COEFF: u32 = 0x0013_2004;
+const PLL_ENABLED_LOCKED: u32 = 0x0002_0001;
+const FRACTION_SCALE: i32 = 8192;
+
+fn bus_error(word: u32) -> bool {
+    (word >> 20) == 0xbad || word == u32::MAX
+}
+
+fn pll_khz(input_khz: u32, coeff: u32, post_divider: u32, fraction: i32) -> Option<u32> {
+    let divider = (coeff & 0xff) * post_divider;
+    let multiplier = ((coeff >> 8) & 0xff) as i32 * FRACTION_SCALE + fraction;
+    if divider == 0 || multiplier <= 0 {
+        return None;
+    }
+    let khz =
+        u64::from(input_khz) * multiplier as u64 / (u64::from(divider) * FRACTION_SCALE as u64);
+    u32::try_from(khz).ok().filter(|&khz| khz != 0)
+}
+
+/// Reads the live GP106 memory clock (kHz) from the crystal-fed PLL block.
+///
+/// `read` returns the BAR0 word at the given offset. The route selector is
+/// `0x1373f4` low nibble: `1` = reference PLL (P8 idle 405 MHz), `2` = the
+/// reference PLL cascaded through the memory PLL (P0 4006 MHz). Returns
+/// `None` when a register reads back as a bus error, a PLL is not enabled and
+/// locked, or the selector is not one of the two decoded routes.
+pub fn live_mclk_khz(mut read: impl FnMut(u32) -> u32) -> Option<u32> {
+    let mut r = |reg: u32| -> Option<u32> {
+        let value = read(reg);
+        (!bus_error(value)).then_some(value)
+    };
+    let memory_source = r(MEMORY_SOURCE)?;
+    let route = match memory_source & 0xf {
+        1 => 1u8,
+        2 => 2u8,
+        _ => return None,
+    };
+    if r(REFERENCE_SOURCE)? & 0x0003_0003 != 0 {
+        return None;
+    }
+    let crystal_khz = match r(CRYSTAL_STRAP)? & 0x0040_0040 {
+        0x0000_0000 => 13_500,
+        0x0000_0040 => 14_318,
+        0x0040_0000 => 27_000,
+        _ => 25_000,
+    };
+    if r(REFERENCE_PLL_CONTROL)? & PLL_ENABLED_LOCKED != PLL_ENABLED_LOCKED {
+        return None;
+    }
+    let reference_pll_coeff = r(REFERENCE_PLL_COEFF)?;
+    let post_divider = ((reference_pll_coeff >> 16) & 0x3f).max(1);
+    let fraction = if r(REFERENCE_PLL_MODE)? & 0x100 != 0 {
+        let raw = r(REFERENCE_PLL_FRACTION)?;
+        i32::from((raw >> 16) as i16) + FRACTION_SCALE / 2
+    } else {
+        0
+    };
+    let reference_khz = pll_khz(crystal_khz, reference_pll_coeff, post_divider, fraction)?;
+    let mclk_khz = if route == 2 {
+        if r(MEMORY_PLL_CONTROL)? & PLL_ENABLED_LOCKED != PLL_ENABLED_LOCKED {
+            return None;
+        }
+        let coeff = r(MEMORY_PLL_COEFF)?;
+        let divider = if coeff & (1 << 28) != 0 {
+            2
+        } else {
+            ((coeff >> 16) & 0x3f).max(1)
+        };
+        pll_khz(reference_khz, coeff, divider, 0)?
+    } else {
+        reference_khz
+    };
+    // Discard a sample if the route selector changed between reads.
+    if r(MEMORY_SOURCE)? & 0xf != memory_source & 0xf {
+        return None;
+    }
+    Some(mclk_khz)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -2448,5 +2536,67 @@ mod tests {
         assert_eq!(j, script.len());
         assert_eq!(script.iter().filter(|&&w| w == 0x080a_0000).count(), 2);
         assert!(!script.contains(&0x880a_0000));
+    }
+
+    fn live_sample(regs: &[(u32, u32)]) -> Option<u32> {
+        super::live_mclk_khz(|off| {
+            regs.iter()
+                .find(|&&(reg, _)| reg == off)
+                .map_or(0, |&(_, value)| value)
+        })
+    }
+
+    const CRYSTAL_STRAP: u32 = 0x0010_1000;
+    const MEMORY_SOURCE: u32 = 0x0013_73f4;
+
+    // [O] P106-090 (GP106, 10de:1c09, VBIOS 86.06.5B.00.0A) stock 580.196.07
+    // BAR0 captures at idle P8 (nvidia-smi memory 405 MHz) and P0 (4006 MHz).
+    const P106_090_STOCK_P8: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x1111),
+        (0x0013_7320, 0),
+        (0x0013_2020, 0x2003_0001),
+        (0x0013_2024, 0x0004_3b01),
+        (0x0013_202c, 0x300),
+        (0x0013_2030, 0x1000_0006),
+        (0x0013_2000, 0x9801_0002),
+        (0x0013_2004, 0x0001_0e01),
+    ];
+    const P106_090_STOCK_P0: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x12),
+        (0x0013_7320, 0),
+        (0x0013_2020, 0x2003_0001),
+        (0x0013_2024, 0x0005_3401),
+        (0x0013_202c, 0x300),
+        (0x0013_2030, 0x1000_0004),
+        (0x0013_2000, 0x9803_0001),
+        (0x0013_2004, 0x0001_0e01),
+    ];
+
+    #[test]
+    fn live_mclk_reads_p106_090_p8_and_p0_states() {
+        assert_eq!(live_sample(&P106_090_STOCK_P8), Some(405_000));
+        assert_eq!(live_sample(&P106_090_STOCK_P0), Some(4_006_800));
+    }
+
+    #[test]
+    fn live_mclk_rejects_unreadable_and_unsupported_states() {
+        // An unreadable selector (0 after a failed BAR0 read) yields no clock.
+        let mut missing = P106_090_STOCK_P8;
+        missing[1].1 = 0;
+        assert_eq!(live_sample(&missing), None);
+        // A PRI/bus error word yields no clock.
+        let mut failed = P106_090_STOCK_P8;
+        failed[4].1 = 0xbadf_3b01;
+        assert_eq!(live_sample(&failed), None);
+        // An unlocked reference PLL yields no clock.
+        let mut unlocked = P106_090_STOCK_P8;
+        unlocked[3].1 = 0x2003_0000;
+        assert_eq!(live_sample(&unlocked), None);
+        // A cascaded route with an unlocked memory PLL yields no clock.
+        let mut memory_unlocked = P106_090_STOCK_P0;
+        memory_unlocked[7].1 = 0x9803_0000;
+        assert_eq!(live_sample(&memory_unlocked), None);
     }
 }

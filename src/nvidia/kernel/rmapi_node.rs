@@ -2180,9 +2180,20 @@ pub(crate) unsafe fn update_live_telemetry(
         if mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
         } else if mclk_khz == 0 {
-            // On GP100 (Tesla P100), sample live HBM2 PLL COEFF at FBPA site 2
-            // (`0x901250 + 2 * 0x4000 = 0x909250`, 580.178.04 `_nv020152rm`).
-            if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x0 {
+            // GP106 (P106-090): decode the live crystal-fed memory PLL. Idle
+            // P8 reads the 405 MHz reference route, P0 the cascaded route.
+            if boot_id.boot0_arch == 0x130
+                && boot_id.boot0_impl == 0x6
+                && f.pci_device_id == 0x1c09_10de
+            {
+                if let Some(khz) =
+                    nv_rs_core::gpu::gp106_mclk::live_mclk_khz(|off| rd(u64::from(off)))
+                {
+                    if (200_000..=6_500_000).contains(&khz) {
+                        f.live_mclk_khz = khz;
+                    }
+                }
+            } else if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x0 {
                 let raw_coeff = rd(0x90_9250);
                 if (raw_coeff >> 20) != 0xbad && raw_coeff != u32::MAX && raw_coeff != 0 {
                     let khz = nv_rs_core::gpu::hbm_clock::HbmCoeff(raw_coeff).khz();
