@@ -2973,9 +2973,16 @@ fn try_gp107_signed_runtime(
         return Err(-19);
     }
     unsafe { gp107_firmware::scrub_protected_video(lease, profile.id)? };
-    let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
-    if shadow <= runtime_floor {
+    // Stock's 6 GiB reserve (0x04bf_0000) sits below the historical 128 MiB shadow
+    // offset, so the runtime shadow moves to the top of the private guard above the
+    // bump-allocator cursor (aligned to one 256 KiB firmware region) instead of
+    // landing in the published user heap. Other sizes keep the proven placement.
+    let (cursor, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
+    let shadow = fb_bytes
+        .checked_sub(0x0800_0000)
+        .filter(|shadow| *shadow > runtime_floor)
+        .unwrap_or_else(|| (cursor + 0x3_ffff) & !0x3_ffff);
+    if shadow <= runtime_floor || shadow >= fb_bytes {
         return Ok(false);
     }
     let protected = shadow.checked_add(0x40000).ok_or(-19)?;
