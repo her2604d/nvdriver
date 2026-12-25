@@ -2458,6 +2458,186 @@ impl GrFloorsweeping {
     }
 }
 
+/// Board-specific framebuffer topology populated from hardware discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbTopology {
+    pub bus_width: u32,
+    pub ram_type: u32,
+    pub fbp_count: u32,
+    pub fbp_mask: u32,
+    pub partition_mask: u32,
+    pub ltc_count: u32,
+    pub ltc_mask: u32,
+    pub lts_count: u32,
+    pub l2_size: u32,
+}
+
+/// Hardware framebuffer, L2 cache, and DRAM bus geometry for pre-GSP GPUs
+/// (`NV2080_CTRL_CMD_FB_GET_INFO_V2` indices `0xb`, `0xd`, `0x19`, `0x1a`, `0x1b`, `0x22`, `0x23`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbGeometry {
+    /// `NV2080_CTRL_FB_INFO_INDEX_BUS_WIDTH` (`0xb`), in bits.
+    pub bus_width: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_RAM_TYPE` (`0xd`, `NV2080_CTRL_FB_INFO_RAM_TYPE_*`).
+    pub ram_type: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_FBP_COUNT` (`0x19`).
+    pub fbp_count: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_FBP_MASK` (`0x1a`).
+    pub fbp_mask: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_PARTITION_MASK` (`0x14`), the present-FBPA mask.
+    pub partition_mask: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_L2CACHE_SIZE` (`0x1b`), in bytes.
+    pub l2_cache_bytes: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_LTC_COUNT` (`0x22`).
+    pub ltc_count: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_LTS_COUNT` (`0x23`).
+    pub lts_count: u32,
+}
+
+impl FbGeometry {
+    /// BAR0 registers required by [`Self::from_registers`].
+    pub const REGISTERS: [u32; 11] = [
+        0x0002_2438, // [0] NV_PTOP_SCAL_NUM_FBPS
+        0x0002_243c, // [1] NV_PTOP_SCAL_NUM_FBPAS
+        0x0002_1d38, // [2] NV_FUSE_STATUS_OPT_FBP
+        0x0002_1c14, // [3] NV_FUSE_STATUS_OPT_FBIO
+        0x0002_1c00, // [4] NV_FUSE_STATUS_OPT_HALF_FBPA
+        0x0012_006c, // [5] NV_PPRIV_MASTER_RING_ENUMERATE_RESULTS_L2 (active LTC count)
+        0x0017_e480, // [6] NV_PLTCG_LTCS_LTSS_CBC_PARAM (slices/LTC in [31:28])
+        0x0014_058c, // [7] NV_PLTCG_LTC0_LTS0_TSTG_INFO_1 (Pascal/Volta unicast)
+        0x0017_e58c, // [8] NV_PLTCG_LTCS_LTSS_TSTG_INFO_1 (Pascal/Volta broadcast fallback)
+        0x009a_0590, // [9] NV_PFB_FBPA_FBIO_BROADCAST (Pascal/Volta)
+        0x0010_f590, // [10] NV_PFB_FBPA_FBIO_BROADCAST (Maxwell)
+    ];
+
+    /// Fallback GV100 (Tesla V100 HBM2) geometry used when hardware registers have not been read.
+    pub const fn gv100_default() -> Self {
+        Self {
+            bus_width: 0x1000,
+            ram_type: 0x0f,
+            fbp_count: 8,
+            fbp_mask: 0xff,
+            partition_mask: 0xffff,
+            l2_cache_bytes: 0x60_0000,
+            ltc_count: 0x10,
+            lts_count: 0x40,
+        }
+    }
+
+    /// Decodes live pre-GSP framebuffer, L2, and bus-width geometry from [`Self::REGISTERS`].
+    /// Returns `None` if any required register reads as a PRI error (`0xbadxxxxx` / `0xffffffff`),
+    /// zero (e.g. before cold-POST Devinit completes), or an unknown DDR mode.
+    pub fn from_registers(boot0: u32, words: &[u32; Self::REGISTERS.len()]) -> Option<Self> {
+        let valid = |v: u32| (v >> 20) != 0xbad && v != u32::MAX;
+        let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+        if !matches!(arch, 0x110 | 0x120 | 0x130 | 0x140) {
+            return None;
+        }
+        if !valid(words[0]) || !valid(words[1]) || !valid(words[2]) || !valid(words[3]) {
+            return None;
+        }
+        let num_fbps = words[0] & 0x1f;
+        let num_fbpas = words[1] & 0x1f;
+        if num_fbps == 0 || num_fbps > 16 || num_fbpas == 0 || num_fbpas > 31 {
+            return None;
+        }
+        let fbp_mask = (!words[2]) & ((1u32 << num_fbps) - 1);
+        let fbp_count = fbp_mask.count_ones();
+        if fbp_count == 0 {
+            return None;
+        }
+        let fbio_mask = (!words[3]) & ((1u32 << num_fbpas) - 1);
+        if fbio_mask == 0 {
+            return None;
+        }
+        if !valid(words[4]) {
+            return None;
+        }
+        let opt_half_fbpa = words[4];
+        let mut active_subpartitions = 0u32;
+        for i in 0..num_fbpas {
+            if (fbio_mask & (1u32 << i)) != 0 {
+                let is_half = ((opt_half_fbpa >> i) & 1) != 0;
+                active_subpartitions += if is_half { 1 } else { 2 };
+            }
+        }
+        let fbio_bc = if matches!(arch, 0x110 | 0x120) {
+            words[10]
+        } else {
+            words[9]
+        };
+        if !valid(fbio_bc) {
+            return None;
+        }
+        let ram_type =
+            crate::gpu::gddr5x_timings::DramType::from_fbio_ddr_mode((fbio_bc & 0x0f) as u8)
+                .nv2080_ram_type();
+        if ram_type == 0 {
+            return None;
+        }
+        let ram_type = if arch == 0x130 && ((boot0 >> 20) & 0xf) == 0 {
+            0x0f
+        } else {
+            ram_type
+        };
+        let bus_width = if ram_type == 0x0e || ram_type == 0x0f {
+            active_subpartitions.saturating_mul(128)
+        } else {
+            active_subpartitions.saturating_mul(32)
+        };
+        if !valid(words[5]) {
+            return None;
+        }
+        let ltc_count = words[5] & 0x1f;
+        if ltc_count == 0 {
+            return None;
+        }
+        let (lts_count, l2_cache_bytes) = if arch == 0x110 {
+            let slices_per_ltc = if valid(words[6]) && (words[6] >> 28) != 0 {
+                words[6] >> 28
+            } else {
+                4
+            };
+            let lts = ltc_count.saturating_mul(slices_per_ltc);
+            (lts, lts.saturating_mul(256 * 1024))
+        } else if arch == 0x120 {
+            let slices_per_ltc = if valid(words[6]) && (words[6] >> 28) != 0 {
+                words[6] >> 28
+            } else {
+                4
+            };
+            let lts = ltc_count.saturating_mul(slices_per_ltc);
+            (lts, lts.saturating_mul(128 * 1024))
+        } else {
+            let tstg1_ok = |v: u32| valid(v) && (v & 0xffff) != 0 && ((v >> 16) & 0x1f) != 0;
+            let tstg1 = if tstg1_ok(words[7]) {
+                words[7]
+            } else if tstg1_ok(words[8]) {
+                words[8]
+            } else {
+                return None;
+            };
+            let slices_per_ltc = (tstg1 >> 16) & 0x1f;
+            let slice_size_kb = tstg1 & 0xffff;
+            let lts = ltc_count.saturating_mul(slices_per_ltc);
+            (lts, lts.saturating_mul(slice_size_kb).saturating_mul(1024))
+        };
+        if lts_count == 0 || l2_cache_bytes == 0 {
+            return None;
+        }
+        Some(Self {
+            bus_width,
+            ram_type,
+            fbp_count,
+            fbp_mask,
+            partition_mask: fbio_mask,
+            l2_cache_bytes,
+            ltc_count,
+            lts_count,
+        })
+    }
+}
+
 /// What the original's probe and attach leave in the GPU object for the commands above.
 /// The register-derived fields are named with the routine that fills them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2493,6 +2673,10 @@ pub struct GpuFacts {
     /// Pascal: PES masks the graphics bring-up read and made its SM order from
     /// (`gpu::pascal_sm_order`); `0x2080121b` answers that order. `None` on other chips.
     pub gr_pes: Option<crate::gpu::pascal_sm_order::PesMasks>,
+    /// Pre-GSP framebuffer, L2 cache, and DRAM bus geometry read from BAR0 at attach.
+    pub fb_geo: Option<FbGeometry>,
+    /// Live VBIOS P0 / Boost / CUDA_MAX / MCLK ratings read from the PROM.
+    pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
@@ -2522,6 +2706,8 @@ pub struct GpuFacts {
     pub live_sys_khz: u32,
     pub live_nvd_khz: u32,
     pub live_mclk_khz: u32,
+    /// True once `live_mclk_khz` has been populated from a successful live hardware sample.
+    pub live_mclk_observed: bool,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
     pub live_gpu_util_pct: u32,
@@ -2725,6 +2911,28 @@ impl GpuFacts {
         }
     }
 
+    /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
+    /// live sample arrives, then that rating (or the architecture default), unless the live
+    /// clock is above it in whole MHz. Stock answers the clock of the VBIOS P-state table
+    /// (`_nv050425rm`), in whole MHz: 877 MHz on a V100, whose PLL runs at 877.5 MHz.
+    ///
+    /// Kept out of line so the control handler's stack frame stays within the kernel object's
+    /// 1,024-byte limit (`tools/check_kernel_module.py`).
+    #[inline(never)]
+    pub fn vp_mclk_khz(&self) -> u32 {
+        let rating = self.vbios_clocks.map_or(0, |c| c.p0_mclk_khz);
+        if !self.live_mclk_observed && rating != 0 {
+            return rating;
+        }
+        let (_, _, default) = Self::arch_clock_defaults(self.boot0);
+        let p0 = if rating != 0 { rating } else { default };
+        if self.live_mclk_khz / 1000 > p0 / 1000 {
+            self.live_mclk_khz
+        } else {
+            p0
+        }
+    }
+
     /// GV11B (Xavier) has no VBIOS P-state table: BPMP owns GPCCLK and EMC.
     /// Base and boost are the BPMP OPP ceilings of the default and maximum
     /// nvpmodel power envelopes. EMC is SoC DRAM, not a GPU MCLK, so it is
@@ -2758,6 +2966,8 @@ impl GpuFacts {
             bars: None,
             gr_fs: None,
             gr_pes: None,
+            fb_geo: None,
+            vbios_clocks: None,
             ecc_enabled: false,
             active_nvlink_mask: 0,
             nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo {
@@ -2778,6 +2988,7 @@ impl GpuFacts {
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_mclk_khz: default_mclk_khz,
+            live_mclk_observed: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
             live_gpu_util_pct: 0,
@@ -3317,6 +3528,31 @@ pub fn fb_info_v2(bars: &PciBars, allocated_vram_bytes: u64, params: &mut [u8]) 
 
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` with explicit hardware-detected VRAM size
 /// (for cards where BAR1 is smaller than total framebuffer size, e.g. PCIe V100-16GB).
+fn fb_topology_from_geometry(geo: FbGeometry) -> FbTopology {
+    let ltc_mask = if geo.ltc_count < 32 {
+        (1u32 << geo.ltc_count) - 1
+    } else {
+        u32::MAX
+    };
+    FbTopology {
+        bus_width: geo.bus_width,
+        ram_type: geo.ram_type,
+        fbp_count: geo.fbp_count,
+        fbp_mask: geo.fbp_mask,
+        partition_mask: geo.partition_mask,
+        ltc_count: geo.ltc_count,
+        ltc_mask,
+        lts_count: geo.lts_count,
+        l2_size: geo.l2_cache_bytes,
+    }
+}
+
+/// Uses the live geometry when attach discovered it, otherwise the GV100 fallback the
+/// pre-GSP replies have always carried so a missing or malformed table cannot fail an attr.
+fn fb_topology_for_geometry(fb_geo: Option<FbGeometry>) -> FbTopology {
+    fb_topology_from_geometry(fb_geo.unwrap_or_else(FbGeometry::gv100_default))
+}
+
 /// Evaluates a single `NV2080_CTRL_FB_INFO` index entry for `fb_info_v1` / `fb_info_v2`.
 fn fb_info_entry(
     bars: &PciBars,
@@ -3324,6 +3560,7 @@ fn fb_info_entry(
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     largest_free_bytes: Option<u64>,
+    fb_geo: Option<FbGeometry>,
     idx: u32,
 ) -> Option<u32> {
     let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
@@ -3348,22 +3585,26 @@ fn fb_info_entry(
         0x200_0000
     };
     let bar1_avail_kib = bar1_kib.saturating_sub(2048);
+    let topology = fb_topology_for_geometry(fb_geo);
     let val = match idx {
+        0x4 => topology.partition_mask.count_ones(),
         0x5 => bar1_kib,
         0x6 | 0x1d => bar1_avail_kib,
         0x7 => 0,
         0x8 => ram_kib,
         0x9 => heap_kib,
         0x12 => largest_free_kib,
+        0x14 => topology.partition_mask,
         0x16 => free_kib,
-        0xb => 0x1000, // 4096-bit HBM2 bus width
-        0xd => 0xf,    // HBM2
+        0xb => topology.bus_width,
+        0xd => topology.ram_type,
         0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
-        0x19 => 8,         // FBP / partition count
-        0x1a => 0xff,      // active LTC mask
-        0x1b => 0x60_0000, // 6 MiB L2 cache
-        0x22 => 0x10,      // compbit backing store
-        0x23 => 0x40,      // page size / stride
+        0x19 => topology.fbp_count,
+        0x1a => topology.fbp_mask,
+        0x1b => topology.l2_size,
+        0x22 => topology.ltc_count,
+        0x23 => topology.lts_count,
+        0x2b => topology.ltc_mask,
         0x3b => 0xffff_ffff,
         _ => return None,
     };
@@ -3395,6 +3636,7 @@ pub fn fb_info_v2_with_heap(
         explicit_heap_bytes,
         allocated_vram_bytes,
         None,
+        None,
         params,
     )
 }
@@ -3405,6 +3647,7 @@ fn fb_info_v2_with_stats(
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     largest_free_bytes: Option<u64>,
+    fb_geo: Option<FbGeometry>,
     params: &mut [u8],
 ) -> NvStatus {
     let count = get(params, 0) as usize;
@@ -3419,6 +3662,7 @@ fn fb_info_v2_with_stats(
             explicit_heap_bytes,
             allocated_vram_bytes,
             largest_free_bytes,
+            fb_geo,
             idx,
         ) else {
             return status::INVALID_ARGUMENT;
@@ -3443,6 +3687,7 @@ pub fn fb_info_v1_with_usable(
         None,
         allocated_vram_bytes,
         None,
+        None,
         params,
         nested,
     )
@@ -3454,6 +3699,7 @@ fn fb_info_v1_with_stats(
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     largest_free_bytes: Option<u64>,
+    fb_geo: Option<FbGeometry>,
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
@@ -3472,6 +3718,7 @@ fn fb_info_v1_with_stats(
             explicit_heap_bytes,
             allocated_vram_bytes,
             largest_free_bytes,
+            fb_geo,
             idx,
         ) else {
             return status::INVALID_ARGUMENT;
@@ -7662,10 +7909,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(params)
             }
-            CMD_PERF_VPSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_vpstates_info(params),
-            CMD_PERF_VPSTATES_GET_CONTROL => crate::rmapi::nvml_ctrl::perf_vpstates_control(params),
-            CMD_PERF_PSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_pstates_info(params),
-            CMD_PERF_PSTATES_GET_STATUS => crate::rmapi::nvml_ctrl::perf_pstates_status(params),
+            CMD_PERF_VPSTATES_GET_INFO => {
+                crate::rmapi::nvml_ctrl::perf_vpstates_info_with_clocks(gpu.vbios_clocks, params)
+            }
+            CMD_PERF_VPSTATES_GET_CONTROL => {
+                crate::rmapi::nvml_ctrl::perf_vpstates_control_with_clocks(gpu.vbios_clocks, params)
+            }
+            CMD_PERF_PSTATES_GET_INFO => {
+                crate::rmapi::nvml_ctrl::perf_pstates_info_with_clocks(gpu.vbios_clocks, params)
+            }
+            CMD_PERF_PSTATES_GET_STATUS => {
+                crate::rmapi::nvml_ctrl::perf_pstates_status_with_clocks(gpu.vbios_clocks, params)
+            }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
@@ -7760,6 +8015,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                     explicit_heap,
                                     used,
                                     largest_free,
+                                    gpu.fb_geo,
                                     params,
                                     self.nested,
                                 )
@@ -7770,6 +8026,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                     explicit_heap,
                                     used,
                                     largest_free,
+                                    gpu.fb_geo,
                                     params,
                                 )
                             }
@@ -8069,17 +8326,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let orig_flag = get(params, 8) & 0x1000_0000;
                 put(params, 8, 0x4 | orig_flag);
                 put(params, 12, 0x1); // P0
-                let (base_gpc_khz, boost_gpc_khz, default_mclk_khz) =
-                    GpuFacts::arch_clock_defaults(gpu.boot0);
+                                      // A zero clock in a parsed VBIOS entry means this VBIOS did not provide that
+                                      // field (Maxwell's P-state 4.0 and Virtual P-state 1.0 tables give only the
+                                      // memory, rated and boost clocks), so each one falls back to its architecture
+                                      // default.
+                let (d_base, d_boost, _) = GpuFacts::arch_clock_defaults(gpu.boot0);
+                let or = |v: u32, default: u32| if v != 0 { v } else { default };
+                let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz) =
+                    gpu.vbios_clocks.map_or((d_base, d_boost, d_boost), |c| {
+                        (
+                            or(c.base_gpc_khz, d_base),
+                            or(c.boost_gpc_khz, d_boost),
+                            or(c.cuda_max_gpc_khz, d_boost),
+                        )
+                    });
                 let gpc_khz = match idx {
-                    1 | 3 => boost_gpc_khz,
+                    1 => cuda_max_gpc_khz,
+                    3 => boost_gpc_khz,
                     _ => base_gpc_khz,
                 };
-                let mclk_khz = if gpu.live_mclk_khz >= 400_000 {
-                    gpu.live_mclk_khz
-                } else {
-                    default_mclk_khz
-                };
+                // Virtual P-state P0/CUDA_MAX reports the P0 maximum MCLK rather than an
+                // idle P8 clock (e.g. 405 MHz on GP102 GDDR5X), while still reflecting P0
+                // overclocks above the VBIOS/arch baseline. Before a live hardware sample
+                // arrives, do not let the arch seed override a lower VBIOS P0 MCLK rating.
+                let mclk_khz = gpu.vp_mclk_khz();
                 for i in 0..count {
                     let base = 20 + i * 16;
                     let dom = get(params, base);
