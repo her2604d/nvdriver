@@ -6,8 +6,8 @@
 //! cross-checked bit-for-bit against the original GV100 `OBJGPU` in Unicorn. All handlers
 //! and [`dispatch`] are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and
 //! buffer clears use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
-use crate::le::idx::{put_u32, put_u64, u32 as get_u32, u64 as get_u64};
-use crate::rmapi::ctrl_common::{zero_and_return, zero_slice};
+use crate::le::idx::{put_u16, put_u32, put_u64, u32 as get_u32, u64 as get_u64};
+use crate::rmapi::ctrl_common::{fill_slice, zero_and_return, zero_slice};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -494,6 +494,36 @@ fn zero_u32_0_unsup(params: &mut [u8]) -> NvStatus {
     status::NOT_SUPPORTED
 }
 
+/// `0x20801320` (`_nv057663rm`) on a GPU with one framebuffer region: the count, then 16 entries of
+/// 0x38 bytes from +8. An entry has the first and the last address, the reserved size (0), the
+/// performance (the number of L2 partitions), then the flags for compression, display and
+/// protection, and one byte for each of 18 surface types that the region refuses. Stock marks all
+/// 18 in an entry without a region. It does not write the last 7 bytes of an entry, nor the 4 bytes
+/// after the count.
+#[inline(never)]
+pub fn one_fb_region(params: &mut [u8], first: u64, last: u64, performance: u32) -> NvStatus {
+    if params.len() < 0x388 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put_u32(params, 0, 1);
+    for (index, entry) in params[8..0x388]
+        .as_chunks_mut::<0x38>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let used = index == 0;
+        put_u64(entry, 0, if used { first } else { 0 });
+        put_u64(entry, 8, if used { last } else { 0 });
+        put_u64(entry, 0x10, 0);
+        put_u32(entry, 0x18, if used { performance } else { 0 });
+        put_u16(entry, 0x1c, if used { 0x0101 } else { 0 });
+        entry[0x1e] = 0;
+        fill_slice(&mut entry[0x1f..0x31], u8::from(!used));
+    }
+    status::OK
+}
+
 /// `0x20802503` (`_nv057605rm`): `u32@0 > 0x100` -> `INVALID_PARAM_STRUCT`, `0` -> `OK`,
 /// else checks entries for non-zero -> `INVALID_ARGUMENT`.
 #[inline(never)]
@@ -595,27 +625,8 @@ fn dev_gr_1110(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20800123` (`_nv057801rm`): `u64@8 == 0` -> `u32@0 = 16; OK`; `u32@0 == 0 || u32@0 > 64`
-/// -> `INVALID_ARGUMENT`; else `INVALID_POINTER`.
-#[inline(never)]
-fn gpu_0123_ms(params: &mut [u8]) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u64(params, 8) == 0 {
-        put_u32(params, 0, 16);
-        status::OK
-    } else {
-        let cnt = get_u32(params, 0);
-        if cnt == 0 || cnt > 64 {
-            status::INVALID_ARGUMENT
-        } else {
-            status::INVALID_POINTER
-        }
-    }
-}
-
-/// `0x20800124` (`_nv057795rm`): `u32@0 == 0 || u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`,
+/// `0x20800124` without a class database of the GPU (`gpu.rs` answers it on chips before
+/// Turing): `u32@0 == 0 || u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`,
 /// else `INVALID_POINTER`.
 #[inline(never)]
 fn gpu_0124_ms(params: &mut [u8]) -> NvStatus {
@@ -805,23 +816,6 @@ fn bif_3b01_3b02_ms(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20800123` (`_nv057801rm`): if `u64@8 == 0` writes GV100 count `u32@0 = 16`, `OK`;
-/// else zeroes `params[8..16]` and returns `INVALID_ARGUMENT`.
-#[inline(never)]
-fn gpu_0123(params: &mut [u8]) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 8) == 0 && get_u32(params, 12) == 0 {
-        put_u32(params, 0, 16);
-        status::OK
-    } else {
-        put_u32(params, 8, 0);
-        put_u32(params, 12, 0);
-        status::INVALID_ARGUMENT
-    }
-}
-
 /// `0x2080018c` (`_nv057813rm`): zeroes 20 B and writes `u32@0 = 2`, returns `OK`.
 #[inline(never)]
 fn gpu_018c(params: &mut [u8]) -> NvStatus {
@@ -867,7 +861,6 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_DEV_GR_1110 => dev_gr_1110(params),
         CMD_DEV_OS_1E01 => dev_os_1e01(params),
         CMD_DMA_2503 => dma_check_count_2503(params),
-        CMD_GPU_0123 => gpu_0123_ms(params),
         CMD_GPU_0124 => gpu_0124_ms(params),
         CMD_GPU_013B => gpu_013b(params),
         CMD_GPU_0147 => gpu_0147(params),

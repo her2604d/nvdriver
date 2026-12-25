@@ -247,7 +247,7 @@ mod tests {
             })
         );
 
-        let line48_gpu = "3,99,5000,-;NVRM: Xid (GPU:0x00008100): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer (delta=1 total_dbe=1 total_sbe=0 hbm_ndiv=82)";
+        let line48_gpu = "3,99,5000,-;NVRM: Xid (GPU:0x00008100): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer at partition/subpartition 6/1 (delta=1 total_dbe=1 total_sbe=0 hbm_ndiv=82)";
         assert_eq!(
             parse_kmsg_line(line48_gpu),
             Some(FaultEvent {

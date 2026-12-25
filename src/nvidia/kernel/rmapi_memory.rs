@@ -21,7 +21,9 @@ use nv_rs_core::rmapi::alloc_registry::{
 use nv_rs_core::rmapi::memory::{Extent, MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
 
-use crate::kernel_vec::{AutoKernelVec, KernelVec};
+#[cfg(not(nv_rs_edu_guest))]
+use crate::kernel_vec::AutoKernelVec;
+use crate::kernel_vec::KernelVec;
 
 unsafe extern "C" {
     fn nv_rs_rmapi_gp104_ce_config(gpu: u32, value: *mut u32) -> bool;
@@ -102,6 +104,8 @@ unsafe extern "C" {
     ) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_revoke_bar1_cookie(gpu_id: u32, bar1_cookie: u64);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_current_euid() -> u32;
     fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, length: u64, address: *mut u64)
         -> u32;
     fn nv_rs_rmapi_os_kernel_map_register(
@@ -354,7 +358,7 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = gpu;
+        let _ = (gpu, length);
         Ok(offset)
     }
 }
@@ -544,6 +548,18 @@ fn map_video_user_hybrid(
 }
 
 impl OsMemory for KernelOs {
+    fn current_euid(&self) -> u32 {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            // SAFETY: takes no arguments and only reads the current task's credentials.
+            unsafe { nv_rs_current_euid() }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            nv_rs_core::rmapi::server::NO_EUID
+        }
+    }
+
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)
@@ -2672,7 +2688,9 @@ mod tests {
             UVM_DMA_EMPTY_KEEP_CAP, UVM_DMA_SHRINK_FLOOR_CAP, UVM_DMA_SHRINK_RETRY_BASE_INSERTS,
         };
         static UVM_DMA_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        struct UvmDmaTestCleanup(std::sync::MutexGuard<'static, ()>);
+        struct UvmDmaTestCleanup {
+            _guard: std::sync::MutexGuard<'static, ()>,
+        }
         impl Drop for UvmDmaTestCleanup {
             fn drop(&mut self) {
                 // SAFETY: `UVM_DMA_TEST_SERIAL` exclusively serializes test access to the
@@ -2680,11 +2698,11 @@ mod tests {
                 unsafe { nv_rs_uvm_dma_release_storage() };
             }
         }
-        let _cleanup = UvmDmaTestCleanup(
-            UVM_DMA_TEST_SERIAL
+        let _cleanup = UvmDmaTestCleanup {
+            _guard: UVM_DMA_TEST_SERIAL
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
+        };
         // SAFETY: `_cleanup` holds `UVM_DMA_TEST_SERIAL`, providing exclusive access to
         // `UVM_CPU_DMA_LEDGER` and `UVM_CPU_DMA_SLOTS` (the only test touching them), and
         // every output pointer passed to the `nv_rs_uvm_dma_*` FFI functions points to

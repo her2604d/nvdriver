@@ -371,13 +371,13 @@ fn nvlink_3088(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x2080205a` (`_nv058413rm`): writes `u32@0 = 1`, returns `OK`.
+/// `0x2080205a` (`_nv058413rm`), `NV2080_CTRL_CMD_PERF_GET_POWERSTATE`: `powerState` 0 is AC, 1 is battery.
 #[inline(never)]
-fn perf_205a(params: &mut [u8]) -> NvStatus {
+pub fn perf_205a(params: &mut [u8], on_battery: bool) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put_u32(params, 0, 1);
+    put_u32(params, 0, u32::from(on_battery));
     status::OK
 }
 
@@ -446,9 +446,10 @@ fn check_u32_0_ok_unsup(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20801109` (`_nv057711rm`): `count = u32@0 <= 0x100`, each `idx <= 10` -> writes `0`, `OK`.
+/// `0x20801109` (`_nv057711rm`): `count = u32@0 <= 0x100`, each `idx <= 10` -> writes `value(idx)`,
+/// `OK`. `gpu.rs` gives the values of the GPU; [`dispatch`] has no GPU and writes 0.
 #[inline(never)]
-fn fifo_1109_ms(params: &mut [u8]) -> NvStatus {
+pub fn fifo_info(params: &mut [u8], value: &dyn Fn(u32) -> u32) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -461,10 +462,11 @@ fn fifo_1109_ms(params: &mut [u8]) -> NvStatus {
         if 12 + i * 8 > params.len() {
             return status::INVALID_PARAM_STRUCT;
         }
-        if get_u32(params, 4 + i * 8) > 10 {
+        let index = get_u32(params, 4 + i * 8);
+        if index > 10 {
             return status::INVALID_ARGUMENT;
         }
-        put_u32(params, 8 + i * 8, 0);
+        put_u32(params, 8 + i * 8, value(index));
         i += 1;
     }
     status::OK
@@ -722,7 +724,7 @@ fn ecc_3405_ms(params: &mut [u8]) -> NvStatus {
 #[inline(never)]
 pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     let st = match cmd {
-        CMD_FIFO_1109 => fifo_1109_ms(params),
+        CMD_FIFO_1109 => fifo_info(params, &|_| 0),
         CMD_FIFO_110E => fifo_110e_ms(params),
         CMD_FIFO_1110 | CMD_GR_1212 | CMD_PERF20_205B | CMD_RC_220D => check_le1_ok_inv(params),
         CMD_FIFO_111A => fifo_111a_ms(params),
@@ -740,7 +742,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_FB_1356 | CMD_BIF3B_3B03 => check_ff_inv_else_unsup(params),
         CMD_BUS_1805 => check_1unsup_else_inv(params),
         CMD_PERF20_206F => perf_206f(params),
-        CMD_PERF20_205A => perf_205a(params),
+        CMD_PERF20_205A => perf_205a(params, false),
         CMD_PERF20_205D => perf_205d_ms(params),
         CMD_PERF20_2093 => perf_2093_ms(params),
         CMD_PMGR26_2608 => pmgr_2608_ms(params),

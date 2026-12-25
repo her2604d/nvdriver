@@ -15,6 +15,7 @@ FUNCTIONS = [
     "pmu_status_record",
     "runtime_pmu_power_poll_status",
     "pmu_power_read",
+    "pmu_check_input_limits",
     "pmu_log_halt_icd",
     "pmu_handle_halted_cpuctl",
     "pmu_handle_if_halted",
@@ -29,11 +30,28 @@ FUNCTIONS = [
     "pmu_exec_unit_grp_rpc",
     "pmu_exec_volt_grp_rpc",
     "runtime_pmu_therm_load",
+    "pmu_fan_session_open",
+    "pmu_fan_group_set",
+    "pmu_fan_start_commands",
+    "pmu_fan_load_on",
+    "teardown_gv100_pmu_fan",
     "pmu_surface_at",
     "pmu_read_claimed_surface",
     "runtime_pmu_volt_rail_status",
-    "runtime_pmu_volt_get_live_uv",
-    "pmu_exec_live_volt_set",
+    "pmu_transport_unavailable",
+    "pmu_volt_transport_state",
+    "pmu_volt_transport_is_clean",
+    "pmu_volt_transport_clean",
+    "pmu_volt_transport_flags",
+    "pmu_volt_entry_debt_if_usable",
+    "pmu_volt_raw_status",
+    "pmu_exec_volt_rpc_strict",
+    "pmu_exec_volt_set_strict",
+    "runtime_pmu_volt_get_live_uv_status",
+    "runtime_pmu_volt_sample_verified_status",
+    "pmu_volt_interval_strictly_straddles",
+    "pmu_volt_cached_uv_eligible",
+    "runtime_pmu_volt_ensure_for_ndiv",
     "runtime_pmu_volt_step_live",
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",
@@ -52,7 +70,8 @@ def extract_production(bringup_path: Path) -> str:
         body = source[start:end]
         body = body.replace("io.parts.fixed.surface_bytes", "io.surface.len() as u64")
         body = body.replace("crate::clock::", "clock::")
-        if name == "pmu_read_vid_pwm":
+        body = body.replace("fan_cooler_words(io.registers)", "fan_cooler_words(&mut io.registers)")
+        if name in ("pmu_read_vid_pwm", "runtime_pmu_volt_sample_verified_status"):
             # The host fixture owns its registers. The kernel PmuIo borrows them.
             body = body.replace("read_vid0_pwm_pair(io.registers)", "read_vid0_pwm_pair(&mut io.registers)")
         body = body.replace(
@@ -65,11 +84,36 @@ def extract_production(bringup_path: Path) -> str:
         )
         body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?);\s*\};", r"\1;", body, flags=re.S)
         body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?)\s*\}", r"\1", body, flags=re.S)
+        if name in ("pmu_volt_cached_uv_eligible", "runtime_pmu_volt_ensure_for_ndiv"):
+            body = body.replace("parts_ptr: *mut Parts<'_>", "parts_ptr: &State")
+        if name == "runtime_pmu_volt_ensure_for_ndiv":
+            # The host fixture owns the session IO. Replace the kernel projection
+            # while exercising the caller's cache and retained-voltage decisions.
+            body = body.replace("regs: &mut LockedGpuRegisters", "io: &mut PmuIo<'_, '_>")
+            body = body.replace("crate::gpu::", "gpu::")
+            start_io = body.index("let mut pio = PmuIo {")
+            end_io = body.index("\n        };", start_io) + len("\n        };")
+            body = body[:start_io] + "let pio = io;" + body[end_io:]
+            body = body.replace("runtime_pmu_volt_step_live(&mut pio,", "runtime_pmu_volt_step_live(pio,")
         chunks.append(body)
     start = source.index("fn pmu_unload_step(")
     start = source.index("    let mut io = PmuIo { registers, parts };\n", start)
     entry = source[source.index("\n", start):source.index("    let state =", start)]
     chunks.append("fn unload_entry(io: &mut PmuIo<'_, '_>) {" + entry + "}")
+    # The whole unload. The fixture's PmuIo is borrowed, not built here.
+    whole = source[start:source.index("\n}", start) + 2].split("\n", 1)[1]
+    chunks.append(f"fn pmu_unload_step(io: &mut PmuIo<'_, '_>) -> Unloaded {{\n{whole}".replace("&mut io", "io"))
+    start = source.index("impl fan_cooler::PmuFanIo for PmuIo")
+    identity = "#[allow(unused_unsafe)]\n" + source[start:source.index("\n}", start) + 2]
+    own = "unsafe { &raw const (*self.parts.persist.as_ptr()).transport }"
+    chunks.append(identity.replace(own, "self.state.transport.as_ptr()"))
+    assert "(&raw mut (*place).fan).write(None);" in source
+    assert "(&raw mut (*place).therm_loaded).write(false);" in source
+    for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {"):
+        start = source.index(marker)
+        chunks.append(source[start:source.index("\n}", start) + 2])
+    start = source.index("    if field!(io, fan).is_none() {")
+    chunks.append("fn startup_end(io: &mut PmuIo<'_, '_>) {\n" + source[start:source.index("    if let Some((mask", start)] + "}")
 
     # Reuse the core's BAR2 model to exercise real map/release/claim state.
     bar2 = (bringup_path.parent.parent / "src/gpu/pmu_bar2_tests.rs").read_text(encoding="utf-8")
@@ -84,6 +128,12 @@ def extract_production(bringup_path: Path) -> str:
 class VoltRailStatusCallerTests(unittest.TestCase):
     def test_volt_rail_status_callers(self):
         production = extract_production(BRINGUP_RS)
+        # The start-up stores the limits, and the tick gives the governor what they make of the limit.
+        source = " ".join(BRINGUP_RS.read_text(encoding="utf-8").split())
+        self.assertIn("*field!(io, input_limits) = input_limits;", source)
+        check = "tick_limit_mw = pmu_check_input_limits(&mut pio, tick_limit_mw, mw);"
+        self.assertIn("mw = pmu_power_read(&mut pio)?; " + check, source)
+        self.assertIn("power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)", source)
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(
             harness.replace("/* PRODUCTION */", production),

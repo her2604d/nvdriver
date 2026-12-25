@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""Offline unit tests for tools/collect_field_report.py."""
+from __future__ import annotations
+
+import builtins
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from typing import Any
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import collect_field_report as collector  # noqa: E402
+
+
+def _make_fake_sys(root: Path) -> Path:
+    sys_root = root / "sys"
+    pci = sys_root / "bus/pci/devices/0000:01:00.0"
+    pci.mkdir(parents=True)
+    (pci / "vendor").write_text("0x10de\n", encoding="utf-8")
+    (pci / "device").write_text("0x1db5\n", encoding="utf-8")
+    (pci / "class").write_text("0x030200\n", encoding="utf-8")
+    mod = sys_root / "module/nvidia_rs"
+    (mod / "parameters").mkdir(parents=True)
+    (mod / "initstate").write_text("live\n", encoding="utf-8")
+    (mod / "version").write_text("0.4.0\n", encoding="utf-8")
+    (mod / "srcversion").write_text("ABCDEF123456\n", encoding="utf-8")
+    (mod / "parameters/pci_target").write_text("*\n", encoding="utf-8")
+    (mod / "parameters/runtime_engines").write_text("Y\n", encoding="utf-8")
+    return sys_root
+
+
+def _make_fake_etc(root: Path) -> Path:
+    etc_root = root / "etc"
+    etc_root.mkdir(parents=True)
+    (etc_root / "os-release").write_text(
+        'PRETTY_NAME="Fedora Linux 43 (Workstation Edition)"\n'
+        "ID=fedora\n"
+        "VERSION_ID=43\n",
+        encoding="utf-8",
+    )
+    return etc_root
+
+
+def _make_fake_lib(root: Path) -> Path:
+    lib_dir = root / "lib64"
+    lib_dir.mkdir(parents=True)
+    (lib_dir / "libcuda.so.580.178.04").write_text("", encoding="utf-8")
+    (lib_dir / "libcuda.so.1").write_text("", encoding="utf-8")
+    (lib_dir / "unrelated.so.1").write_text("", encoding="utf-8")
+    return lib_dir
+
+
+def _init_git_repo(repo: Path) -> None:
+    repo.mkdir(parents=True)
+    env = collector._isolated_git_env(repo_root=repo)
+    subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, env=env, check=True)
+    (repo / "README.md").write_text("ok\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, env=env, check=True)
+
+
+class FieldReportCollectorTests(unittest.TestCase):
+    def test_collect_report_synthetic_roots_and_git_env_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_root = _make_fake_sys(root)
+            etc_root = _make_fake_etc(root)
+            lib_dir = _make_fake_lib(root)
+            fw_root = root / "fw"
+            fw_root.mkdir()
+            kout = root / "kout"
+            kout.mkdir()
+            (kout / ".config").write_text("CONFIG_MODVERSIONS=y\n", encoding="utf-8")
+            repo = root / "repo"
+            _init_git_repo(repo)
+            other = root / "other"
+            _init_git_repo(other)
+            # Dirty target repo with untracked file; foreign GIT_DIR must not hide it.
+            (repo / "dirty.txt").write_text("x\n", encoding="utf-8")
+
+            with mock.patch.dict(
+                os.environ,
+                {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)},
+            ):
+                report = collector.collect_report(
+                    repo_root=repo,
+                    kernel_release="6.12.0-test",
+                    kernel_output=kout,
+                    sys_root=sys_root,
+                    firmware_root=fw_root,
+                    etc_root=etc_root,
+                    policy_roots=[("etc", etc_root)],
+                    lib_dirs=(lib_dir,),
+                    which=lambda _name: None,
+                    hostname="workstation01.corp.example",
+                )
+
+            self.assertEqual(report["schema"], 1)
+            self.assertTrue(report["redacted"])
+            self.assertEqual(report["os"]["id"], "fedora")
+            self.assertEqual(report["os"]["version_id"], "43")
+            self.assertEqual(report["userspace"]["libcuda_versions"], ["580.178.04"])
+            self.assertEqual(report["loaded_modules"]["modules"]["nvidia_rs"]["initstate"], "live")
+            self.assertEqual(report["loaded_modules"]["modules"]["nvidia_rs"]["parameters"]["pci_target"], "*")
+            self.assertEqual(report["git"]["status"], "ok")
+            self.assertTrue(report["git"]["dirty"])
+            self.assertEqual(report["dmesg"]["status"], "skipped")
+            self.assertEqual(report["preflight"]["kernel_build"]["flags"]["CONFIG_MODVERSIONS"], "y")
+
+            md = collector.format_markdown(report)
+            self.assertIn("0000:01:00.0", md)
+            self.assertIn("0x1db5", md)
+            self.assertIn("CONFIG_MODVERSIONS=y", md)
+            self.assertIn("580.178.04", md)
+            self.assertIn("dirty", md)
+
+    def test_redaction_preserves_pci_ids_and_bdfs_and_honors_opt_out(self) -> None:
+        sample = (
+            "host=mybox.lan ip=192.168.10.42 mac=aa:bb:cc:dd:ee:ff "
+            "path=/home/alice/repos/nvdriver macpath=/Users/bob/src "
+            "uuid=GPU-12345678-1234-5678-9abc-def012345678 "
+            "bdf=0000:01:00.0 id=10de:1db5"
+        )
+        redacted = collector.redact_text(sample, hostname="mybox.lan")
+        self.assertNotIn("mybox", redacted)
+        self.assertNotIn("192.168.10.42", redacted)
+        self.assertNotIn("aa:bb:cc:dd:ee:ff", redacted)
+        self.assertNotIn("alice", redacted)
+        self.assertNotIn("bob", redacted)
+        self.assertNotIn("12345678-1234-5678-9abc-def012345678", redacted)
+        self.assertIn("<HOST>", redacted)
+        self.assertIn("<IP>", redacted)
+        self.assertIn("<MAC>", redacted)
+        self.assertIn("/home/<USER>/repos/nvdriver", redacted)
+        self.assertIn("/Users/<USER>/src", redacted)
+        self.assertIn("GPU-<REDACTED>", redacted)
+        self.assertIn("0000:01:00.0", redacted)
+        self.assertIn("10de:1db5", redacted)
+
+        # --no-redact preserves literal strings.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_root = _make_fake_sys(root)
+            etc_root = _make_fake_etc(root)
+            (sys_root / "module/nvidia_rs/parameters/note").write_text(
+                "host=mybox.lan\n", encoding="utf-8"
+            )
+            r_red = collector.collect_report(
+                repo_root=root / "missing",
+                kernel_release="6.12.0-test",
+                kernel_output=root / "missing",
+                sys_root=sys_root,
+                firmware_root=root / "missing",
+                etc_root=etc_root,
+                policy_roots=[("etc", etc_root)],
+                lib_dirs=(),
+                hostname="mybox.lan",
+                redact=True,
+            )
+            r_raw = collector.collect_report(
+                repo_root=root / "missing",
+                kernel_release="6.12.0-test",
+                kernel_output=root / "missing",
+                sys_root=sys_root,
+                firmware_root=root / "missing",
+                etc_root=etc_root,
+                policy_roots=[("etc", etc_root)],
+                lib_dirs=(),
+                hostname="mybox.lan",
+                redact=False,
+            )
+            self.assertEqual(r_red["loaded_modules"]["modules"]["nvidia_rs"]["parameters"]["note"], "host=<HOST>")
+            self.assertEqual(r_raw["loaded_modules"]["modules"]["nvidia_rs"]["parameters"]["note"], "host=mybox.lan")
+
+    def test_dmesg_filter_line_limit_and_error_handling(self) -> None:
+        raw_log = "\n".join([
+            "eth0: link up",
+            "nvidia_rs: line 1",
+            "NVRM: Xid 31 fault",
+            "unrelated kernel noise",
+            "vfio-pci 0000:01:00.0: enabling device",
+            "nv_rs: line 4",
+        ])
+
+        def ok_run(*_args, **_kwargs):
+            return subprocess.CompletedProcess(args=["dmesg"], returncode=0, stdout=raw_log, stderr="")
+
+        res = collector.collect_dmesg_excerpt(max_lines=2, run_cmd=ok_run)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(
+            res["lines"],
+            ["vfio-pci 0000:01:00.0: enabling device", "nv_rs: line 4"],
+        )
+
+        for exc, expected in (
+            (FileNotFoundError("no dmesg"), "dmesg_missing"),
+            (PermissionError("denied"), "permission_denied"),
+            (subprocess.TimeoutExpired(["dmesg"], 5.0), "timeout"),
+            (OSError("io"), "unavailable"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                def raise_run(*_args, _exc=exc, **_kwargs):
+                    raise _exc
+
+                out = collector.collect_dmesg_excerpt(run_cmd=raise_run)
+                self.assertEqual(out, {"status": expected, "lines": []})
+
+        def perm_stderr(*_args, **_kwargs):
+            return subprocess.CompletedProcess(
+                args=["dmesg"], returncode=1, stdout="", stderr="dmesg: read kernel buffer failed: Operation not permitted"
+            )
+
+        self.assertEqual(
+            collector.collect_dmesg_excerpt(run_cmd=perm_stderr),
+            {"status": "permission_denied", "lines": []},
+        )
+
+    def test_never_opens_dev_nvidia(self) -> None:
+        real_open = builtins.open
+        real_path_open = Path.open
+        real_os_open = os.open
+        opened: list[str] = []
+
+        def guard_open(file, *args, **kwargs):
+            name = os.fspath(file) if not isinstance(file, int) else ""
+            if name.startswith("/dev/nvidia"):
+                raise AssertionError(f"forbidden open of {name}")
+            opened.append(name)
+            return real_open(file, *args, **kwargs)
+
+        def guard_path_open(self, *args, **kwargs):
+            name = str(self)
+            if name.startswith("/dev/nvidia"):
+                raise AssertionError(f"forbidden Path.open of {name}")
+            opened.append(name)
+            return real_path_open(self, *args, **kwargs)
+
+        def guard_os_open(path, *args, **kwargs):
+            name = os.fspath(path)
+            if name.startswith("/dev/nvidia"):
+                raise AssertionError(f"forbidden os.open of {name}")
+            opened.append(name)
+            return real_os_open(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            etc_root = _make_fake_etc(root)
+            modprobe_dir = etc_root / "modprobe.d"
+            modprobe_dir.mkdir(parents=True)
+            (modprobe_dir / "nvidia-rs.conf").write_text("options nvidia_rs runtime_engines=1\n", encoding="utf-8")
+            with (
+                mock.patch("builtins.open", guard_open),
+                mock.patch.object(Path, "open", guard_path_open),
+                mock.patch("os.open", guard_os_open),
+            ):
+                collector.collect_report(
+                    repo_root=root / "missing",
+                    kernel_release="6.12.0-test",
+                    kernel_output=root / "missing",
+                    sys_root=_make_fake_sys(root),
+                    firmware_root=root / "missing",
+                    etc_root=etc_root,
+                    policy_roots=[("etc", etc_root)],
+                    lib_dirs=(_make_fake_lib(root),),
+                )
+        self.assertFalse(any(p.startswith("/dev/nvidia") for p in opened))
+        self.assertTrue(any(p.endswith("nvidia-rs.conf") for p in opened))
+
+    def test_cli_json_markdown_and_bad_args(self) -> None:
+        real_collect_report = collector.collect_report
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_root = _make_fake_sys(root)
+            etc_root = _make_fake_etc(root)
+            fw_root = root / "fw"
+            fw_root.mkdir()
+            lib_dir = _make_fake_lib(root)
+
+            def isolated_collect_report(**kwargs):
+                kwargs.setdefault("sys_root", sys_root)
+                kwargs.setdefault("etc_root", etc_root)
+                kwargs.setdefault("firmware_root", fw_root)
+                kwargs.setdefault("policy_roots", [("etc", etc_root)])
+                kwargs.setdefault("lib_dirs", (lib_dir,))
+                kwargs.setdefault("which", lambda _name: None)
+                return real_collect_report(**kwargs)
+
+            with mock.patch.object(collector, "collect_report", side_effect=isolated_collect_report):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = collector.main([
+                        "--repo-root", str(root / "missing"),
+                        "--kernel-release", "6.12.0-test",
+                        "--kernel-output", str(root / "missing"),
+                        "--json",
+                    ])
+                self.assertEqual(rc, 0)
+                payload = json.loads(buf.getvalue())
+                self.assertEqual(payload["schema"], 1)
+                self.assertTrue(payload["redacted"])
+                self.assertEqual(payload["os"]["id"], "fedora")
+
+                # Empty --kernel-output must stay "" and yield unverified kernel_build.
+                buf_empty = io.StringIO()
+                with mock.patch("sys.stdout", buf_empty):
+                    rc = collector.main([
+                        "--repo-root", str(root / "missing"),
+                        "--kernel-release", "",
+                        "--kernel-output", "",
+                        "--json",
+                    ])
+                self.assertEqual(rc, 0)
+                empty_payload = json.loads(buf_empty.getvalue())
+                self.assertEqual(empty_payload["preflight"]["target_kernel"], "")
+                self.assertEqual(empty_payload["preflight"]["kernel_build"]["files"]["Makefile"], "unverified")
+
+                buf_md = io.StringIO()
+                with mock.patch("sys.stdout", buf_md):
+                    rc = collector.main([
+                        "--repo-root", str(root / "missing"),
+                        "--kernel-release", "6.12.0-test",
+                        "--kernel-output", str(root / "missing"),
+                    ])
+                self.assertEqual(rc, 0)
+                self.assertIn("### GPU model & PCI ID", buf_md.getvalue())
+
+            with mock.patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    collector.main(["--dmesg-lines", "0"])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_os_release_usr_lib_fallback_and_userspace_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            etc_root = root / "etc"
+            etc_root.mkdir()
+            usr_lib = root / "usr/lib"
+            usr_lib.mkdir(parents=True)
+            (usr_lib / "os-release").write_text(
+                'PRETTY_NAME="Arch Linux"\nID=arch\n',
+                encoding="utf-8",
+            )
+            os_info = collector.parse_os_release(etc_root)
+            self.assertEqual(os_info["id"], "arch")
+            self.assertEqual(os_info["pretty_name"], "Arch Linux")
+
+            lib_dir = root / "lib64"
+            lib_dir.mkdir()
+            (lib_dir / "libcuda.so.580.178.04").write_text("", encoding="utf-8")
+            (lib_dir / "libcuda.so.999.0.0").mkdir()
+            (lib_dir / "libcuda.so.888.0.0").symlink_to(lib_dir / "does-not-exist")
+            debian_dir = lib_dir / "nvidia" / "current"
+            debian_dir.mkdir(parents=True)
+            (debian_dir / "libcuda.so.570.124.06").write_text("", encoding="utf-8")
+            userspace = collector.collect_userspace_versions((lib_dir,))
+            self.assertEqual(userspace["libcuda_versions"], ["570.124.06", "580.178.04"])
+            self.assertIn(str(debian_dir), userspace["visibility"])
+
+    def test_git_isolation_env_flags_and_partial_status(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((list(cmd), kwargs))
+            if "rev-parse" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="deadbeef\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="err")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.pager"}):
+                info = collector.collect_git_info(repo, run_cmd=fake_run)
+
+        self.assertEqual(info["commit_short"], "deadbeef")
+        self.assertEqual(info["status"], "partial")
+        self.assertIsNone(info["branch"])
+        self.assertIsNone(info["dirty"])
+        self.assertEqual(len(calls), 3)
+        for cmd, kwargs in calls:
+            self.assertIn("--no-optional-locks", cmd)
+            self.assertIn("core.fsmonitor=false", cmd)
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["errors"], "replace")
+            self.assertNotIn("GIT_CONFIG_COUNT", kwargs["env"])
+            self.assertEqual(kwargs["env"]["GIT_OPTIONAL_LOCKS"], "0")
+            self.assertEqual(kwargs["env"]["GIT_CEILING_DIRECTORIES"], str(repo.resolve().parent))
+
+    def test_loaded_modules_nofollow_truncation_and_name_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_root = _make_fake_sys(root)
+            params = sys_root / "module/nvidia_rs/parameters"
+            secret = root / "secret.txt"
+            secret.write_text("do-not-read\n", encoding="utf-8")
+            (params / "linked").symlink_to(secret)
+            (params / "huge").write_text("A" * (collector.MAX_PARAM_BYTES + 20), encoding="utf-8")
+            (sys_root / "module/nvidia_rs_uvm").mkdir(parents=True)
+            (sys_root / "module/nvidia_rs_uvm/initstate").write_text("live\n", encoding="utf-8")
+            (sys_root / "module/nvidia_rsfoo").mkdir(parents=True)
+            (sys_root / "module/nvidia_rsfoo/initstate").write_text("live\n", encoding="utf-8")
+
+            mods = collector.collect_loaded_modules(sys_root)["modules"]
+            self.assertIn("nvidia_rs", mods)
+            self.assertIn("nvidia_rs_uvm", mods)
+            self.assertNotIn("nvidia_rsfoo", mods)
+            self.assertNotIn("linked", mods["nvidia_rs"]["parameters"])
+            self.assertTrue(mods["nvidia_rs"]["parameters"]["huge"].endswith("…<truncated>"))
+            self.assertEqual(
+                len(mods["nvidia_rs"]["parameters"]["huge"]),
+                collector.MAX_PARAM_BYTES + len("…<truncated>"),
+            )
+
+    def test_redaction_versions_case_insensitive_host_ipv6_uuid_and_dict_keys(self) -> None:
+        sample = (
+            "dotted=1.2.3.4.5 ip=192.168.10.42-gw host=MyBox.Lan alt=mybox "
+            "v6a=fe80::1%eth0 v6b=2001:db8::1 v6c=::ffff:192.0.2.1 v6d=::1 "
+            "v6e=2001:db8::abcd:192.168.10.42 v6f=2001:db8:aa:bb:cc:dd:ee:ff "
+            "v6p=fe80::1. mac=aa:bb:cc:dd:ee:ff "
+            "bdf=0000:01:00.0 id=10de:1db5 rust=std::io "
+            "u1=GPU-12345678-1234-5678-9abc-def012345678 "
+            "u2=MIG-87654321-4321-8765-cba9-876543210fed "
+            "u3=11112222-3333-4444-5555-666677778888"
+        )
+        red = collector.redact_text(sample, hostname="mybox.lan")
+        self.assertIn("1.2.3.4.5", red)
+        self.assertNotIn("192.168.10.42", red)
+        self.assertIn("ip=<IP>-gw", red)
+        self.assertNotIn("MyBox", red)
+        self.assertNotIn("mybox", red)
+        self.assertNotIn("fe80::1", red)
+        self.assertNotIn("2001:db8::1", red)
+        self.assertNotIn("192.0.2.1", red)
+        self.assertNotIn("::1", red)
+        self.assertIn("v6e=<IP>", red)
+        self.assertNotIn(".168.10.42", red)
+        self.assertIn("v6f=<IP>", red)
+        self.assertNotIn("2001:db8:<MAC>", red)
+        self.assertIn("v6p=<IP>.", red)
+        self.assertIn("mac=<MAC>", red)
+        self.assertEqual(collector.redact_text("peer 2001:db8::1: failed"), "peer <IP>: failed")
+        self.assertEqual(collector.redact_text("peer:2001:db8::1"), "peer:<IP>")
+        self.assertEqual(collector.redact_text("nvidia_rs: iface:fe80::1"), "nvidia_rs: iface:<IP>")
+        self.assertEqual(collector.redact_text("src:fe80::1, dst:2001:db8::1"), "src:<IP>, dst:<IP>")
+        self.assertEqual(collector.redact_text("x:2001:db8:aa:bb:cc:dd:ee:ff"), "x:<IP>")
+        self.assertEqual(collector.redact_text("2001:db8::1:failed"), "<IP>:failed")
+        self.assertEqual(collector.redact_text("fe80::1%eth0: failed"), "<IP>: failed")
+        self.assertEqual(collector.redact_text("[2001:db8::abcd:192.168.10.42]:443"), "[<IP>]:443")
+        self.assertEqual(collector.redact_text("2001:db8::abcd:192.168.10.42:443"), "<IP>:443")
+        self.assertEqual(collector.redact_text("2001:db8::abcd:192.168.10.42."), "<IP>.")
+        self.assertEqual(
+            collector.redact_text("2001:db8::abcd:192.168.10.42.5"),
+            "2001:db8::abcd:192.168.10.42.5",
+        )
+        self.assertEqual(
+            collector.redact_text("2001:db8::1:peer:2001:db8::2"),
+            "<IP>:peer:<IP>",
+        )
+        self.assertEqual(
+            collector.redact_text("src:fe80::1:dst:2001:db8::1"),
+            "src:<IP>:dst:<IP>",
+        )
+        self.assertEqual(
+            collector.redact_text("2001:db8::1:peer:fe80::2%eth0"),
+            "<IP>:peer:<IP>",
+        )
+        self.assertEqual(
+            collector.redact_text("src:fe80::1:dst:2001:db8::1%eth0"),
+            "src:<IP>:dst:<IP>",
+        )
+        self.assertEqual(collector.redact_text("fe80::1:foo%eth0"), "fe80::1:foo%eth0")
+        self.assertEqual(collector.redact_text("2001:db8:1:2:3:4:5:6:8080"), "<IP>:8080")
+        self.assertEqual(collector.redact_text("2001:db8:aa:bb:cc:dd:ee:ff:443"), "<IP>:443")
+        self.assertEqual(collector.redact_text("fe80::1%eth0:fe80::2"), "<IP>:<IP>")
+        self.assertEqual(collector.redact_text("fe80::1:foo%."), "fe80::1:foo%.")
+        self.assertEqual(collector.redact_text("fe80::1%."), "fe80::1%.")
+        self.assertEqual(collector.redact_text("fe80::1%"), "<IP>%")
+        self.assertEqual(collector.redact_text("host_2001:db8::1"), "host_2001:db8::1")
+        self.assertEqual(collector.redact_text("2001:db8::1:8080"), "<IP>")
+        self.assertEqual(collector.redact_text("cafe:2001:db8::1"), "<IP>")
+        self.assertEqual(collector.redact_text("addr:2001:db8::1"), "addr:<IP>")
+        long_run = "a" * 50_000
+        self.assertEqual(collector.redact_text(long_run), long_run)
+        long_colons = "x:y:" * 10_000
+        self.assertEqual(collector.redact_text(long_colons), long_colons)
+        self.assertEqual(collector.redact_text("0000:01:00.0 12:34:56 std::io peer::1"), "0000:01:00.0 12:34:56 std::io peer::1")
+        self.assertIn("0000:01:00.0", red)
+        self.assertIn("10de:1db5", red)
+        self.assertIn("std::io", red)
+        self.assertIn("GPU-<REDACTED>", red)
+        self.assertIn("MIG-<REDACTED>", red)
+        self.assertIn("<UUID>", red)
+        self.assertNotIn("11112222-3333-4444-5555-666677778888", red)
+
+        # Short hostname matching os.id must not corrupt structured os.id, while still redacting note.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_root = _make_fake_sys(root)
+            etc_root = _make_fake_etc(root)
+            (sys_root / "module/nvidia_rs/parameters/note").write_text(
+                "from FEDORA host\n", encoding="utf-8"
+            )
+            home_lib = root / "home/alice/lib"
+            home_lib.mkdir(parents=True)
+            report = collector.collect_report(
+                repo_root=root / "missing",
+                kernel_release="6.12.0.1-custom",
+                kernel_output=root / "missing",
+                sys_root=sys_root,
+                firmware_root=root / "missing",
+                etc_root=etc_root,
+                policy_roots=[("etc", etc_root)],
+                lib_dirs=(home_lib,),
+                hostname="fedora",
+            )
+        self.assertEqual(report["os"]["id"], "fedora")
+        self.assertEqual(report["preflight"]["target_kernel"], "6.12.0.1-custom")
+        self.assertEqual(report["loaded_modules"]["modules"]["nvidia_rs"]["parameters"]["note"], "from <HOST> host")
+        # Path-keyed dict keys under userspace.visibility, firmware.visibility, and boot_policy.files are redacted.
+        red_obj = collector._redact_obj(
+            {
+                "preflight": {
+                    "boot_policy": {"files": {"/home/alice/modprobe.d/a.conf": {"state": "readable"}}},
+                    "firmware": {"visibility": {"/home/alice/fw": "visible"}},
+                },
+                "userspace": {"visibility": {"/home/alice/lib": "visible"}},
+            },
+            hostname="fedora",
+        )
+        self.assertIn("/home/<USER>/modprobe.d/a.conf", red_obj["preflight"]["boot_policy"]["files"])
+        self.assertIn("/home/<USER>/fw", red_obj["preflight"]["firmware"]["visibility"])
+        self.assertIn("/home/<USER>/lib", red_obj["userspace"]["visibility"])
+
+    def test_redaction_of_names_serials_and_labelled_addresses(self) -> None:
+        for text, expected in (
+            ("modprobe.d/myhost-gpu.conf fedora_myhost/root", "modprobe.d/<HOST>-gpu.conf fedora_<HOST>/root"),
+            ("/data/joe/src joe/fix joe_x joey", "/data/<USER>/src <USER>/fix <USER>_x joey"),
+            ("/var/home/joe/x /run/media/ann/disk", "/var/home/<USER>/x /run/media/<USER>/disk"),
+            ("nvidia_rs: iface:fe80::1 up", "nvidia_rs: iface:<IP> up"),
+            ("mac aa-bb-cc-dd-ee-ff", "mac <MAC>"),
+            ("serial number 1320617012345, board serial=03246-A", "serial number <SERIAL>, board serial=<SERIAL>"),
+            ('"SerialNumber": "0324617012345"', '"SerialNumber": "<SERIAL>"'),
+            ("uuid 12345678123412341234123456789abc", "uuid <UUID>"),
+            ("/dev/disk/by-id/ata-Disk_S3Z9NB0K", "/dev/disk/by-id/<DISK>"),
+            ("serializes 0x10 bytes at 0000:01:00.0", "serializes 0x10 bytes at 0000:01:00.0"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(collector.redact_text(text, hostname="myhost.lan", users=("joe",)), expected)
+
+        report = {"preflight": {"running_kernel": "6.12.0.1-myhost-joe"}, "git": {"branch": "joe/fix"}}
+        self.assertEqual(
+            collector._redact_obj(report, hostname="myhost.lan", users=("joe",)),
+            {"preflight": {"running_kernel": "6.12.0.1-<HOST>-<USER>"}, "git": {"branch": "<USER>/fix"}},
+        )
+        with mock.patch.dict(os.environ, {"USER": "root", "LOGNAME": "", "SUDO_USER": "joe"}):
+            self.assertIn("joe", collector._user_names())
+            self.assertNotIn("root", collector._user_names())
+
+    def test_dmesg_excerpt_leaves_out_the_boot_command_line(self) -> None:
+        log = "Kernel command line: root=LABEL=myhost vfio-pci.ids=10de:1db5\nnvidia_rs: loaded\n"
+        result = collector.collect_dmesg_excerpt(
+            run_cmd=lambda *_a, **_k: subprocess.CompletedProcess(["dmesg"], 0, stdout=log, stderr="")
+        )
+        self.assertEqual(result["lines"], ["nvidia_rs: loaded"])
+
+    def test_dmesg_env_replace_and_markdown_target_and_fences(self) -> None:
+        seen_kwargs: dict[str, Any] = {}
+
+        def fake_dmesg(cmd, **kwargs):
+            seen_kwargs.update(kwargs)
+            return subprocess.CompletedProcess(cmd, 0, stdout="nvidia_rs: ```boom```\n", stderr="")
+
+        res = collector.collect_dmesg_excerpt(run_cmd=fake_dmesg)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(seen_kwargs["env"]["LC_ALL"], "C")
+        self.assertEqual(seen_kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(seen_kwargs["errors"], "replace")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            etc_root = _make_fake_etc(root)
+            report = collector.collect_report(
+                repo_root=root / "missing",
+                kernel_release="6.99.0-target",
+                kernel_output=root / "missing",
+                sys_root=_make_fake_sys(root),
+                firmware_root=root / "missing",
+                etc_root=etc_root,
+                policy_roots=[("etc", etc_root)],
+                lib_dirs=(),
+                include_dmesg=True,
+                run_cmd=fake_dmesg,
+            )
+        md = collector.format_markdown(report)
+        self.assertIn("target `6.99.0-target`", md)
+        self.assertIn("````text\nnvidia_rs: ```boom```\n````", md)
+
+        report["dmesg"] = {"status": "disabled", "lines": []}
+        self.assertNotIn("### Kernel log excerpt (dmesg)", collector.format_markdown(report))
+
+        report["loaded_modules"] = {"visibility": "inaccessible", "modules": {}}
+        md_inacc = collector.format_markdown(report)
+        self.assertIn("`nvidia_rs` state unknown (`/sys/module` visibility: `inaccessible`)", md_inacc)
+        self.assertNotIn("`nvidia_rs` not loaded", md_inacc)
+
+        report["loaded_modules"] = {"visibility": "visible", "modules": {}}
+        self.assertIn("`nvidia_rs` not loaded", collector.format_markdown(report))
+
+
+if __name__ == "__main__":
+    unittest.main()

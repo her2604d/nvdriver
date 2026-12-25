@@ -563,19 +563,80 @@ pub struct PowerCapGovernor {
     max_tdp_mw: u32,
     floor_ndiv: u16,
     closed_loop_cap: u16,
+    /// The power limit lowered `closed_loop_cap`, and it has not reached the target again.
+    limiting: bool,
+    /// The power of this tick is too close to the limit (or above it) to raise a lowered cap.
+    holding: bool,
 }
 
+/// Bit of the active clock event reasons (`0x2080a081` `+0x4c`) that NVML shows as SW Power Cap.
+pub const CLOCK_REASON_SW_POWER_CAP: u32 = 1 << 0;
+/// The bit that NVML shows as SW Thermal Slowdown.
+pub const CLOCK_REASON_SW_THERMAL: u32 = 1 << 1;
+
 impl PowerCapGovernor {
+    /// The cap rises only while the power is more than this below the limit.
+    const HOLD_BAND_MW: u32 = 10_000;
+
     pub const fn new(max_tdp_mw: u32, floor_ndiv: u16, initial_ndiv: u16) -> Self {
         Self {
             max_tdp_mw,
             floor_ndiv,
             closed_loop_cap: initial_ndiv,
+            limiting: false,
+            holding: false,
         }
+    }
+
+    /// The limit on the total power that also keeps one power input within its own limit (stock
+    /// divergence SD-186): the total at which the input reaches `input_limit_mw` if its share stays
+    /// the same. So [`Self::tick`] steps, holds and raises for an input as it does for the total.
+    /// An input without a limit or a reading (0) changes nothing.
+    pub fn limit_with_input(
+        limit_mw: u32,
+        total_mw: u32,
+        input_limit_mw: u32,
+        input_mw: u32,
+    ) -> u32 {
+        if limit_mw == 0 || input_limit_mw == 0 || input_mw == 0 || total_mw == 0 {
+            return limit_mw;
+        }
+        let total_at_limit = u64::from(input_limit_mw) * u64::from(total_mw) / u64::from(input_mw);
+        // At least 1: `tick` takes 0 for "no limit".
+        total_at_limit.clamp(1, u64::from(limit_mw)) as u32
     }
 
     /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
     pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
+        let cap = self.next_cap(limit_mw, target_ndiv, hw_power_mw);
+        // A thermal clamp also lowers the cap, but only power above the limit starts this state.
+        let over_limit = hw_power_mw.is_none_or(|mw| mw > limit_mw);
+        self.limiting = (self.limiting || over_limit) && cap < target_ndiv;
+        self.holding = cap < target_ndiv
+            && hw_power_mw.is_some_and(|mw| mw.saturating_add(Self::HOLD_BAND_MW) >= limit_mw);
+        cap
+    }
+
+    /// Why the GPC clock is below `target_ndiv`, as `CLOCK_REASON_*` bits. `power_cap` is what
+    /// [`Self::tick`] returned for this tick (`u16::MAX` without a power limit) and `thermal_cap`
+    /// the ceiling of the thermal tier. Of the two caps, the lower one counts.
+    pub const fn clock_reasons(&self, target_ndiv: u16, power_cap: u16, thermal_cap: u16) -> u32 {
+        let mut reasons = 0;
+        // While the thermal tier applies, the governor holds the cap of the tier: only a cap below it
+        // is held by the power.
+        if power_cap < target_ndiv
+            && ((self.limiting && power_cap <= thermal_cap)
+                || (self.holding && power_cap < thermal_cap))
+        {
+            reasons |= CLOCK_REASON_SW_POWER_CAP;
+        }
+        if thermal_cap < target_ndiv && thermal_cap <= power_cap {
+            reasons |= CLOCK_REASON_SW_THERMAL;
+        }
+        reasons
+    }
+
+    fn next_cap(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
         if target_ndiv <= self.floor_ndiv || limit_mw == 0 {
             self.closed_loop_cap = target_ndiv;
             return target_ndiv;
@@ -591,7 +652,7 @@ impl PowerCapGovernor {
                     .closed_loop_cap
                     .saturating_sub(step)
                     .max(self.floor_ndiv);
-            } else if mw.saturating_add(10_000) < limit_mw {
+            } else if mw.saturating_add(Self::HOLD_BAND_MW) < limit_mw {
                 let headroom_mw = limit_mw - mw;
                 let step = (headroom_mw / 15_000).clamp(2, 6) as u16;
                 self.closed_loop_cap = self.closed_loop_cap.saturating_add(step).min(target_ndiv);
@@ -820,6 +881,69 @@ mod tests {
             "_nv059300rm" => Some(DieSensor::Gsp),
             _ => None,
         }
+    }
+
+    #[test]
+    fn clock_reasons_name_the_limit_that_lowers_the_clock() {
+        const POWER: u32 = CLOCK_REASON_SW_POWER_CAP;
+        const THERMAL: u32 = CLOCK_REASON_SW_THERMAL;
+        const NO_CAP: u16 = u16::MAX;
+        let mut gov = PowerCapGovernor::new(300_000, 74, 172);
+        // As the runtime worker does it: the lower cap applies and is kept in the governor.
+        let mut tick = |limit_mw, target, thermal_cap, mw: Option<u32>| {
+            let power_cap = gov.tick(limit_mw, target, mw);
+            if mw.is_some() {
+                gov.clamp_closed_loop_cap(power_cap.min(thermal_cap));
+            }
+            gov.clock_reasons(target, power_cap, thermal_cap)
+        };
+        // Below the limit; above it; in the band where the lowered clock is held; ramping up again.
+        assert_eq!(tick(300_000, 172, NO_CAP, Some(200_000)), 0);
+        assert_eq!(tick(150_000, 172, NO_CAP, Some(200_000)), POWER);
+        assert_eq!(tick(150_000, 172, NO_CAP, Some(145_000)), POWER);
+        assert_eq!(tick(150_000, 172, NO_CAP, Some(100_000)), POWER);
+        // A higher limit: the reason ends with the ramp, 6 steps for each tick.
+        let ramp = [(); 4].map(|()| tick(300_000, 172, NO_CAP, Some(100_000)));
+        assert_eq!(ramp, [POWER, 0, 0, 0]);
+        // A thermal tier below the target, and the ramp after it, are not a power cap.
+        assert_eq!(tick(300_000, 172, 160, Some(200_000)), THERMAL);
+        assert_eq!(tick(300_000, 172, 160, Some(200_000)), THERMAL);
+        assert_eq!(tick(300_000, 172, NO_CAP, Some(200_000)), 0);
+        // Both: the lower cap counts.
+        assert_eq!(tick(195_000, 172, 160, Some(200_000)), THERMAL);
+        assert_eq!(tick(195_000, 172, 160, Some(200_000)), POWER);
+        // A target below both caps (locked clocks), no limit, and the cap without a power sensor.
+        assert_eq!(tick(150_000, 100, 160, Some(100_000)), 0);
+        assert_eq!(tick(0, 172, NO_CAP, Some(200_000)), 0);
+        assert_eq!(tick(200_000, 172, NO_CAP, None), POWER);
+        assert_eq!(tick(300_000, 172, NO_CAP, None), 0);
+        // The runtime worker has no power limit: the thermal tier alone counts.
+        assert_eq!(gov.clock_reasons(172, NO_CAP, 160), THERMAL);
+        assert_eq!(gov.clock_reasons(172, NO_CAP, NO_CAP), 0);
+    }
+
+    /// A thermal step lowers the cap to 180. After it, 295 W at a limit of 300 W does not let the cap
+    /// rise again, so the power limit is the reason, although the power was never above it.
+    #[test]
+    fn a_cap_that_only_the_power_limit_holds_has_the_power_reason() {
+        let mut gov = PowerCapGovernor::new(300_000, 74, 190);
+        let mut tick = |thermal_cap: u16, mw| {
+            let power_cap = gov.tick(300_000, 190, Some(mw));
+            let applied = power_cap.min(thermal_cap);
+            gov.clamp_closed_loop_cap(applied);
+            (applied, gov.clock_reasons(190, power_cap, thermal_cap))
+        };
+        // No reason at the target, whatever the power is.
+        assert_eq!(tick(u16::MAX, 295_000), (190, 0));
+        for _ in 0..3 {
+            assert_eq!(tick(180, 295_000), (180, CLOCK_REASON_SW_THERMAL));
+        }
+        for _ in 0..3 {
+            assert_eq!(tick(u16::MAX, 295_000), (180, CLOCK_REASON_SW_POWER_CAP));
+        }
+        // 290 W is the last value that holds the cap; below it the cap rises.
+        assert_eq!(tick(u16::MAX, 290_000), (180, CLOCK_REASON_SW_POWER_CAP));
+        assert_eq!(tick(u16::MAX, 289_999), (182, 0));
     }
 
     #[test]
@@ -1117,6 +1241,103 @@ mod tests {
         for gov in &mut govs {
             assert_eq!(gov.tick(0, 172, Some(280_000)), 172);
         }
+    }
+
+    /// Runs 200 ticks of a load with 80 W at NDIV 74 and `slope` mW more for each NDIV above it.
+    /// Input 0 carries `share` thousandths of the 80 W and of the rest; inputs 1 and 2 carry the
+    /// other part. Returns the total at which the clock stands still.
+    fn settle(limits: [u32; 3], slope: u32, share: [u32; 2], start: u16) -> u32 {
+        let mut gov = PowerCapGovernor::new(250_000, 74, start);
+        let (mut ndiv, mut settled) = (start, 0);
+        for tick in 0..200 {
+            let above = u32::from(ndiv - 74) * slope;
+            let total = 80_000 + above;
+            let input0 = 80 * share[0] + above * share[1] / 1_000;
+            let limit = PowerCapGovernor::limit_with_input(limits[0], total, limits[1], input0);
+            let limit = PowerCapGovernor::limit_with_input(limit, total, limits[2], total - input0);
+            let next = gov.tick(limit, 250, Some(total));
+            if tick >= 100 {
+                assert_eq!(next, ndiv, "swings: {limits:?} {slope} {share:?} {start}");
+                let reasons = gov.clock_reasons(250, next, u16::MAX);
+                assert_eq!(reasons, CLOCK_REASON_SW_POWER_CAP);
+                assert!(total <= limits[0] && input0 <= limits[1] && total - input0 <= limits[2]);
+                // Not lower than the rule for the total asks for.
+                assert!(
+                    total + 10_000 >= limit,
+                    "{total} mW is too low for {limit} mW"
+                );
+                settled = total;
+            }
+            ndiv = next;
+        }
+        settled
+    }
+
+    #[test]
+    fn the_lowest_of_the_total_and_input_limits_holds_the_clock_steady() {
+        // 21.6 % on input 0, as on real boards. The total holds; inputs 1 and 2 (a Quadro: 175 W at
+        // 223 W in total); input 0.
+        for (limits, total_at_limit) in [
+            ([200_000, 66_000, 175_000], 200_000),
+            ([250_000, 66_000, 175_000], 223_213),
+            ([250_000, 40_000, 175_000], 185_185),
+        ] {
+            for (slope, start) in [(1_250, 250), (2_240, 250), (1_250, 74), (2_240, 74)] {
+                let total = settle(limits, slope, [216, 216], start);
+                assert!((total_at_limit - 10_000..=total_at_limit).contains(&total));
+                // Also if the share of input 0 changes with the clock.
+                settle(limits, slope, [400, 150], start);
+                settle(limits, slope, [100, 270], start);
+            }
+        }
+    }
+
+    #[test]
+    fn the_clock_rises_only_with_headroom_on_every_limit() {
+        let next = |limit, input0_mw, inputs12_mw| {
+            let mut gov = PowerCapGovernor::new(250_000, 74, 150);
+            let limit = PowerCapGovernor::limit_with_input(limit, 200_000, 66_000, input0_mw);
+            let limit = PowerCapGovernor::limit_with_input(limit, 200_000, 175_000, inputs12_mw);
+            gov.tick(limit, 172, Some(200_000))
+        };
+        assert_eq!(next(250_000, 43_200, 156_800), 152);
+        // Close to the limit on the total, on input 0, and on inputs 1 and 2; then above each.
+        assert_eq!(next(205_000, 43_200, 156_800), 150);
+        assert_eq!(
+            [
+                next(250_000, 63_000, 137_000),
+                next(250_000, 33_000, 167_000)
+            ],
+            [150; 2]
+        );
+        assert_eq!(next(195_000, 43_200, 156_800), 148);
+        assert_eq!(
+            [
+                next(250_000, 67_000, 133_000),
+                next(250_000, 24_000, 176_000)
+            ],
+            [148; 2]
+        );
+    }
+
+    #[test]
+    fn an_input_without_a_limit_or_reading_leaves_the_limit_as_it_is() {
+        for (limit, total, input_limit, input) in [
+            (250_000, 240_000, 0, 190_000),
+            (250_000, 240_000, 175_000, 0),
+            (250_000, 0, 175_000, 190_000),
+            // No limit on the total stays that. The total can have the lower limit.
+            (0, 240_000, 175_000, 190_000),
+            (200_000, 240_000, 175_000, 190_000),
+        ] {
+            let new = PowerCapGovernor::limit_with_input(limit, total, input_limit, input);
+            assert_eq!(new, limit);
+        }
+        // Never 0, which would lift every limit.
+        assert_eq!(
+            PowerCapGovernor::limit_with_input(250_000, 1, 1, u32::MAX),
+            1
+        );
     }
 
     #[test]

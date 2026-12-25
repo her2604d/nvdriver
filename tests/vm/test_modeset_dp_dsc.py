@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 MODESET_SOURCE = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
@@ -2279,8 +2280,8 @@ static void list_splice_init(struct list_head *from, struct list_head *to) {
     }
 }
 /* These close fixtures allocate no scanout memory. */
-static void kms_release_retained_mem_list(struct list_head *list) {
-    assert(list_empty(list));
+static void kms_release_retained_mem_list(struct list_head *list, u32 gpu_id) {
+    assert(list_empty(list) && gpu_id != 0U);
 }
 static u32 released_client;
 static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
@@ -2295,6 +2296,17 @@ static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
 
 
 class ModesetDpDscTests(unittest.TestCase):
+    def _run_probe(self, probe: Path, case_name: str, *, cwd: str | Path | None = None, timeout: float = 15) -> None:
+        try:
+            subprocess.run([str(probe)], cwd=cwd, check=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise self.failureException(f"{case_name} probe timed out after {timeout}s") from exc
+
+    def test_run_probe_timeout_names_case(self) -> None:
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["probe"], 15)):
+            with self.assertRaisesRegex(AssertionError, "demo_case probe timed out after 15s"):
+                self._run_probe(Path("probe"), "demo_case")
+
     def test_dp14_dsc_link_training_teardown_rollback_and_core_push(self):
         source = MODESET_SOURCE.read_text()
         self.assertIn("if (dp_manual_at_init)", source)
@@ -2421,7 +2433,7 @@ fn main() {{
                 cwd=ROOT,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            self._run_probe(probe, "dp14_dsc_link_training", cwd=tmp)
 
     def test_drm_atomic_check_31bit_single_head_pclk_limit(self):
         drm_source = DRM_SOURCE.read_text()
@@ -2456,7 +2468,7 @@ fn main() {{
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True)
+            self._run_probe(probe, "drm_atomic_check_31bit_pclk_limit", cwd=tmp)
 
     def test_head_disable_preserves_detach_before_dsc_teardown_and_forces_reattach(self):
         source = MODESET_SOURCE.read_text()
@@ -2714,7 +2726,7 @@ int main(void) {{
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True)
+            self._run_probe(probe, "head_disable_detach_before_dsc_teardown", cwd=tmp)
 
     def test_close_device_quiesces_core_before_dsc_teardown(self):
         source = MODESET_SOURCE.read_text()
@@ -3091,7 +3103,7 @@ int main(void) {{
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True)
+            self._run_probe(probe, "close_device_quiesces_core_before_dsc_teardown", cwd=tmp)
 
     def test_disconnect_probe_generation_guards_new_dsc_cleanup(self):
         source = MODESET_SOURCE.read_text()
@@ -3415,7 +3427,7 @@ int main(void) {{
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            self._run_probe(probe, "disconnect_probe_generation_guards_new_dsc_cleanup", cwd=tmp)
 
     def test_open_device_waits_for_final_close_dsc_teardown(self):
         source = MODESET_SOURCE.read_text()
@@ -4122,7 +4134,7 @@ int main(void) {{
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            self._run_probe(probe, "open_device_waits_for_final_close_dsc_teardown", cwd=tmp)
 
     def test_head_cleanup_update_keeps_bits_set_by_a_closing_device(self):
         source = MODESET_SOURCE.read_text()
@@ -4162,7 +4174,7 @@ int main(void)
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True)
+            self._run_probe(probe, "head_cleanup_update_keeps_closing_bits", cwd=tmp)
 
     def test_rebind_preserves_old_head_cleanup_until_handoff(self):
         source = MODESET_SOURCE.read_text()
@@ -4329,7 +4341,7 @@ static bool mock_link_train_ok = true;
 static bool mock_link_train_dsc = false;
 static bool mock_teardown_ok = true;
 static int mock_validate_mode_rc = 0;
-static u32 core_idle_waits, hdmi_packet_calls;
+static u32 core_idle_waits, hdmi_packet_calls, audio_enable_calls, audio_enable_idle_waits;
 static u32 detach_kickoff_calls = 0, link_train_calls = 0, pwr_on_calls = 0, pwr_off_calls = 0, teardown_calls = 0;
 static struct nv_rs_modeset_dma_buf *win_pb_watch;
 static struct {{ u32 m, d, put; }} win_log[32]; /* put: the PUT that covers the method */
@@ -4425,7 +4437,11 @@ static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 h
     (void)d; (void)dpy; (void)head;
     assert(core_idle_waits == ++hdmi_packet_calls);
 }}
-static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)head; (void)hs; (void)c; }}
+static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)head; (void)hs; (void)c;
+    audio_enable_calls++;
+    audio_enable_idle_waits = core_idle_waits;
+}}
 static int __attribute__((unused)) kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{
     (void)d; (void)dpy;
     if (on)
@@ -4902,10 +4918,37 @@ int main(void) {{
     assert(!hdmi_packet_calls);
     dev.caps.is_gsp_rm = true;
     c.connector_type = NV_RS_KMS_CONN_HDMI;
+    c.audio_eld_len = 0U;
     memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
     c.enable = 1U;
-    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U);
-    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U);
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U && core_idle_waits == 1U);
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U && core_idle_waits == 1U);
+
+    /* DP modeset with audio on GSP-RM waits for Core idle before enabling audio (no HDMI packets);
+     * DP modeset without audio, fast flips, and pre-GSP commits skip the Core-idle wait. */
+    c.connector_type = NV_RS_KMS_CONN_DP;
+    c.audio_eld_len = 0U;
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && core_idle_waits == 1U && hdmi_packet_calls == 1U);
+
+    c.audio_eld_len = 20U;
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    audio_enable_calls = 0U;
+    audio_enable_idle_waits = 0U;
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL));
+    assert(core_idle_waits == 2U && hdmi_packet_calls == 1U);
+    assert(audio_enable_calls == 1U && audio_enable_idle_waits == 2U);
+
+    /* Fast flip on the same DP head with unchanged ELD does not re-wait for Core idle. */
+    dev.heads[0].hw_audio_active = true;
+    dev.heads[0].hw_audio_dpy_id = c.dpy_id;
+    dev.heads[0].hw_audio_eld_len = c.audio_eld_len;
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && core_idle_waits == 2U);
+
+    /* Pre-GSP DP modeset with audio does not issue GSP Core-idle RPCs. */
+    dev.caps.is_gsp_rm = false;
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && core_idle_waits == 2U);
     return 0;
 }}
 """
@@ -4917,7 +4960,7 @@ int main(void) {{
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            self._run_probe(probe, "rebind_preserves_old_head_cleanup_until_handoff", cwd=tmp)
 
     def test_validate_mode_rejects_unavailable_dsc_before_commit(self):
         source = MODESET_SOURCE.read_text()
@@ -5357,7 +5400,7 @@ int main(void) {{
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            self._run_probe(probe, "validate_mode_rejects_unavailable_dsc", cwd=tmp)
 
     def test_alloc_device_propagates_open_error_and_retiring_predicate_lockfree(self):
         """CodeRabbit PRRT_kwDOV-kH5s7DBS6I + PRRT_kwDOV-kH5s7DBS6L:
@@ -5675,7 +5718,7 @@ int main(void) {{
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            self._run_probe(probe, "alloc_device_propagates_open_error", cwd=tmp)
 
     def test_cursor_off_invalidates_hw_cursor_cache_and_enforces_ownership(self) -> None:
         source = MODESET_SOURCE.read_text(encoding="utf-8")
@@ -6179,7 +6222,7 @@ int main(void) {{
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            self._run_probe(probe, "cursor_off_invalidates_hw_cursor_cache", cwd=tmp)
 
 
     def test_side_modeset_waits_for_boot_hardware(self):
@@ -6241,7 +6284,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'probe'
             subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(exe)], input=harness+helper+main, text=True, check=True)
-            subprocess.run([str(exe)], check=True)
+            self._run_probe(exe, "side_modeset_waits_for_boot_hardware", cwd=tmp)
 
 
 if __name__ == "__main__":

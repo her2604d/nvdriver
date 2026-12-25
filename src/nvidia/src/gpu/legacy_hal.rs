@@ -162,6 +162,13 @@ pub mod chip {
             matches!(self, Self::Gm107 | Self::Gm108)
         }
 
+        /// Whether the chip has the PCIe P2P mailbox (`NV_P2P`, `0x139000`). On these four stock's
+        /// `_nv005953rm` / `_nv005902rm` install mailbox functions that touch no register, and on
+        /// a Tesla M10 and a Quadro K1200 (GM107) the registers answer with a PRI error.
+        pub const fn has_p2p_mailbox(self) -> bool {
+            !matches!(self, Self::Gm107 | Self::Gm108 | Self::Gp107 | Self::Gp108)
+        }
+
         /// Maxwell/Pascal lack Volta's `0xc361` doorbell (`_nv040435rm`) and use BAR1 USERD
         /// (`GP_PUT` at `+0x8c`, `_nv027839rm`). Kepler's USERD path is not established by
         /// the 470 REA yet, so it stays false until ported.
@@ -368,6 +375,11 @@ pub enum MmioOp {
     Write32 { reg: u32, val: u32 },
     Read32 { reg: u32 },
     Poll32 { reg: u32, mask: u32, expect: u32 },
+}
+
+/// A BAR0 word that is not the all-ones or `0xbad*` unreadable pattern.
+pub const fn readable_u32(value: u32) -> bool {
+    value != u32::MAX && value >> 20 != 0xbad
 }
 
 /// Maxwell MMU v1 (`GM107`–`GM206`) page table formats, walker, instance-block PDB,
@@ -1796,6 +1808,16 @@ pub mod pre_gsp_boot {
         } else {
             Ok(0x18_0000)
         }
+    }
+
+    /// FECS `FALCON_CPUCTL`.
+    pub const NV_PGRAPH_PRI_FECS_CPUCTL: u32 = 0x0040_9100;
+
+    /// `NV_PGRAPH_PRI_FECS_CPUCTL` shows that FECS does not run: the Falcon is halted (bit 4), or
+    /// the graphics engine is off and answers with a PRI error. Every compute context needs FECS.
+    /// All ones is a lost GPU, which says nothing about FECS.
+    pub const fn fecs_is_stopped(cpuctl: u32) -> bool {
+        cpuctl != u32::MAX && (cpuctl >> 20 == 0xbad || cpuctl & 0x10 != 0)
     }
 
     /// Poll iterations for `exec_mmio_ops`. Matches the kernel bring-up loops
@@ -3455,6 +3477,36 @@ mod tests {
         // goes through the helper and rejects direct pushes or raw writes to the push register.
         let src = include_str!("../../kernel/adapter_start.rs");
         assert_eq!(check_adapter_fecs_wiring(src), Ok(()));
+    }
+
+    /// Values read on hardware: a GTX 1060 (#1593) and a Tesla P100 (#141) on this driver, GP107
+    /// cards with the graphics engine off (#332), and stock with a CUDA context on the P100 (#141).
+    #[test]
+    fn a_start_with_fecs_stopped_logs_that_cuda_does_not_run() {
+        for (cpuctl, stopped) in [
+            (0x10, true),
+            (0xbadf_1201, true),
+            (0x60, false),
+            (u32::MAX, false),
+        ] {
+            assert_eq!(
+                pre_gsp_boot::fecs_is_stopped(cpuctl),
+                stopped,
+                "{cpuctl:#x}"
+            );
+        }
+        // adapter_start.rs is not built for host tests: check that the start uses the result.
+        let code = strip_rust_comments(include_str!("../../kernel/adapter_start.rs"));
+        let start = &code[code.find("fn boot_maxwell_pascal_pre_gsp_inner(").unwrap()..];
+        let check = start
+            .find("pre_gsp_boot::fecs_is_stopped(")
+            .expect("the start does not check FECS");
+        let log = start
+            .find("nv_rs_legacy_no_compute_log(")
+            .expect("the start does not log that CUDA does not run");
+        assert!(check < log);
+        // One line for each GPU: GP100 has its own (`no_compute_log`).
+        assert!(start[..check].contains("if runtime && profile.id.no_compute_log().is_none()"));
     }
 
     fn strip_rust_comments(src: &str) -> std::string::String {

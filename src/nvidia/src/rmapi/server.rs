@@ -17,6 +17,7 @@ use crate::rmapi::client::{self, ShareList, SharePolicy, SystemView, UserWrites}
 use crate::rmapi::control_access::PrivLevel;
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::ctrl_ext10;
+use crate::rmapi::ctrl_ext3;
 use crate::rmapi::ctrl_ext4;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::{escape, r620_translate, status};
@@ -35,14 +36,16 @@ pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
 pub const RESTRICTED_FIRST: u32 = 0xc9f0_0000;
 pub const RESTRICTED_LAST: u32 = 0xc9f7_ffff;
 /// Reserved range of internal client handles used by the driver outside the user handle
-/// allocator (`INTERNAL_CLIENT_MODESET_VRAM`, `INTERNAL_CLIENT_GOLDEN`, and future internal
+/// allocator (`INTERNAL_CLIENT_MODESET_VRAM`, `INTERNAL_CLIENT_GOLDEN`, `INTERNAL_CLIENT_HMM_VRAM`, and future internal
 /// clients). Non-kernel callers may never allocate or collide with any handle in this range.
 pub const INTERNAL_CLIENT_FIRST: u32 = 0xc1e0_f000;
 pub const INTERNAL_CLIENT_LAST: u32 = 0xc1e0_ffff;
 /// Client handles the driver uses outside this server: the GSP-RM golden-context client
-/// (`ga10x_objects`) and the owner of the modeset scanout records (`rmapi_node`).
+/// (`ga10x_objects`), the owner of the modeset scanout records and the owner of the HMM device-page roots
+/// (`rmapi_node`).
 pub const INTERNAL_CLIENT_GOLDEN: u32 = 0xc1e0_f001;
 pub const INTERNAL_CLIENT_MODESET_VRAM: u32 = 0xc1e0_f000;
+pub const INTERNAL_CLIENT_HMM_VRAM: u32 = 0xc1e0_f002;
 
 /// Returns `true` if `handle` falls in the driver's reserved internal client range (including
 /// the legacy `0xc1d0_f000` modeset handle).
@@ -51,6 +54,12 @@ pub const fn is_reserved_internal_client(handle: u32) -> bool {
 }
 /// NVOC class id of RmClientResource, the class of every client's root object.
 pub const CLIENT_CLASS_ID: u32 = 0x37a701;
+/// NVOC `classId(GpuResource)`: an object whose class has it among its ancestors (the cast table) takes
+/// `gpuresShareCallback_IMPL` (gpu_resource.c).
+const GPU_RESOURCE_CLASS_ID: u32 = 0x5d5d9f;
+/// The client was created with no OS security token (`RmClient::pSecurityToken == NULL`): kernel clients, and any
+/// client whose creator's effective uid is not known.
+pub const NO_EUID: u32 = u32::MAX;
 pub const ROOT_CLASS: u32 = escape::ROOT_CLIENT_CLASS;
 
 /// Maximum recursion depth of `update_pending` and parent-walk cap of `is_in_subtree`.
@@ -191,6 +200,10 @@ pub trait Objects {
     fn keeps_internal_child(&self, _child: &ObjectRef) -> bool {
         false
     }
+    /// The effective uid of the calling process (`os_get_euid`), [`NO_EUID`] when not known.
+    fn caller_euid(&self) -> u32 {
+        NO_EUID
+    }
 }
 
 /// No class other than the client is available: constructors and controls answer
@@ -246,8 +259,12 @@ pub enum ControlPlan {
 /// `NV9010_VBLANK_CALLBACK` inherits `resCanCopy_IMPL`, 615 `g_vblank_callback_nvoc.c:231`,
 /// `rs_resource.c:335`), so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
 /// (`rmobjexportimport.c:499-506`) reject duplication/export with `NV_ERR_INVALID_ARGUMENT`.
+/// So do the graphics and compute objects (`KernelGraphicsObject`) and the debugger session (`0x83de`):
+/// 580.178.04 has `_nv054049rm`, which returns 0, in that slot of both. A copy of either would give
+/// its new owner the debugger's view of a context without `RS_ACCESS_DEBUG` on it.
 pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
-    matches!(class, 0xc639 | 0xc640 | 0x9010)
+    matches!(class, 0xc639 | 0xc640 | 0x9010 | super::gpu::CLASS_DEBUGGER)
+        || super::channel::is_gr_class(class)
 }
 
 /// Classes that take no child objects here. `NV9010_VBLANK_CALLBACK` is a CPU-only reservation whose release must
@@ -287,6 +304,9 @@ struct Client {
     handle: u32,
     owner: u64,
     pid: u32,
+    /// The effective uid of the client's OS security token (`osGetSecurityToken` at `rmclientConstruct_IMPL`,
+    /// client.c:177-208), [`NO_EUID`] for none.
+    euid: u32,
     /// RsClient+0xb8: next generated resource index.
     generator: u32,
     share: ShareList,
@@ -315,6 +335,16 @@ const MAX_SHARE_POLICIES: usize = 16;
 struct SharePolicyEntry {
     slot: usize,
     policy: SharePolicy,
+}
+
+/// Which share callback a source object takes ([`Server::share_source`]).
+#[derive(Clone, Copy)]
+enum ShareSource {
+    /// The client object (RmClientResource), or an object this table does not hold.
+    Client,
+    /// An RmResource that is not a GpuResource.
+    Resource,
+    GpuResource,
 }
 
 /// The list `rsAccessGetActiveShareList` (rs_access_map.c) finds for a resource: the first modified list on it or an
@@ -988,7 +1018,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
     /// admin, or explicitly shared via `NV_ESC_RM_SHARE` (`_nv000663rm`) or
     /// `CMD_SET_INHERITED_SHARE_POLICY` (`0xd04`). `src` is the source object when this
-    /// table holds it; without it only the client-level rules apply.
+    /// table holds it; without it only the client-level rules apply. `same_device`: the request is a dup whose
+    /// destination parent is under the same device as the source (the RS_SHARE_TYPE_GPU test, which needs a parent).
     fn may_share_from(
         &self,
         caller: &Caller,
@@ -996,10 +1027,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         dst_client: Option<u32>,
         src_slot: Option<usize>,
         right: u32,
+        same_device: bool,
     ) -> bool {
         let src_pid = self.client_pid(src_client).unwrap_or(0);
-        // RS_SHARE_TYPE_PID matches a caller of the source client's own process; the policy's target is never read
-        // (`cliresShareCallback_IMPL`, client_resource.c)
         let same_process = caller.pid != 0 && src_pid == caller.pid;
         // RS_SHARE_TYPE_CLIENT matches the client the object goes to (`resShareCallback_IMPL`); 0 names none
         let dst = dst_client.filter(|dc| *dc != 0);
@@ -1008,19 +1038,100 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // RS_ACCESS_DUP_OBJECT, sharing.c `serverInitGlobalSharePolicies`, and RS_ACCESS_DEBUG has no
         // RS_ACCESS_FLAG_ALLOW_PRIVILEGED, rs_access_rights.c)
         let dup = right == client::ACCESS_DUP_OBJECT;
+        let source = self.share_source(src_slot);
         // otherwise only the object's active list decides (`_rsAccessGetSharedRights`): one list, so a plain share on
         // the object replaces what its client shares, and a COMPOSE on it keeps the client's REQUIRE policies it copied
         self.client_owned_by(src_client, caller)
             || (dup && (caller.admin || same_process))
-            || self.active_shared_rights(src_client, src_slot, |p| match p.kind {
-                client::SHARE_TYPE_ALL => true,
-                client::SHARE_TYPE_CLIENT => dst == Some(p.target),
-                client::SHARE_TYPE_PID => same_process,
-                // OS_SECURITY_TOKEN, SMC_PARTITION, GPU and FM_CLIENT are not evaluated here: a policy of such a
-                // type grants nothing and, as a REQUIRE, withholds its rights from the list's other grants
-                _ => false,
+            || self.active_shared_rights(src_client, src_slot, |p| {
+                self.share_callback(source, src_client, dst, caller, same_device, p)
             }) & right
                 != 0
+    }
+    /// The share callback the source object's class takes (`resShareCallback` of an RsResource): the
+    /// RmClientResource of a client object, `gpuresShareCallback_IMPL` of a GpuResource, `rmresShareCallback_IMPL`
+    /// of any other RmResource. An object this table does not hold has only its client's rules. A GpuResource is a
+    /// class with `classId(GpuResource)` among its NVOC ancestors (the cast tables decoded from the closed driver).
+    fn share_source(&self, slot: Option<usize>) -> ShareSource {
+        let Some(class) = slot
+            .and_then(|s| self.resources[s].as_ref())
+            .map(|r| r.internal_class)
+        else {
+            return ShareSource::Client;
+        };
+        if class == CLIENT_CLASS_ID {
+            return ShareSource::Client;
+        }
+        // the NVOC id was stored from the R580 descriptors (`resources::lookup`) under every interface, so its
+        // ancestry is R580's too: a profile's table names some classes by other ids, or not at all
+        let ancestors = abi::tables(abi::Abi::R580).ancestors;
+        let gpu = class == GPU_RESOURCE_CLASS_ID
+            || ancestors
+                .binary_search_by(|entry| entry.0.cmp(&class))
+                .is_ok_and(|i| ancestors[i].1.contains(&GPU_RESOURCE_CLASS_ID));
+        if gpu {
+            ShareSource::GpuResource
+        } else {
+            ShareSource::Resource
+        }
+    }
+    /// Whether `p` shares with the destination `dst` (none: a kernel client, which checks the calling process).
+    ///
+    /// - ALL and CLIENT: `resShareCallback_IMPL` (rs_resource.c:367-386).
+    /// - PID and OS_SECURITY_TOKEN: `cliresShareCallback_IMPL` (client_resource.c:160-242), which every RmResource
+    ///   reaches through its client (`rmresShareCallback_IMPL` default case, resource.c:144-157). PID compares the
+    ///   creator processes of the two clients; OS_SECURITY_TOKEN the tokens `osValidateClientTokens` takes
+    ///   (os.c:3907-3931: the effective uids or the pids match), and neither matches a client with no token.
+    /// - SMC_PARTITION and GPU: a REQUIRE is met by an object that is not a GpuResource (client_resource.c:232-237,
+    ///   resource.c:116-129). For a GpuResource with MIG not in use, a SMC_PARTITION REQUIRE is met and any other
+    ///   SMC_PARTITION policy is a GPU one (gpu_resource.c:190-198); GPU matches a dup whose destination parent is
+    ///   under the source's device instance (gpu_resource.c:285-321).
+    /// - FM_CLIENT: the invoking client must hold NV_RM_CAP_EXT_FABRIC_MGMT (resource.c:131-142), which no client of
+    ///   nvidia_rs can acquire.
+    ///
+    /// The server's internal policies (sharing.c:355-370, a SMC_PARTITION REQUIRE and a FM_CLIENT grant of the dup
+    /// right) therefore change nothing here and are not listed. MIG is taken as not in use, and a kernel destination's
+    /// token is compared by its process only (stock divergence SD-115).
+    fn share_callback(
+        &self,
+        source: ShareSource,
+        src_client: u32,
+        dst: Option<u32>,
+        caller: &Caller,
+        same_device: bool,
+        p: &SharePolicy,
+    ) -> bool {
+        let require = p.action & client::SHARE_ACTION_REQUIRE != 0;
+        let src = self
+            .client_slot(src_client)
+            .and_then(|s| self.clients[s].as_ref());
+        // the destination's creator process and token, else the calling process (`bDstKernel`: the current one)
+        let dst_client = dst
+            .and_then(|d| self.client_slot(d))
+            .and_then(|s| self.clients[s].as_ref());
+        let (dst_pid, dst_euid) = match (dst, dst_client) {
+            (None, _) => (caller.pid, NO_EUID),
+            (Some(_), Some(d)) => (d.pid, d.euid),
+            (Some(_), None) => (0, NO_EUID),
+        };
+        let same_pid = |src_pid: u32| src_pid != 0 && src_pid == dst_pid;
+        match p.kind {
+            client::SHARE_TYPE_ALL => true,
+            client::SHARE_TYPE_CLIENT => dst == Some(p.target),
+            client::SHARE_TYPE_PID => src.is_some_and(|c| same_pid(c.pid)),
+            client::SHARE_TYPE_OS_SECURITY_TOKEN => src.is_some_and(|c| {
+                // a kernel destination compares with the current process's token, whose uid is not known here
+                let has_token = c.euid != NO_EUID && (dst.is_none() || dst_euid != NO_EUID);
+                has_token && ((dst_euid != NO_EUID && c.euid == dst_euid) || same_pid(c.pid))
+            }),
+            client::SHARE_TYPE_SMC_PARTITION | client::SHARE_TYPE_GPU => match source {
+                ShareSource::Client | ShareSource::Resource => require,
+                ShareSource::GpuResource => {
+                    (p.kind == client::SHARE_TYPE_SMC_PARTITION && require) || same_device
+                }
+            },
+            _ => false,
+        }
     }
     /// `rsAccessGetActiveShareList` (rs_access_map.c:431-449) for the resource in `slot` (none: one this table does
     /// not hold, which only its client's list covers): the first resource up the parent chain whose list was
@@ -1092,7 +1203,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self
             .resource_slot(app, object)
             .filter(|slot| self.resources[*slot].is_some());
-        if !self.may_share_from(caller, app, Some(root), slot, client::ACCESS_DEBUG) {
+        if !self.may_share_from(caller, app, Some(root), slot, client::ACCESS_DEBUG, false) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
         status::OK
@@ -1115,6 +1226,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_client: u32,
         src_handle: u32,
     ) -> bool {
+        self.may_dup_from_device(caller, dst_client, src_client, src_handle, false)
+    }
+    /// [`Self::may_dup_from`] for a dup whose destination parent is under the source's device when `same_device`
+    /// (the RS_SHARE_TYPE_GPU test of [`Self::may_share_from`]).
+    pub fn may_dup_from_device(
+        &self,
+        caller: &Caller,
+        dst_client: u32,
+        src_client: u32,
+        src_handle: u32,
+        same_device: bool,
+    ) -> bool {
         let src_slot = self
             .resource_slot(src_client, src_handle)
             .filter(|slot| self.resources[*slot].is_some());
@@ -1131,6 +1254,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Some(dst_client),
             src_slot,
             client::ACCESS_DUP_OBJECT,
+            same_device,
         )
     }
     /// Parent and class of a live object; the client's root object has parent 0.
@@ -1148,6 +1272,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         (!resource.invalidated).then_some(resource.instance_id)
     }
 
+    /// The slots of the resources' share-policy slab, live or free (tests: what a share allocates).
+    #[cfg(test)]
+    pub(crate) fn share_policy_slots(&self) -> usize {
+        self.share_policies.len()
+    }
     /// The share policies recorded for a client by 0xd04.
     pub fn share_list(&self, client: u32) -> Option<&ShareList> {
         let slot = self.client_slot(client)?;
@@ -1175,6 +1304,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             dst_client,
             Some(slot),
             client::ACCESS_DUP_OBJECT,
+            false,
         ) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
@@ -1193,13 +1323,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// (`rs_server.c:1701-1729`) and `clientCopyResource` (`rs_client.c:542-552`) status order.
     /// `dst_parent_in_classes` lets the host preflight recognize a live GSP-forwarded parent
     /// recorded only in `GpuClasses` so non-copyable SMC sources return `INVALID_ARGUMENT`
-    /// rather than `INVALID_OBJECT_PARENT`.
+    /// rather than `INVALID_OBJECT_PARENT`. `same_device`: `dst_parent` is under the source's device
+    /// ([`Self::may_share_from`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_dup(
         &self,
         caller: &Caller,
         dst_client: u32,
         dst_parent: u32,
         dst_parent_in_classes: bool,
+        same_device: bool,
         src_client: u32,
         src_handle: u32,
     ) -> Result<ValidatedDup, NvStatus> {
@@ -1238,6 +1371,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Some(dst_client),
             Some(src_slot),
             client::ACCESS_DUP_OBJECT,
+            same_device,
         ) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
@@ -1302,8 +1436,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_client: u32,
         src_handle: u32,
     ) -> Result<ObjectRef, NvStatus> {
+        // no device table here: a GPU share policy does not match
         let validated = self.validate_dup(
-            caller, dst_client, dst_parent, false, src_client, src_handle,
+            caller, dst_client, dst_parent, false, false, src_client, src_handle,
         )?;
         self.commit_dup(validated, dst_handle)
     }
@@ -1357,6 +1492,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
+    fn needs_client_target(share_type: u16, action: u16) -> bool {
+        share_type == client::SHARE_TYPE_CLIENT
+            && action & u16::from(client::SHARE_ACTION_REVOKE) == 0
+    }
+
+    /// Validates `NV_ESC_RM_SHARE` policy arguments (`action`, `share_type`, and zero
+    /// non-revoke `RS_SHARE_TYPE_CLIENT` target) without inspecting handle existence or
+    /// mutating server state.
+    pub(crate) fn validate_share_args(target: u32, share_type: u16, action: u16) -> NvStatus {
+        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1), _COMPOSE = NVBIT(2)
+        if action & !0x7 != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        // `serverShareResourceAccess` (rs_server.c:1908-1910): any type below RS_SHARE_TYPE_MAX
+        if share_type >= client::SHARE_TYPE_MAX {
+            return status::INVALID_ARGUMENT;
+        }
+        if Self::needs_client_target(share_type, action) && target == 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        status::OK
+    }
+
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`.
     pub fn share_resource(
         &mut self,
@@ -1371,6 +1529,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.client_owned_by(client, caller) {
             return status::INVALID_CLIENT;
         }
+        let st = Self::validate_share_args(target, share_type, action);
+        if st != status::OK {
+            return st;
+        }
         // the client object has no resource here: its list is the one 0xd04 sets
         let slot = if handle == client {
             None
@@ -1380,22 +1542,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 _ => return status::OBJECT_NOT_FOUND,
             }
         };
-        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1), _COMPOSE = NVBIT(2)
-        if action & !0x7 != 0 {
-            return status::INVALID_ARGUMENT;
-        }
-        // `serverShareResourceAccess` (rs_server.c:1908-1910): any type below RS_SHARE_TYPE_MAX
-        if share_type >= client::SHARE_TYPE_MAX {
-            return status::INVALID_ARGUMENT;
-        }
-        let revoke = action & u16::from(client::SHARE_ACTION_REVOKE) != 0;
-        if share_type == client::SHARE_TYPE_CLIENT && !revoke {
-            if target == 0 {
-                return status::INVALID_ARGUMENT;
-            }
-            if !self.client_exists(target) {
-                return status::INVALID_OBJECT_HANDLE;
-            }
+        if Self::needs_client_target(share_type, action) && !self.client_exists(target) {
+            return status::INVALID_OBJECT_HANDLE;
         }
         let policy = SharePolicy {
             target,
@@ -1447,9 +1595,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if len + usize::from(appended) > MAX_SHARE_POLICIES {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // a plain share clears the resource's own list (`listClear`) before it inserts, so the slots that list
+        // holds take the new policy and only what goes beyond them is allocated
+        let cleared = if compose {
+            0
+        } else {
+            self.resource_share_policies(slot).count()
+        };
         if !self
             .share_policies
-            .reserve_extra(copied + usize::from(appended))
+            .reserve_extra((copied + usize::from(appended)).saturating_sub(cleared))
         {
             return status::NO_MEMORY;
         }
@@ -1504,9 +1659,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         mut f: impl FnMut(&SharePolicy),
     ) {
         match list {
-            ActiveShareList::Resource(s) => self.resource_share_policies(s).for_each(|p| f(&p)),
+            ActiveShareList::Resource(s) => {
+                for p in self.resource_share_policies(s) {
+                    f(&p);
+                }
+            }
             ActiveShareList::Client => match self.share_list(client) {
-                Some(share) => share.active().for_each(|p| f(&p)),
+                Some(share) => {
+                    for p in share.active() {
+                        f(&p);
+                    }
+                }
                 None => f(&client::DEFAULT_SHARE_POLICY),
             },
         }
@@ -1782,6 +1945,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         caller: &Caller,
         request: &mut Alloc,
         params: &mut [u8],
+        euid: u32,
     ) -> NvStatus {
         let Some(slot) = self.clients.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
@@ -1807,6 +1971,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             handle,
             owner: caller.owner,
             pid: caller.pid,
+            // `rmclientConstruct_IMPL` takes the token for a user client and for an NV01_ROOT_NON_PRIV (0x1) one
+            euid: if caller.is_kernel() && request.class != 1 {
+                NO_EUID
+            } else {
+                euid
+            },
             generator: 0,
             share: ShareList::new(),
             gpus: [0; MAX_CLIENT_GPUS],
@@ -1873,7 +2043,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::LIB_RM_VERSION_MISMATCH;
         }
         if escape::is_client_class(request.class) {
-            return self.alloc_client(caller, request, params);
+            let euid = objects.caller_euid();
+            return self.alloc_client(caller, request, params, euid);
         }
         let Some(descriptor) = resources::lookup(request.class) else {
             return status::INVALID_CLASS;
@@ -2873,6 +3044,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
+        // It checks the lists of these two at the same place, for the same callers.
+        let count = match request.cmd {
+            ctrl_ext3::CMD_GPU_0123 => Some(0),
+            ctrl_ext3::CMD_GPU_0124 => Some(4),
+            _ => None,
+        };
+        if let (Some(count), 16) = (count, params.len()) {
+            let count = crate::le::idx::u32(params, count);
+            let list = crate::le::idx::u64(params, 8);
+            let refused = if caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0 {
+                // stock divergence SD-124: `Node::nested_plan` does not map a longer list.
+                list != 0 && count > abi::EMBEDDED_WORDS_MAX
+            } else {
+                abi::embedded_words_refused(count, list)
+            };
+            if refused {
+                return status::INVALID_ARGUMENT;
+            }
+        }
         let object = match self.control_target(request.client, request.object) {
             Ok(object) => object,
             Err(status) => return status,
@@ -2970,6 +3160,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 && let Err(status) = user_control_access(method, caller.admin)
             {
                 return status;
+            }
+            // No MIG here: a MIG monitor client is let through only on a GSP-RM route that knows that MIG is on.
+            if crate::rmapi::providers::kernel_rc::is_error_info_control(request.cmd)
+                && !caller.is_kernel()
+                && !caller.admin
+            {
+                return status::INSUFFICIENT_PERMISSIONS;
             }
         }
         if object.internal_class != CLIENT_CLASS_ID {

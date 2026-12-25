@@ -60,7 +60,10 @@ use nv_rs_abi::NvStatus;
 static NEXT_TRANSPORT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// `RM_PMU_UNIT_FAN` (`0x12`; stock `580.178.04` `_nv013281rm`).
-const PMU_UNIT_FAN: u8 = 0x12;
+pub const PMU_UNIT_FAN: u8 = 0x12;
+/// Board object classes of `RM_PMU_UNIT_FAN` (`_nv027043rm`, `_nv027079rm`).
+const PMU_CLASS_FAN_COOLER: u8 = 0x16;
+const PMU_CLASS_FAN_POLICY: u8 = 0x17;
 /// `RM_PMU_RPC_ID_FAN_LOAD` (`0x01`; stock `580.178.04` `_nv013281rm`).
 const PMU_FUNC_FAN_LOAD: u8 = 0x01;
 /// Wire payload size (`0x14` bytes) of `RM_PMU_RPC_STRUCT_FAN_LOAD` (`_nv013281rm`).
@@ -171,6 +174,10 @@ pub enum FixedSurface {
     ThermDeviceSet,
     /// `THERM_CHANNEL` `CMD_SET` (`0x394b0`, `0x3000` bytes).
     ThermChannelSet,
+    /// `FAN_COOLER` `CMD_SET` (`0x10650`, `0xa10` bytes).
+    FanCoolerSet,
+    /// `FAN_POLICY` `CMD_SET` (`0x11060`, `0xe10` bytes).
+    FanPolicySet,
     /// `VOLT_RAIL` `CMD_SET` (`0x1e5770`, `0xa20` bytes; stock divergence SD-36).
     VoltRailSet,
     /// Full GV100 `CLK_VF_POINT` `CMD_GET_STATUS` output window.
@@ -178,10 +185,20 @@ pub enum FixedSurface {
 }
 
 impl FixedSurface {
-    const RELEASE_BEFORE_RETIRE: [Self; 3] = [
+    const RELEASE_BEFORE_RETIRE: [Self; 5] = [
         Self::FanCoolerStatus,
         Self::ThermDeviceSet,
         Self::ThermChannelSet,
+        Self::FanCoolerSet,
+        Self::FanPolicySet,
+    ];
+    /// Group SETs whose cancelled owner only a clean late reply releases, in
+    /// addition to `VoltRailSet` (stock divergence SD-142).
+    const THERM_AND_FAN_SETS: [Self; 4] = [
+        Self::ThermDeviceSet,
+        Self::ThermChannelSet,
+        Self::FanCoolerSet,
+        Self::FanPolicySet,
     ];
     const RELEASE_AFTER_RETIRE: [Self; 3] = [
         Self::VoltRailStatus,
@@ -197,6 +214,23 @@ impl FixedSurface {
             Self::ThermChannelSet => 3,
             Self::VoltRailSet => 4,
             Self::ClkVfPointStatus => 5,
+            Self::FanCoolerSet => 6,
+            Self::FanPolicySet => 7,
+        }
+    }
+
+    /// The region that the `BOARDOBJ_GRP_CMD` SET of a group reads (stock
+    /// divergence SD-142). `None` for a group whose region is not tracked, such
+    /// as `VOLT_DEVICE` and `VOLT_POLICY`.
+    #[must_use]
+    pub const fn of_group_set(unit_id: u8, class_id: u8) -> Option<Self> {
+        match (unit_id, class_id) {
+            (pmu_volt::UNIT_VOLT, pmu_volt::CLASS_VOLT_RAIL) => Some(Self::VoltRailSet),
+            (pmu_volt::UNIT_THERM, pmu_volt::CLASS_THERM_DEVICE) => Some(Self::ThermDeviceSet),
+            (pmu_volt::UNIT_THERM, pmu_volt::CLASS_THERM_CHANNEL) => Some(Self::ThermChannelSet),
+            (PMU_UNIT_FAN, PMU_CLASS_FAN_COOLER) => Some(Self::FanCoolerSet),
+            (PMU_UNIT_FAN, PMU_CLASS_FAN_POLICY) => Some(Self::FanPolicySet),
+            _ => None,
         }
     }
 }
@@ -244,8 +278,8 @@ impl ExecuteOutcome {
     }
 }
 
-/// Fail-closed replacement classification of a `RM_PMU_RPC_ID_FAN_LOAD` result
-/// (stock divergence SD-28: stricter than stock `_nv052461rm`, which maps
+/// Fail-closed replacement classification of a `RM_PMU_RPC_ID_FAN_LOAD` or board
+/// object group SET result (stock divergence SD-28: stricter than stock `_nv052461rm`, which maps
 /// untouched caller `+5` without requiring full copy or clean MSGQ framing).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PmuFanLoadReply {
@@ -260,8 +294,20 @@ pub enum PmuFanLoadReply {
     Uncertain(u32),
 }
 
-/// Classifies one `RM_PMU_RPC_ID_FAN_LOAD` [`ExecuteOutcome`] under fail-closed
-/// replacement policy (stock divergence SD-28).
+impl PmuFanLoadReply {
+    /// 0 for an accepted command, else the code of the failure.
+    #[must_use]
+    pub const fn status(self) -> u32 {
+        match self {
+            Self::AckOk => 0,
+            Self::Rejected(st) | Self::Uncertain(st) => st,
+        }
+    }
+}
+
+/// Classifies one `RM_PMU_RPC_ID_FAN_LOAD` or board object group SET
+/// [`ExecuteOutcome`] under fail-closed replacement policy (stock divergences
+/// SD-28 and SD-142).
 #[must_use]
 pub const fn classify_pmu_fan_load_reply(
     outcome: ExecuteOutcome,
@@ -1186,9 +1232,15 @@ impl Transport {
                         self.fixed_surface_owner(FixedSurface::ClkVfPointStatus) == Some(sequence)
                     }
                 };
-                // Stock divergences SD-36 and SD-107: irregular replies cannot
-                // complete or retire these owners.
-                if mutating_voltage || vf_status {
+                // Only a late reply: an active one completes, and its outcome
+                // says that it was irregular.
+                let late_group_set = active.is_none()
+                    && FixedSurface::THERM_AND_FAN_SETS
+                        .iter()
+                        .any(|&surface| self.fixed_surface_owner(surface) == Some(sequence));
+                // Stock divergences SD-36, SD-107 and SD-142: irregular replies
+                // cannot complete or retire these owners.
+                if mutating_voltage || vf_status || late_group_set {
                     // A polling waiter can drain past an unrelated late reply.
                     // Active replies and direct service still report the refusal.
                     if active.is_none() && self.in_poll {

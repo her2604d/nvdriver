@@ -2349,10 +2349,10 @@ pub const fn make_vid_pte(phys: u64, prot: Protection) -> u64 {
     super::mmu_v2::make_pte_4k_kind(phys, true, prot, true, PTE_KIND_GENERIC_MEMORY)
 }
 
-/// Encodes a managed remote SYS PTE (`SYS_COH`, `VOL=1` uncached, `PTE_KIND_PITCH`, `uvm_va_block.c:131-156`).
-/// Stock writes GENERIC_MEMORY from Turing on (stock divergence SD-52).
+/// Encodes a managed remote SYS PTE (`SYS_COH`, `VOL=1` uncached, `GENERIC_MEMORY 0x06`; `uvm_va_block.c:131-156`,
+/// `uvm_turing_mmu.c:241-314`).
 pub const fn make_sys_pte(dma: u64, prot: Protection) -> u64 {
-    super::mmu_v2::make_pte_4k_kind(dma, false, prot, false, super::mmu_v2::PTE_KIND_PITCH)
+    super::mmu_v2::make_pte_4k_kind(dma, false, prot, false, PTE_KIND_GENERIC_MEMORY)
 }
 
 /// Wrapping-safe `UvmCh` semaphore progress check: returns `true` when `progress` has reached or passed `target`
@@ -2473,7 +2473,7 @@ pub enum PlanStep {
         volatile: bool,
         prot: Protection,
     },
-    /// Write remote SYS PTEs (`SYS_COH`, `VOL=1`, `RWA`, `PTE_KIND_PITCH`) for `masks.gpu_map_sys`.
+    /// Write remote SYS PTEs (`SYS_COH`, `VOL=1`, `RWA`, `GENERIC_MEMORY 0x06`) for `masks.gpu_map_sys`.
     MapGpuSysRemote {
         pte_size: PteSize,
         kind: u8,
@@ -2752,7 +2752,7 @@ pub fn plan_make_resident_gpu_into(
                 } else {
                     PteSize::Pte4K
                 },
-                kind: super::mmu_v2::PTE_KIND_PITCH as u8,
+                kind: PTE_KIND_GENERIC_MEMORY as u8,
                 volatile: true,
                 prot: Protection::ReadWriteAtomic,
             });
@@ -3296,7 +3296,7 @@ pub fn plan_set_accessed_by_gpu_into(
             } else {
                 PteSize::Pte4K
             },
-            kind: super::mmu_v2::PTE_KIND_PITCH as u8,
+            kind: PTE_KIND_GENERIC_MEMORY as u8,
             volatile: true,
             prot: Protection::ReadWriteAtomic,
         });

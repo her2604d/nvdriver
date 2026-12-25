@@ -83,6 +83,11 @@ pub struct Gp100InfoRom {
     pub obd: [u8; OBD_SIZE],
     /// The OBD object was complete, with a matching header.
     pub obd_valid: bool,
+    /// The `EEN` (ECC enable, id 0xf) object was complete: all 112 bytes (`3s2bwb26d`), with the right size and tag, any
+    /// version, as stock `_nv037353rm` asks. With overlapping blocks stock can decide otherwise (stock divergence SD-113).
+    pub een_valid: bool,
+    /// `EEN` asks for ECC on (`_nv037098rm` over its 26 dwords); `None` after a failed read of `EEN`.
+    pub een_on: Option<bool>,
     pub versions: [ObjectVersion; MAX_OBJECTS],
     pub version_count: u8,
 }
@@ -96,6 +101,8 @@ impl Gp100InfoRom {
         img_valid: false,
         obd: [0; OBD_SIZE],
         obd_valid: false,
+        een_valid: false,
+        een_on: Some(false),
         versions: [ObjectVersion {
             tag: [0; 3],
             version: 0,
@@ -154,6 +161,8 @@ impl Gp100InfoRom {
         self.img_valid = false;
         zero(&mut self.obd);
         self.obd_valid = false;
+        self.een_valid = false;
+        self.een_on = Some(false);
         for v in self.versions.iter_mut() {
             v.tag = [core::hint::black_box(0); 3];
             v.version = 0;
@@ -173,6 +182,8 @@ impl PartialEq for Gp100InfoRom {
             && self.area_size == other.area_size
             && self.img_valid == other.img_valid
             && self.obd_valid == other.obd_valid
+            && self.een_valid == other.een_valid
+            && self.een_on == other.een_on
             && self.version_count == other.version_count
             && self
                 .versions
@@ -196,6 +207,7 @@ impl Default for Gp100InfoRom {
 
 // Zeroes a buffer byte by byte (no `memset` call in the kernel object).
 use crate::gpu::rom_bit::prom_read32_checked;
+use crate::gpu::vbios_devinit::parse_inforom_sen_with_checksum;
 use crate::le::idx::{copy, put_u32, zero};
 
 /// A block header, as read.
@@ -298,23 +310,49 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
         &self.block[BLOCK_HEADER as usize..]
     }
 
+    /// Reads and validates one area header. `None` means a PROM read failed; `Some(None)` means
+    /// this candidate is malformed. A scan must stop on read failure but continue past invalid
+    /// headers, while a caller-located area rejects either result.
+    fn area_header_size(&mut self, base: u32, expected_size: Option<u32>) -> Option<Option<u32>> {
+        if expected_size.is_some_and(|size| !area_bounds_valid(base, size)) {
+            return Some(None);
+        }
+        if self.word(base)? != MAGIC || self.word(base + 4)? != 2 {
+            return Some(None);
+        }
+        let size = self.word(base + 8)?;
+        if !area_bounds_valid(base, size) || expected_size.is_some_and(|expected| expected != size)
+        {
+            return Some(None);
+        }
+        Some(Some(size))
+    }
+
     /// Looks for the area header on a block boundary.
     fn find_area(&mut self) -> Option<(u32, u32)> {
         let mut off = 0u32;
         while off + BLOCK <= PROM_WINDOW {
-            if self.word(off)? == MAGIC && self.word(off + 4)? == 2 {
-                let size = self.word(off + 8)?;
-                if size % BLOCK == 0
-                    && (2 * BLOCK..=MAX_AREA).contains(&size)
-                    && off + size <= PROM_WINDOW
-                {
-                    return Some((off, size));
-                }
+            if let Some(size) = self.area_header_size(off, None)? {
+                return Some((off, size));
             }
             off += BLOCK;
         }
         None
     }
+
+    /// Validates a caller located area without scanning the PROM window.
+    fn validate_area(&mut self, base: u32, expected_size: u32) -> Option<(u32, u32)> {
+        self.area_header_size(base, Some(expected_size))??;
+        Some((base, expected_size))
+    }
+}
+
+/// The shared geometry rule for scanned and caller-located areas.
+fn area_bounds_valid(base: u32, size: u32) -> bool {
+    base.is_multiple_of(BLOCK)
+        && size.is_multiple_of(BLOCK)
+        && (2 * BLOCK..=MAX_AREA).contains(&size)
+        && base.checked_add(size).is_some_and(|end| end <= PROM_WINDOW)
 }
 
 /// Picks the newest current chunk per offset for `tag`, keeping only blocks that
@@ -542,7 +580,8 @@ pub fn read_pbl_into(rd32: impl FnMut(u64) -> Option<u32>, buf: &mut [u8; 1536])
 /// `rd32` reads one BAR0 dword at an absolute BAR0 offset. Returns whether the
 /// file system was found; `out` then holds what could be read intact. A read
 /// that fails (`None`) stops the read at once: no further dword is read, `out` is left
-/// cleared and the result is false.
+/// cleared and the result is false. Only in the last step, which reads `EEN`, a failed read
+/// leaves `een_valid` false and keeps the rest.
 pub fn read_into(rd32: impl FnMut(u64) -> Option<u32>, out: &mut Gp100InfoRom) -> bool {
     out.clear();
     let mut prom = Prom::new(rd32);
@@ -553,14 +592,44 @@ pub fn read_into(rd32: impl FnMut(u64) -> Option<u32>, out: &mut Gp100InfoRom) -
     true
 }
 
+/// Reads a caller-located GP100/GV100 InfoROM area after checking its JFFS header.
+/// The supplied offset and size are PROM-window relative. No other area is scanned.
+pub fn read_at_into(
+    rd32: impl FnMut(u64) -> Option<u32>,
+    area: u32,
+    size: u32,
+    out: &mut Gp100InfoRom,
+) -> bool {
+    out.clear();
+    let mut prom = Prom::new(rd32);
+    let read = prom
+        .validate_area(area, size)
+        .and_then(|(base, size)| read_objects(&mut prom, base, size, out));
+    if read.is_none() {
+        out.clear();
+        return false;
+    }
+    true
+}
+
 /// [`read_into`] without the final clear: `None` when the area is not found or a
-/// read fails. `Some(false)` from `assemble` is a complete but invalid object, and
+/// read before the last step fails. `Some(false)` from `assemble` is a complete but invalid object, and
 /// the read goes on after it.
 fn read_area<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     out: &mut Gp100InfoRom,
 ) -> Option<()> {
     let (base, size) = prom.find_area()?;
+    read_objects(prom, base, size, out)
+}
+
+/// Reads the objects of an area whose header the caller has validated. The header is not read again.
+fn read_objects<F: FnMut(u64) -> Option<u32>>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
+    out: &mut Gp100InfoRom,
+) -> Option<()> {
     out.found = true;
     out.area = base;
     out.area_size = size;
@@ -572,14 +641,40 @@ fn read_area<F: FnMut(u64) -> Option<u32>>(
     if !out.obd_valid {
         zero(&mut out.obd);
     }
-    collect_versions(prom, base, size, out)
+    collect_versions(prom, base, size, out)?;
+    let mut een = [0; 112];
+    let valid = assemble(prom, base, size, b"EEN", &mut een);
+    let een = parse_inforom_sen_with_checksum(&een, false);
+    out.een_valid = valid == Some(true);
+    out.een_on = valid.map(|valid| valid && een.is_ok_and(|een| een.parity_enabled));
+    Some(())
 }
 
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
+    use crate::gpu::registers::RegisterIo;
+    use nv_rs_abi::NvStatus;
     use std::vec::Vec;
+
+    struct ReadOnlyImage<'a> {
+        bytes: &'a [u8],
+        writes: usize,
+    }
+
+    impl RegisterIo for ReadOnlyImage<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let at = offset.checked_sub(PROM_BASE as u32).ok_or(NvStatus(0x25))? as usize;
+            let bytes = self.bytes.get(at..at + 4).ok_or(NvStatus(0x25))?;
+            Ok(crate::le::u32(bytes, 0))
+        }
+
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            self.writes += 1;
+            Err(NvStatus(0x56))
+        }
+    }
 
     /// A synthetic PROM window with an area at `base` (no real card data).
     struct Image {
@@ -644,6 +739,22 @@ mod tests {
             );
             out
         }
+
+        fn read_at(&self, base: usize, size: u32) -> Gp100InfoRom {
+            let mut out = Gp100InfoRom::EMPTY;
+            let mut io = ReadOnlyImage {
+                bytes: &self.bytes,
+                writes: 0,
+            };
+            read_at_into(
+                |addr| io.read32(addr as u32).ok(),
+                base as u32,
+                size,
+                &mut out,
+            );
+            assert_eq!(io.writes, 0);
+            out
+        }
     }
 
     fn object(tag: &[u8; 3], version: u8, sub: u8, size: usize) -> Vec<u8> {
@@ -698,6 +809,74 @@ mod tests {
         assert_eq!(ir.object_version(b"EEN"), Some((1, 0)));
         assert_eq!(ir.object_version(b"IMG"), Some((1, 0)));
         assert_eq!(ir.object_version(b"PWR"), None);
+    }
+
+    #[test]
+    fn reads_a_located_area_and_rejects_bad_headers_without_scanning() {
+        let im = standard(0x3_9600);
+        let ir = im.read_at(0x3_9600, 0x8000);
+        assert!(ir.found);
+        assert_eq!((ir.area, ir.area_size), (0x3_9600, 0x8000));
+        assert_eq!(ir.object_version(b"ECC"), Some((4, 1)));
+        let mut image_version = [0; 16];
+        assert!(ir.image_version_into(&mut image_version));
+        assert_eq!(&image_version, b"T000.0000.00.01\0");
+        assert_eq!(&ir.obd().unwrap()[79..86], b"900-TST");
+
+        let mut bad_magic = standard(0x3_9600);
+        bad_magic.bytes[0x3_9600] = 0;
+        assert!(!bad_magic.read_at(0x3_9600, 0x8000).found);
+
+        let wrong_size = standard(0x3_9600).read_at(0x3_9600, 0x4000);
+        assert!(!wrong_size.found);
+
+        let truncated = standard(0x3_9600);
+        let mut out = Gp100InfoRom::EMPTY;
+        let end = 0x3_9600 + 0x7f84;
+        assert!(!read_at_into(
+            |addr| {
+                let at = (addr - PROM_BASE) as usize;
+                truncated
+                    .bytes
+                    .get(at..at + 4)
+                    .filter(|_| at + 4 <= end)
+                    .map(|bytes| crate::le::u32(bytes, 0))
+            },
+            0x3_9600,
+            0x8000,
+            &mut out,
+        ));
+        assert_eq!(out, Gp100InfoRom::EMPTY);
+    }
+
+    /// A scan uses the header that it validated: a second sample of it, which could fail alone, is
+    /// not a condition for the board data.
+    #[test]
+    fn a_scan_does_not_need_a_second_header_read() {
+        const AREA: usize = 0x2_0000;
+        let im = standard(AREA);
+        let expected = im.read();
+        assert!(expected.obd().is_some());
+        for word in [0, 4, 8] {
+            for second in [None, Some(0xbadf_5040)] {
+                let header = PROM_BASE + AREA as u64 + word;
+                let mut samples = 0;
+                let mut out = Gp100InfoRom::EMPTY;
+                let found = read_into(
+                    |addr| {
+                        samples += u32::from(addr == header);
+                        if addr == header && samples > 1 {
+                            second
+                        } else {
+                            im.dword(addr)
+                        }
+                    },
+                    &mut out,
+                );
+                assert!(found, "header word {word}, second sample {second:x?}");
+                assert_eq!(out, expected);
+            }
+        }
     }
 
     #[test]
@@ -756,6 +935,72 @@ mod tests {
             let list = read_pbl_into(|addr| im.dword(addr), &mut [0; 1536]);
             assert_eq!(list.is_some(), read);
         }
+    }
+
+    /// `EEN` without overlapping blocks is valid as in stock `_nv037353rm`: all 112 bytes, right size and tag, any
+    /// version, and a wrong block checksum only with state bit 3.
+    #[test]
+    fn een_is_valid_only_when_complete() {
+        let valid = |state: u8, len: usize, size: u8, sum: u8| {
+            let mut im = Image::new(0x2_0000);
+            let mut een = object(b"EEN", 7, 3, 0x70);
+            een[5] = size;
+            let at = im.block(state, b"EEN", 0, 1, &een[..len]);
+            im.bytes[at + 8] ^= sum;
+            im.read().een_valid
+        };
+        assert!(valid(0x06, 0x70, 0x70, 0) && valid(0x0e, 0x70, 0x70, 1));
+        assert!(!valid(0x06, 0x70, 0x70, 1), "checksum");
+        assert!(!valid(0x06, 0x40, 0x70, 0), "part missing");
+        assert!(!valid(0x06, 0x70, 0x60, 0), "size");
+        assert!(!valid(0x0c, 0x70, 0x70, 0), "superseded");
+        assert!(!Image::new(0x2_0000).read().een_valid);
+        // `EEN` is read last: a failed read there also ends the read, but the rest is kept.
+        let (mut im, een) = (standard(0x2_0000), object(b"EEN", 1, 0, 0x70));
+        im.next -= 1;
+        im.block(0x06, b"EEN", 0, 3, &een[..0x40]);
+        let bad = PROM_BASE + im.block(0x06, b"EEN", 0x40, 3, &een[0x40..]) as u64 + 0x20;
+        let (mut want, mut out, mut from_failure) = (im.read(), im.read(), 0);
+        assert!(want.een_valid && want.img().is_some() && want.obd().is_some());
+        assert!(!read_into(|_| None, &mut out) && out == Gp100InfoRom::EMPTY);
+        let failing = |addr| {
+            from_failure += u32::from(from_failure > 0 || addr == bad);
+            im.dword(addr).filter(|_| from_failure == 0)
+        };
+        assert!(read_into(failing, &mut out));
+        (want.een_valid, want.een_on) = (false, None);
+        assert_eq!((from_failure, out), (1, want));
+    }
+
+    /// The first of the 26 dwords from byte 8 on that is not zero decides, by its number of set bits (`_nv037098rm`).
+    #[test]
+    fn een_asks_for_ecc_by_the_parity_of_its_first_dword_in_use() {
+        // The first two as on GV100 boards with ECC off, the third as on two Tesla P100 with ECC on.
+        for (words, on) in [
+            (&[(0, u32::MAX), (1, u32::MAX)][..], false),
+            (&[(0, 0xffff_fffc), (1, u32::MAX)], false),
+            (&[(0, 0xffff_fffe), (1, u32::MAX)], true),
+            (&[(1, 0x8000_0000), (2, 3)], true),
+            (&[(25, 1)], true),
+            (&[], false),
+        ] {
+            let (mut im, mut een) = (Image::new(0x2_0000), object(b"EEN", 1, 0, 0x70));
+            for &(index, word) in words {
+                een[8 + 4 * index..][..4].copy_from_slice(&word.to_le_bytes());
+            }
+            im.block(0x0e, b"EEN", 0, 1, &een);
+            let ir = im.read();
+            assert_eq!((ir.een_valid, ir.een_on), (true, Some(on)), "{words:x?}");
+        }
+        let (mut im, mut een) = (Image::new(0x2_0000), object(b"EEN", 1, 0, 0x70));
+        een[8] = 1;
+        im.block(0x0e, b"EEN", 0, 1, &een[..0x40]);
+        let ir = im.read();
+        assert!(!ir.een_valid && ir.een_on == Some(false), "part missing");
+        let mut on = Gp100InfoRom { een_on: None, ..ir };
+        assert_ne!(on, ir);
+        on.clear();
+        assert_eq!(on, Gp100InfoRom::EMPTY);
     }
 
     #[test]

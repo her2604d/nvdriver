@@ -122,6 +122,7 @@ static void nv_rs_rmapi_node_lock(void)
     pthread_mutex_lock(&rm_node_lock);
     rm_locked = true;
 }
+static int nv_rs_rmapi_node_lock_interruptible(void) { nv_rs_rmapi_node_lock(); return 0; }
 static void nv_rs_rmapi_node_unlock(void)
 {
     assert(rm_locked);
@@ -267,6 +268,9 @@ static void misc_deregister(struct miscdevice *dev) { assert(dev == &nv_rs_uvm_d
 static struct work_struct nv_rs_uvm_drain_work;
 static void nv_rs_uvm_drain_cpu_dma_ht(void) {}
 static void nv_rs_uvm_hmm_orphans_free(void) { }
+/* H4's device-private ranges go at the end of nv_rs_uvm_node_exit, with no driver lock held */
+static void nv_rs_uvm_hmm_devmem_release(void) { assert(!locked && !rm_locked); }
+static void nv_rs_hmm_devmem_exit(void) { assert(!locked && !rm_locked); }
 /* nv_rs_uvm_node_cleanup releases the GPU in this slot (its last retain). */
 static u32 exit_release_slot = NV_RS_UVM_PROCFS_SLOTS;
 static void nv_rs_uvm_node_cleanup(void)
@@ -520,6 +524,18 @@ static int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t 
     (void)file; (void)command; (void)block; (void)length;
     return 0;
 }
+/* only for a pageable UVM_MIGRATE, which this fixture's ioctl never defers */
+static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size, bool to_gpu,
+                                     u64 serial)
+{
+    (void)handle; (void)buf; (void)size; (void)to_gpu; (void)serial;
+    abort();
+}
+static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *handle, const u8 *buf, size_t size)
+{
+    (void)handle; (void)buf; (void)size;
+    abort();
+}
 /* REGISTER_GPU's retain_gpu -> retain_parent_slot: the pending GPUs first, then the new one. */
 static unsigned registrations;
 static int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length, bool mm_same,
@@ -631,6 +647,7 @@ int main(void)
 def procfs_program(source):
     return (
         FIXTURE,
+        function(source, "nv_rs_uvm_take_node_lock"),
         function(source, "nv_rs_uvm_lock_with_node"),
         define(source, "NV_RS_UVM_PROCFS_SLOTS"),
         definition(source, r"(?m)^static u32 nv_rs_uvm_proc_deferred_from = .*;$",
@@ -681,6 +698,9 @@ class DeferredRemoveTest(unittest.TestCase):
                 define(source, "NV_RS_UVM_INITIALIZE"),
                 define(source, "NV_RS_UVM_MM_INITIALIZE"),
                 define(source, "NV_RS_UVM_EXPORT_DMABUF"),
+                define(source, "NV_RS_UVM_MIGRATE"),
+                define(source, "NV_RS_UVM_PAGEABLE_MIGRATE_CPU"),
+                define(source, "NV_RS_UVM_PAGEABLE_MIGRATE_GPU"),
                 "struct rw_semaphore { int unused; };",
                 "struct list_head { struct list_head *next, *prev; };",
                 "typedef struct { int unused; } spinlock_t;",
@@ -690,6 +710,7 @@ class DeferredRemoveTest(unittest.TestCase):
                 struct(source, "nv_rs_uvm_handle"),
                 IOCTL_FIXTURE,
                 function(source, "nv_rs_uvm_cmd_needs_rm_lock"),
+                function(source, "nv_rs_uvm_lock_ioctl_interruptible"),
                 function(source, "nv_rs_uvm_ioctl"),
                 IOCTL_CHECKS,
             ),

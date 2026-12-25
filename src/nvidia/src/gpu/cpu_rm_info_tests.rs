@@ -82,11 +82,31 @@ fn indices_left_to_gsp_rm_and_config_space_not_read_without_need() {
 fn gpu_info_dmabuf_capability() {
     let entries = [(0x37, 1), (0x3d, 0), (0x3a, 0), (0x48, 0xdead)];
     let mut b = list(&entries);
-    patch_gpu_info_list(&mut b, 4, entries.len());
+    patch_gpu_info_list(&mut b, 4, entries.len(), None);
     assert_eq!(
         (data(&b, 0), data(&b, 1), data(&b, 2), data(&b, 3)),
         (1, 1, 0, 0)
     );
+}
+
+#[test]
+fn gpu_info_compr_bit_backing_copy_type_is_physical_on_turing_to_ada() {
+    // RTX 3090, 620.85.02 userspace: GSP-RM 580.178.04 answers VIRTUAL (1), stock 620.85.02's CPU-RM PHYSICAL (0) [O].
+    use crate::gpu::chip_arch::ArchFamily;
+    for (family, want) in [
+        (Some(ArchFamily::Turing), 0),
+        (Some(ArchFamily::Ampere), 0),
+        (Some(ArchFamily::Ada), 0),
+        // `bUseVirtualCopyOnSuspend` stays TRUE there: GSP-RM's answer is kept.
+        (Some(ArchFamily::Hopper), 1),
+        (Some(ArchFamily::Blackwell2), 1),
+        (None, 1),
+    ] {
+        let entries = [(0x3b, 0), (0x45, 1)];
+        let mut b = list(&entries);
+        patch_gpu_info_list(&mut b, 4, entries.len(), family);
+        assert_eq!((data(&b, 0), data(&b, 1)), (0, want), "{family:?}");
+    }
 }
 
 #[test]

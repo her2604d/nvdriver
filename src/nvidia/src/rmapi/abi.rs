@@ -156,6 +156,16 @@ pub fn gpu_info_max_list_size() -> usize {
     }
 }
 
+/// Longest list of 4-byte entries behind a pointer in a control's parameters: the parameter copy of
+/// stock (`_nv026822rm` -> `_nv054260rm`) takes at most 1 MiB.
+pub const EMBEDDED_WORDS_MAX: u32 = 0x10_0000 / 4;
+
+/// Whether that copy refuses the list with `INVALID_ARGUMENT` before the control runs: a count
+/// without a list, a list without a count, or a list that is too long.
+pub const fn embedded_words_refused(count: u32, list: u64) -> bool {
+    (count == 0) != (list == 0) || count > EMBEDDED_WORDS_MAX
+}
+
 /// Parameter-block size of `NV0073_CTRL_CMD_DP_GET_CAPS` (`0x0073_1369`) under `abi`:
 /// `60` B on R580 (`580.178.04` `ctrl0073dp.h:1725-1744`), `64` B on GMCAPI/R620+
 /// (`620.73.04` `ctrl0073dp.h:1725-1745`, which inserted `bPollingEnabledForDpMstDetection`

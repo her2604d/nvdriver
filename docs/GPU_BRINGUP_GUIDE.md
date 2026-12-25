@@ -401,6 +401,13 @@ occurrence of the last line of its initial read; a missing boundary is treated
 as `incomplete`, never as a complete window. Verdict lines go to stdout and to
 `<work>/verdict.txt`; the helpers and raw logs stay in `<work>`.
 
+During `--modeset`, DPCD/AUX probe failures reported for other `DP-*` connectors
+are ignored once `display.log` maps their dpyIds and the connector being
+exercised is selected; the gate prints `LOG complete errors=N ignored=M`,
+where `ignored` counts those suppressed diagnostics and does not fail the run.
+The raw `dmesg.window` still contains every line, and `--probe-only` counts all
+errors.
+
 The helper classifies a connector `physical` only when it exposes a non-empty EDID
 blob, and `virtual` when its DRM type is `VIRTUAL`. Everything else is `unknown`:
 the headless fallback is typed as DisplayPort, so type alone cannot tell it apart
@@ -414,11 +421,11 @@ Read the verdict narrowly:
 
 | Verdict | Meaning |
 | --- | --- |
-| `pass` | atomic modeset, `--frames` (must be > 0) page flips confirmed by the driver's own page-flip events, disable request accepted, log window complete and free of `nvidia_rs` errors |
+| `pass` | atomic modeset, `--frames` (must be > 0) page flips confirmed by the driver's own page-flip events, disable request accepted, log window complete and free of actionable `nvidia_rs` errors (`errors=0`; suppressed other-DP probe errors appear only as `ignored=N`) |
 | `pass-virtual-only` | same, but the tested connector is classed virtual: the driver fabricated it because it found no physical output, so the KMS path works but no display engine was exercised |
 | `pass-connector-unknown` | same, but the tested connector is not provably physical: it has no EDID and is not typed virtual. The driver's headless fallback is typed as DP, so this is not scanout evidence; the gate prints this named verdict and exits nonzero |
 | `pass-with-log-*` | the flips completed but the log window is `unavailable` (no `dmesg` permission) or `incomplete` (ring-buffer wrap), so nothing can exclude a silently rejected commit; treated as not green |
-| `fail*` | a stage failed; `<work>/stage1.log` and the log window name the reason |
+| `fail*` | a stage failed. Connector probe: see `<work>/probe.log`. Modeset or flips: see `<work>/stage1.log`, and the log window if the run got that far (a timeout does not). `fail-health`: the verdict text names the reason, and no log may exist |
 
 A pass is not a claim about pixels. A commit the driver rejects while still
 delivering the flip event is only logged as a rate-limited warning
@@ -433,6 +440,7 @@ the driver proved the head was handed off.
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).
 - `47530001`..`47530003`: GSP-RM boot milestones.
 - `fb_size=0x...` in bring-up logs: **BAR1 aperture size, not total VRAM** (mapped from `gpu.bar1_size` in `rmapi_node.rs`); total VRAM is reported on the `FB length` line in the same `dmesg` output.
+- `4c470020`: A Maxwell or Pascal GPU was not started, because no memory size could be measured. The value is register `0x100ce0`. On Pascal the size comes from this register, and 0 means that nothing initialized the card. On Maxwell the size comes from the FBPA registers and `0x100ce0` is only the second source: a healthy GTX 850M gives a PRI error (`0xbad.....`) there.
 - `RM_CONTROL 0x2080xxxx status 0x56` (`NV_ERR_NOT_SUPPORTED`), `0x57` (`NV_ERR_OBJECT_NOT_FOUND`), or `0x1f` (`NV_ERR_INVALID_ARGUMENT`): Identifies the exact RM control command that `nvidia-smi` or `libcuda.so` expected for your architecture. `0x56` has two distinct causes: the command can be genuinely unimplemented for the addressed class on this chip generation, or the command can simply have been sent to an object whose class does not own it — see below before diagnosing an architecture gap.
 
 To tell the two `0x56` cases apart, resolve who owns the command before blaming silicon. Dispatch looks up the command id against the addressed object's class and then its ancestor classes (the `resControlLookup` walk in `src/nvidia/src/rmapi/server.rs`; legacy v1 converter commands are synthesized separately) and returns `NOT_SUPPORTED` when neither owns it, before any handler executes — leaving the parameter buffer exactly as the caller passed it. Each exported method's owning class is the first field of its row in `src/nvidia/src/rmapi/control_table.rs`; the target object's client-facing class and the internal class those rows key on are both in `src/nvidia/src/resources.rs` (for example: client `0x0080` → internal `0xe0ac20` device, `0x2080` → `0x4b01b3` subdevice, `0x2081` → `0xb7a47c` binary API). Compare through the internal class — including ancestors — and a mismatch localizes the `0x56` to addressing, not to missing hardware support.

@@ -182,6 +182,34 @@ nv_rs_release_args() { # nv_rs_release_args FORM DRIVER_VERSION
 # RM refuses a different one (615 nv-modeset-interface.c:162; the bridge follows it), and nvidia-drm.ko is
 # refused by an nvidia-modeset.ko of another version (615 nvkms-kapi.c:4139). Both carry
 # MODULE_VERSION(NV_VERSION_STRING) (615 nvidia-modeset-linux.c:2299, nvidia-drm-linux.c:78).
+# Whether CONSUMER (the modeset bridge) loads against PROVIDER (nvidia_rs.ko): every nv_rs_* symbol it imports is
+# exported there, with the same CRC where both record one (tools/check_module_pair.py). Run on the files a script is
+# about to install or load, before anything is changed; WHAT names the pair in the refusal.
+nv_rs_check_module_pair() { # nv_rs_check_module_pair CONSUMER PROVIDER WHAT [PROVIDER...]
+    local consumer="$1" provider="$2" what="$3"
+    shift 3
+    if ! command -v python3 >/dev/null 2>&1 || ! command -v readelf >/dev/null 2>&1; then
+        echo "error: python3 and readelf are needed to check that ${what} load together; nothing was changed" >&2
+        return 1
+    fi
+    if ! python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/check_module_pair.py" "${consumer}" "${provider}" "$@"; then
+        echo "error: ${what} do not load together (above); nothing was changed" >&2
+        return 1
+    fi
+}
+
+# Whether the loaded MODULE is the build in KO: the GNU build ID the kernel shows for it (the note section as loaded,
+# /sys/module/MODULE/notes/.note.gnu.build-id) equals KO's (readelf -n). Kbuild links every module with one; a module
+# or kernel that shows none counts as not confirmed. Tests pass a fixture directory explicitly.
+nv_rs_module_runs_file() { # nv_rs_module_runs_file MODULE KO [SYS_MODULE]
+    local note="${3:-/sys/module}/$1/notes/.note.gnu.build-id" running file
+    [ -r "${note}" ] || return 1
+    # an ELF note: namesz, descsz and type (4 bytes each) and the name "GNU\0", then the ID
+    running="$(od -An -v -tx1 -j 16 -- "${note}" | tr -d ' \n')" || return 1
+    file="$(readelf -n -- "$2" 2>/dev/null | sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p' | head -n 1)" || return 1
+    [ -n "${running}" ] && [ "${running}" = "${file}" ]
+}
+
 nv_rs_check_release() { # nv_rs_check_release KO RELEASE
     local v
     v="$(modinfo -F version "$1" 2>/dev/null)" || v=""
@@ -535,8 +563,86 @@ nv_rs_publish() { # nv_rs_publish FILE MODE
     staged="$(nv_rs_staged "$1")"
     chmod "$2" "${staged}" && mv -fT -- "${staged}" "$1"
 }
+nv_rs_pair_keep() { # nv_rs_pair_keep FILE: where nv_rs_publish_pair keeps the FILE that goes with the installed SECOND
+    printf '%s/.%s.old\n' "$(dirname -- "$1")" "$(basename -- "$1")"
+}
+# nv_rs_publish_pair FIRST SECOND MODE [PAIRS]: nv_rs_publish of both, as a pair. The FIRST that goes with the
+# installed SECOND is kept beside it (nv_rs_pair_keep, a hard link: no copy, no space) until SECOND is in place; when a
+# rename fails, that FIRST is put back, or FIRST removed when there was none. The kept file is removed only once FIRST
+# and SECOND are a pair again (published, or put back): a call whose putting back failed leaves it, and the next call
+# takes that file as the FIRST that goes with SECOND instead of linking the FIRST it finds, which is the failed call's
+# new one. PAIRS, a command run as PAIRS SECOND CANDIDATE that exits 0 when CANDIDATE goes with SECOND and 1 when it
+# does not, is asked which file that is: a kept file is taken only when it goes with the installed SECOND and the
+# installed FIRST does not (a kept file a later install outdated, or one that goes with neither, is removed first), and
+# a putting back that restores a FIRST PAIRS refused reports that the pair is not whole. Any other exit of PAIRS is a
+# check that could not be made, not a mismatch: nothing is changed then, the kept file included. Without PAIRS a kept
+# file counts as the one.
+# 0: both replaced; 1: neither new file is installed, and FIRST goes with SECOND (the previous pair, or the one a
+# failed call left apart, put back together); 2: FIRST does not go with SECOND, and the FIRST that does is kept at
+# nv_rs_pair_keep FIRST (when there was one); 3: nothing changed, PAIRS could not check a file.
+nv_rs_publish_pair() {
+    local keep had=0 left=0 back=1 checked=0 first_goes=1 kept_goes=0
+    keep="$(nv_rs_pair_keep "$1")"
+    if [ -n "${4:-}" ] && [ -e "$2" ]; then
+        checked=1
+        if [ -e "$1" ]; then
+            "$4" "$2" "$1" && first_goes=0 || first_goes=$?
+        fi
+        if [ -e "${keep}" ]; then
+            "$4" "$2" "${keep}" && kept_goes=0 || kept_goes=$?
+        fi
+        if [ "${first_goes}" -gt 1 ] || [ "${kept_goes}" -gt 1 ]; then
+            return 3
+        fi
+        if [ -e "${keep}" ] && [ "${first_goes}" -eq 0 ]; then
+            rm -f -- "${keep}" || return 1
+        elif [ -e "${keep}" ] && [ "${kept_goes}" -ne 0 ]; then
+            rm -f -- "${keep}" || return 2
+        fi
+    fi
+    if [ -e "${keep}" ]; then
+        had=1
+        left=1
+    elif [ -e "$1" ]; then
+        # the installed pair was apart already: putting it back does not make it whole
+        if [ "${checked}" -eq 1 ] && [ "${first_goes}" -ne 0 ]; then
+            back=2
+        fi
+        ln -- "$1" "${keep}" || return "${back}"
+        had=1
+    fi
+    if ! nv_rs_publish "$1" "$3"; then
+        if [ "${left}" -eq 0 ]; then
+            rm -f -- "${keep}"
+            return "${back}"
+        fi
+        mv -fT -- "${keep}" "$1" && return 1
+        return 2
+    fi
+    if nv_rs_publish "$2" "$3"; then
+        rm -f -- "${keep}"
+        return 0
+    fi
+    if [ "${had}" -eq 1 ]; then
+        mv -fT -- "${keep}" "$1" && return "${back}"
+    else
+        rm -f -- "$1" && return 1
+    fi
+    return 2
+}
+
+# PAIRS for nv_rs_publish_pair: whether the module CORE provides what BRIDGE imports (tools/check_module_pair.py),
+# quietly: 0 yes, 1 no, 2 (or 127 without python3) when the modules could not be read. Needs python3 and readelf
+# (nv_rs_check_module_pair refuses without them).
+nv_rs_core_goes_with() { # nv_rs_core_goes_with BRIDGE CORE [PROVIDER...]
+    python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/check_module_pair.py" "$@" >/dev/null 2>&1
+}
 
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
+# A copy of the bridge running now, for this boot only (/run): the build reload_stage1.sh restores when a teardown
+# fails and the installed bridge is not the one running (written by reload_stage1.sh and by install_desktop_boot.sh).
+# Assigned here, never inherited: reload_stage1.sh removes its .new copy on exit.
+NV_RS_RUNNING_BRIDGE=/run/nvidia-rs-running-bridge.ko
 # Prints the form the installed boot hook loads and, for a driver profile's form, its release ("580 " or
 # "615 615.71.09"); nothing without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes
 # with printf %q (FORM= and, for a driver profile, DRIVER_VER=); the hook is never executed. A hook without FORM= was
@@ -648,6 +754,32 @@ nv_rs_entries_withdrawn() { # nv_rs_entries_withdrawn FORM RELEASE KVER PCI_BDF
     else
         [ "${HOOK_KVER}" != "$3" ] || [ "${HOOK_TARGET}" != "$4" ]
     fi
+}
+
+# Filter the managed GRUB source. Only a compatible 580 hook can keep booting another kernel while modules
+# change. Keep an entry only if its single linux line names that other kernel explicitly.
+nv_rs_filter_entries() { # nv_rs_filter_entries all|modules|stage2 FORM KVER
+    awk -v mode="$1" -v form="$2" -v kver="$3" '
+        /^menuentry \047/ && (mode != "stage2" || / \(Stage 2\)\047/) {
+            entry = $0 ORS
+            images = other = 0
+            next
+        }
+        !entry { print; next }
+        {
+            entry = entry $0 ORS
+            if ($1 ~ /^linux(16|efi)?$/) {
+                images++
+                image = $2
+                other = sub(/^\/(boot\/)?vmlinuz-/, "", image) && image ~ /^[[:alnum:]_.+~-]+$/ && image != kver
+            }
+        }
+        /^}/ {
+            if (mode == "modules" && form == "580" && images == 1 && other)
+                printf "%s", entry
+            entry = ""
+        }
+    '
 }
 
 nv_rs_init_system() { # prints systemd or runit

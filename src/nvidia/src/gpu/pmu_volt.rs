@@ -115,6 +115,20 @@ pub const fn clamp_safe_volt_uv(uv: u32) -> u32 {
     }
 }
 
+/// The voltage the card applies for an explicit `v100_p0_volt_uv`: the next multiple of
+/// [`VOLT_STEP_UV`]. The PMU rounds a requested voltage up to a whole PWM count (measured on a
+/// Tesla V100: 808,000 and 812,000 uV both give duty `0x52` = 812,500 uV), so the PWM
+/// can never show a target between two counts. `0` (automatic) stays `0`.
+#[inline]
+pub const fn override_volt_uv(uv: u32) -> u32 {
+    let capped = if uv > MAX_SAFE_VOLT_UV {
+        MAX_SAFE_VOLT_UV
+    } else {
+        uv
+    };
+    capped.next_multiple_of(VOLT_STEP_UV)
+}
+
 /// Calibrated GV100 (Tesla V100-SXM2) target LOGIC rail voltage (uV) for a given GPC NDIV
 /// under rigid open-loop `SW_OVERRIDE_NDIV` (no hardware NAFLL ADC/LUT `di/dt` droop
 /// scaling), anchored to live stock `580.196.07` (`0x2080b202`) V/F telemetry and validated
@@ -515,7 +529,8 @@ pub struct PmuVoltInitResult {
     pub volt_ambig_or_changed: bool,
     /// Last voltage confirmed by the PMU (`measured_boot_uv`, updated only after a
     /// `VOLT_SET_VOLTAGE` RPC returns `NvStatus::OK`), or `None` if no live PMU
-    /// reading was obtained. Safe to publish to live hwmon telemetry.
+    /// reading was obtained or a later SET was published without being confirmed: the
+    /// rail may then have moved. Safe to publish to live hwmon telemetry.
     pub verified_uv: Option<u32>,
     /// Upper-bound rail voltage estimate for rollback/recovery (`cur_uv.max(last_submitted_uv)`
     /// when any `VOLT_SET_VOLTAGE` RPC was published to the FBQ, else `boot_uv`).
@@ -547,7 +562,8 @@ pub const fn build_pmu_volt_init_result(
     let raised = volt_loaded && has_boot && set_st == 0 && pwm_increased;
     let volt_ambig_or_changed =
         volt_loaded && has_boot && (set_submitted || cur_uv > boot_uv || pwm_increased);
-    let verified_uv = if volt_loaded && has_boot {
+    let unconfirmed_set = set_submitted && last_submitted_uv > cur_uv;
+    let verified_uv = if volt_loaded && has_boot && !unconfirmed_set {
         Some(cur_uv)
     } else {
         None
@@ -568,22 +584,6 @@ pub const fn build_pmu_volt_init_result(
         rollback_uv,
         orig_uv: boot_uv,
         loaded: volt_loaded,
-    }
-}
-
-/// Chooses the voltage (in µV) safe to publish to live hwmon telemetry at startup:
-/// always prefer a live PMU-verified reading; otherwise publish nominal `BOOT_VOLT_UV`
-/// only when no pending rollback estimate is active (leaving hwmon untouched if a
-/// pending recovery record exists so an unverified rollback estimate is never reported).
-#[inline]
-pub const fn startup_hwmon_volt_uv(
-    verified_uv: Option<u32>,
-    has_pending_volt: bool,
-) -> Option<u32> {
-    match verified_uv {
-        Some(uv) => Some(uv),
-        None if has_pending_volt => None,
-        None => Some(BOOT_VOLT_UV),
     }
 }
 
@@ -2261,6 +2261,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn override_is_rounded_up_to_a_whole_pwm_count() {
+        for (requested, applied) in [
+            (0, 0),
+            (800_000, 800_000),
+            (800_001, 806_250),
+            (806_250, 806_250),
+            (808_000, 812_500),
+            (812_000, 812_500),
+            (812_500, 812_500),
+            (1_049_999, MAX_SAFE_VOLT_UV),
+            (MAX_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV),
+            (u32::MAX, MAX_SAFE_VOLT_UV),
+        ] {
+            assert_eq!(override_volt_uv(requested), applied, "{requested}");
+        }
+    }
+
+    #[test]
     fn voltage_clamps_and_vf_curve_are_safe() {
         assert_eq!(clamp_safe_volt_uv(500_000), MIN_SAFE_VOLT_UV);
         assert_eq!(clamp_safe_volt_uv(1_500_000), MAX_SAFE_VOLT_UV);
@@ -2494,30 +2512,22 @@ mod tests {
         );
         assert!(!outcome.raised);
         assert!(outcome.volt_ambig_or_changed);
-        assert_eq!(outcome.verified_uv, Some(830_000));
+        assert_eq!(outcome.verified_uv, None);
         assert_eq!(outcome.rollback_uv, 855_000);
         assert_eq!(outcome.orig_uv, 830_000);
         assert!(outcome.loaded);
-        assert_eq!(
-            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            Some(830_000)
-        );
     }
 
     #[test]
-    fn later_set_timeout_publishes_last_verified_step_and_retains_submitted_for_recovery() {
+    fn later_set_timeout_publishes_no_voltage_and_retains_submitted_for_recovery() {
         // Step 1 (855 mV) returned OK -> `cur_uv = 855_000`; Step 2 (880 mV) timed out
         // after publication -> `last_submitted_uv = 880_000`.
         let outcome =
             build_pmu_volt_init_result(true, Some(830_000), 855_000, 880_000, true, 0x29, true);
         assert!(!outcome.raised);
         assert!(outcome.volt_ambig_or_changed);
-        assert_eq!(outcome.verified_uv, Some(855_000));
+        assert_eq!(outcome.verified_uv, None);
         assert_eq!(outcome.rollback_uv, 880_000);
-        assert_eq!(
-            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            Some(855_000)
-        );
     }
 
     #[test]
@@ -2528,17 +2538,12 @@ mod tests {
         assert!(outcome.volt_ambig_or_changed);
         assert_eq!(outcome.verified_uv, Some(900_000));
         assert_eq!(outcome.rollback_uv, 900_000);
-        assert_eq!(
-            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            Some(900_000)
-        );
     }
 
     #[test]
-    fn inherited_pending_rollback_without_live_read_does_not_publish_estimate() {
-        // Without a verified PMU read on this startup pass, an inherited pending
-        // rollback keeps hwmon untouched (`None`) instead of publishing the
-        // retained rollback estimate or clobbering with `BOOT_VOLT_UV`.
+    fn a_startup_without_a_live_reading_verifies_no_voltage() {
+        // hwmon then shows what the rail PWM is set to, neither `BOOT_VOLT_UV` nor the
+        // rollback estimate of an earlier load.
         let failed_load = build_pmu_volt_init_result(
             false,
             None,
@@ -2549,13 +2554,8 @@ mod tests {
             false,
         );
         assert_eq!(failed_load.verified_uv, None);
-        assert_eq!(startup_hwmon_volt_uv(failed_load.verified_uv, true), None);
-        assert_eq!(
-            startup_hwmon_volt_uv(failed_load.verified_uv, false),
-            Some(BOOT_VOLT_UV)
-        );
-        assert_eq!(startup_hwmon_volt_uv(None, true), None);
-        assert_eq!(startup_hwmon_volt_uv(None, false), Some(BOOT_VOLT_UV));
+        assert_eq!(failed_load.rollback_uv, BOOT_VOLT_UV);
+        assert!(!failed_load.raised);
     }
 
     #[test]

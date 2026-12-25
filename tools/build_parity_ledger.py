@@ -241,7 +241,7 @@ def audit_escapes() -> list[dict]:
                     "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv000800rm rejects {hx} with UNKNOWN_ESCAPE)",
                     "rust_location": "src/nvidia/src/rmapi/escape.rs::route",
                     "verification": "cargo test rmapi::escape::tests::legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm",
-                    "note": f"Matches stock 580.178.04 Linux _nv000800rm rejection (UNKNOWN_ESCAPE) verified by 12,344-case oracle + unit test",
+                    "note": "Matches stock 580.178.04 Linux _nv000800rm rejection (UNKNOWN_ESCAPE) verified by 12,344-case oracle + unit test",
                 }
             )
             continue
@@ -381,7 +381,7 @@ def audit_rm_controls_userspace(
                     "id": f"0x{val:08x}:{name}",
                     "domain": "rm_controls_userspace",
                     "status": "PORTED" if has_non_kernel_test else "MISSING",
-                    "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+                    "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
                     "rust_location": "src/nvidia/src/rmapi/server.rs::control" if has_non_kernel_test else None,
                     "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported" if has_non_kernel_test else None,
                     "callers": callers,
@@ -961,6 +961,42 @@ def _has_canonical_checked_read_exit(loop_header: str, loop_body: str) -> bool:
     )
 
 
+# One certified form: a plain read bound to a name, optionally copied to a status variable, then an
+# `if` whose whole condition is the shared helper on that name and whose body ends in a direct exit.
+_PRI_FAULT_EXIT = re.compile(
+    r"\blet\s+(?:Ok\(\s*(?P<ok>\w+)\s*\)|(?P<raw>\w+))\s*=\s*"
+    r"(?:\w+(?:\.|::))*(?:read32|rd32|bar0_read)\(\s*[\w:]+\s*,?\s*\)\s*"
+    r"(?(ok)else\s*\{[^{}]*\b(?:break|return\b[^;{}]*);\s*\}\s*);\s*"
+    r"(?:\w+\s*=\s*(?:(?P=ok)|(?P=raw));\s*)?"
+    r"if\s+(?:(?:nv_rs_core|crate)::)?gpu::bar0_poll::is_pri_fault_word\(\s*(?:(?P=ok)|(?P=raw))\s*,?\s*\)\s*"
+    r"\{\s*(?:\w+\s*=\s*\w+;\s*)?(?:break|return\b(?![^;{}]*\b(?:continue|break)\b)[^;{}]*);\s*\}"
+)
+_PRI_FAULT_HELPER = re.compile(
+    r"\bfn\s+is_pri_fault_word\(v: u32\)\s*->\s*bool\s*\{\s*v == u32::MAX"
+    r"(?:\s*\|\|\s*\(v & 0x[0-9a-f_]+\) == 0x[0-9a-f_]+)?\s*\}"
+)
+
+
+def _shared_pri_fault_helper_ok() -> bool:
+    """`gpu::bar0_poll::is_pri_fault_word` still returns true for u32::MAX on its own."""
+    path = ROOT / "src" / "nvidia" / "src" / "gpu" / "bar0_poll.rs"
+    if not path.is_file():
+        return False
+    clean = strip_rust_comments(path.read_text(), mask_literals=True)
+    return len(re.findall(r"\bfn\s+is_pri_fault_word\b", clean)) == 1 and bool(
+        _PRI_FAULT_HELPER.search(clean)
+    )
+
+
+def _has_pri_fault_word_exit(loop_body: str) -> bool:
+    """The certified form above, directly in this loop's body and not in a block or a literal."""
+    code = strip_rust_comments(loop_body, mask_literals=True)
+    return any(
+        code.count("{", 0, m.start()) == code.count("}", 0, m.start())
+        for m in _PRI_FAULT_EXIT.finditer(code)
+    ) and _shared_pri_fault_helper_ok()
+
+
 def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
     """Verify the comment-stripped loop body checks an MMIO read against u32::MAX / 0xffff_ffff and exits."""
     # 1. Explicit comparison against u32::MAX / 0xffff_ffff / 0xffffffff inside an `if`
@@ -985,7 +1021,8 @@ def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
             loop_body,
         ):
             return True
-    return False
+    # 3. The shared helper gpu::bar0_poll::is_pri_fault_word().
+    return _has_pri_fault_word_exit(loop_body)
 
 
 MMIO_POLL_HINTS = (

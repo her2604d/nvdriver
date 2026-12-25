@@ -1,10 +1,14 @@
 """Exercise the Vulkan smoke program up to vkCreateDevice using a fake DRM node and loader."""
 
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
 
 
 class VulkanSelectionTests(unittest.TestCase):
@@ -23,8 +27,9 @@ class VulkanSelectionTests(unittest.TestCase):
             node.symlink_to(target)
         mock = Path(__file__).with_name("vulkan_selection_mock.c")
         wraps = ["open", "fstat", "stat", "ioctl", "close", "dlopen", "dlsym"]
+        cc = cc_cmd()
         subprocess.run(
-            [os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror", str(mock),
+            [*cc, "-O2", "-Wall", "-Wextra", "-Werror", str(mock),
              *(f"-Wl,--wrap={name}" for name in wraps), "-ldl", "-o", str(cls.probe)],
             check=True,
         )

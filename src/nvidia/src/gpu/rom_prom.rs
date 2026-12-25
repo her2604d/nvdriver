@@ -103,6 +103,18 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
     /// Fresh list only. Caller must implement existing-list/GPU921 bypass
     /// before calling. Selected VBIOS168=060195 is false on this binding.
     pub fn descriptors<const N: usize>(&mut self) -> Result<Descriptors<N>, Error> {
+        let mut result = Descriptors::EMPTY;
+        self.descriptors_into(&mut result)?;
+        Ok(result)
+    }
+
+    /// Fills caller-owned descriptor storage, avoiding a by-value array on bounded
+    /// kernel paths. Errors leave `count` zero or a partial list that must not be used.
+    pub fn descriptors_into<const N: usize>(
+        &mut self,
+        result: &mut Descriptors<N>,
+    ) -> Result<(), Error> {
+        result.count = 0;
         let signed = rom_descriptors::signed_base(true, &mut self.accessor())?;
         let base = match signed {
             Ok(base) => base,
@@ -115,11 +127,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 return Err(Error::InvalidData(0x24));
             }
         };
-        let mut result = Descriptors {
-            image_base: base,
-            entries: [Descriptor::default(); N],
-            count: 0,
-        };
+        result.image_base = base;
         let mut offset = base;
         let mut checksummed_end = 0;
         let mut relative = self.read(add(offset, 0x18)?, 2)?;
@@ -171,7 +179,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
             };
             result.count += 1;
             if last != 0 {
-                return Ok(result);
+                return Ok(());
             }
             let next = add(offset, next_blocks * 512)?;
             if next <= offset {
@@ -308,6 +316,14 @@ mod tests {
         assert_eq!(Reader::new(gm107(), &mut io).copy_base(), Ok(Some(0x600)));
         // signature(0), the 0/4/8 header reads, the fixed1 base, then signature(base).
         assert_eq!(io.reads, [0, 0, 4, 8, 0x14, 0x600]);
+    }
+
+    #[test]
+    fn ri_mount_view_accepts_only_zero_based_descriptors() {
+        let mut descriptors = rom_descriptors::Descriptors::<8>::EMPTY;
+        assert!(descriptors.is_zero_based());
+        descriptors.image_base = 0x600;
+        assert!(!descriptors.is_zero_based());
     }
 
     #[test]

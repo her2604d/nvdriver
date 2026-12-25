@@ -34,6 +34,8 @@ pub const ENGINE_INVALID: u32 = 0xb33b_1500;
 pub const ENGINE_KERNEL_DISPLAY: u32 = 0x5595_2e00;
 /// Engine descriptor of copy engine 0 (`ENG_CE(0)`); the instance is the low byte.
 pub const ENGINE_COPY: u32 = 0x793c_eb00;
+/// Engine descriptor of encoder 0 (`ENG_NVENC(0)`); the instance is the low byte.
+const ENGINE_NVENC: u32 = 0xe97b_6c00;
 /// Register the Jtag function `_nv039060rm` reads before every fuse word.
 pub const JTAG_REGISTER: u32 = 0x13_73a0;
 /// Fuse word of id 0xff00003b: fuse block 0x21000 + 0xc04.
@@ -135,6 +137,23 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
         0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
         0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
+        // Classes of later chips that stock GM107 does not list: access counters, the UVM
+        // software object, SEC2, P2P and the Volta display. NVKMS takes its display code from
+        // this list. SD-117 names what else differs from stock.
+        0xc365
+        | 0xc076
+        | 0xb6b9
+        | 0x503b
+        | 0x503c
+        | 0xc370..=0xc373
+        | 0xc37a
+        | 0xc37b
+        | 0xc37d
+        | 0xc37e
+            if arch[0] == 0x110 && arch[1] == 7 =>
+        {
+            None
+        }
         // Only map the media classes through the chip profile for families whose channel
         // allocation path accepts those IDs (Turing and later). On Kepler/Maxwell/Pascal,
         // keep the previous pass-through IDs: GM204/GP100 advertise 0xb6b0/0xd0b7 or
@@ -157,23 +176,31 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
     }
 }
 
+/// GP102, GP104, GP106, GP107 and GP108: stock binds one class descriptor table to GP102 and
+/// GP104 (`_nv030504rm`); those of GP106/GP107 (`_nv030505rm`) and GP108 (`_nv030506rm`) are the
+/// same table in the same order without 0xc0e1 and the absent encoders.
+const fn is_gp10x(arch: [u32; 3]) -> bool {
+    matches!(arch, [0x130, 2 | 4 | 6 | 7 | 8, _])
+}
+
 /// Raw engine ownership in attach order, after the stage's engine deletions.
 pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    let descriptors = if matches!(arch, [0x130, 4, _]) {
+    let descriptors = if is_gp10x(arch) {
         super::class_db_gp104::DESCRIPTORS
     } else {
         &DESCRIPTORS
     };
-    // GM107 has a single NVENC (`0xe97b_6c00`), GP102 has two (`0xe97b_6c00..=1`,
-    // matching stock 580.178.04 `_nv046387rm` / `_nv046358rm`), and GV100 has three.
-    // Drop absent encoder descriptors so GP102 never advertises a phantom NVENC2.
-    let gm107 = matches!(arch, [0x110, 7, _]);
-    let gp102 = matches!(arch, [0x130, 2, _]);
+    // Encoders the chip owns of the up to three in its table (`0xe97b_6c00..=2`): GP102 and
+    // GP104 have two in the table itself.
+    let encoders = match arch {
+        [0x110, 7, _] | [0x130, 6 | 7, _] => 1,
+        [0x130, 8, _] => 0,
+        _ => 3,
+    };
     descriptors.iter().copied().filter(move |(class, engine)| {
         *class != u32::MAX
             && *engine != ENGINE_INVALID
-            && !(gm107 && matches!(*engine, 0xe97b_6c01 | 0xe97b_6c02))
-            && !(gp102 && *engine == 0xe97b_6c02)
+            && !(encoders..3).contains(&engine.wrapping_sub(ENGINE_NVENC))
             && !stage.removed(*engine)
     })
 }
@@ -183,26 +210,31 @@ pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
     stage_records([0x140, 0, 0], stage)
 }
 
-/// The original GP104 table already includes both copy classes with their own engine sets.
+/// The ECC counter classes of GP102, GP106, GP107 and GP108 differ from stock on purpose. NVML
+/// takes them from the class list, and the allocator has no 0xa0e0, 0xa0e1 or 0xc0e1. It has the
+/// GV100 pair 0xc3e0/0xc3e1 with its counter controls, so these chips list that pair instead (SD-117).
+const fn listed_ecc_class(class: u32) -> Option<u32> {
+    match class {
+        0xa0e0 => Some(0xc3e0),
+        0xa0e1 => Some(0xc3e1),
+        0xc0e1 => None,
+        other => Some(other),
+    }
+}
+
+/// The GP10x table holds the chip's own classes; every other chip translates the GV100 table.
 pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    let gp104 = matches!(arch, [0x130, 4, _]);
-    let base = stage_records(arch, stage).filter_map(move |(class, engine)| {
-        let mapped = if gp104 {
+    let own_table = is_gp10x(arch);
+    stage_records(arch, stage).filter_map(move |(class, engine)| {
+        let mapped = if own_table && arch[1] != 4 {
+            listed_ecc_class(class)?
+        } else if own_table {
             class
         } else {
             map_class_for_arch(arch, class)?
         };
         Some((mapped, engine))
-    });
-    let extra_c0b5 = (arch[0] == 0x130 && arch[1] != 0 && !gp104)
-        .then(move || {
-            records(stage)
-                .filter(|(class, _)| *class == 0xc3b5)
-                .map(|(_, engine)| (0xc0b5, engine))
-        })
-        .into_iter()
-        .flatten();
-    base.chain(extra_c0b5)
+    })
 }
 
 /// `gpuGetClassList` `_nv030463rm` with a list buffer and every engine accepted: writes the
@@ -218,19 +250,41 @@ pub fn class_list_for_arch(
     capacity: u32,
     list: &mut [u8],
 ) -> Result<u32, NvStatus> {
+    write_class_list(records_for_arch(arch, stage), capacity, Some(list))
+}
+
+/// `_nv030463rm` for one engine descriptor; without a list it only counts.
+pub fn engine_class_list_for_arch(
+    arch: [u32; 3],
+    stage: Stage,
+    descriptor: u32,
+    capacity: u32,
+    list: Option<&mut [u8]>,
+) -> Result<u32, NvStatus> {
+    let records = records_for_arch(arch, stage).filter(move |&(_, engine)| engine == descriptor);
+    write_class_list(records, capacity, list)
+}
+
+fn write_class_list(
+    records: impl Iterator<Item = (u32, u32)>,
+    capacity: u32,
+    mut list: Option<&mut [u8]>,
+) -> Result<u32, NvStatus> {
     let mut count = 0u32;
     // The original's "previous class" starts at 0.
     let mut previous = 0u32;
     let mut overflow = false;
-    for (class, _) in records_for_arch(arch, stage) {
+    for (class, _) in records {
         if class == previous {
             continue;
         }
-        let offset = count as usize * 4;
-        if count < capacity && offset + 4 <= list.len() {
-            list[offset..offset + 4].copy_from_slice(&class.to_le_bytes());
-        } else {
-            overflow = true;
+        if let Some(list) = list.as_deref_mut() {
+            let offset = count as usize * 4;
+            if count < capacity && offset + 4 <= list.len() {
+                crate::le::idx::put_u32(list, offset, class);
+            } else {
+                overflow = true;
+            }
         }
         count += 1;
         previous = class;
@@ -603,6 +657,37 @@ mod tests {
         assert!(engines(0xc3b7).is_empty());
     }
 
+    /// The differences are those of SD-117.
+    #[test]
+    fn gm107_class_list_differs_from_stock_only_as_recorded() {
+        let fixture = include_str!("../../../../../tests/oracles/gm107-class-list.txt");
+        let mut stock: Vec<u32> = fixture
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .flat_map(str::split_whitespace)
+            .map(|word| u32::from_str_radix(word, 16).unwrap())
+            .collect();
+        assert_eq!(stock.len(), 99);
+        let mut listed: Vec<u32> = records_for_arch([0x110, 7, 0xa2], Stage::Constructed)
+            .map(|(class, _)| class)
+            .collect();
+        for list in [&mut stock, &mut listed] {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let only = |a: &[u32], b: &[u32]| -> Vec<u32> {
+            a.iter()
+                .copied()
+                .filter(|class| !b.contains(class))
+                .collect()
+        };
+        assert_eq!(only(&listed, &stock), [0xb06f, 0xc3e0, 0xc3e1]);
+        assert_eq!(
+            only(&stock, &listed),
+            [0x917a, 0x917b, 0x917e, 0x927c, 0x9470, 0x9471, 0x947d, 0xa06f, 0xa16f]
+        );
+    }
+
     #[test]
     fn gp102_advertises_dual_nvenc_instances_and_drops_nvenc2() {
         let nvenc_records = |arch: [u32; 3], stage: Stage| -> Vec<(u32, u32)> {
@@ -611,19 +696,19 @@ mod tests {
                 .collect()
         };
 
-        // GP102 exposes NVENC0 and NVENC1 (keeping legacy Pascal media class 0xc3b7 per #2156)
-        // and drops GV100's phantom NVENC2 descriptor across all stages.
+        // GP102 exposes NVENC0 and NVENC1 with the stock Pascal class 0xc2b7 and has no
+        // NVENC2 in any stage.
         assert_eq!(
             nvenc_records([0x130, 2, 0xa1], Stage::Swept(ABSENT)),
-            [(0xc3b7, 0xe97b_6c00), (0xc3b7, 0xe97b_6c01)]
+            [(0xc2b7, 0xe97b_6c00), (0xc2b7, 0xe97b_6c01)]
         );
         assert_eq!(
             nvenc_records([0x130, 2, 0xa1], Stage::Swept(PRESENT)),
-            [(0xc3b7, 0xe97b_6c00), (0xc3b7, 0xe97b_6c01)]
+            [(0xc2b7, 0xe97b_6c00), (0xc2b7, 0xe97b_6c01)]
         );
         assert_eq!(
             nvenc_records([0x130, 2, 0xa1], Stage::Constructed),
-            [(0xc3b7, 0xe97b_6c00), (0xc3b7, 0xe97b_6c01)]
+            [(0xc2b7, 0xe97b_6c00), (0xc2b7, 0xe97b_6c01)]
         );
         // GV100 retains all three Volta NVENC descriptors.
         assert_eq!(
@@ -640,7 +725,8 @@ mod tests {
         let classes: Vec<u32> = (0..count as usize)
             .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
             .collect();
-        assert!(classes.contains(&0xc3b7));
+        assert!(classes.contains(&0xc2b7));
+        assert!(!classes.contains(&0xc3b7));
     }
 
     #[test]

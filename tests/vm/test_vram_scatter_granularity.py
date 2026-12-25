@@ -1,10 +1,14 @@
 """Run the scatter probe with CPU buffers and a configurable CUDA VMM granularity."""
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -17,7 +21,8 @@ class ScatterGranularityTests(unittest.TestCase):
         cls.library_dir = directory.name
         lib = Path(directory.name) / "libcuda.so.1"
         source = Path(__file__).with_name("scatter_runtime.c")
-        subprocess.run([os.environ.get("CC", "cc"), "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+        cc = cc_cmd()
+        subprocess.run([*cc, "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
                         str(source), "-o", str(lib)], check=True)
         (lib.parent / "libcublas.so.12").symlink_to(lib.name)
 

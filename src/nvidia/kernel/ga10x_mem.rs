@@ -55,12 +55,14 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
     fn nv_rs_pci_bar1_wc_read_block(pci: *mut c_void, rel_off: u64, vals: *mut u64, count: u32) -> i32;
     fn nv_rs_pci_bar1_wc_write64(pci: *mut c_void, rel_off: u64, value: u64) -> i32;
+    #[cfg(not(test))]
     fn nv_rs_pci_bar1_wc_write64_batch(
         pci: *mut c_void,
         rel_off: u64,
         vals: *const u64,
         count: u32,
     ) -> i32;
+    #[cfg(not(test))]
     fn nv_rs_pci_bar1_wc_zero64_batch(pci: *mut c_void, rel_off: u64, count: u32) -> i32;
     fn nv_rs_pci_bar1_wc_write_words(
         pci: *mut c_void,
@@ -141,11 +143,15 @@ pub(crate) const SPARSE_PTE: u64 = 0x8;
 struct VasPageList {
     root: u64,
     pages: crate::kernel_vec::KernelVec<u64>,
+    /// Tables nothing points to any more, still allocated until the GPU's TLB has dropped them
+    /// ([`Ga10xMem::retire_detached_tables`]).
+    detached: crate::kernel_vec::KernelVec<u64>,
 }
 
 impl VasPageList {
     fn clear_and_deactivate(&mut self) {
         self.pages.clear_and_free();
+        self.detached.clear_and_free();
         self.root = 0;
     }
 }
@@ -282,6 +288,9 @@ pub(crate) struct Ga10xMem {
     pt_wc: bool,
     /// `int_floor`, or higher when only the top of the area is mapped (`fw::BAR1_PT_WINDOW`).
     pt_wc_floor: u64,
+    /// Video memory went through the BAR0 window since the last [`Self::flush_pt_writes`], which then reads it once.
+    /// False (zeroed state) until then.
+    pramin_used: core::cell::Cell<bool>,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
     /// Turing: client TLB invalidates carry `SYS_MEMBAR` and `ACK_GLOBALLY` (stock divergence SD-24). Set with the
@@ -346,6 +355,7 @@ impl PtWindow {
     }
 
     /// Contiguous 64-bit non-tearing PTE writes starting at `fb` with a single trailing WC flush.
+    #[cfg(not(test))]
     pub fn wr64_batch(&self, fb: u64, vals: &[u64]) -> bool {
         if vals.is_empty() {
             return true;
@@ -364,6 +374,7 @@ impl PtWindow {
     }
 
     /// Contiguous 64-bit non-tearing PTE clears starting at `fb` with a single trailing WC flush.
+    #[cfg(not(test))]
     pub fn zero64_batch(&self, fb: u64, count: u32) -> bool {
         if count == 0 {
             return true;
@@ -379,6 +390,7 @@ impl PtWindow {
 
     /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is
     /// unaligned or outside the area, or the read failed. A failed read is not a zero entry.
+    #[cfg(not(test))]
     pub fn rd64(&self, fb: u64) -> Option<u64> {
         let rel = self.check_range(fb, 1)?;
         let mut v = 0u64;
@@ -464,6 +476,7 @@ impl Ga10xMem {
             if entry.root == 0 {
                 entry.root = root;
                 entry.pages = pages;
+                entry.detached = crate::kernel_vec::KernelVec::new();
                 return Ok(());
             }
         }
@@ -471,7 +484,15 @@ impl Ga10xMem {
             pages.clear_and_free();
             return Err(ENOMEM);
         }
-        if self.vas_pages.push(VasPageList { root, pages }).is_none() {
+        if self
+            .vas_pages
+            .push(VasPageList {
+                root,
+                pages,
+                detached: crate::kernel_vec::KernelVec::new(),
+            })
+            .is_none()
+        {
             return Err(ENOMEM);
         }
         Ok(())
@@ -545,6 +566,14 @@ impl Ga10xMem {
     #[cfg(test)]
     pub(crate) fn test_tracked_vas_count(&self) -> usize {
         self.vas_pages.iter().filter(|e| e.root != 0).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_detached_count(&self, root: u64) -> Option<usize> {
+        self.vas_pages
+            .iter()
+            .find(|e| e.root == root)
+            .map(|e| e.detached.len())
     }
 
     #[cfg(test)]
@@ -783,6 +812,7 @@ impl Ga10xMem {
 
     /// Points the 1 MiB window at `fb` (64 KiB steps), propagating BAR0 access errors; returns the BAR0 offset of `fb`.
     fn try_window(&self, fb: u64) -> Result<u32, i32> {
+        self.pramin_used.set(true);
         let want = (fb >> 16) as u32; // TARGET (25:24) 0: video memory
         let reg = if self.v3 {
             XAL_EP_BAR0_WINDOW
@@ -884,6 +914,12 @@ impl Ga10xMem {
     /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
     /// or orders CPU stores to the coherent `ZERO_FB` system-memory pool before MMIO flushes.
     pub fn drain_bar1_wc(&self) {
+        let _ = self.try_drain_bar1_wc();
+    }
+
+    /// [`Self::drain_bar1_wc`], failing when the BAR1 read could not be made (`nv_rs_pci_bar1_wc_read64`'s error, e.g.
+    /// `-ENODEV` once the GPU is gone).
+    pub fn try_drain_bar1_wc(&self) -> Result<(), i32> {
         if self.zero_fb {
             // Match the ARM64 DMA adapter's full-system mb() before MMIO.
             #[cfg(target_arch = "aarch64")]
@@ -893,12 +929,16 @@ impl Ga10xMem {
             }
             #[cfg(not(target_arch = "aarch64"))]
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            return;
+            return Ok(());
         }
         if self.pt_wc {
             let mut dummy = 0u64;
-            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+            let rc = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+            if rc != 0 {
+                return Err(rc);
+            }
         }
+        Ok(())
     }
 
     /// Drains any posted BAR1 WC page-table writes and pulses the direct-MMIO sysmembar flush
@@ -932,6 +972,25 @@ impl Ga10xMem {
             }
             fw::SysmembarFlush::GspControl => Err(-95), // -EOPNOTSUPP
         }
+    }
+
+    /// Makes the page-table writes made so far reach the GPU before a TLB invalidate, as stock
+    /// `kbusFlush_HAL(BUS_FLUSH_VIDEO_MEMORY | BUS_FLUSH_SYSTEM_MEMORY)` does after a page-table update
+    /// (`dmaUpdateVASpace_GF100`, `_gvaspaceInternalFree`): `kbusFlushSingle_GV100`, the same in 580.178.04 and
+    /// 620.85.02 on every chip from Turing on but Tegra, is a full fence and one read through the aperture the writes
+    /// went through (`MEM_RD32(pReadToFlush)` through BAR2 there, `bReadCpuPointerToFlush`; the BAR1 window here), and a
+    /// read of `NV_PRAMIN` for writes through the BAR0 window (`BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW`). It writes no
+    /// `NV_UFLUSH_FB_FLUSH`: stock does not for page tables, and each read over Thunderbolt costs about 3 us. Used on
+    /// Turing, Ampere and Ada only ([`crate::ga10x::Ga10xGpu::flush_pt_writes`]).
+    ///
+    /// A read that fails (a removed GPU) fails the flush, and the `NV_PRAMIN` read stays owed to the next flush.
+    pub fn flush_pt_writes(&self) -> Result<(), i32> {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if self.pramin_used.get() {
+            self.regs.try_rd(PRAMIN)?;
+            self.pramin_used.set(false);
+        }
+        self.try_drain_bar1_wc()
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -1551,6 +1610,7 @@ impl Ga10xMem {
 
     /// Every lent chunk's token, in use or not, emptying the slots: at teardown, when the lender takes back all
     /// of this GPU's chunks at once.
+    #[cfg(test)]
     pub fn spill_take_all(&mut self) -> [u64; SPILL_SLOTS] {
         let mut out = [0u64; SPILL_SLOTS];
         for (o, c) in out.iter_mut().zip(self.spill.iter_mut()) {
@@ -2460,6 +2520,65 @@ impl Ga10xMem {
         Ok(page)
     }
 
+    /// Whether `page` is one of the tables in `root`'s list.
+    fn vas_page_tracked(&self, root: u64, page: u64) -> bool {
+        self.vas_pages
+            .iter()
+            .any(|e| root != 0 && e.root == root && e.pages.iter().any(|&p| p == page))
+    }
+
+    /// Room in `root`'s detached tables for `n` more, so that [`Self::detach_vas_page`] cannot fail. `false` when
+    /// `root` has no list or the room cannot be had.
+    fn reserve_detached(&mut self, root: u64, n: usize) -> bool {
+        self.vas_pages
+            .iter_mut()
+            .find(|e| root != 0 && e.root == root)
+            .is_some_and(|e| e.detached.reserve(n))
+    }
+
+    /// Moves the table `page`, which nothing points to any more, from `root`'s list to its detached tables: it stays
+    /// allocated until [`Self::retire_detached_tables`]. `false`, with nothing changed, when it is not in that list or
+    /// there is no room (see [`Self::reserve_detached`]).
+    #[inline(never)]
+    fn detach_vas_page(&mut self, root: u64, page: u64) -> bool {
+        let Some(entry) = self.vas_pages.iter_mut().find(|e| root != 0 && e.root == root) else {
+            return false;
+        };
+        let Some(i) = entry.pages.iter().rposition(|&p| p == page) else {
+            return false;
+        };
+        if !entry.detached.reserve(1) {
+            return false;
+        }
+        let pages = entry.pages.as_mut_slice();
+        pages[i] = pages[pages.len() - 1];
+        entry.pages.pop();
+        let _ = entry.detached.push(page);
+        true
+    }
+
+    /// Settles the tables [`Self::unsparsify_range`], [`Self::unmap4k_range_opt`] or [`Self::sparsify_range`]
+    /// detached from `root`, after its caller flushed FB and invalidated the TLB (`invalidated`: both succeeded). Then
+    /// every detached table of `root` is freed: the invalidation also drops any reference an earlier failed one left.
+    /// `root` 0, as for the invalidation, stands for every VA space.
+    /// Otherwise the GPU may still hold their addresses, so they stay detached until a later call here that follows a
+    /// successful invalidation (a sparse reservation or free, an unmap, also of a context buffer, or any DMA map or
+    /// unmap through `sync_dma_vas`), or until the VA space is freed (`vas_release`).
+    #[inline(never)]
+    pub fn retire_detached_tables(&mut self, root: u64, invalidated: bool) {
+        if !invalidated {
+            return;
+        }
+        for idx in 0..self.vas_pages.len() {
+            if root != 0 && self.vas_pages.as_slice()[idx].root != root {
+                continue;
+            }
+            while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
+                self.free(page, 0x1000);
+            }
+        }
+    }
+
     /// A zeroed table for `root`, recorded in its list. It comes from [`Self::pt_window`] while that has a free page,
     /// else from the rest of the area: on a card whose BAR1 does not reach the area, a table outside the window is
     /// read and written through the BAR0 window, which costs several register accesses for each entry.
@@ -2486,18 +2605,23 @@ impl Ga10xMem {
         let Some(idx) = self.vas_pages.iter().position(|e| e.root == root) else {
             return false;
         };
-        let mut pages = {
+        let (mut pages, mut detached) = {
             let slot = &mut self.vas_pages.as_mut_slice()[idx];
             slot.root = 0;
-            core::mem::replace(&mut slot.pages, crate::kernel_vec::KernelVec::new())
+            (
+                core::mem::replace(&mut slot.pages, crate::kernel_vec::KernelVec::new()),
+                core::mem::replace(&mut slot.detached, crate::kernel_vec::KernelVec::new()),
+            )
         };
-        for i in (0..pages.len()).rev() {
-            let pa = pages.as_slice()[i];
-            if pa >= self.int_floor && pa < self.int_top {
-                self.free(pa, 0x1000);
+        for list in [&mut pages, &mut detached] {
+            for i in (0..list.len()).rev() {
+                let pa = list.as_slice()[i];
+                if pa >= self.int_floor && pa < self.int_top {
+                    self.free(pa, 0x1000);
+                }
             }
+            list.clear_and_free();
         }
-        pages.clear_and_free();
         if self.vas_pages.iter().all(|e| e.root == 0) {
             self.vas_pages.clear();
         }
@@ -2534,6 +2658,13 @@ impl Ga10xMem {
     #[inline(never)]
     fn pde_child(&mut self, root: u64, table: u64, off: u64, child_is_pd0: bool) -> Option<u64> {
         let e = self.rd64(table + off);
+        self.pde_child_seen(root, table, off, e, child_is_pd0)
+    }
+
+    /// [`Self::pde_child`] for the entry `e` the caller has just read at `table + off` (and not written since): each
+    /// read through the BAR1 window is an uncached round trip over the bus, about 3 us over Thunderbolt (#2506).
+    #[inline(never)]
+    fn pde_child_seen(&mut self, root: u64, table: u64, off: u64, e: u64, child_is_pd0: bool) -> Option<u64> {
         if (e >> 1) & 3 != 0 {
             return Some(((e >> 8) & ((1 << 46) - 1)) << 12);
         }
@@ -2589,18 +2720,31 @@ impl Ga10xMem {
     /// Walks PD3 -> PD2 -> PD1 -> PD0 for `va`, creating missing directories, and returns PD0 PA.
     #[inline(never)]
     fn ensure_pd0(&mut self, root: u64, va: u64) -> Result<u64, i32> {
-        let key = va >> 29;
-        let slot = Self::pd0_slot(root, key);
-        let (c_root, c_key, c_pd0) = self.pd0_cache[slot];
-        if c_pd0 != 0 && c_root == root && c_key == key {
-            return Ok(c_pd0);
+        if let Some(pd0) = self.cached_pd0(root, va) {
+            return Ok(pd0);
         }
         let pd1 = self.ensure_pd1(root, va)?;
         let pd0 = self
             .pde_child(root, pd1, ((va >> 29) & 0x1ff) * 8, true)
             .ok_or(ENOMEM)?;
-        self.pd0_cache[slot] = (root, key, pd0);
+        self.remember_pd0(root, va, pd0);
         Ok(pd0)
+    }
+
+    /// Caches `pd0` as the PD0 table of `va`'s region in `root`, which the region's 512 MiB entry points to.
+    #[inline(always)]
+    fn remember_pd0(&mut self, root: u64, va: u64, pd0: u64) {
+        self.pd0_cache[Self::pd0_slot(root, va >> 29)] = (root, va >> 29, pd0);
+    }
+
+    /// The PD0 table of `va`'s 512 MiB region in `root` when [`Self::pd0_cache`] holds it: the region's PD1 entry is a
+    /// directory pointing to it, as every write that changes that entry drops the cached slot
+    /// ([`Self::invalidate_pd0_cache_va`], [`Self::invalidate_pd0_cache_root`]).
+    #[inline(always)]
+    fn cached_pd0(&self, root: u64, va: u64) -> Option<u64> {
+        let key = va >> 29;
+        let (c_root, c_key, c_pd0) = self.pd0_cache[Self::pd0_slot(root, key)];
+        (c_pd0 != 0 && c_root == root && c_key == key).then_some(c_pd0)
     }
 
     /// Walks PD3 -> PD2 -> PD1 for `va` without allocating; returns `None` if absent.
@@ -2621,11 +2765,8 @@ impl Ga10xMem {
     /// Walks PD3 -> PD2 -> PD1 -> PD0 for `va` without allocating; returns `None` if absent.
     #[inline(never)]
     fn find_pd0(&self, root: u64, va: u64) -> Option<u64> {
-        let key = va >> 29;
-        let slot = Self::pd0_slot(root, key);
-        let (c_root, c_key, c_pd0) = self.pd0_cache[slot];
-        if c_pd0 != 0 && c_root == root && c_key == key {
-            return Some(c_pd0);
+        if let Some(pd0) = self.cached_pd0(root, va) {
+            return Some(pd0);
         }
         let pd1 = self.find_pd1(root, va)?;
         let e = self.rd64(pd1 + ((va >> 29) & 0x1ff) * 8);
@@ -2699,16 +2840,33 @@ impl Ga10xMem {
         if (low & 1) != 0 {
             return self.demote_2m_to_4k(root, pd0, slot_off);
         }
+        let high = self.rd64(pd0 + slot_off + 8);
+        self.prepare_small_pt_seen(root, pd0, cur_va, pt_idx, chunk, (low, high))
+    }
+
+    /// [`Self::prepare_small_pt_with_pd0`] for a slot that holds no 2 MiB page, whose two PD0 words (`low`, `high`)
+    /// the caller has just read and not written since.
+    #[inline(never)]
+    fn prepare_small_pt_seen(
+        &mut self,
+        root: u64,
+        pd0: u64,
+        cur_va: u64,
+        pt_idx: u64,
+        chunk: u64,
+        (low, high): (u64, u64),
+    ) -> Result<u64, i32> {
+        let slot_off = ((cur_va >> 21) & 0xff) * 16;
         if low == SPARSE_PDE {
             let small_pt = self
-                .pde_child(root, pd0, slot_off + 8, false)
+                .pde_child_seen(root, pd0, slot_off + 8, high, false)
                 .ok_or(ENOMEM)?;
             self.fill_ptes(small_pt, 0, 512, SPARSE_PTE);
             self.wr64(pd0 + slot_off, 0);
             return Ok(small_pt);
         }
         let small_pt = self
-            .pde_child(root, pd0, slot_off + 8, false)
+            .pde_child_seen(root, pd0, slot_off + 8, high, false)
             .ok_or(ENOMEM)?;
         if (low >> 1) & 3 != 0 {
             let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
@@ -2998,9 +3156,13 @@ impl Ga10xMem {
             } else {
                 slot_rem
             };
-            let small_pt = self
-                .prepare_small_pt_with_pd0(root, pd0, cur_va, pt_idx, chunk)
-                .map_err(|e| (e, done))?;
+            // `low` and `high` are as read above: neither fast path wrote the slot.
+            let small_pt = if (low & 1) != 0 {
+                self.prepare_small_pt_with_pd0(root, pd0, cur_va, pt_idx, chunk)
+            } else {
+                self.prepare_small_pt_seen(root, pd0, cur_va, pt_idx, chunk, (low, high))
+            }
+            .map_err(|e| (e, done))?;
             self.write_vram_ptes(small_pt, pt_idx, cur_pa, 0x1000, flags, chunk)
                 .map_err(|e| (e, done))?;
             done += chunk;
@@ -3110,7 +3272,18 @@ impl Ga10xMem {
         }
         let mut slots = Pd0Slots::new();
         let mut last_slot = u64::MAX;
+        // The PD0 table under a region the range covers whole, and its 512 MiB entry, while every slot so far was
+        // empty or sparse: at the region's end the entry goes sparse and the table, when it is `root`'s, is detached
+        // (freed once the caller has invalidated the TLB, `retire_detached_tables`). Stock would have released the
+        // table when it was emptied (`_mmuWalkPdeRelease`) and written the 512 MiB entry alone; stock divergence
+        // SD-108.
+        let mut empty_pd0: Option<(u64, u64)> = None;
         while rem > 0 {
+            if (cur_va & 0x1fff_ffff) == 0
+                && let Some((entry, pd0)) = empty_pd0.take()
+            {
+                self.release_pd0(root, entry, cur_va - 0x2000_0000, pd0, SPARSE_PDE);
+            }
             // A slot visited again was written by the visit before.
             if cur_va >> 21 == last_slot {
                 slots.forget();
@@ -3131,6 +3304,7 @@ impl Ga10xMem {
                     rem -= 0x2000_0000;
                     continue;
                 }
+                empty_pd0 = self.pde_target(e).map(|t| (pd1 + idx * 8, t));
             }
 
             // Fast path 2: 2 MiB aligned PD0 sparse DUAL_PDE entry.
@@ -3151,6 +3325,7 @@ impl Ga10xMem {
                     continue;
                 }
             }
+            empty_pd0 = None;
 
             let pt_idx = (cur_va >> 12) & 0x1ff;
             let slot_pages = (rem >> 12).min(512 - pt_idx);
@@ -3191,11 +3366,16 @@ impl Ga10xMem {
             } else {
                 slot_pages
             };
-            let small_pt = self.prepare_small_pt(root, cur_va, pt_idx, chunk)?;
+            // `low` and `high` are as read above: this visit has not written the slot yet.
+            let small_pt = self.prepare_small_pt_seen(root, pd0, cur_va, pt_idx, chunk, (low, high))?;
             self.fill_ptes(small_pt, pt_idx, chunk, SPARSE_PTE);
             let step = chunk << 12;
             cur_va += step;
             rem -= step;
+        }
+        // the range ended with the region
+        if let Some((entry, pd0)) = empty_pd0 {
+            self.release_pd0(root, entry, cur_va - 0x2000_0000, pd0, SPARSE_PDE);
         }
         Ok(())
     }
@@ -3222,30 +3402,59 @@ impl Ga10xMem {
         while rem > 0 {
             slots.forget();
             let region = rem.min(0x2000_0000 - (cur_va & 0x1fff_ffff));
-            let Some(pd1) = self.find_pd1(root, cur_va) else {
-                cur_va += region;
-                rem -= region;
-                continue;
+            // Part of a region whose PD0 table `pd0_cache` holds: the 512 MiB entry points to that table and only a
+            // whole region is released, so neither the walk to the entry nor the entry is read (three reads).
+            let cached = if region < 0x2000_0000 {
+                self.cached_pd0(root, cur_va)
+            } else {
+                None
             };
-            let pd1_idx = (cur_va >> 29) & 0x1ff;
-            let pd1_e = self.rd64(pd1 + pd1_idx * 8);
-            if pd1_e == 0 {
-                cur_va += region;
-                rem -= region;
-                continue;
-            }
-            let pd0 = if pd1_e == SPARSE_PDE {
-                if region == 0x2000_0000 {
-                    self.wr64(pd1 + pd1_idx * 8, 0);
-                    self.invalidate_pd0_cache_va(root, cur_va);
+            let (pd0, release_at) = if let Some(table) = cached {
+                (Some(table), None)
+            } else {
+                let Some(pd1) = self.find_pd1(root, cur_va) else {
+                    cur_va += region;
+                    rem -= region;
+                    continue;
+                };
+                let pd1_idx = (cur_va >> 29) & 0x1ff;
+                let pd1_e = self.rd64(pd1 + pd1_idx * 8);
+                if pd1_e == 0 {
                     cur_va += region;
                     rem -= region;
                     continue;
                 }
-                Some(self.ensure_pd0(root, cur_va)?)
-            } else {
-                self.pde_target(pd1_e)
+                let pd0 = if pd1_e == SPARSE_PDE {
+                    if region == 0x2000_0000 {
+                        self.wr64(pd1 + pd1_idx * 8, 0);
+                        self.invalidate_pd0_cache_va(root, cur_va);
+                        cur_va += region;
+                        rem -= region;
+                        continue;
+                    }
+                    Some(self.ensure_pd0(root, cur_va)?)
+                } else {
+                    let pd0 = self.pde_target(pd1_e);
+                    // the walk below looks the table up again (`find_pd0`), as the next free in the region does
+                    if let Some(table) = pd0
+                        && region < 0x2000_0000
+                    {
+                        self.remember_pd0(root, cur_va, table);
+                    }
+                    pd0
+                };
+                // A whole region under a PD0 table of `root`'s is left with nothing in it: its tables are detached
+                // (freed once the caller has invalidated the TLB, `retire_detached_tables`) and the 512 MiB entry
+                // cleared, so the next reservation over it is one write (stock releases a table that holds nothing,
+                // `_mmuWalkPdeRelease`; stock divergence SD-108).
+                let release = region == 0x2000_0000
+                    && pd1_e != SPARSE_PDE
+                    && pd0.is_some_and(|t| self.vas_page_tracked(root, t));
+                (pd0, release.then_some(pd1 + pd1_idx * 8))
             };
+            let release = release_at.is_some();
+            let mut all_released = true;
+            let region_start = cur_va;
             let region_end = cur_va + region;
             while cur_va < region_end {
                 let step = (region_end - cur_va).min(0x20_0000 - (cur_va & 0x1f_ffff));
@@ -3255,12 +3464,63 @@ impl Ga10xMem {
                     let (low, high) = slots.get(self, pd0, idx, ahead);
                     (pd0 + idx * 16, low, high)
                 });
-                self.unsparsify_slot(root, slot, cur_va, step)?;
+                let released = release && slot.is_some_and(|(entry, low, high)| self.release_slot(root, entry, low, high));
+                if !released {
+                    all_released = false;
+                    self.unsparsify_slot(root, slot, cur_va, step)?;
+                }
                 cur_va += step;
                 rem -= step;
             }
+            if let Some(entry) = release_at
+                && all_released
+                && let Some(table) = pd0
+            {
+                self.release_pd0(root, entry, region_start, table, 0);
+            }
         }
         Ok(())
+    }
+
+    /// Writes `fill` (0 or [`SPARSE_PDE`]) to the 512 MiB entry at `pd1_entry`, which points to `pd0`, the PD0 table
+    /// of the region at `va`, and detaches `pd0` ([`Self::detach_vas_page`]). The caller has seen to it that no slot of
+    /// `pd0` holds anything `fill` does not stand for. `false`, with nothing changed, when `pd0` is not a table of
+    /// `root`'s or there is no room to detach it.
+    #[inline(never)]
+    fn release_pd0(&mut self, root: u64, pd1_entry: u64, va: u64, pd0: u64, fill: u64) -> bool {
+        if !self.vas_page_tracked(root, pd0) || !self.reserve_detached(root, 1) {
+            return false;
+        }
+        self.wr64(pd1_entry, fill);
+        self.invalidate_pd0_cache_va(root, va);
+        self.detach_vas_page(root, pd0)
+    }
+
+    /// Clears the PD0 entry at `entry` (words `low`, `high`) of a whole 2 MiB slot being freed, and detaches the page
+    /// tables it points to ([`Self::detach_vas_page`]). `false`, with nothing changed, when one of them is not a table of
+    /// `root`'s or there is no room to detach them.
+    #[inline(never)]
+    fn release_slot(&mut self, root: u64, entry: u64, low: u64, high: u64) -> bool {
+        // a 2 MiB page or a sparse entry points to no table
+        let big = self.pde_target(low);
+        let small = self.pde_target(high);
+        if big.is_some_and(|t| !self.vas_page_tracked(root, t))
+            || small.is_some_and(|t| !self.vas_page_tracked(root, t))
+            || !self.reserve_detached(root, usize::from(big.is_some()) + usize::from(small.is_some()))
+        {
+            return false;
+        }
+        if low != 0 {
+            self.wr64(entry, 0);
+        }
+        if high != 0 {
+            self.wr64(entry + 8, 0);
+        }
+        // a table is zeroed again when it is next allocated
+        for t in [big, small].into_iter().flatten() {
+            self.detach_vas_page(root, t);
+        }
+        true
     }
 
     /// [`Self::unsparsify_range`] for `[va, va + len)` inside one 2 MiB slot: `slot` is its PD0 entry's address and its
@@ -3273,37 +3533,54 @@ impl Ga10xMem {
                     self.wr64(entry, 0);
                 } else {
                     let pt_idx = (va >> 12) & 0x1ff;
-                    let small_pt = self.prepare_small_pt(root, va, pt_idx, len >> 12)?;
+                    let pd0 = entry - ((va >> 21) & 0xff) * 16;
+                    let small_pt = self.prepare_small_pt_seen(root, pd0, va, pt_idx, len >> 12, (low, high))?;
                     self.zero_ptes(small_pt, pt_idx, len >> 12);
                 }
                 return Ok(());
             }
         }
-        self.unmap4k_range_opt(root, va, len >> 12, false)
+        self.unmap4k_range_seen(root, va, len >> 12, false, slot)
     }
 
     /// Splits the 2 MiB leaf or 64 KiB entry that `end`, the end of an MMU v2 range to unmap, cuts through. The
     /// translations stay the same. `keep_sparse`: a sparse 64 KiB entry stays whole.
+    /// `seen`: a slot's PD0 entry address and words the caller has read and not written since. Returns the PD0 entry
+    /// address of the end's slot when it wrote that slot, and when it did not, what it read of it ([`EndSlotWords`]).
     #[inline(never)]
-    fn split_unmap_end(&mut self, root: u64, end: u64, keep_sparse: bool) -> Result<(), i32> {
+    fn split_unmap_end(
+        &mut self,
+        root: u64,
+        end: u64,
+        keep_sparse: bool,
+        seen: Option<(u64, u64, u64)>,
+    ) -> Result<(Option<u64>, Option<EndSlotWords>), i32> {
         let pt_idx = (end >> 12) & 0x1ff;
         if pt_idx == 0 {
-            return Ok(());
+            return Ok((None, None));
         }
         let Some(pd0) = self.find_pd0(root, end) else {
-            return Ok(());
+            return Ok((None, None));
         };
-        let low = self.rd64(pd0 + ((end >> 21) & 0xff) * 16);
+        let entry = pd0 + ((end >> 21) & 0xff) * 16;
+        let low = match seen {
+            Some((at, low, _)) if at == entry => low,
+            _ => self.rd64(entry),
+        };
         let mut cut = (low & 1) != 0;
+        let mut big = None;
         if !cut && (low >> 1) & 3 != 0 && pt_idx & 0xf != 0 {
             let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
-            let entry = self.rd64(big_pt + (pt_idx >> 4) * 8);
-            cut = (entry & 1) != 0 || (entry == SPARSE_PTE && !keep_sparse);
+            let at = big_pt + (pt_idx >> 4) * 8;
+            let value = self.rd64(at);
+            big = Some((at, value));
+            cut = (value & 1) != 0 || (value == SPARSE_PTE && !keep_sparse);
         }
         if cut {
             self.prepare_small_pt_with_pd0(root, pd0, end, pt_idx, 1)?;
+            return Ok((Some(entry), None));
         }
-        Ok(())
+        Ok((None, Some(EndSlotWords { entry, low, big })))
     }
 
     /// Clears `pages_n` 4 KiB-equivalent VA pages starting at `va` across 2 MiB leaf PTEs,
@@ -3320,6 +3597,22 @@ impl Ga10xMem {
         va: u64,
         pages_n: u64,
         restore_sparse: bool,
+    ) -> Result<(), i32> {
+        self.unmap4k_range_seen(root, va, pages_n, restore_sparse, None)
+    }
+
+    /// [`Self::unmap4k_range_opt`], given in `seen` the PD0 entry address and the two words of a slot (the range's
+    /// first) the caller has read and not written since. Each slot is visited once, the end's last, and a visit writes
+    /// only its own slot, so what was read of the first slot, and of the end's slot by [`Self::split_unmap_end`] when
+    /// it wrote nothing there, is current when the walk reaches it: those words are not read again (#2506).
+    #[inline(never)]
+    fn unmap4k_range_seen(
+        &mut self,
+        root: u64,
+        va: u64,
+        pages_n: u64,
+        restore_sparse: bool,
+        seen: Option<(u64, u64, u64)>,
     ) -> Result<(), i32> {
         // An empty range has no end to split at.
         if pages_n == 0 {
@@ -3339,11 +3632,19 @@ impl Ga10xMem {
             return fw::v3_set_4k(&mut v3t, root, va, pages_n, false, |_, _| fill)
                 .map_err(|_| ENOMEM);
         }
-        self.split_unmap_end(root, end, restore_sparse)?;
+        let (cut_at, end_words) = self.split_unmap_end(root, end, restore_sparse, seen)?;
+        // A cut wrote the end's slot: what the caller read of that slot is stale.
+        let seen = seen.filter(|&(at, ..)| cut_at != Some(at));
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
         let mut cached_pd0: Option<u64> = None;
+        // The tables an unmap leaves with nothing in them are detached (freed once the caller has invalidated the
+        // TLB, `retire_detached_tables`) as far as the unmap itself shows them empty: those of a 2 MiB slot it covers
+        // whole, and the PD0 table of a 512 MiB region it covers whole when every slot ends up empty. Stock releases
+        // every table whose counts reach zero (`_mmuWalkPdeRelease`); stock divergence SD-108.
+        let mut pd0_tracked = false;
+        let mut empty_region: Option<u64> = None;
         while done < pages_n {
             let cur_va = va + (done << 12);
             let pt_idx = (cur_va >> 12) & 0x1ff;
@@ -3355,12 +3656,26 @@ impl Ga10xMem {
                 let p = self.find_pd0(root, cur_va);
                 cached_pd0_key = pd0_key;
                 cached_pd0 = p;
+                pd0_tracked = !restore_sparse && p.is_some_and(|t| self.vas_page_tracked(root, t));
                 p
             };
+            if cur_va & 0x1fff_ffff == 0 {
+                empty_region = pd0_opt.filter(|_| pd0_tracked);
+            }
+            let mut slot_empty = false;
             if let Some(pd0) = pd0_opt {
                 let slot_off = ((cur_va >> 21) & 0xff) * 16;
-                let low = self.rd64(pd0 + slot_off);
-                let high = self.rd64(pd0 + slot_off + 8);
+                let at = pd0 + slot_off;
+                let seen_here = seen.filter(|s| s.0 == at);
+                let low = match (seen_here, end_words) {
+                    (Some((_, low, _)), _) => low,
+                    (None, Some(w)) if w.entry == at => w.low,
+                    _ => self.rd64(at),
+                };
+                let high = match seen_here {
+                    Some((_, _, high)) => high,
+                    None => self.rd64(at + 8),
+                };
                 if (low & 1) != 0 {
                     if pt_idx == 0 && chunk == 512 {
                         self.wr64(pd0 + slot_off, fill_val);
@@ -3382,7 +3697,10 @@ impl Ga10xMem {
                             if u_start == b_start && u_end == b_end {
                                 self.wr64(big_pt + bi * 8, if high == 0 { fill_val } else { 0 });
                             } else {
-                                let entry = self.rd64(big_pt + bi * 8);
+                                let entry = match end_words.and_then(|w| w.big) {
+                                    Some((at, value)) if at == big_pt + bi * 8 => value,
+                                    _ => self.rd64(big_pt + bi * 8),
+                                };
                                 if (entry & 1) != 0 {
                                     let small_pt = self
                                         .pde_child(root, pd0, slot_off + 8, false)
@@ -3414,8 +3732,31 @@ impl Ga10xMem {
                         self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
                     }
                 }
+                // A whole slot written invalid: every entry of its tables is 0 now. A sparse slot stays sparse.
+                if pd0_tracked && pt_idx == 0 && chunk == 512 {
+                    slot_empty = if (low & 1) != 0 {
+                        high == 0
+                    } else {
+                        low != SPARSE_PDE
+                            && ((low == 0 && high == 0) || self.release_slot(root, pd0 + slot_off, low, high))
+                    };
+                }
+            }
+            if !slot_empty {
+                empty_region = None;
             }
             done += chunk;
+            if let Some(pd0) = empty_region
+                && (cur_va + (chunk << 12)) & 0x1fff_ffff == 0
+            {
+                empty_region = None;
+                if let Some(pd1) = self.find_pd1(root, cur_va) {
+                    let entry = pd1 + ((cur_va >> 29) & 0x1ff) * 8;
+                    if self.pde_target(self.rd64(entry)) == Some(pd0) {
+                        self.release_pd0(root, entry, cur_va & !0x1fff_ffff, pd0, 0);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -3512,6 +3853,15 @@ impl Pd0Slots {
         // SAFETY: `slot` is in `[first, first + n)`, so `i + 1 < 2 * n`, and `rd64_block` wrote `words[..2 * n]`.
         unsafe { (self.words[i].assume_init(), self.words[i + 1].assume_init()) }
     }
+}
+
+/// What [`Ga10xMem::split_unmap_end`] read of the 2 MiB slot an unmap's end cuts through and left unwritten: the slot's
+/// PD0 entry address, its low word, and the 64 KiB entry it read there (address, value).
+#[derive(Clone, Copy)]
+struct EndSlotWords {
+    entry: u64,
+    low: u64,
+    big: Option<(u64, u64)>,
 }
 
 struct V3RootTables<'a> {
@@ -3740,6 +4090,8 @@ mod tests {
     unsafe extern "C" {
         /// The kernel-unit fixture's register window on or off (`tests/kernel-unit`).
         fn fixture_gsp_regs(on: bool);
+        /// Whether the fixture's register at `offset` was read or written since the window was last switched on.
+        fn fixture_gsp_reg_touched(offset: u64) -> bool;
     }
 
     /// A 64 KiB area at 16 MiB (16 pages, one bitmap word, 8 KiB headroom) with nothing lent.
@@ -4062,6 +4414,436 @@ mod tests {
     }
 
     #[test]
+    fn unsparsify_range_frees_the_tables_of_a_whole_region_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        // A page in slot 0 that was unmapped again and a page still mapped in slot 7 leave a PD0 table and two
+        // Small-PTs, so the reservation over the whole 512 MiB region goes slot by slot.
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + 0x5000, 0x2000_0000, false).unwrap();
+        mem.map4k(root, base + (7 << 21), 0x2000_1000, false).unwrap();
+        mem.unmap4k_range(root, base + 0x5000, 1).unwrap();
+        let pd1 = mem.find_pd1(root, base).unwrap();
+        let pd1_off = ((base >> 29) & 0x1ff) * 8;
+        let pd0 = mem.pde_target(mem.rd64(pd1 + pd1_off)).unwrap();
+        let tables = mem.test_vas_page_count(root).unwrap();
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.test_vas_page_count(root), Some(tables));
+        let used = mem.int_used;
+
+        // Freeing it detaches the PD0 table and both Small-PTs and clears the 512 MiB entry; the tables stay allocated
+        // until the TLB has dropped them.
+        mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(pd1 + pd1_off), 0);
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 3));
+        assert_eq!(mem.test_detached_count(root), Some(3));
+        assert_eq!(mem.int_used, used);
+        assert!(!mem.vas_page_tracked(root, pd0));
+        mem.retire_detached_tables(root, true);
+        assert_eq!(mem.test_detached_count(root), Some(0));
+        assert_eq!(mem.int_used, used - 3 * 0x1000);
+        assert_eq!(mem.find_pd0(root, base), None);
+        for va in [base + 0x5000, base + (7 << 21), base + 0x1fff_f000] {
+            assert_eq!(mem.probe4k(root, va).1, 0, "{va:#x}");
+        }
+
+        // The next reservation over the region is the 512 MiB entry alone.
+        test_reset_pt_counters();
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(pd1 + pd1_off), SPARSE_PDE);
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 3));
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn retire_detached_tables_waits_for_an_invalidation_that_succeeds_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + 0x5000, 0x2000_0000, false).unwrap();
+        mem.unmap4k_range(root, base + 0x5000, 1).unwrap();
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        let tables = mem.test_vas_page_count(root).unwrap();
+        let used = mem.int_used;
+        mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.test_detached_count(root), Some(2));
+
+        // A failed invalidation keeps them detached and allocated; a later one that succeeds frees them.
+        mem.retire_detached_tables(root, false);
+        assert_eq!(mem.test_detached_count(root), Some(2));
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 2));
+        assert_eq!(mem.int_used, used);
+        mem.retire_detached_tables(root, true);
+        assert_eq!(mem.test_detached_count(root), Some(0));
+        assert_eq!(mem.int_used, used - 2 * 0x1000);
+
+        // Tables still detached when the VA space goes are freed with it: the next region's PD0 table and Small-PT.
+        let next = base + 0x2000_0000;
+        mem.map4k(root, next + 0x5000, 0x2000_0000, false).unwrap();
+        mem.unmap4k_range(root, next + 0x5000, 1).unwrap();
+        mem.sparsify_range(root, next, 0x2000_0000).unwrap();
+        mem.unsparsify_range(root, next, 0x2000_0000).unwrap();
+        assert_eq!(mem.test_detached_count(root), Some(2));
+        let before = mem.int_used;
+        let all = mem.test_vas_page_count(root).unwrap() + 2;
+        assert!(mem.free_tracked_vas_pages(root));
+        assert_eq!(mem.int_used, before - all as u64 * 0x1000);
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn unsparsify_range_keeps_a_table_it_does_not_track_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        // The PD1 table exists (a page in the next region), and the region's PD0 table is a page outside `root`'s list.
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + 0x2000_0000, 0x2000_0000, false).unwrap();
+        let pd1 = mem.find_pd1(root, base).unwrap();
+        let pd1_off = ((base >> 29) & 0x1ff) * 8;
+        let foreign = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.wr64(pd1 + pd1_off, pde_vid(foreign));
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(foreign), SPARSE_PDE);
+        let tables = mem.test_vas_page_count(root).unwrap();
+
+        // Its slots are cleared, and the table and the entry pointing to it stay.
+        mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(pd1 + pd1_off), pde_vid(foreign));
+        for i in 0..256u64 {
+            assert_eq!((mem.rd64(foreign + i * 16), mem.rd64(foreign + i * 16 + 8)), (0, 0), "slot {i}");
+        }
+        assert_eq!(mem.test_vas_page_count(root), Some(tables));
+        mem.free(foreign, 0x1000);
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn unsparsify_range_keeps_a_region_with_a_foreign_page_table_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        // Slot 0 has a Small-PT of `root`'s; slot 3 points to a page table outside `root`'s list.
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + 0x5000, 0x2000_0000, false).unwrap();
+        let pd1 = mem.find_pd1(root, base).unwrap();
+        let pd1_off = ((base >> 29) & 0x1ff) * 8;
+        let pd0_e = mem.rd64(pd1 + pd1_off);
+        let pd0 = mem.pde_target(pd0_e).unwrap();
+        let foreign = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.wr64(pd0 + 3 * 16 + 8, pde_vid(foreign));
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        let tables = mem.test_vas_page_count(root).unwrap();
+
+        // Slot 0's Small-PT is freed; slot 3 keeps its table, so the PD0 table and the 512 MiB entry stay.
+        mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(pd1 + pd1_off), pd0_e);
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 1));
+        assert_eq!((mem.rd64(pd0), mem.rd64(pd0 + 8)), (0, 0), "slot 0");
+        assert_eq!(mem.rd64(pd0 + 3 * 16 + 8), pde_vid(foreign), "slot 3");
+        for va in [base + 0x5000, base + (3 << 21) + 0x1000, base + (9 << 21)] {
+            assert_eq!(mem.probe4k(root, va).1, 0, "{va:#x}");
+        }
+        mem.free(foreign, 0x1000);
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    /// A host test PCI handle, a 1 MiB `ZERO_FB` kernel-side area and a VA space `root` in it, for `body`.
+    fn with_v2_space(body: impl FnOnce(&mut Ga10xMem, u64)) {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this helper.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+        body(&mut mem, root);
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn unmap_frees_the_tables_of_a_whole_slot_v2() {
+        with_v2_space(|mem, root| {
+            // Slot 1: 512 pages of 4 KiB (a Small-PT). Slot 3: a 2 MiB range of 64 KiB pages (a Big-PT). Slot 5: two
+            // pages, one of them unmapped below. Slot 7: 64 KiB pages and one 4 KiB page (both tables).
+            let base = 0x1_0000_0000u64;
+            for i in 0..512u64 {
+                mem.map4k(root, base + (1 << 21) + (i << 12), 0x2000_0000 + (i << 12), false).unwrap();
+            }
+            mem.map4k_range_vram(root, base + (3 << 21), 0x2001_0000, 512, 0).unwrap();
+            mem.map4k(root, base + (5 << 21), 0x2000_0000, false).unwrap();
+            mem.map4k(root, base + (5 << 21) + 0x1000, 0x2000_1000, false).unwrap();
+            mem.map4k_range_vram(root, base + (7 << 21), 0x2001_0000, 256, 0).unwrap();
+            mem.map4k(root, base + (7 << 21) + 0x10_0000, 0x2000_0000, false).unwrap();
+            let pd0 = mem.find_pd0(root, base).unwrap();
+            assert_ne!(mem.rd64(pd0 + 3 * 16), 0, "slot 3 has a Big-PT");
+            let tables = mem.test_vas_page_count(root).unwrap();
+            let used = mem.int_used;
+
+            // The whole slots lose their tables (detached until the TLB has dropped them); the part of slot 5 keeps its
+            // Small-PT, and the PD0 table stays for it.
+            mem.unmap4k_range(root, base + (1 << 21), 512).unwrap();
+            mem.unmap4k_range(root, base + (3 << 21), 512).unwrap();
+            mem.unmap4k_range(root, base + (5 << 21), 1).unwrap();
+            mem.unmap4k_range(root, base + (7 << 21), 512).unwrap();
+            for s in [1u64, 3, 7] {
+                assert_eq!((mem.rd64(pd0 + s * 16), mem.rd64(pd0 + s * 16 + 8)), (0, 0), "slot {s}");
+            }
+            assert_ne!(mem.rd64(pd0 + 5 * 16 + 8), 0, "slot 5 keeps its Small-PT");
+            assert_eq!(mem.test_vas_page_count(root), Some(tables - 4));
+            assert_eq!(mem.test_detached_count(root), Some(4));
+            assert_eq!(mem.int_used, used);
+            mem.retire_detached_tables(root, true);
+            assert_eq!(mem.int_used, used - 4 * 0x1000);
+            assert_eq!(mem.find_pd0(root, base), Some(pd0));
+            assert_eq!(mem.probe4k(root, base + (5 << 21) + 0x1000).1, (0x2000_1000 >> 4) | 1);
+            for va in [base + (1 << 21), base + (3 << 21) + 0x1_0000, base + (7 << 21) + 0x10_0000] {
+                assert_eq!(mem.probe4k(root, va).1, 0, "{va:#x}");
+            }
+
+            // An unmap that puts sparse entries back keeps the tables, as stock's do (their entries are sparse).
+            for i in 0..512u64 {
+                mem.map4k(root, base + (9 << 21) + (i << 12), 0x2000_0000 + (i << 12), false).unwrap();
+            }
+            let tables = mem.test_vas_page_count(root).unwrap();
+            mem.unmap4k_range_opt(root, base + (9 << 21), 512, true).unwrap();
+            assert_eq!(mem.test_vas_page_count(root), Some(tables));
+            assert_eq!(mem.probe4k(root, base + (9 << 21) + 0x3000).1, SPARSE_PTE);
+        });
+    }
+
+    #[test]
+    fn unmap_frees_the_pd0_table_of_a_whole_region_v2() {
+        with_v2_space(|mem, root| {
+            // Region 0: pages in slots 0 and 200 and a 2 MiB page in slot 9. Region 1: a page, and slot 4 sparse.
+            // A page in region 2 keeps the PD1 table.
+            let base = 0x1_0000_0000u64;
+            let next = base + 0x2000_0000;
+            mem.map4k(root, base + 0x5000, 0x2000_0000, false).unwrap();
+            mem.map4k(root, base + (200 << 21), 0x2000_1000, false).unwrap();
+            mem.map4k_range_vram(root, base + (9 << 21), 0x2020_0000, 512, 0).unwrap();
+            mem.map4k(root, next + 0x5000, 0x2000_0000, false).unwrap();
+            mem.sparsify_range(root, next + (4 << 21), 0x20_0000).unwrap();
+            mem.map4k(root, next + 0x2000_0000, 0x2000_0000, false).unwrap();
+            let pd1 = mem.find_pd1(root, base).unwrap();
+            let pd1_off = ((base >> 29) & 0x1ff) * 8;
+            let pd0 = mem.pde_target(mem.rd64(pd1 + pd1_off)).unwrap();
+            let next_pd0_e = mem.rd64(pd1 + pd1_off + 8);
+            let tables = mem.test_vas_page_count(root).unwrap();
+            let used = mem.int_used;
+
+            // Unmapping both regions whole frees region 0's PD0 table and its two Small-PTs and clears its 512 MiB
+            // entry. Region 1 loses its Small-PT, but its sparse slot keeps the PD0 table.
+            mem.unmap4k_range(root, base, 2 * 0x2000_0000 >> 12).unwrap();
+            assert_eq!(mem.rd64(pd1 + pd1_off), 0);
+            assert!(!mem.vas_page_tracked(root, pd0));
+            assert_eq!(mem.rd64(pd1 + pd1_off + 8), next_pd0_e);
+            let next_pd0 = mem.pde_target(next_pd0_e).unwrap();
+            assert_eq!(mem.rd64(next_pd0 + 4 * 16), SPARSE_PDE);
+            assert_eq!(mem.test_vas_page_count(root), Some(tables - 4));
+            mem.retire_detached_tables(root, true);
+            assert_eq!(mem.int_used, used - 4 * 0x1000);
+            assert_eq!(mem.find_pd0(root, base), None);
+            assert_eq!(mem.probe4k(root, next + 0x2000_0000).1, (0x2000_0000 >> 4) | 1);
+        });
+    }
+
+    #[test]
+    fn unmap_keeps_the_tables_of_a_pd0_table_it_does_not_track_v2() {
+        with_v2_space(|mem, root| {
+            // The region's PD0 table is a page outside `root`'s list; the Small-PT under it is `root`'s.
+            let base = 0x1_0000_0000u64;
+            mem.map4k(root, base + 0x2000_0000, 0x2000_0000, false).unwrap();
+            let pd1 = mem.find_pd1(root, base).unwrap();
+            let pd1_off = ((base >> 29) & 0x1ff) * 8;
+            let foreign = mem.alloc(0x1000, 0x1000).unwrap();
+            mem.wr64(pd1 + pd1_off, pde_vid(foreign));
+            for i in 0..512u64 {
+                mem.map4k(root, base + (i << 12), 0x2000_0000 + (i << 12), false).unwrap();
+            }
+            let small = mem.pde_target(mem.rd64(foreign + 8)).unwrap();
+            assert!(mem.vas_page_tracked(root, small));
+            let tables = mem.test_vas_page_count(root).unwrap();
+
+            // The whole region goes: the pages are unmapped, and the tables and the entries pointing to them stay.
+            mem.unmap4k_range(root, base, 0x2000_0000 >> 12).unwrap();
+            assert_eq!(mem.rd64(pd1 + pd1_off), pde_vid(foreign));
+            assert_eq!(mem.rd64(foreign + 8), pde_vid(small));
+            assert_eq!(mem.probe4k(root, base + 0x3000).1, 0);
+            assert_eq!(mem.test_vas_page_count(root), Some(tables));
+            assert_eq!(mem.test_detached_count(root), Some(0));
+            mem.free(foreign, 0x1000);
+        });
+    }
+
+    #[test]
+    fn unsparsify_range_frees_the_tables_of_whole_slots_in_part_of_a_region_v2() {
+        with_v2_space(|mem, root| {
+            // Slots 0 and 2 had a page each (Small-PTs left), slot 6 still has one. A reservation over slots 0..4 goes
+            // through the Small-PTs.
+            let base = 0x1_0000_0000u64;
+            mem.map4k(root, base + 0x5000, 0x2000_0000, false).unwrap();
+            mem.map4k(root, base + (2 << 21), 0x2000_1000, false).unwrap();
+            mem.map4k(root, base + (6 << 21), 0x2000_2000, false).unwrap();
+            mem.unmap4k_range(root, base + 0x5000, 1).unwrap();
+            mem.unmap4k_range(root, base + (2 << 21), 1).unwrap();
+            mem.sparsify_range(root, base, 4 << 21).unwrap();
+            let pd0 = mem.find_pd0(root, base).unwrap();
+            assert_eq!(mem.rd64(pd0 + 16), SPARSE_PDE, "slot 1 is one sparse entry");
+            assert_eq!(mem.probe4k(root, base + 0x5000).1, SPARSE_PTE);
+            let tables = mem.test_vas_page_count(root).unwrap();
+            let used = mem.int_used;
+
+            // Freeing it frees both Small-PTs; the PD0 table stays (the free covers only part of its region).
+            mem.unsparsify_range(root, base, 4 << 21).unwrap();
+            for s in 0..4u64 {
+                assert_eq!((mem.rd64(pd0 + s * 16), mem.rd64(pd0 + s * 16 + 8)), (0, 0), "slot {s}");
+            }
+            assert_eq!(mem.test_vas_page_count(root), Some(tables - 2));
+            mem.retire_detached_tables(root, true);
+            assert_eq!(mem.int_used, used - 2 * 0x1000);
+            assert_eq!(mem.find_pd0(root, base), Some(pd0));
+            assert_eq!(mem.probe4k(root, base + (6 << 21)).1, (0x2000_2000 >> 4) | 1);
+
+            // The next reservation over those slots writes one entry each.
+            mem.sparsify_range(root, base, 4 << 21).unwrap();
+            assert_eq!(mem.test_vas_page_count(root), Some(tables - 2));
+            for s in 0..4u64 {
+                assert_eq!((mem.rd64(pd0 + s * 16), mem.rd64(pd0 + s * 16 + 8)), (SPARSE_PDE, 0), "slot {s}");
+            }
+        });
+    }
+
+    #[test]
+    fn sparsify_range_frees_an_empty_pd0_table_under_a_whole_region_v2() {
+        with_v2_space(|mem, root| {
+            // A reservation over part of a fresh region makes its PD0 table, and its free leaves the table empty.
+            let base = 0x1_0000_0000u64;
+            let empty_pd0_of = |mem: &mut Ga10xMem, region: u64| {
+                mem.sparsify_range(root, region + (8 << 21), 4 << 21).unwrap();
+                mem.unsparsify_range(root, region + (8 << 21), 4 << 21).unwrap();
+                mem.find_pd0(root, region).unwrap()
+            };
+            let pd0 = empty_pd0_of(mem, base);
+            let pd1 = mem.find_pd1(root, base).unwrap();
+            let pd1_off = ((base >> 29) & 0x1ff) * 8;
+            assert_eq!(mem.pde_target(mem.rd64(pd1 + pd1_off)), Some(pd0));
+            // and a 2 MiB reservation in it is still there
+            mem.sparsify_range(root, base + (20 << 21), 1 << 21).unwrap();
+            let tables = mem.test_vas_page_count(root).unwrap();
+            let used = mem.int_used;
+
+            // A reservation over it and the next (fresh) region makes both 512 MiB entries sparse and frees the table.
+            mem.sparsify_range(root, base, 2 * 0x2000_0000).unwrap();
+            assert_eq!(mem.rd64(pd1 + pd1_off), SPARSE_PDE);
+            assert_eq!(mem.rd64(pd1 + pd1_off + 8), SPARSE_PDE);
+            assert_eq!(mem.test_vas_page_count(root), Some(tables - 1));
+            assert_eq!(mem.test_detached_count(root), Some(1));
+            mem.retire_detached_tables(root, true);
+            assert_eq!(mem.int_used, used - 0x1000);
+            assert_eq!(mem.find_pd0(root, base), None);
+
+            // Its free is the two 512 MiB entries alone (each after the walk to it).
+            test_reset_pt_counters();
+            mem.unsparsify_range(root, base, 2 * 0x2000_0000).unwrap();
+            assert_eq!(test_rd64_calls(), 6);
+            assert_eq!((mem.rd64(pd1 + pd1_off), mem.rd64(pd1 + pd1_off + 8)), (0, 0));
+
+            // The same where the reservation ends with the region.
+            let third = base + 2 * 0x2000_0000;
+            empty_pd0_of(mem, third);
+            let tables = mem.test_vas_page_count(root).unwrap();
+            mem.sparsify_range(root, third, 0x2000_0000).unwrap();
+            assert_eq!(mem.rd64(pd1 + pd1_off + 16), SPARSE_PDE);
+            assert_eq!(mem.test_vas_page_count(root), Some(tables - 1));
+            mem.retire_detached_tables(root, true);
+
+            // A region whose PD0 table has a slot with a table keeps it (slot 3's Small-PT, left by an unmap).
+            let next = base + 0x2000_0000;
+            mem.map4k(root, next + (3 << 21), 0x2000_0000, false).unwrap();
+            mem.unmap4k_range(root, next + (3 << 21), 1).unwrap();
+            let next_pd0_e = mem.rd64(pd1 + pd1_off + 8);
+            let tables = mem.test_vas_page_count(root).unwrap();
+            mem.sparsify_range(root, next, 0x2000_0000).unwrap();
+            assert_eq!(mem.rd64(pd1 + pd1_off + 8), next_pd0_e);
+            assert_eq!(mem.test_vas_page_count(root), Some(tables));
+            assert_eq!(mem.test_detached_count(root), Some(0));
+        });
+    }
+
+    #[test]
     fn rd64_block_reads_the_window_in_one_copy() {
         // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
         // paired with `fixture_pci_close` at the end of this test.
@@ -4342,5 +5124,219 @@ mod tests {
         // SAFETY: `pci` is the live fixture handle created above and all pools/mappings using it
         // have been torn down.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    /// The v2 PTE of a mapped 4 KiB VRAM page: valid, at `pa`.
+    fn maps_to(mem: &Ga10xMem, root: u64, va: u64, pa: u64) -> bool {
+        let pte = mem.probe4k(root, va).1;
+        pte & 1 == 1 && ((pte >> 8) & ((1 << 46) - 1)) == pa >> 12
+    }
+
+    #[test]
+    fn vulkan_cts_shapes_read_only_the_entries_they_must_v2() {
+        with_v2_space(|mem, root| {
+            // The shape of the Vulkan CTS memory.allocation cases (#2506): 64 KiB virtual ranges bottom-up, pairs of 64 KiB
+            // sparse ranges top-down, an 8 KiB video allocation mapped into each. The last round is measured: each read
+            // through the BAR1 window costs about 3 us over Thunderbolt, and stock reads none of these entries.
+            let (mut v, mut a, mut b, mut p) = (0, 0, 0, 0);
+            let reads = |mem: &mut Ga10xMem, last: bool, op: &mut dyn FnMut(&mut Ga10xMem)| {
+                test_reset_pt_counters();
+                op(mem);
+                if last { test_rd64_calls() } else { 0 }
+            };
+            let mut got = [0u64; 5];
+            for i in 0..4u64 {
+                let last = i == 3;
+                v = 0x400_0000 + i * 0x1_0000;
+                a = 0xdf_ffff_0000 - 2 * i * 0x1_0000;
+                b = a - 0x1_0000;
+                p = 0x2000_0000 + i * 0x1_0000;
+                got[0] = reads(mem, last, &mut |m| m.sparsify_range(root, a, 0x1_0000).unwrap());
+                reads(mem, false, &mut |m| m.sparsify_range(root, b, 0x1_0000).unwrap());
+                got[1] = reads(mem, last, &mut |m| {
+                    m.map4k_range_vram_flags_tracked(root, v, p, 2, 6, false, false).unwrap()
+                });
+                got[2] = reads(mem, last, &mut |m| {
+                    m.map4k_range_vram_flags_tracked(root, a, p, 2, 6, false, false).unwrap()
+                });
+                reads(mem, false, &mut |m| m.map4k_range_vram_flags_tracked(root, b, p, 2, 6, false, false).unwrap());
+            }
+            // each entry the walk needs once: the slot's two words, and for a sparse range its 64 KiB entry
+            assert_eq!(got[..3], [3, 2, 3], "sparsify, map into a virtual range, map into a sparse range");
+            for (va, sparse) in [(v, false), (a, true), (b, true)] {
+                assert!(maps_to(mem, root, va, p) && maps_to(mem, root, va + 0x1000, p + 0x1000), "{va:#x}");
+                let rest = mem.probe4k(root, va + 0x2000).1;
+                assert_eq!(rest, if sparse { SPARSE_PTE } else { 0 }, "{va:#x} past the mapping");
+            }
+
+            // unmap: the slot's two words and the 64 KiB entry at the end, once
+            got[0] = reads(mem, true, &mut |m| m.unmap4k_range_opt(root, v, 2, false).unwrap());
+            got[1] = reads(mem, true, &mut |m| m.unmap4k_range_opt(root, a, 2, true).unwrap());
+            reads(mem, false, &mut |m| m.unmap4k_range_opt(root, b, 2, true).unwrap());
+            assert_eq!(got[..2], [2, 3], "unmap from a virtual range, from a sparse range");
+            assert_eq!(mem.probe4k(root, v).1, 0);
+            for va in [a, a + 0x1000, a + 0x2000] {
+                assert_eq!(mem.probe4k(root, va).1, SPARSE_PTE, "{va:#x} sparse again");
+            }
+
+            // free of a sparse range: the PD0 table of its region is cached, so only the slot's two words
+            got[0] = reads(mem, true, &mut |m| m.unsparsify_range(root, a, 0x1_0000).unwrap());
+            assert_eq!(got[0], 2, "unsparsify");
+            for va in [a, a + 0x1000, a + 0xf000] {
+                assert_eq!(mem.probe4k(root, va).1, 0, "{va:#x} freed");
+            }
+            assert_eq!(mem.probe4k(root, b).1, SPARSE_PTE, "the other range stays");
+            // without the cached table the walk reads the 512 MiB entry (and the two above it) too, to the same end
+            mem.invalidate_pd0_cache_root(root);
+            got[0] = reads(mem, true, &mut |m| m.unsparsify_range(root, b, 0x1_0000).unwrap());
+            assert_eq!(got[0], 5, "unsparsify, PD0 table not cached");
+            assert_eq!(mem.probe4k(root, b).1, 0);
+        });
+    }
+
+    #[test]
+    fn an_unmap_reads_again_a_slot_its_end_split_v2() {
+        with_v2_space(|mem, root| {
+            // A sparse 2 MiB slot with a 64 KiB page at its start: a free of the first 32 KiB cuts the 64 KiB page, which
+            // rewrites the slot after the walk read it. What is left of the page stays mapped; the freed half is cleared.
+            let base = 0x1_0000_0000u64;
+            let pa = 0x4000_0000u64;
+            mem.sparsify_range(root, base, 0x20_0000).unwrap();
+            mem.map4k_range_vram_flags_tracked(root, base, pa, 16, 6, false, false).unwrap();
+            let pd0 = mem.find_pd0(root, base).unwrap();
+            let low = mem.rd64(pd0);
+            assert!((low >> 1) & 3 != 0, "the slot points to a Big-PT");
+            mem.unsparsify_range(root, base, 0x8000).unwrap();
+            for k in 0..8u64 {
+                assert_eq!(mem.probe4k(root, base + k * 0x1000).1, 0, "page {k} freed");
+            }
+            for k in 8..16u64 {
+                assert!(maps_to(mem, root, base + k * 0x1000, pa + k * 0x1000), "page {k} still mapped");
+            }
+        });
+    }
+
+    #[test]
+    fn an_unmap_uses_what_was_read_only_for_the_entry_it_was_read_from_v2() {
+        with_v2_space(|mem, root| {
+            let base = 0x1_0000_0000u64;
+            let pa = 0x4000_0000u64;
+            // A sparse slot with a 64 KiB page in its first block. An unmap from the middle of that block to the middle
+            // of the next, sparse, block: the end's 64 KiB entry is read first, and the first block's is a different one.
+            mem.sparsify_range(root, base, 0x20_0000).unwrap();
+            mem.map4k_range_vram_flags_tracked(root, base, pa, 16, 6, false, false).unwrap();
+            mem.unmap4k_range_opt(root, base + 0x8000, 16, true).unwrap();
+            for k in 0..8u64 {
+                assert!(maps_to(mem, root, base + k * 0x1000, pa + k * 0x1000), "page {k} still mapped");
+            }
+            for k in 8..16u64 {
+                assert_eq!(mem.probe4k(root, base + k * 0x1000).1, SPARSE_PTE, "page {k} sparse again");
+            }
+
+            // The words of one slot given for an unmap in the next: the next slot's own entry is read, and its 64 KiB
+            // page cut where the unmap ends.
+            let next = base + 0x20_0000;
+            mem.map4k_range_vram_flags_tracked(root, next, pa, 16, 6, false, false).unwrap();
+            let pd0 = mem.find_pd0(root, base).unwrap();
+            let first = (pd0, mem.rd64(pd0), mem.rd64(pd0 + 8));
+            assert_ne!(first.1, mem.rd64(pd0 + 16), "the two slots differ");
+            mem.unmap4k_range_seen(root, next, 8, false, Some(first)).unwrap();
+            for k in 0..8u64 {
+                assert_eq!(mem.probe4k(root, next + k * 0x1000).1, 0, "page {k} unmapped");
+            }
+            for k in 8..16u64 {
+                assert!(maps_to(mem, root, next + k * 0x1000, pa + k * 0x1000), "page {k} still mapped");
+            }
+
+            // A free of part of a slot that is one sparse entry splits it from the words the walk read: two reads.
+            let third = base + 0x40_0000;
+            mem.sparsify_range(root, third, 0x20_0000).unwrap();
+            assert_eq!(mem.rd64(pd0 + 32), SPARSE_PDE);
+            test_reset_pt_counters();
+            mem.unsparsify_range(root, third, 0x1_0000).unwrap();
+            assert_eq!(test_rd64_calls(), 2, "the slot's two words");
+            assert_eq!(mem.probe4k(root, third).1, 0);
+            assert_eq!(mem.probe4k(root, third + 0x1_0000).1, SPARSE_PTE);
+        });
+    }
+
+    #[test]
+    fn sparsify_range_reads_again_a_slot_it_comes_back_to_v2() {
+        with_v2_space(|mem, root| {
+            // Ranges that start off a 64 KiB boundary and end in the same slot: the walk fills the head through a
+            // Small-PT, then comes back to the slot for the rest, which it must see has a Small-PT now (one that a
+            // second one would replace) and, after 64 KiB entries, a Big-PT.
+            let base = 0x1_0000_0000u64;
+            mem.map4k(root, base + (8 << 21), 0x2000_0000, false).unwrap();
+            for (start, len) in [(base + 0x5000, 0x1_0000u64), (base + (1 << 21) + 0x5000, 0x2_8000)] {
+                mem.sparsify_range(root, start, len).unwrap();
+                for va in (start..start + len).step_by(0x1000) {
+                    assert_eq!(mem.probe4k(root, va).1, SPARSE_PTE, "{va:#x} sparse");
+                }
+                assert_eq!(mem.probe4k(root, start - 0x1000).1, 0, "{start:#x}: before the range");
+                assert_eq!(mem.probe4k(root, start + len).1, 0, "{start:#x}: past the range");
+            }
+        });
+    }
+
+    #[test]
+    fn page_table_writes_flush_with_reads_and_no_fb_flush() {
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        // SAFETY: an all-zero Ga10xMem is valid (no area, no BAR1 window, null register handle the fixture serves).
+        let mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        // Nothing went through the BAR0 window: nothing is read, and no flush is written.
+        mem.flush_pt_writes().unwrap();
+        // SAFETY: plain reads of the fixture's register log.
+        assert!(!unsafe { fixture_gsp_reg_touched(u64::from(PRAMIN)) });
+        assert!(!unsafe { fixture_gsp_reg_touched(u64::from(fw::UFLUSH_FB_FLUSH)) });
+        // A write through the window: the flush reads `NV_PRAMIN` once (stock `VIA_PRAMIN_WINDOW`), and only once.
+        mem.try_window(0x1234_0000).unwrap();
+        // SAFETY: a fixture switch without arguments.
+        unsafe { fixture_gsp_regs(true) };
+        mem.flush_pt_writes().unwrap();
+        // SAFETY: as above.
+        assert!(unsafe { fixture_gsp_reg_touched(u64::from(PRAMIN)) });
+        assert!(!unsafe { fixture_gsp_reg_touched(u64::from(fw::UFLUSH_FB_FLUSH)) });
+        // SAFETY: a fixture switch without arguments.
+        unsafe { fixture_gsp_regs(true) };
+        mem.flush_pt_writes().unwrap();
+        // SAFETY: as above.
+        assert!(!unsafe { fixture_gsp_reg_touched(u64::from(PRAMIN)) });
+        // SAFETY: as above.
+        unsafe { fixture_gsp_regs(false) };
+    }
+
+    #[test]
+    fn a_page_table_flush_whose_read_fails_fails_and_owes_the_read() {
+        unsafe extern "C" {
+            fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
+            fn fixture_bar1_read_fails(rc: i32);
+        }
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        // SAFETY: an all-zero Ga10xMem is valid (no area, no BAR1 window, null register handle the fixture serves).
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.try_window(0x1234_0000).unwrap();
+        // The `NV_PRAMIN` read fails (the GPU is gone): the flush fails, and the next flush still reads it.
+        // SAFETY: fixture switches with plain arguments.
+        unsafe { fixture_gsp_read_fails_once(u64::from(PRAMIN), -19) };
+        assert_eq!(mem.flush_pt_writes(), Err(-19));
+        // SAFETY: a fixture switch without arguments.
+        unsafe { fixture_gsp_regs(true) };
+        mem.flush_pt_writes().unwrap();
+        // SAFETY: a plain read of the fixture's register log.
+        assert!(unsafe { fixture_gsp_reg_touched(u64::from(PRAMIN)) });
+        // Writes through the BAR1 window whose drain read fails: the flush fails with that error.
+        mem.pt_wc = true;
+        // SAFETY: as above.
+        unsafe { fixture_bar1_read_fails(-19) };
+        assert_eq!(mem.flush_pt_writes(), Err(-19));
+        // SAFETY: as above.
+        unsafe { fixture_bar1_read_fails(0) };
+        mem.flush_pt_writes().unwrap();
+        mem.pt_wc = false;
+        // SAFETY: a fixture switch without arguments.
+        unsafe { fixture_gsp_regs(false) };
     }
 }
