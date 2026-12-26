@@ -2385,9 +2385,14 @@ impl ClockHardware {
             note_pll_readback(io, 0x4c47_01af, 0x4c47_01b0);
         }
         io.note(0x4c47_01b3, self.peak.clocks.gpc_khz);
-        // Diagnostic (T1 vs T2): halt word `0x10a14c` at the end of the anchor raise.
-        // 0 = PMU alive here (the next RPC kills it); 0xa30 = the raise itself kills it.
+        // Diagnostic: Falcon `TRACEPC` (`0x10a14c` = most recent branch/call/return PC, NOT a
+        // halt PC) at the end of the anchor raise, plus the core state (`UC_CTRL`,
+        // `XFER_STATUS`, `TRACEIDX`, second `TRACEPC` sample) under 0296..0299.
         note_pmu_halt_at(io, 0x4c47_028c);
+        note_pmu_falcon_state(
+            io,
+            [0x4c47_0296, 0x4c47_0297, 0x4c47_0298, 0x4c47_0299],
+        );
         Ok(())
     }
 
@@ -4197,20 +4202,52 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
 
 /// Diagnostic: the PMU word at `0x10a14c` after a timed-out SEQ or PMGR RPC.
 ///
-/// Upstream issue #1186 reads the same word from a stock P40 dump: it carries
-/// the IMEM address where the PMU stopped (`0x5cfb` there = the command
-/// element's size field was refused before the SEQ handler). A direct BAR0
-/// read, safe after the transport has failed.
+/// `0x10a14c` is the Falcon `TRACEPC` register (v4+ branch-history entry 0: the
+/// `PC` of the most recent branch/call/return), not a halt PC — the PMU image
+/// decoded with the envytools fuc5 ISA has `ret` (`f8 00`) at 0xa30, inside the
+/// firmware's IRQ-unlock helper 0xa19 (see `ANALYSIS-pmu-halt-pc-falcon-disasm.md`),
+/// so a `0xa30` value only says the last traced transfer was that `ret`.
+/// Alongside it `note_pmu_falcon_state` logs the core state that actually tells a
+/// running core from a stopped one or one stuck on a transfer wait. Direct BAR0
+/// reads, safe after the transport has failed.
 #[inline(never)]
 fn note_pmu_halt(io: &mut PmuIo<'_, '_>) {
     note_pmu_halt_at(io, 0x4c47_01c9);
+    note_pmu_falcon_state(
+        io,
+        [0x4c47_0292, 0x4c47_0293, 0x4c47_0294, 0x4c47_0295],
+    );
 }
 
-/// Diagnostic: read the PMU halt word at `0x10a14c` and log it under `code`.
+/// Diagnostic: read the Falcon `TRACEPC` word at `0x10a14c` and log it under `code`.
 #[inline(never)]
 fn note_pmu_halt_at(io: &mut PmuIo<'_, '_>, code: u32) {
     if let Ok(value) = io.register(0x0010_a14c) {
         io.note(code, value);
+    }
+}
+
+/// Diagnostic: Falcon core state for a suspected PMU timeout, logged under four
+/// fixed note codes: `UC_CTRL` (`0x10a100`; bit 4 `STOPPED` after a firmware
+/// `exit`, bit 5 `SLEEPING` after `sleep`), `XFER_STATUS` (`0x10a120`; data
+/// transfer still pending), `TRACEIDX` (`0x10a148`; CNT/MAXIDX/IDX), and a second
+/// `TRACEPC` (`0x10a14c`) sample after ~200 us: a value that moves between the two
+/// samples means the core is running; frozen at 0xa30 with `STOPPED=0`/`SLEEPING=0`
+/// and `XFER_STATUS` busy points at a stuck `xdwait` (data-transfer wait).
+#[inline(never)]
+fn note_pmu_falcon_state(io: &mut PmuIo<'_, '_>, codes: [u32; 4]) {
+    if let Ok(value) = io.register(0x0010_a100) {
+        io.note(codes[0], value);
+    }
+    if let Ok(value) = io.register(0x0010_a120) {
+        io.note(codes[1], value);
+    }
+    if let Ok(value) = io.register(0x0010_a148) {
+        io.note(codes[2], value);
+    }
+    unsafe { nv_rs_os_busy_us(200) };
+    if let Ok(value) = io.register(0x0010_a14c) {
+        io.note(codes[3], value);
     }
 }
 
