@@ -8405,6 +8405,25 @@ mod version_negotiation_tests {
             0
         );
         assert_eq!(strict.negotiated_major(0x9703), Some(580));
+
+        // Conflicting explicit records stay unresolved even with a caller-mapped fallback.
+        let (explicit_580_fd, explicit_620_fd) = (0x9704u64, 0x9705u64);
+        let (pid_580, pid_620) = (6104u32, 6104u32);
+        let mut req580 = [0u8; 72];
+        req580[8..18].copy_from_slice(b"580.178.04");
+        assert_eq!(
+            node.check_version_str_for_pid(explicit_580_fd, pid_580, &mut req580),
+            0
+        );
+        let mut req620 = [0u8; 72];
+        req620[8..17].copy_from_slice(b"620.73.04");
+        assert_eq!(
+            node.check_version_str_for_pid(explicit_620_fd, pid_620, &mut req620),
+            0
+        );
+        assert_eq!(node.negotiated_major_for_pid(pid_580, Some(610)), None);
+        node.close(explicit_580_fd);
+        node.close(explicit_620_fd);
     }
 
     fn ga102_gpu() -> system::Gpu {

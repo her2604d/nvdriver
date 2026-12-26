@@ -16486,16 +16486,17 @@ pub(crate) unsafe fn negotiated_major_for_pid(
             if node.is_null() {
                 return None;
             }
-            if let Some(major) = (&*node).negotiated_major_for_pid(pid, None) {
-                return Some(major);
-            }
-            if !caller_version.is_null() && caller_version_len != 0 && caller_version_len <= 63 {
-                let version = slice::from_raw_parts(caller_version, caller_version_len);
-                if let Some(major) = (&*node).caller_lib_version_major(version) {
-                    return Some(major);
-                }
-            }
-            (&*node).negotiated_major_for_pid(pid, current_build_major())
+            let caller_major =
+                if !caller_version.is_null() && caller_version_len != 0 && caller_version_len <= 63
+                {
+                    let version = slice::from_raw_parts(caller_version, caller_version_len);
+                    (&*node).caller_lib_version_major(version)
+                } else {
+                    None
+                };
+            // The node's own selector decides a conflicting record (`None`, above any fallback), then the
+            // caller's mapped release, then the booted fallback.
+            (&*node).negotiated_major_for_pid(pid, caller_major.or_else(current_build_major))
         }
     }
     #[cfg(nv_rs_edu_guest)]
