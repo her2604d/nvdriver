@@ -875,8 +875,12 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
                 SIZE_620_PMGR_PWR_POLICY_GET_CONTROL | SIZE_610_PMGR_PWR_POLICY_GET_CONTROL
             ) && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL =>
         {
-            // Input `policyMask` stays at +0x10 between 620, 610 and 580; GSP-RM's answer
-            // for the 610 mask is resolved by the 610 reply fallback in gsp_route.
+            // Input `policyMask` stays at +0x10 between 620, 610 and 580. Only policy 2,
+            // the one NVML asks for, has known offsets in the 610/620 reply; reject any
+            // other selection instead of returning an incomplete successful reply.
+            if rd32(r620_in, 0x10) != 1 << 2 {
+                return Err(status::NOT_SUPPORTED.0);
+            }
             copy(&mut v580_out[..0x14], &r620_in[..0x14]);
             Ok(())
         }
@@ -3574,8 +3578,22 @@ mod tests {
         assert!(out620[beyond..].iter().all(|&b| b == 0));
 
         // 0x2080_a61a: policyMask at +0x10 in the 620 request; the 580 GSP-RM limit
-        // (+0x110) lands at 620 +0x1a0.
+        // (+0x110) lands at 620 +0x1a0. Other selections are refused rather than
+        // answered with the unmapped remainder of the 610/620 reply.
         let mut req = vec![0u8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
+        for size in [
+            SIZE_620_PMGR_PWR_POLICY_GET_CONTROL,
+            SIZE_610_PMGR_PWR_POLICY_GET_CONTROL,
+        ] {
+            req.resize(size, 0);
+            wr32(&mut req, 0x10, 1);
+            let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            assert_eq!(
+                encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req, &mut v580),
+                Err(status::NOT_SUPPORTED.0)
+            );
+        }
+        req.resize(SIZE_620_PMGR_PWR_POLICY_GET_CONTROL, 0);
         wr32(&mut req, 0x10, 4);
         let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
         encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req, &mut v580).unwrap();
