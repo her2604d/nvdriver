@@ -32,6 +32,11 @@ uint32_t nv_rs_force_pcie_gen(void)
     return 0;
 }
 
+bool nv_rs_pcie_gen2_unlock(void)
+{
+    return false;
+}
+
 size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap)
 {
     (void)out;

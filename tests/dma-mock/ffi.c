@@ -78,6 +78,25 @@ unsigned fixture_register_accesses(void){return fixture_register_calls;}
 #include "vram_model.h"
 /* No PCI Device Serial Number capability in the fixture; pci_get_dsn() returns 0 in that case. */
 u64 nv_rs_pci_dsn(struct nv_rs_pci *p){(void)p;return 0;}
+int nv_rs_pci_dsn_capable(struct nv_rs_pci *p){(void)p;return 0;}
+u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *p){(void)p;return 0;}
+u64 nv_rs_pci_upstream_bridge_locator(struct nv_rs_pci *p){(void)p;return 0;}
+u64 nv_rs_pci_upstream_bridge_dsn(struct nv_rs_pci *p){(void)p;return 0;}
+int nv_rs_pci_upstream_bridge_dsn_capable(struct nv_rs_pci *p){(void)p;return 0;}
+int nv_rs_pci_link_get_target_gen(struct nv_rs_pci *p,u32 *gpu_tls,u32 *upstream_tls)
+{
+    (void)p;
+    if(!gpu_tls||!upstream_tls)return -EINVAL;
+    *gpu_tls=1;*upstream_tls=0;return 0;
+}
+int nv_rs_pci_link_set_target_and_retrain(struct nv_rs_pci *p,u32 gpu_tls,u32 upstream_tls)
+{
+    (void)p;(void)gpu_tls;(void)upstream_tls;return 0;
+}
+int nv_rs_pci_link_restore_target_and_retrain(struct nv_rs_pci *p,u32 gpu_tls,u32 upstream_tls)
+{
+    (void)p;(void)gpu_tls;(void)upstream_tls;return 0;
+}
 int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
 {
  fixture_register_calls++;
