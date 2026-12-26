@@ -3358,7 +3358,7 @@ extern u32 nv_rs_uvm_hmm_policy_apply(void *file, u32 command, const u8 *block, 
  * nv_rs_hmm_lock. With `fresh` the pages of [first, last] are this call's targets; without it only pages left pending
  * by an earlier unconfirmed attempt are retired. `block->pref_retire` marks a page whose PTE was cleared or failed to
  * clear and whose retirement is not confirmed: the page stays held and its bit lets a later policy ioctl retry it
- * (nvidia_rs has no block policy node to retry from, SD-282). True when nothing in [first, last] is left pending. */
+ * (nvidia_rs has no block policy node to retry from, SD-323). True when nothing in [first, last] is left pending. */
 static bool nv_rs_uvm_hmm_pref_retire_range(struct nv_rs_hmm_block *block, u64 first, u64 last, u32 gpu_id,
                                             bool fresh)
 {

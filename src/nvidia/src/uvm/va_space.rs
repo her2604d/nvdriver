@@ -4537,7 +4537,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
                 // stock's uvm_hmm_set_accessed_by also adds the processor's mappings of pages resident elsewhere then
                 // (uvm_va_block_set_accessed_by_locked, uvm_policy.c:439-461); here the processor's first fault after
-                // this takes them, with hmm_policy_migrates_to keeping the page where it is (SD-282)
+                // this takes them, with hmm_policy_migrates_to keeping the page where it is (SD-323)
                 status::OK
             }
             _ => status::INVALID_ADDRESS,
