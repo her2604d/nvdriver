@@ -4141,10 +4141,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// Applies `mutate` to the HMM policy of `[base, base + length - 1]`: splits a piece whose policy changes at the
     /// bounds inside it, gives the gaps the default policy before `mutate`, and drops a piece whose policy is the
-    /// default again (so unset ranges do not keep an entry). `mutate` returns whether it changed the policy (stock
-    /// skips a set equal to a node's value), so a no-op edits no piece and needs no split. Checks the edit's peak
-    /// piece count against [`HMM_POLICY_RANGES`] before touching anything and allocates the table on first use:
-    /// `NV_ERR_NO_MEMORY` when the pieces or the table are not available, leaving the policy as it was.
+    /// default again (so unset ranges do not keep an entry). A covered part that becomes the default at a piece edge
+    /// trims the piece in place instead of splitting it (no extra piece, so a full table needs no free slot for the
+    /// piece that stays). `mutate` returns whether it changed the policy (stock skips a set equal to a node's value),
+    /// so a no-op edits no piece and needs no split. Checks the edit's peak piece count against
+    /// [`HMM_POLICY_RANGES`] before touching anything and allocates the table on first use: `NV_ERR_NO_MEMORY` when
+    /// the pieces or the table are not available, leaving the policy as it was.
     fn edit_hmm_policy(
         &mut self,
         backend: &mut impl Backend,
@@ -4167,10 +4169,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             let mut policy = piece.policy;
             if mutate(&mut policy) {
-                if piece.start < base {
+                let (left, right) = (piece.start < base, piece.end > end);
+                // A covered part that becomes the default at a piece edge leaves the rest of the
+                // piece in place (trimmed below): no split, so a full table needs no free slot.
+                if policy.is_default() && left != right {
+                    continue;
+                }
+                if left {
                     split_base = true;
                 }
-                if piece.end > end {
+                if right {
                     split_end = true;
                 }
             }
@@ -4191,7 +4199,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             let mut policy = piece.policy;
             if mutate(&mut policy) && policy.is_default() {
-                count -= 1;
+                // an edge piece is trimmed in place, not dropped: its count stays
+                if (piece.start < base) == (piece.end > end) {
+                    count -= 1;
+                }
             }
             cursor = core::cmp::min(piece.end, end) + 1;
         }
@@ -4226,19 +4237,34 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let covered = i < self.hmm_policy_count
                 && self.hmm_policies[i].is_some_and(|piece| piece.start <= cursor);
             if covered {
-                let Some(mut piece) = self.hmm_policies[i] else {
+                let Some(piece) = self.hmm_policies[i] else {
                     break;
                 };
                 let piece_end = piece.end;
-                if mutate(&mut piece.policy) {
-                    if piece.policy.is_default() {
-                        for j in i..self.hmm_policy_count - 1 {
-                            self.hmm_policies[j] = self.hmm_policies[j + 1];
+                let mut changed = piece;
+                if mutate(&mut changed.policy) {
+                    if changed.policy.is_default() {
+                        let (left, right) = (piece.start < base, piece.end > end);
+                        if left != right {
+                            // the covered part is the default and lies at a piece edge: the rest of
+                            // the piece keeps its old policy, trimmed in place (no split was made)
+                            let mut kept = piece;
+                            if left {
+                                kept.end = base - 1;
+                            } else {
+                                kept.start = end + 1;
+                            }
+                            self.hmm_policies[i] = Some(kept);
+                            i += 1;
+                        } else {
+                            for j in i..self.hmm_policy_count - 1 {
+                                self.hmm_policies[j] = self.hmm_policies[j + 1];
+                            }
+                            self.hmm_policy_count -= 1;
+                            self.hmm_policies[self.hmm_policy_count] = None;
                         }
-                        self.hmm_policy_count -= 1;
-                        self.hmm_policies[self.hmm_policy_count] = None;
                     } else {
-                        self.hmm_policies[i] = Some(piece);
+                        self.hmm_policies[i] = Some(changed);
                         i += 1;
                     }
                 } else {

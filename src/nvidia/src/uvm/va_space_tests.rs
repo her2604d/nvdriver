@@ -2404,6 +2404,90 @@ fn a_noop_policy_set_inside_a_multi_page_piece_needs_no_split_at_a_full_table() 
     assert_eq!(set(&mut target, &mut mock, &block), status::NO_MEMORY);
 }
 
+/// HMM H4f-3b/c: at a full policy table a covered part that becomes the default at a piece edge trims the piece in
+/// place instead of splitting it first (no extra piece, so no free slot is needed for the piece that stays). An
+/// unset strictly inside a piece still needs both splits and fails with `NV_ERR_NO_MEMORY` at a full table.
+#[test]
+fn unsetting_a_piece_edge_at_a_full_table_trims_in_place() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    bind_mm(&mut target, &mut mock);
+    const OUT: u64 = 0x5500_0000_0000;
+    let set = |target: &mut KernelFile<16, 4>, mock: &mut Mock, block: &[u8]| {
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            block,
+            true,
+        )
+    };
+    let unset = |target: &mut KernelFile<16, 4>, mock: &mut Mock, block: &[u8]| {
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            mock,
+            ioctl::UVM_UNSET_PREFERRED_LOCATION,
+            block,
+            true,
+        )
+    };
+    // 31 single-page pieces, then a 32nd multi-page piece: the table is full.
+    for k in 0..(HMM_POLICY_RANGES as u64 - 1) {
+        let block = policy_block(OUT + k * 0x4000, 0x1000, &CPU_UUID, -1);
+        assert_eq!(set(&mut target, &mut mock, &block), status::OK, "piece {k}");
+    }
+    const BIG: u64 = OUT + (HMM_POLICY_RANGES as u64 - 1) * 0x4000;
+    let block = policy_block(BIG, 0x20_0000, &CPU_UUID, -1);
+    assert_eq!(set(&mut target, &mut mock, &block), status::OK);
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x1f_f000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+
+    // Unset the start of the multi-page piece: the covered half becomes the default and the piece is trimmed in
+    // place (starts at BIG + 0x10_0000); no free slot is needed.
+    let head = policy_block(BIG, 0x10_0000, &CPU_UUID, -1);
+    assert_eq!(unset(&mut target, &mut mock, &head), status::OK);
+    assert_eq!(target.hmm_policy_at(BIG), HmmPolicy::default_policy());
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x0f_f000),
+        HmmPolicy::default_policy()
+    );
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x10_0000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x1f_f000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+
+    // Unset the last page: trimmed in place the same way (ends at BIG + 0x1f_efff).
+    let tail = policy_block(BIG + 0x1f_f000, 0x1000, &CPU_UUID, -1);
+    assert_eq!(unset(&mut target, &mut mock, &tail), status::OK);
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x1e_f000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x1f_f000),
+        HmmPolicy::default_policy()
+    );
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x1f_fff8),
+        HmmPolicy::default_policy()
+    );
+
+    // An unset strictly inside the piece needs both splits: the table is still full, so it fails.
+    let middle = policy_block(BIG + 0x14_0000, 0x1000, &CPU_UUID, -1);
+    assert_eq!(unset(&mut target, &mut mock, &middle), status::NO_MEMORY);
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x14_0000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+}
+
 /// nvidia_rs (HMM H3): a page deferred to the pageable-fault service, then covered by a 2 MiB external range before the
 /// worker commits it. The commit's recheck sees the address owned by the range (no pageable fault any more), and the
 /// range creation hands the addresses over first (`Backend::pageable_range_taken`), so a page HMM had already mapped
