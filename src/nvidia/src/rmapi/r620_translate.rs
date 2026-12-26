@@ -1605,9 +1605,10 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                     // 580's readable bit is 0x40 of the channel flags byte (`+0x22`, written
                     // as `flags << 16` at `+0x20`); `+0x10` is `scaling_supported`, which a
                     // channel can have without the flags byte (and the flags byte without it).
-                    if v580_in[s + 0x22] & 0x40 != 0 {
-                        r620_out[d + 0x21] |= 0x40;
-                    }
+                    // The 580 byte at `+0x11` is copied into `+0x21` as well, so the readable
+                    // bit has to be replaced, not OR'd: a `0x40` carried by `580 +0x11` must
+                    // not mark a channel readable whose flags byte (`580 +0x22`) says otherwise.
+                    r620_out[d + 0x21] = (r620_out[d + 0x21] & !0x40) | (v580_in[s + 0x22] & 0x40);
                 } else {
                     copy(
                         &mut r620_out[d..d + THERMAL_CHANNEL_ENTRY_580],
@@ -3589,6 +3590,24 @@ mod tests {
             [THERMAL_CHANNEL_HDR_610 + THERMAL_CHANNEL_COUNT * THERMAL_CHANNEL_ENTRY_620..]
             .iter()
             .all(|&b| b == 0));
+
+        // The readable bit is taken from the flags byte (`580 +0x22`), never from the byte
+        // at `580 +0x11`, which the tail copy lands at `+0x21`: a `0x40` there with the flags
+        // byte clear must not mark the channel readable, and the flags bit alone must set it.
+        let mut v580_rb = vec![0u8; SIZE_580_THERMAL_CHANNEL_INFO];
+        v580_rb[THERMAL_CHANNEL_HDR_580] = 1;
+        v580_rb[THERMAL_CHANNEL_HDR_580 + 0x11] = 0x41;
+        v580_rb[THERMAL_CHANNEL_HDR_580 + 0x22] = 0x01;
+        let ch1 = THERMAL_CHANNEL_HDR_580 + THERMAL_CHANNEL_ENTRY_580;
+        v580_rb[ch1] = 1;
+        v580_rb[ch1 + 0x22] = 0x40;
+        let mut rb620 = vec![0u8; SIZE_620_THERMAL_CHANNEL_INFO];
+        decode_single_reply(CMD_THERMAL_CHANNEL_GET_INFO, &v580_rb, &mut rb620).unwrap();
+        let rd0 = THERMAL_CHANNEL_HDR_610;
+        // Bit 0x40 replaced by the flags bit (clear); the other copied bits stay.
+        assert_eq!(rb620[rd0 + 0x21], 0x01);
+        let rd1 = THERMAL_CHANNEL_HDR_610 + THERMAL_CHANNEL_ENTRY_620;
+        assert_eq!(rb620[rd1 + 0x21], 0x40);
 
         // 0x2080_853b: request 32-byte channel bitmap at +0x04 -> 580 32-bit mask + selector;
         // reply 580 32 entries of 0x38 -> 620 255 entries of 0x12c.
