@@ -763,6 +763,10 @@ impl Backend for Mock {
     fn defer_pageable_policy(&mut self) {
         self.log.push("defer_pageable_policy".into());
     }
+    fn defer_pageable_policy_refused(&mut self, status: u32) {
+        self.log
+            .push(format!("defer_pageable_policy_refused {status:#x}"));
+    }
     fn hmm_preferred_unmap(&mut self, gpu: u8, start: u64, end: u64) {
         self.log
             .push(format!("hmm_preferred_unmap {gpu} {start:x} {end:x}"));
@@ -12135,7 +12139,16 @@ fn policy_target_validation_precedes_table_reservation() {
         );
         match handler_status {
             Some(st) => {
-                assert_eq!(mock.taken(), ["defer_pageable_policy"]);
+                if st == status::OK {
+                    assert_eq!(mock.taken(), ["defer_pageable_policy"]);
+                } else {
+                    // The early target status is carried to the deferred call: the kernel side answers it
+                    // after its VMA check without re-reading the target (and without allocating a table).
+                    assert_eq!(
+                        mock.taken(),
+                        [format!("defer_pageable_policy_refused {:#x}", st.0)]
+                    );
+                }
                 assert_eq!(
                     target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, command, &block, true),
                     st,

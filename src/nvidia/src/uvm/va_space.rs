@@ -863,6 +863,13 @@ pub trait Backend {
     /// one and the kernel side finishes the call without the ioctl's locks (the VMA check, the target and caller-mm
     /// checks, the policy and its action).
     fn defer_pageable_policy(&mut self) {}
+    /// [`Self::defer_pageable_policy`] when the target check of the early path failed with `status`: the kernel side
+    /// checks the VMAs first and then answers `status` (stock checks the VMAs before it looks up the target), so a
+    /// target that changes between the early check and the deferred call (a GPU registration) keeps the answer the
+    /// early check gave and no policy table is allocated later under the deferred handler's locks.
+    fn defer_pageable_policy_refused(&mut self, _status: u32) {
+        self.defer_pageable_policy();
+    }
     /// The preferred GPU `gpu`'s mappings of `[start, end]` (inclusive) that are not resident on it go
     /// (`uvm_va_block_set_preferred_location_locked` -> `preferred_location_unmap_remote_pages`, `uvm_policy.c:178-225`),
     /// so their next fault on `gpu` migrates them there.
@@ -4947,18 +4954,28 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             PolicyRangeType::Cdmm => {
                 // Stock validates the VMAs before it looks up the target; the kernel side makes that check
                 // under mmap_lock and the deferred handler answers the target error after it, so no target
-                // error is returned from here. A target that fails its own checks reserves no table; a valid
-                // target's table is reserved now, under the RM API node lock on the ioctl path, rather than
-                // under the deferred handler's UVM lock and mmap_lock (where a reclaim-capable allocation can
-                // wait on a returning GPU that needs those locks), and its reservation failure is NO_MEMORY.
-                if self
-                    .check_pageable_policy_target(environment, base, length, &proc_uuid, cpu_nid)
-                    .is_ok()
-                    && !self.hmm_policies.allocate(backend, || None)
-                {
-                    return status::NO_MEMORY;
+                // error is returned from here. A target that fails its own checks reserves no table: its
+                // status is carried to the deferred handler, which answers it after the VMA check even if
+                // the target changed meanwhile (a GPU registered in between), so the table is never
+                // allocated later under the deferred handler's UVM lock and mmap_lock. A valid target's
+                // table is reserved now, under the RM API node lock on the ioctl path, rather than under
+                // those deferred locks (where a reclaim-capable allocation can wait on a returning GPU
+                // that needs them); its failed reservation is NO_MEMORY.
+                match self.check_pageable_policy_target(
+                    environment,
+                    base,
+                    length,
+                    &proc_uuid,
+                    cpu_nid,
+                ) {
+                    Err(st) => backend.defer_pageable_policy_refused(st.0),
+                    Ok(()) => {
+                        if !self.hmm_policies.allocate(backend, || None) {
+                            return status::NO_MEMORY;
+                        }
+                        backend.defer_pageable_policy();
+                    }
                 }
-                backend.defer_pageable_policy();
                 return status::OK;
             }
             PolicyRangeType::Managed => {}
@@ -5088,18 +5105,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         match self.policy_range_type(environment, base, length) {
             PolicyRangeType::Invalid => return Ok(status::INVALID_ADDRESS),
             PolicyRangeType::Cdmm => {
-                // As in set_preferred_location: an invalid target reserves no table and is answered by the
-                // deferred handler after the kernel side checked the VMAs; a valid target's failed table
-                // reservation (sets only) is NO_MEMORY.
-                if self
-                    .check_pageable_policy_target(environment, base, length, &proc_uuid, -1)
-                    .is_ok()
-                    && set_bit
-                    && !self.hmm_policies.allocate(backend, || None)
-                {
-                    return Ok(status::NO_MEMORY);
+                // As in set_preferred_location: an invalid target reserves no table and its status is
+                // carried to the deferred handler, which answers it after the kernel side checked the
+                // VMAs; a valid target's failed table reservation (sets only) is NO_MEMORY.
+                match self.check_pageable_policy_target(environment, base, length, &proc_uuid, -1) {
+                    Err(st) => backend.defer_pageable_policy_refused(st.0),
+                    Ok(()) => {
+                        if set_bit && !self.hmm_policies.allocate(backend, || None) {
+                            return Ok(status::NO_MEMORY);
+                        }
+                        backend.defer_pageable_policy();
+                    }
                 }
-                backend.defer_pageable_policy();
                 return Ok(status::OK);
             }
             PolicyRangeType::Managed => {}

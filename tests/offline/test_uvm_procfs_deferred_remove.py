@@ -547,9 +547,10 @@ static int nv_rs_uvm_hmm_read_duplication_api(struct nv_rs_uvm_handle *handle, u
     (void)handle; (void)buf; (void)size;
     abort();
 }
-static int nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *handle, u32 cmd, u8 *buf, size_t size)
+static int nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *handle, u32 cmd, u8 *buf, size_t size,
+                                    u32 target_status)
 {
-    (void)handle; (void)cmd; (void)buf; (void)size;
+    (void)handle; (void)cmd; (void)buf; (void)size; (void)target_status;
     abort();
 }
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *handle, const u8 *buf, size_t size)
@@ -724,6 +725,7 @@ class DeferredRemoveTest(unittest.TestCase):
                 define(source, "NV_RS_UVM_PAGEABLE_MIGRATE_GPU"),
                 define(source, "NV_RS_UVM_PAGEABLE_READ_DUPLICATION"),
                 define(source, "NV_RS_UVM_PAGEABLE_POLICY"),
+                define(source, "NV_RS_UVM_PAGEABLE_POLICY_REFUSED"),
                 "struct rw_semaphore { int unused; };",
                 "struct list_head { struct list_head *next, *prev; };",
                 "typedef struct { int unused; } spinlock_t;",

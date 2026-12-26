@@ -68,6 +68,12 @@
  * passed, and the kernel side checks the VMAs, takes the locks and finishes the call (nv_rs_uvm_hmm_policy_api);
  * uvm_node.rs's PAGEABLE_POLICY */
 #define NV_RS_UVM_PAGEABLE_POLICY 5
+/* Added (in the low bits, below 0x1000) to NV_RS_UVM_PAGEABLE_POLICY when the early target check of a set failed
+ * (uvm_node.rs's PAGEABLE_POLICY_REFUSED): the kernel side checks the VMAs first and then answers that status
+ * (uvm_api_set_preferred_location's order, uvm_policy.c:311-360: the VMAs before the target lookup), without
+ * taking nv_rs_uvm_lock and without re-reading a target that changed since (a GPU registered meanwhile cannot
+ * store a policy or allocate the table under the deferred locks) */
+#define NV_RS_UVM_PAGEABLE_POLICY_REFUSED 0x1000
 struct nv_rs_external_map_diagnostic {
     const char *stage;
     s32 gpu_minor;
@@ -3488,13 +3494,16 @@ static bool nv_rs_uvm_hmm_pref_retry_pending(struct nv_rs_uvm_handle *va)
  * for the VA space's own checks, the target and the caller's mm (current->mm, preferred location only, uvm_policy.c:
  * 364-367) and its policy (nv_rs_uvm_hmm_policy_apply). A preferred GPU unmap runs under the same locks:
  * nv_rs_uvm_hmm_range_taken already clears PTEs and invalidates a TLB under nv_rs_uvm_lock without the RM node lock.
- * The status replaces the one the ioctl wrote. */
-static int nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *handle, u32 cmd, u8 *buf, size_t size)
+ * `target_status` is nonzero when the early target check of a set failed: the VMA check above still comes first,
+ * then that status is the answer, as stock looks up the target after uvm_api_range_type_check and its policy is
+ * stored in the same call. The status replaces the one the ioctl wrote. */
+static int nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *handle, u32 cmd, u8 *buf, size_t size,
+                                    u32 target_status)
 {
     struct mm_struct *mm;
     u64 base, length, unmap_va_space = 0, unmap_start = 0, unmap_end = 0;
     u32 st = NV_RS_UVM_STATUS_INVALID_ADDRESS, status_off, unmap_gpu = NV_RS_UVM_PREFERRED_UNMAP_NONE;
-    bool mm_same;
+    bool mm_same, vma_ok;
 
     switch (cmd) {
     case NV_RS_UVM_SET_PREFERRED_LOCATION:
@@ -3518,7 +3527,11 @@ static int nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *handle, u32 cmd, u8
     if (mm) {
         mm_same = current->mm == mm;
         mmap_read_lock(mm);
-        if (nv_rs_hmm_vma_range_valid(mm, base, length)) {
+        vma_ok = nv_rs_hmm_vma_range_valid(mm, base, length);
+        if (vma_ok && target_status) {
+            /* the early target check failed: the VMA check came first, then that status stands */
+            st = target_status;
+        } else if (vma_ok) {
             mutex_lock(&nv_rs_uvm_lock);
             st = nv_rs_uvm_hmm_policy_apply(handle->state, cmd, buf, size, mm_same, &unmap_gpu,
                                             &unmap_va_space, &unmap_start, &unmap_end);
@@ -3786,9 +3799,13 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     /* and a pageable UVM_ENABLE/DISABLE_READ_DUPLICATION, which takes the mmap_lock */
     if (rc == NV_RS_UVM_PAGEABLE_READ_DUPLICATION)
         rc = nv_rs_uvm_hmm_read_duplication_api(handle, buf, size);
-    /* and a range policy ioctl over pageable memory, which takes the mmap_lock */
+    /* and a range policy ioctl over pageable memory, which takes the mmap_lock; a refused early target check
+     * carries its status in the low bits (NV_RS_UVM_PAGEABLE_POLICY_REFUSED + status) */
     if (rc == NV_RS_UVM_PAGEABLE_POLICY)
-        rc = nv_rs_uvm_hmm_policy_api(handle, cmd, buf, size);
+        rc = nv_rs_uvm_hmm_policy_api(handle, cmd, buf, size, 0);
+    else if (rc >= NV_RS_UVM_PAGEABLE_POLICY_REFUSED && rc < NV_RS_UVM_PAGEABLE_POLICY_REFUSED + 0x1000)
+        rc = nv_rs_uvm_hmm_policy_api(handle, cmd, buf, size,
+                                      (u32)(rc - NV_RS_UVM_PAGEABLE_POLICY_REFUSED));
     if (log_runtime) {
         u32 rm_st = 0;
         if (have_status)

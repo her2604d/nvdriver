@@ -3510,7 +3510,7 @@ int main(void) {
             m.group(0)
             for m in re.finditer(
                 r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|REGISTER_GPU|MIGRATE|MAP_EXTERNAL_ALLOCATION"
-                r"|EXPORT_DMABUF|PAGEABLE_(?:MIGRATE_(?:CPU|GPU)|READ_DUPLICATION|POLICY))\b[^\n]*",
+                r"|EXPORT_DMABUF|PAGEABLE_(?:MIGRATE_(?:CPU|GPU)|READ_DUPLICATION|POLICY(?:_REFUSED)?))\b[^\n]*",
                 raw_uvm_c,
                 flags=re.M,
             )
@@ -3768,8 +3768,8 @@ static int nv_rs_uvm_hmm_read_duplication_api(struct nv_rs_uvm_handle *h, u8 *bu
     (void)h; (void)buf; (void)sz;
     abort();
 }}
-static int nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *h, u32 cmd, u8 *buf, size_t sz) {{
-    (void)h; (void)cmd; (void)buf; (void)sz;
+static int nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *h, u32 cmd, u8 *buf, size_t sz, u32 target_status) {{
+    (void)h; (void)cmd; (void)buf; (void)sz; (void)target_status;
     abort();
 }}
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *h, const u8 *buf, size_t sz) {{

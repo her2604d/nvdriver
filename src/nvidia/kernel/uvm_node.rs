@@ -187,6 +187,10 @@ const PAGEABLE_READ_DUPLICATION: i32 = 4;
 /// `UVM_SET_ACCESSED_BY` or `UVM_UNSET_ACCESSED_BY` over pageable memory that the C side finishes after the ioctl's
 /// locks (`nv_rs_uvm_hmm_policy_api`, `NV_RS_UVM_PAGEABLE_POLICY`).
 const PAGEABLE_POLICY: i32 = 5;
+/// [`nv_rs_uvm_file_ioctl`]'s return for a range policy ioctl over pageable memory whose early target check failed
+/// (`NV_RS_UVM_PAGEABLE_POLICY_REFUSED`): the RM status is added in the low bits (below `0x1000`). The C side checks
+/// the VMAs first and then answers that status without taking the UVM lock (`nv_rs_uvm_hmm_policy_api`).
+const PAGEABLE_POLICY_REFUSED: i32 = 0x1000;
 
 #[derive(Clone, Copy)]
 struct PtPage {
@@ -5141,6 +5145,9 @@ struct KernelUvmBackend {
     pageable_read_duplication: bool,
     /// [`Backend::defer_pageable_policy`]: a range policy ioctl over pageable memory the C side finishes.
     pageable_policy: bool,
+    /// [`Backend::defer_pageable_policy_refused`]: the RM status the early target check failed with (0: the target
+    /// passed and the table is reserved).
+    pageable_policy_refused: u32,
     /// [`Backend::hmm_preferred_unmap`]: the preferred GPU and the span whose mappings not resident on it go.
     hmm_preferred_unmap: Option<(u8, u64, u64)>,
 }
@@ -6509,6 +6516,11 @@ impl Backend for KernelUvmBackend {
 
     fn defer_pageable_policy(&mut self) {
         self.pageable_policy = true;
+    }
+
+    fn defer_pageable_policy_refused(&mut self, status: u32) {
+        self.pageable_policy = true;
+        self.pageable_policy_refused = status;
     }
 
     fn hmm_preferred_unmap(&mut self, gpu: u8, start: u64, end: u64) {
@@ -8952,6 +8964,9 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
             return PAGEABLE_READ_DUPLICATION;
         }
         if backend.pageable_policy && rc == 0 {
+            if backend.pageable_policy_refused != 0 {
+                return PAGEABLE_POLICY_REFUSED + backend.pageable_policy_refused as i32;
+            }
             return PAGEABLE_POLICY;
         }
         match backend.pageable_migrate {
