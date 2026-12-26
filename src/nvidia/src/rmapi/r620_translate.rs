@@ -870,15 +870,23 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             Ok(())
         }
         CMD_PMGR_PWR_POLICY_GET_CONTROL
-            if matches!(
-                r620_in.len(),
-                SIZE_620_PMGR_PWR_POLICY_GET_CONTROL | SIZE_610_PMGR_PWR_POLICY_GET_CONTROL
-            ) && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL =>
+            if r620_in.len() == SIZE_610_PMGR_PWR_POLICY_GET_CONTROL
+                && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL =>
         {
-            // Input `policyMask` stays at +0x10 between 620, 610 and 580. Only policy 2,
-            // the one NVML asks for, has known offsets in the 610/620 reply; reject any
-            // other selection instead of returning an incomplete successful reply.
-            if rd32(r620_in, 0x10) != 1 << 2 {
+            // R610 requests keep their previous handling: every policyMask is forwarded
+            // to R580 GSP-RM and the reply decoder maps the selected policy's limit.
+            copy(&mut v580_out[..0x14], &r620_in[..0x14]);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_CONTROL
+            if r620_in.len() == SIZE_620_PMGR_PWR_POLICY_GET_CONTROL
+                && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL =>
+        {
+            // Observed 620 selections: 0x1 (module power limit, policy 0) and 0x4
+            // (GPU power limit, policy 2). Reject other masks instead of returning an
+            // incomplete successful reply.
+            let mask = rd32(r620_in, 0x10);
+            if mask != 1 && mask != 1 << 2 {
                 return Err(status::NOT_SUPPORTED.0);
             }
             copy(&mut v580_out[..0x14], &r620_in[..0x14]);
@@ -936,7 +944,12 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
                 && v580_out.len() == SIZE_580_THERMAL_CHANNEL_STATUS =>
         {
             // The 620 request carries the 32-byte (256-bit) channel bitmap at +0x04; the 580
-            // request is the 32-channel mask at +0x04 with the selector at +0x00.
+            // request is the 32-channel mask at +0x04 with the selector at +0x00. 580 has no
+            // channel above 31, so reject a bitmap with any upper bit set instead of
+            // silently dropping channels 32..255.
+            if r620_in[0x08..0x24].iter().any(|&b| b != 0) {
+                return Err(status::NOT_SUPPORTED.0);
+            }
             wr32(v580_out, 0x00, 1);
             copy(&mut v580_out[0x04..0x08], &r620_in[0x04..0x08]);
             Ok(())
@@ -1442,11 +1455,23 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                     SIZE_620_PMGR_PWR_POLICY_GET_CONTROL | SIZE_610_PMGR_PWR_POLICY_GET_CONTROL
                 ) =>
         {
-            // 610 and 620 NVML read `Requested Power Limit` (mW) at +0x1a0; the 580 GSP-RM
-            // reply carries it at +0x110 (0x208 is the 580 CPU-RM fallback offset).
+            // The 580 reply lays policy entries out from +0x14 with a 0x7c stride (`type`
+            // word at +0x14, Requested Power Limit mW at +0x18; policy 2 is +0x110).
+            // 610 and 620 NVML read the limit at +0x18 + index*0xc4 (policy 2 = +0x1a0,
+            // policy 0 = +0x18). Map the policy selected by the echoed `policyMask` at
+            // +0x10; 0x1 (module, policy 0) and 0x4 (GPU, policy 2) are the observed
+            // selections. Multi-bit or empty masks only reach here from R610 requests,
+            // which keep the original policy 2 mapping.
+            let mask = rd32(v580_in, 0x10);
+            let (src, dst) = if mask.count_ones() == 1 {
+                let index = mask.trailing_zeros() as usize;
+                (0x18 + index * 0x7c, 0x18 + index * 0xc4)
+            } else {
+                (0x110, 0x1a0)
+            };
             zero(r620_out);
             copy(&mut r620_out[0x0c..0x10], &v580_in[0x0c..0x10]);
-            wr32(r620_out, 0x1a0, rd32(v580_in, 0x110));
+            wr32(r620_out, dst, rd32(v580_in, src));
             Ok(())
         }
         CMD_CLK_DOMAINS_GET_INFO
@@ -3220,8 +3245,9 @@ mod tests {
         assert_eq!(rd32(&out, 0x2d0), 225_000);
         assert_eq!(rd32(&out, 0x2d4), 225_000);
 
-        // 0x2080_a61a: policyMask stays 0x4 in the 580 request; the 580 GSP-RM reply
-        // carries Requested Power Limit at +0x110, written to 610 +0x1a0.
+        // 0x2080_a61a: policyMask stays at +0x10 in the 580 request. The 580 reply carries
+        // policy entries at +0x18 + index*0x7c, which 610 reads at +0x18 + index*0xc4:
+        // policy 2 (mask 0x4) +0x110 -> +0x1a0, policy 0 (mask 0x1) +0x18 -> +0x18.
         let mut req = vec![0u8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
         wr32(&mut req, 0x10, 4);
         let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
@@ -3234,6 +3260,19 @@ mod tests {
         decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
         assert_eq!(rd32(&out, 0x0c), 0xff);
         assert_eq!(rd32(&out, 0x1a0), 225_000);
+
+        wr32(&mut req, 0x10, 1);
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+        encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req, &mut v580).unwrap();
+        assert_eq!(rd32(&v580, 0x10), 1);
+        wr32(&mut v580, 0x0c, 0xff);
+        wr32(&mut v580, 0x10, 1);
+        wr32(&mut v580, 0x18, 100_000);
+        let mut out = vec![0xffu8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
+        assert_eq!(rd32(&out, 0x0c), 0xff);
+        assert_eq!(rd32(&out, 0x18), 100_000);
+        assert_eq!(rd32(&out, 0x1a0), 0);
 
         // 0x2080_a0a8: max clocks from the populated 580 P-state table copy:
         // GPC +0xe90, MCLK +0xed0, NVDCLK +0xf30 -> +0x1838/+0x1878/+0x18d8.
@@ -3577,33 +3616,63 @@ mod tests {
         let beyond = THERMAL_CHANNEL_STATUS_HDR_580 + 32 * THERMAL_CHANNEL_STATUS_ENTRY_620;
         assert!(out620[beyond..].iter().all(|&b| b == 0));
 
-        // 0x2080_a61a: policyMask at +0x10 in the 620 request; the 580 GSP-RM limit
-        // (+0x110) lands at 620 +0x1a0. Other selections are refused rather than
-        // answered with the unmapped remainder of the 610/620 reply.
-        let mut req = vec![0u8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
-        for size in [
-            SIZE_620_PMGR_PWR_POLICY_GET_CONTROL,
-            SIZE_610_PMGR_PWR_POLICY_GET_CONTROL,
+        // A high-only channel bitmap (channels >= 32) and a mixed low+high bitmap are
+        // refused: 580 has only the 32-bit mask and must not silently drop the upper bits.
+        for (low, high_off, high_word) in [
+            (0u32, 0x08usize, 1u32), // channel 32 only
+            (0, 0x20, 0x8000_0000),  // channel 255 only
+            (0x1, 0x08, 1),          // channel 0 + channel 32
         ] {
-            req.resize(size, 0);
-            wr32(&mut req, 0x10, 1);
+            let mut req = vec![0u8; SIZE_620_THERMAL_CHANNEL_STATUS];
+            wr32(&mut req, 4, low);
+            wr32(&mut req, high_off, high_word);
+            let mut v580s = vec![0u8; SIZE_580_THERMAL_CHANNEL_STATUS];
+            assert_eq!(
+                encode_single_req(CMD_THERMAL_CHANNEL_GET_STATUS, &req, &mut v580s),
+                Err(status::NOT_SUPPORTED.0)
+            );
+            assert!(v580s.iter().all(|&b| b == 0));
+        }
+
+        // 0x2080_a61a: policyMask at +0x10 in the 620 request. The 580 GSP-RM reply
+        // carries policy entries at +0x18 + index*0x7c; 620 reads them at +0x18 +
+        // index*0xc4: mask 0x1 (module, policy 0) +0x18 -> +0x18, mask 0x4 (GPU,
+        // policy 2) +0x110 -> +0x1a0.
+        let mut req = vec![0u8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
+        for (mask, src, dst, limit) in [
+            (0x1u32, 0x18usize, 0x18usize, 100_000u32),
+            (0x4, 0x110, 0x1a0, 225_000),
+        ] {
+            wr32(&mut req, 0x10, mask);
+            let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req, &mut v580).unwrap();
+            assert_eq!(rd32(&v580, 0x10), mask);
+            wr32(&mut v580, 0x0c, 0xff);
+            wr32(&mut v580, src, limit);
+            let mut out = vec![0xffu8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
+            decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
+            assert_eq!(rd32(&out, 0x0c), 0xff);
+            assert_eq!(rd32(&out, dst), limit);
+            let other = if dst == 0x18 { 0x1a0 } else { 0x18 };
+            assert_eq!(rd32(&out, other), 0);
+        }
+        // Unsupported R620 masks are still refused.
+        for mask in [0u32, 2, 8, 0x10] {
+            wr32(&mut req, 0x10, mask);
             let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
             assert_eq!(
                 encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req, &mut v580),
                 Err(status::NOT_SUPPORTED.0)
             );
         }
-        req.resize(SIZE_620_PMGR_PWR_POLICY_GET_CONTROL, 0);
-        wr32(&mut req, 0x10, 4);
-        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
-        encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req, &mut v580).unwrap();
-        assert_eq!(rd32(&v580, 0x10), 4);
-        wr32(&mut v580, 0x0c, 0xff);
-        wr32(&mut v580, 0x110, 225_000);
-        let mut out = vec![0xffu8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
-        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
-        assert_eq!(rd32(&out, 0x0c), 0xff);
-        assert_eq!(rd32(&out, 0x1a0), 225_000);
+        // R610 requests keep their previous handling: every mask is forwarded.
+        let mut req610 = vec![0u8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
+        for mask in [0u32, 1, 2, 4, 8, 0x10] {
+            wr32(&mut req610, 0x10, mask);
+            let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req610, &mut v580).unwrap();
+            assert_eq!(rd32(&v580, 0x10), mask);
+        }
     }
 
     /// 620.85.02's first `BIF_GET_DATA` check: a `paramSize` above 32 is INVALID_ARGUMENT whatever the feature, the

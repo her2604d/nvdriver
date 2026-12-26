@@ -5512,6 +5512,10 @@ fn forward_r620_resized_gsp(
                     &mut sample,
                 ) {
                     #[cfg(not(test))]
+                    // SAFETY: `gpu_id` is `m.gpu` of the caller's checked control slot
+                    // (`ga10x::get(m.gpu)` succeeded and the client belongs to the caller);
+                    // `sample` is a live stack `HwmonSample` matching the FFI `*const`
+                    // parameter for the duration of the call, and the C shim only reads it.
                     unsafe {
                         nv_rs_hwmon_update_sample(gpu_id, &sample);
                     }
