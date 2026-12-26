@@ -2251,6 +2251,41 @@ fn a_pageable_policy_piece_overflow_is_out_of_memory_and_leaves_the_policy() {
         target.hmm_policy_at(OUT + pieces * 0x2000),
         HmmPolicy::default_policy()
     );
+    // A full table still takes a no-op set and an unset (both need no new piece), and the freed slot is usable.
+    assert_eq!(pieces, HMM_POLICY_RANGES as u64);
+    let base = OUT + (pieces - 1) * 0x2000;
+    let block = policy_block(base, 0x1000, &CPU_UUID, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            true,
+        ),
+        status::OK
+    );
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_UNSET_PREFERRED_LOCATION,
+            &block,
+            true,
+        ),
+        status::OK
+    );
+    assert_eq!(target.hmm_policy_at(base), HmmPolicy::default_policy());
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &policy_block(OUT + pieces * 0x2000, 0x1000, &CPU_UUID, -1),
+            true,
+        ),
+        status::OK
+    );
 }
 
 /// nvidia_rs (HMM H3): a page deferred to the pageable-fault service, then covered by a 2 MiB external range before the

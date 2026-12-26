@@ -4119,15 +4119,51 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         mut mutate: impl FnMut(&mut HmmPolicy) -> bool,
     ) -> Result<(), NvStatus> {
         let end = base + length - 1;
-        let overlaps = self.hmm_policies[..self.hmm_policy_count]
-            .iter()
-            .flatten()
-            .filter(|piece| piece.start <= end && base <= piece.end)
-            .count();
-        if self.hmm_policy_count + overlaps + 3 > HMM_POLICY_RANGES
-            || !self.hmm_policies.allocate(backend, || None)
-        {
+        let pieces = &self.hmm_policies[..self.hmm_policy_count];
+        // The edit's peak piece count, in the order the walk applies it: the splits at both bounds, then each
+        // covered piece (dropped back at the default policy) or gap piece (added when not default). An edit that
+        // only drops or changes pieces in place needs no free slot, so a full table can still unset a policy.
+        let mut splits = 0usize;
+        for piece in pieces.iter().flatten() {
+            if piece.start < base && base <= piece.end {
+                splits += 1;
+            }
+            if piece.start <= end && end < piece.end {
+                splits += 1;
+            }
+        }
+        let mut count = self.hmm_policy_count + splits;
+        let mut peak = count;
+        let mut cursor = base;
+        for piece in pieces.iter().flatten() {
+            if piece.end < base || piece.start > end {
+                continue;
+            }
+            if piece.start > cursor {
+                let mut policy = HmmPolicy::default_policy();
+                if mutate(&mut policy) && !policy.is_default() {
+                    count += 1;
+                    peak = peak.max(count);
+                }
+            }
+            let mut policy = piece.policy;
+            if mutate(&mut policy) && policy.is_default() {
+                count -= 1;
+            }
+            cursor = core::cmp::min(piece.end, end) + 1;
+        }
+        if cursor <= end {
+            let mut policy = HmmPolicy::default_policy();
+            if mutate(&mut policy) && !policy.is_default() {
+                count += 1;
+                peak = peak.max(count);
+            }
+        }
+        if peak > HMM_POLICY_RANGES || (peak > 0 && !self.hmm_policies.allocate(backend, || None)) {
             return Err(status::NO_MEMORY);
+        }
+        if peak == 0 {
+            return Ok(());
         }
         self.split_hmm_policy(base)?;
         self.split_hmm_policy(end + 1)?;

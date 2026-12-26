@@ -1278,6 +1278,9 @@ struct nv_rs_hmm_block {
     struct list_head retire_link;
     /* nv_rs_uvm_hmm_blocks_free: the pages it cleared, waiting for the one TLB invalidate of their GPU */
     DECLARE_BITMAP(releasing, NV_RS_HMM_BLOCK_PAGES);
+    /* pages whose PTE a preferred-GPU unmap cleared, waiting for the TLB invalidate that was not confirmed
+     * (nv_rs_uvm_hmm_preferred_unmap): their hold stays until a retry confirms it */
+    DECLARE_BITMAP(pref_retire, NV_RS_HMM_BLOCK_PAGES);
 };
 
 extern bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot, u32 gpu_id);
@@ -2089,6 +2092,10 @@ struct nv_rs_uvm_deferred {
     u64 vid;
     bool vid_held;
     bool migrated;
+    /* set in the fault pass when migration to the faulting GPU is allowed here now (nv_rs_uvm_hmm_migration, the VA
+     * space's migrations, and no must_use_sysmem): a policy that changes to the faulting GPU before the system page
+     * is mapped requeues the page for a migrating pass */
+    bool migrate_ok;
 };
 
 /* the deferred pages of one pass: at most the Rust side's table (hmm_faults::DEFERRED_PAGES) */
@@ -2104,6 +2111,7 @@ extern bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *ad
 #define NV_RS_HMM_WRITTEN 2u
 extern u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma, bool video,
                                   bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot);
+extern bool nv_rs_uvm_hmm_policy_migrates(u32 gpu_id, u64 va_space, u64 address);
 extern void nv_rs_uvm_hmm_requeue_resolving(void);
 extern bool nv_rs_uvm_hmm_pending(void);
 
@@ -2565,6 +2573,11 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
         return;
     if (what == NV_RS_HMM_MIGRATE_NONE)
         goto finalize;
+    /* a page that became a system page since the fault was collected (a CPU fault moved it back while the
+     * locks were dropped): only the HMM policy may copy it to the GPU now. A CPU-preferred or accessed-by
+     * policy (d->migrate false) leaves it where it is (SAME keeps a resident page's remapping). */
+    if (what == NV_RS_HMM_MIGRATE_COPY && !d->migrate)
+        goto drop;
     if (what == NV_RS_HMM_MIGRATE_SAME) {
         vid = nv_rs_hmm_migrate_same_offset(d->mig, d->devmem);
     } else {
@@ -2746,9 +2759,14 @@ static void nv_rs_uvm_hmm_fault(struct nv_rs_uvm_deferred *d)
         if (!d->block)
             d->err = -ENOMEM;
     }
-    if (!d->err && d->vid_held && !nv_rs_hmm_must_use_sysmem(d->mm, d->addr) &&
-        (d->migrate || nv_rs_uvm_hmm_own_resident(d)))
-        nv_rs_uvm_hmm_migrate(d, writable);
+    if (!d->err) {
+        bool must_use_sysmem = nv_rs_hmm_must_use_sysmem(d->mm, d->addr);
+
+        d->migrate_ok = nv_rs_uvm_hmm_migration && d->migrations && !must_use_sysmem;
+        if (!must_use_sysmem && d->vid_held &&
+            (d->migrate || nv_rs_uvm_hmm_own_resident(d)))
+            nv_rs_uvm_hmm_migrate(d, writable);
+    }
     if (!d->err && !d->migrated)
         d->err = nv_rs_hmm_range_fault(d->block->notifier, d->addr, 1, d->write, &d->pfn, &d->seq);
     mmap_read_unlock(d->mm);
@@ -2788,6 +2806,17 @@ static u64 nv_rs_uvm_hmm_map(struct nv_rs_uvm_deferred *d)
     /* a held page is not replaced: its dma and reference stay until the tree goes */
     if (test_bit(page, block->held)) {
         nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, false, NULL);
+        return 0;
+    }
+    /* The policy decision was taken when the page was collected, before the locks were dropped. A policy ioctl
+     * (nv_rs_uvm_hmm_policy_api: the policy edit and its preferred-GPU unmap under nv_rs_uvm_lock) that set the
+     * faulting GPU as preferred since then is seen here under the same lock before the system-memory mapping goes;
+     * the page requeues for a pass whose fault worker migrates it. A policy that already said so at collection
+     * (d->migrate) leaves the worker's fallback mapping as it is, and migration not allowed in this fault
+     * (module switch or must_use_sysmem) maps the system page as before. */
+    if (!d->migrate && d->migrate_ok &&
+        nv_rs_uvm_hmm_policy_migrates(d->gpu_id, d->va_space, d->addr)) {
+        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, true, NULL);
         return 0;
     }
     /* a page whose earlier replacement is still unconfirmed is not replaced again before that one is retired: a TLB
@@ -3279,6 +3308,7 @@ static int nv_rs_uvm_hmm_read_duplication_api(struct nv_rs_uvm_handle *handle, u
 #define NV_RS_UVM_SET_ACCESSED_BY 0x2e
 #define NV_RS_UVM_UNSET_ACCESSED_BY 0x2f
 #define NV_RS_UVM_STATUS_OK 0x00u
+#define NV_RS_UVM_STATUS_BUSY_RETRY 0x03u
 #define NV_RS_UVM_STATUS_INVALID_ADDRESS 0x1eu
 #define NV_RS_UVM_PREFERRED_UNMAP_NONE ((u32)-1)
 
@@ -3289,48 +3319,108 @@ extern u32 nv_rs_uvm_hmm_policy_apply(void *file, u32 command, const u8 *block, 
  * 615]): the preferred GPU's mappings of the range's pages that are not resident on it go (PTE cleared, one TLB
  * invalidate of that GPU per block, its answer taken; a page whose clear fails or whose invalidate is not confirmed
  * is held, as a retirement leaves it), so their next fault there migrates them. A page still in this GPU's video
- * memory (nv_rs_hmm_devmem_linked of block->dev_pfn) keeps its mapping. Called under nv_rs_uvm_lock and
- * nv_rs_hmm_lock (a page's device page, its block and its PTE slots cannot go meanwhile). */
-static void nv_rs_uvm_hmm_preferred_unmap(struct nv_rs_uvm_handle *va, u32 gpu_id, u64 va_space, u64 start, u64 end)
+ * memory (nv_rs_hmm_devmem_linked of block->dev_pfn) keeps its mapping. Called under nv_rs_uvm_lock. With `fresh`
+ * the pages of [first, last] are this call's targets; without it only pages left pending by an earlier unconfirmed
+ * attempt are retired. `block->pref_retire` marks a page whose PTE was cleared or failed to clear and whose
+ * retirement is not confirmed: the page stays held and its bit lets a later policy ioctl retry it (nvidia_rs has
+ * no block policy node to retry from, SD-269). True when nothing in [first, last] is left pending. */
+static bool nv_rs_uvm_hmm_pref_retire_range(struct nv_rs_hmm_block *block, u64 first, u64 last, u32 gpu_id,
+                                            bool fresh)
 {
-    struct nv_rs_hmm_block *block;
+    DECLARE_BITMAP(cleared, NV_RS_HMM_BLOCK_PAGES);
+    bool any = false, failed = false, flushed;
     u64 i;
 
-    list_for_each_entry(block, &va->hmm_blocks, link) {
-        u64 first, last;
-        DECLARE_BITMAP(cleared, NV_RS_HMM_BLOCK_PAGES);
-        bool any = false, flushed;
-
-        if (!nv_rs_uvm_hmm_block_span(block, gpu_id, va_space, start, end, &first, &last))
-            continue;
-        bitmap_zero(cleared, NV_RS_HMM_BLOCK_PAGES);
-        nv_rs_hmm_lock();
-        for (i = first; i <= last; i++) {
-            if (!test_bit(i, block->mapped) || block->kept)
-                continue;
-            /* resident on the preferred GPU: its mapping stays (uvm_policy.c:193-203) */
-            if (nv_rs_hmm_devmem_linked(block->dev_pfn[i], block))
-                continue;
-            if (!nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id)) {
+    bitmap_zero(cleared, NV_RS_HMM_BLOCK_PAGES);
+    nv_rs_hmm_lock();
+    for (i = first; i <= last; i++) {
+        if (test_bit(i, block->pref_retire)) {
+            if (test_bit(i, block->mapped)) {
+                /* an earlier PTE clear failed: try again while the page still is mapped */
+                if (block->kept || !nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id)) {
+                    nv_rs_uvm_hmm_page_hold(block, i);
+                    failed = true;
+                    continue;
+                }
+                clear_bit(i, block->mapped);
                 nv_rs_uvm_hmm_page_hold(block, i);
-                continue;
             }
             set_bit(i, cleared);
             any = true;
+            continue;
         }
-        flushed = !any || nv_rs_uvm_hmm_tlb_invalidate(gpu_id);
-        for (i = first; i <= last; i++) {
-            if (!test_bit(i, cleared))
-                continue;
-            if (!flushed) {
-                clear_bit(i, block->mapped);
-                nv_rs_uvm_hmm_page_hold(block, i);
-            } else {
-                nv_rs_uvm_hmm_page_drop(block, i);
-            }
+        if (!fresh || !test_bit(i, block->mapped) || block->kept)
+            continue;
+        /* resident on the preferred GPU: its mapping stays (uvm_policy.c:193-203) */
+        if (nv_rs_hmm_devmem_linked(block->dev_pfn[i], block))
+            continue;
+        if (!nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id)) {
+            set_bit(i, block->pref_retire);
+            nv_rs_uvm_hmm_page_hold(block, i);
+            failed = true;
+            continue;
         }
-        nv_rs_hmm_unlock();
+        clear_bit(i, block->mapped);
+        nv_rs_uvm_hmm_page_hold(block, i);
+        set_bit(i, block->pref_retire);
+        set_bit(i, cleared);
+        any = true;
     }
+    flushed = !any || nv_rs_uvm_hmm_tlb_invalidate(gpu_id);
+    for (i = first; i <= last; i++) {
+        if (!test_bit(i, cleared))
+            continue;
+        if (!flushed) {
+            /* PTE cleared, TLB invalidate unconfirmed: the page stays held and pending */
+            failed = true;
+        } else {
+            clear_bit(i, block->pref_retire);
+            nv_rs_uvm_hmm_page_drop(block, i);
+        }
+    }
+    nv_rs_hmm_unlock();
+    return !failed;
+}
+
+/* One preferred-GPU unmap request of this VA space: its pages of [start, end] not resident on `gpu_id` (the tree's
+ * PCI-derived GPU id; the blocks keep that identity). False when a clear or TLB invalidate is not confirmed: those
+ * pages stay held and marked in block->pref_retire for the next policy ioctl of this file. Under nv_rs_uvm_lock. */
+static bool nv_rs_uvm_hmm_preferred_unmap(struct nv_rs_uvm_handle *va, u32 gpu_id, u64 va_space, u64 start,
+                                          u64 end)
+{
+    struct nv_rs_hmm_block *block;
+    bool ok = true;
+
+    list_for_each_entry(block, &va->hmm_blocks, link) {
+        u64 first, last;
+
+        if (!nv_rs_uvm_hmm_block_span(block, gpu_id, va_space, start, end, &first, &last))
+            continue;
+        if (!nv_rs_uvm_hmm_pref_retire_range(block, first, last, gpu_id, true))
+            ok = false;
+    }
+    return ok;
+}
+
+/* Retries every page a preferred-GPU unmap left pending in this VA space (its PTE cleared or clear failed and its
+ * TLB invalidate unconfirmed), in whatever block and range it was: the same policy ioctl the application repeats
+ * (the policy is already stored, so the Rust side asks for no new unmap) or any later policy ioctl reaches them.
+ * Once confirmed the holds go and the status can be NV_OK again. Under nv_rs_uvm_lock. */
+static bool nv_rs_uvm_hmm_pref_retry_pending(struct nv_rs_uvm_handle *va)
+{
+    struct nv_rs_hmm_block *block;
+    bool ok = true;
+
+    list_for_each_entry(block, &va->hmm_blocks, link) {
+        bool pending;
+
+        nv_rs_hmm_lock();
+        pending = !bitmap_empty(block->pref_retire, NV_RS_HMM_BLOCK_PAGES);
+        nv_rs_hmm_unlock();
+        if (pending && !nv_rs_uvm_hmm_pref_retire_range(block, 0, NV_RS_HMM_BLOCK_PAGES - 1, block->gpu_id, false))
+            ok = false;
+    }
+    return ok;
 }
 
 /* HMM H4f-3b/c: the rest of uvm_api_set_preferred_location, uvm_api_unset_preferred_location and
@@ -3374,8 +3464,22 @@ static int nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *handle, u32 cmd, u8
             mutex_lock(&nv_rs_uvm_lock);
             st = nv_rs_uvm_hmm_policy_apply(handle->state, cmd, buf, size, mm_same, &unmap_gpu,
                                             &unmap_va_space, &unmap_start, &unmap_end);
-            if (st == NV_RS_UVM_STATUS_OK && unmap_gpu != NV_RS_UVM_PREFERRED_UNMAP_NONE)
-                nv_rs_uvm_hmm_preferred_unmap(handle, unmap_gpu, unmap_va_space, unmap_start, unmap_end);
+            if (st == NV_RS_UVM_STATUS_OK) {
+                bool ok;
+
+                if (unmap_gpu != NV_RS_UVM_PREFERRED_UNMAP_NONE)
+                    ok = nv_rs_uvm_hmm_preferred_unmap(handle, unmap_gpu, unmap_va_space, unmap_start,
+                                                       unmap_end);
+                else
+                    ok = true;
+                /* pages of an unconfirmed clear/invalidate (this request's or an earlier one's) are retried
+                 * here, under the same nv_rs_uvm_lock, so the same ioctl repeated after a transient failure
+                 * completes them and releases their holds */
+                if (ok && !nv_rs_uvm_hmm_pref_retry_pending(handle))
+                    ok = false;
+                if (!ok)
+                    st = NV_RS_UVM_STATUS_BUSY_RETRY;
+            }
             mutex_unlock(&nv_rs_uvm_lock);
         }
         mmap_read_unlock(mm);

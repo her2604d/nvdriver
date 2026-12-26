@@ -4406,10 +4406,11 @@ a new entry starts at SD-26.
      `NV_ERR_INVALID_ADDRESS` before any policy is stored.
   2. The policy is a per-VA-space table of at most `HMM_POLICY_RANGES` (32) address pieces
      (`VaSpace::hmm_policies`, allocated on first use), not heap policy nodes on HMM blocks; a piece equal to the
-     default policy is dropped (stock never merges nodes), and an edit that cannot fit gives `NV_ERR_NO_MEMORY`
-     before changing anything. No HMM va_block or notifier is created by the ioctl: blocks are created lazily at the
-     first fault, so a span that never faults has no block, and allocation failures stock could report at the ioctl
-     happen at that fault instead.
+     default policy is dropped (stock never merges nodes), and an edit whose peak piece count cannot fit gives
+     `NV_ERR_NO_MEMORY` before changing anything (a no-op or a drop, such as an unset in a full table, needs no slot).
+     No HMM va_block or notifier is created by the ioctl: blocks are created lazily at the first fault, so a span
+     that never faults has no block, and allocation failures stock could report at the ioctl happen at that fault
+     instead.
   3. NUMA (ATS) is not modeled (all pageable VA spaces are `CDMM`; stock's `NV_WARN_NOTHING_TO_DO` for preferred
      location and `NV_OK` for accessed-by/read duplication on NUMA never arise). A CPU preferred-location NUMA node
      (`preferredCpuNumaNode != -1`) is only checked as not below -1 (the managed handler's check); stock also
@@ -4417,10 +4418,17 @@ a new entry starts at SD-26.
      preferred location is not modeled (stock maps it to the CPU and its nearest node).
   4. `UVM_SET_PREFERRED_LOCATION` with a GPU unmaps that GPU's mappings of the span's pages not resident on it
      (`nv_rs_uvm_hmm_preferred_unmap`, over the existing blocks of the GPU VA space) with one TLB invalidate per
-     block; a mapping whose clear or invalidate is not confirmed is held, as a retirement leaves it.
-     `UVM_SET_ACCESSED_BY` adds no mapping in the ioctl: the processor's first fault after it takes the mapping, with
-     the page kept where it is (`VaSpace::hmm_policy_migrates_to`). `UVM_UNSET_PREFERRED_LOCATION` does not re-add
-     accessed-by mappings for the old preferred processor.
+     block; a mapping whose clear or invalidate is not confirmed is held, as a retirement leaves it, marked in the
+     block (`pref_retire`), and the ioctl answers `NV_ERR_BUSY_RETRY` while any stays pending; the same or next policy
+     ioctl of the file retries the clear/invalidate under `nv_rs_uvm_lock` and drops the hold once confirmed (the
+     block's policy node stock retries from is not present, hence the block bitmap). `UVM_SET_ACCESSED_BY` adds no
+     mapping in the ioctl: the processor's first fault after it takes the mapping, with the page kept where it is
+     (`VaSpace::hmm_policy_migrates_to`; the faulted page's tree carries the GPU's registered minor for the policy,
+     while the blocks and trees keep their PCI-derived identity). A deferred fault re-reads the policy under
+     `nv_rs_uvm_lock` before it installs a system-memory mapping, so a preferred GPU set meanwhile gets its migrating
+     pass, and a page that moved to system memory after the fault was collected is copied to the GPU only when the
+     policy allows it. `UVM_UNSET_PREFERRED_LOCATION` does not re-add accessed-by mappings for the old preferred
+     processor.
   5. Residency has no resident masks, access counters or thrashing hints: `accessible_from` is the CPU from every
      GPU and a GPU from itself only (no remote mapping between GPUs). A preferred location on another GPU is
      therefore not accessible and a fault from another GPU takes the page; a page in another GPU's video memory
