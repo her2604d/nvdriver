@@ -1328,6 +1328,9 @@ static void nv_rs_uvm_hmm_page_replaced(struct nv_rs_hmm_block *block, u64 i, u6
 static void nv_rs_uvm_hmm_page_drop(struct nv_rs_hmm_block *block, u64 i)
 {
     clear_bit(i, block->mapped);
+    /* a preferred-GPU retirement this page waited for no longer applies once the page is dropped (a teardown
+     * path's drop as well as a confirmed one): a bit left here would retry a dead GPU on every policy ioctl */
+    clear_bit(i, block->pref_retire);
     if (block->dma[i])
         nv_rs_hmm_dma_unmap(block->dev, block->dma[i]);
     if (test_and_clear_bit(i, block->held))
@@ -3416,6 +3419,12 @@ static bool nv_rs_uvm_hmm_pref_retry_pending(struct nv_rs_uvm_handle *va)
 
         nv_rs_hmm_lock();
         pending = !bitmap_empty(block->pref_retire, NV_RS_HMM_BLOCK_PAGES);
+        /* a kept block (its tree keeps the whole GPU VA space) cannot clear PTEs any more: its pages stay held
+         * until the tree goes, and the pending bit must not fail every later policy ioctl */
+        if (pending && block->kept) {
+            bitmap_zero(block->pref_retire, NV_RS_HMM_BLOCK_PAGES);
+            pending = false;
+        }
         nv_rs_hmm_unlock();
         if (pending && !nv_rs_uvm_hmm_pref_retire_range(block, 0, NV_RS_HMM_BLOCK_PAGES - 1, block->gpu_id, false))
             ok = false;
