@@ -2613,6 +2613,9 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
      * nv_rs_uvm_lock is held, before the copy could move the page to video memory after that ioctl returned. */
     if (what == NV_RS_HMM_MIGRATE_COPY &&
         !nv_rs_uvm_hmm_policy_migrates(d->gpu_id, d->va_space, d->addr)) {
+        /* the policy vetoed the copy: the collected decision is spent, so the map step re-checks the policy
+         * (it requeues if a later ioctl allows migration again, else maps the system page) */
+        d->migrate = false;
         mutex_unlock(&nv_rs_uvm_lock);
         nv_rs_rmapi_node_unlock();
         goto drop;
@@ -2660,8 +2663,6 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
     }
     /* the kernel may still decline the move: then finalize gives the destination back itself */
     if (what == NV_RS_HMM_MIGRATE_COPY && !nv_rs_hmm_migrate_commit(d->mig)) {
-        /* the map step still has to check the current policy (the collected decision was not followed) */
-        d->migrate = false;
         mutex_unlock(&nv_rs_uvm_lock);
         nv_rs_rmapi_node_unlock();
         goto finalize;
@@ -2710,10 +2711,9 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
     d->migrated = true;
     goto finalize;
 drop:
-    /* nothing copied: migrate_vma_finalize must not install the uncopied device page. The collected decision is
-     * spent too: the map step must judge the current policy before it maps the system page (a policy ioctl may
-     * have preferred the faulting GPU meanwhile) */
-    d->migrate = false;
+    /* nothing copied: migrate_vma_finalize must not install the uncopied device page. `d->migrate` is only cleared
+     * when the policy vetoed the copy, not on an ordinary failure: the map step's safe fallback maps the system page
+     * while a migration obstacle persists, instead of requeueing every pass under the same policy. */
     if (what == NV_RS_HMM_MIGRATE_COPY)
         nv_rs_hmm_migrate_drop_dst(d->mig);
 finalize:
