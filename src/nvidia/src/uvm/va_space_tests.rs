@@ -2467,6 +2467,10 @@ fn unsetting_a_piece_edge_at_a_full_table_trims_in_place() {
     let tail = policy_block(BIG + 0x1f_f000, 0x1000, &CPU_UUID, -1);
     assert_eq!(unset(&mut target, &mut mock, &tail), status::OK);
     assert_eq!(
+        target.hmm_policy_at(BIG + 0x1f_e000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+    assert_eq!(
         target.hmm_policy_at(BIG + 0x1e_f000).preferred_location,
         Some(ProcessorId::Cpu)
     );
@@ -11836,6 +11840,133 @@ fn the_first_range_and_range_group_allocate_their_tables_under_the_rm_lock() {
         assert_eq!(
             (status(&second), mock.tables),
             (status::OK.0, allocated),
+            "{command:#x}"
+        );
+    }
+}
+
+#[test]
+fn the_first_pageable_policy_set_allocates_its_table_under_the_rm_lock() {
+    const OUT: u64 = 0x5500_0000_0000;
+    const LEN: u64 = 0x20_0000;
+
+    // Unsets over the default policy change nothing: no escalation and no table allocation.
+    for command in [
+        ioctl::UVM_UNSET_PREFERRED_LOCATION,
+        ioctl::UVM_UNSET_ACCESSED_BY,
+    ] {
+        let mut mock = Mock::default();
+        let mut target = KernelFile::<16, 4>::new();
+        assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+        bind_mm(&mut target, &mut mock);
+        let tables = mock.tables;
+        let route = ioctl::route_of(command).unwrap();
+        let mut block = policy_block(OUT, LEN, &CPU_UUID, -1).to_vec();
+        block.truncate(route.size);
+        assert_eq!(
+            target.try_ioctl_without_rm(&MM_ENV, command, &mut block),
+            None
+        );
+        assert_eq!(
+            target.ioctl(&MM_ENV, &mut mock, command, &mut block, false, None, None, false),
+            Ok(0)
+        );
+        assert_eq!(
+            ioctl::get32(&block, ioctl::route_of(command).unwrap().status),
+            status::OK.0
+        );
+        assert_eq!(
+            target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, command, &block, true),
+            status::OK
+        );
+        assert_eq!(mock.tables, tables);
+        assert_eq!(target.hmm_policy_at(OUT), HmmPolicy::default_policy());
+    }
+
+    // The first set escalates without mutating anything, then allocates in the RM-locked pass; the deferred
+    // handler and later sets reuse that table. An allocation failure reports NO_MEMORY without deferring.
+    for command in [
+        ioctl::UVM_SET_PREFERRED_LOCATION,
+        ioctl::UVM_SET_ACCESSED_BY,
+    ] {
+        let mut mock = Mock::default();
+        let mut target = KernelFile::<16, 4>::new();
+        assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+        bind_mm(&mut target, &mut mock);
+        let tables = mock.tables;
+        let route = ioctl::route_of(command).unwrap();
+        let make = || {
+            let mut block = policy_block(OUT, LEN, &CPU_UUID, -1).to_vec();
+            block.truncate(route.size);
+            block
+        };
+
+        let mut first = make();
+        assert_eq!(
+            target.try_ioctl_without_rm(&MM_ENV, command, &mut first),
+            Some(Ok(None))
+        );
+        assert_eq!(
+            (first.as_slice(), mock.tables),
+            (make().as_slice(), tables),
+            "escalating without the RM lock must not mutate or allocate"
+        );
+        mock.no_table_memory = true;
+        assert_eq!(
+            target.ioctl(&MM_ENV, &mut mock, command, &mut first, false, None, None, false),
+            Ok(0)
+        );
+        assert_eq!(
+            ioctl::get32(&first, route.status),
+            status::NO_MEMORY.0,
+            "{command:#x}"
+        );
+        assert_eq!(mock.tables, tables);
+        assert!(mock.taken().is_empty());
+        mock.no_table_memory = false;
+
+        let mut second = make();
+        assert_eq!(
+            target.try_ioctl_without_rm(&MM_ENV, command, &mut second),
+            Some(Ok(None))
+        );
+        assert_eq!(
+            target.ioctl(
+                &MM_ENV,
+                &mut mock,
+                command,
+                &mut second,
+                false,
+                None,
+                None,
+                false
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            (ioctl::get32(&second, route.status), mock.tables),
+            (status::OK.0, tables + 1),
+            "{command:#x}"
+        );
+        assert_eq!(mock.taken(), ["defer_pageable_policy"]);
+        assert_eq!(
+            target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, command, &second, true),
+            status::OK
+        );
+        assert_eq!(mock.tables, tables + 1);
+
+        let mut third = make();
+        assert_eq!(
+            target.try_ioctl_without_rm(&MM_ENV, command, &mut third),
+            None
+        );
+        assert_eq!(
+            target.ioctl(&MM_ENV, &mut mock, command, &mut third, false, None, None, false),
+            Ok(0)
+        );
+        assert_eq!(
+            (ioctl::get32(&third, route.status), mock.tables),
+            (status::OK.0, tables + 1),
             "{command:#x}"
         );
     }

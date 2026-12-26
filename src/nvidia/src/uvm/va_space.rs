@@ -1911,6 +1911,26 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
     }
 
+    /// Whether a pageable range-policy set (`UVM_SET_PREFERRED_LOCATION` or `UVM_SET_ACCESSED_BY`) over a `Cdmm`
+    /// span still has to allocate the HMM policy table ([`Table`]): a set always stores a non-default piece, so an
+    /// empty table is built while the ioctl holds the RM API node lock (the two-phase escalation of
+    /// [`KernelFile::try_ioctl_without_rm`]) instead of under the deferred handler's UVM lock and `mmap_lock`. An
+    /// unset over an empty table changes nothing and needs no table.
+    fn hmm_policy_allocates_table(
+        &self,
+        environment: &Environment,
+        command: u32,
+        block: &[u8],
+    ) -> bool {
+        matches!(
+            command,
+            ioctl::UVM_SET_PREFERRED_LOCATION | ioctl::UVM_SET_ACCESSED_BY
+        ) && self.hmm_policies.is_empty()
+            && block.len() >= 16
+            && self.policy_range_type(environment, get64(block, 0), get64(block, 8))
+                == PolicyRangeType::Cdmm
+    }
+
     /// `uvm_api_create_range_group`.
     fn create_range_group(&mut self, backend: &mut impl Backend, block: &mut [u8]) -> NvStatus {
         // The id is taken before the insertion can fail.
@@ -4829,6 +4849,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         match self.policy_range_type(environment, base, length) {
             PolicyRangeType::Invalid => return status::INVALID_ADDRESS,
             PolicyRangeType::Cdmm => {
+                // Reserve the table now, under the RM API node lock on the ioctl path, rather than under the
+                // deferred handler's UVM lock and mmap_lock (where a reclaim-capable allocation can wait on a
+                // returning GPU that needs those locks).
+                if !self.hmm_policies.allocate(backend, || None) {
+                    return status::NO_MEMORY;
+                }
                 backend.defer_pageable_policy();
                 return status::OK;
             }
@@ -4959,6 +4985,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         match self.policy_range_type(environment, base, length) {
             PolicyRangeType::Invalid => return Ok(status::INVALID_ADDRESS),
             PolicyRangeType::Cdmm => {
+                if set_bit && !self.hmm_policies.allocate(backend, || None) {
+                    return Ok(status::NO_MEMORY);
+                }
                 backend.defer_pageable_policy();
                 return Ok(status::OK);
             }
@@ -5921,7 +5950,11 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         command: u32,
         block: &mut [u8],
     ) -> Option<Result<Option<i32>, Unavailable>> {
-        if self.va_space.allocates_table(command) {
+        if self.va_space.allocates_table(command)
+            || self
+                .va_space
+                .hmm_policy_allocates_table(environment, command, block)
+        {
             return Some(Ok(None));
         }
         if !matches!(
