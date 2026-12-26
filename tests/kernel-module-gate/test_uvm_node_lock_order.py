@@ -2625,6 +2625,10 @@ u32 nv_rs_uvm_hmm_policy_apply(void *file, u32 command, const u8 *block, size_t 
     (void)unmap_gpu; (void)unmap_va_space; (void)unmap_start; (void)unmap_end;
     return 0x1eu;
 }
+bool nv_rs_uvm_hmm_policy_migrates(u32 gpu_id, u64 va_space, u64 address) {
+    (void)gpu_id; (void)va_space; (void)address;
+    return false;
+}
 u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma, bool video,
                            bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot) {
     (void)gpu_id; (void)va_space; (void)address; (void)write; (void)dma; (void)video;
