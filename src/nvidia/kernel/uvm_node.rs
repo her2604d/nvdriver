@@ -8249,7 +8249,7 @@ unsafe fn hmm_va_space_key(owner: usize, minor: u8) -> Option<(u32, u64)> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     trees
         .iter_mut()
-        .find(|t| t.active && !t.vid_lost && t.minor == minor && t.owner == owner)
+        .find(|t| t.active && !t.vid_lost && t.hold != TreeHold::Kept && t.minor == minor && t.owner == owner)
         .map(|t| (t.gpu_id, t.va_space_key()))
 }
 

@@ -4106,11 +4106,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(())
     }
 
-    /// Applies `mutate` to the HMM policy of `[base, base + length - 1]`: splits pieces at both ends, gives the gaps
-    /// the default policy before `mutate`, and drops a piece whose policy is the default again (so unset ranges do
-    /// not keep an entry). `mutate` returns whether it changed the policy (stock skips a set equal to a node's value).
-    /// Checks [`HMM_POLICY_RANGES`] for the worst case of the edit before touching anything and allocates the table on
-    /// first use: `NV_ERR_NO_MEMORY` when the pieces or the table are not available, leaving the policy as it was.
+    /// Applies `mutate` to the HMM policy of `[base, base + length - 1]`: splits a piece whose policy changes at the
+    /// bounds inside it, gives the gaps the default policy before `mutate`, and drops a piece whose policy is the
+    /// default again (so unset ranges do not keep an entry). `mutate` returns whether it changed the policy (stock
+    /// skips a set equal to a node's value), so a no-op edits no piece and needs no split. Checks the edit's peak
+    /// piece count against [`HMM_POLICY_RANGES`] before touching anything and allocates the table on first use:
+    /// `NV_ERR_NO_MEMORY` when the pieces or the table are not available, leaving the policy as it was.
     fn edit_hmm_policy(
         &mut self,
         backend: &mut impl Backend,
@@ -4120,19 +4121,28 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     ) -> Result<(), NvStatus> {
         let end = base + length - 1;
         let pieces = &self.hmm_policies[..self.hmm_policy_count];
-        // The edit's peak piece count, in the order the walk applies it: the splits at both bounds, then each
-        // covered piece (dropped back at the default policy) or gap piece (added when not default). An edit that
-        // only drops or changes pieces in place needs no free slot, so a full table can still unset a policy.
-        let mut splits = 0usize;
+        // First pass on copies (the closures depend on the policy alone): which covered pieces change, which
+        // bounds inside a changed piece need a split, and the peak piece count in the order the walk applies it
+        // (splits first, then each gap added and each covered piece dropped back at the default). An edit that
+        // changes nothing or only drops pieces needs no free slot, so a full table still takes an unset and a
+        // set equal to the current policy, even inside one multi-page piece.
+        let mut split_base = false;
+        let mut split_end = false;
         for piece in pieces.iter().flatten() {
-            if piece.start < base && base <= piece.end {
-                splits += 1;
+            if piece.end < base || piece.start > end {
+                continue;
             }
-            if piece.start <= end && end < piece.end {
-                splits += 1;
+            let mut policy = piece.policy;
+            if mutate(&mut policy) {
+                if piece.start < base {
+                    split_base = true;
+                }
+                if piece.end > end {
+                    split_end = true;
+                }
             }
         }
-        let mut count = self.hmm_policy_count + splits;
+        let mut count = self.hmm_policy_count + usize::from(split_base) + usize::from(split_end);
         let mut peak = count;
         let mut cursor = base;
         for piece in pieces.iter().flatten() {
@@ -4165,8 +4175,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if peak == 0 {
             return Ok(());
         }
-        self.split_hmm_policy(base)?;
-        self.split_hmm_policy(end + 1)?;
+        if split_base {
+            self.split_hmm_policy(base)?;
+        }
+        if split_end {
+            self.split_hmm_policy(end + 1)?;
+        }
         let mut cursor = base;
         let mut i = self.hmm_policies[..self.hmm_policy_count]
             .iter()
@@ -4174,8 +4188,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             .position(|piece| piece.end >= base)
             .unwrap_or(self.hmm_policy_count);
         while cursor <= end {
+            // a piece that starts before `cursor` spans into the range without a split because it did not
+            // change (no-op): it is covered as it is, not a gap
             let covered = i < self.hmm_policy_count
-                && self.hmm_policies[i].is_some_and(|piece| piece.start == cursor);
+                && self.hmm_policies[i].is_some_and(|piece| piece.start <= cursor);
             if covered {
                 let Some(mut piece) = self.hmm_policies[i] else {
                     break;

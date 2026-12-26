@@ -2288,6 +2288,42 @@ fn a_pageable_policy_piece_overflow_is_out_of_memory_and_leaves_the_policy() {
     );
 }
 
+#[test]
+fn a_noop_policy_set_inside_a_multi_page_piece_needs_no_split_at_a_full_table() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    bind_mm(&mut target, &mut mock);
+    const OUT: u64 = 0x5500_0000_0000;
+    let set = |target: &mut KernelFile<16, 4>, mock: &mut Mock, block: &[u8]| {
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            block,
+            true,
+        )
+    };
+    // 31 single-page pieces, then a 32nd piece spanning many pages: the table is full.
+    for k in 0..(HMM_POLICY_RANGES as u64 - 1) {
+        let block = policy_block(OUT + k * 0x4000, 0x1000, &CPU_UUID, -1);
+        assert_eq!(set(&mut target, &mut mock, &block), status::OK, "piece {k}");
+    }
+    let big = OUT + (HMM_POLICY_RANGES as u64 - 1) * 0x4000;
+    let block = policy_block(big, 0x20_0000, &CPU_UUID, -1);
+    assert_eq!(set(&mut target, &mut mock, &block), status::OK);
+    // The same preferred location on a middle page of the multi-page piece changes nothing: no split, no memory.
+    let block = policy_block(big + 0x10_0000, 0x1000, &CPU_UUID, -1);
+    assert_eq!(set(&mut target, &mut mock, &block), status::OK);
+    assert_eq!(
+        target.hmm_policy_at(big + 0x10_0000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+    // And the table still is full: a new piece in a gap between two single-page pieces is out of memory.
+    let block = policy_block(OUT + 0x2000, 0x1000, &CPU_UUID, -1);
+    assert_eq!(set(&mut target, &mut mock, &block), status::NO_MEMORY);
+}
+
 /// nvidia_rs (HMM H3): a page deferred to the pageable-fault service, then covered by a 2 MiB external range before the
 /// worker commits it. The commit's recheck sees the address owned by the range (no pageable fault any more), and the
 /// range creation hands the addresses over first (`Backend::pageable_range_taken`), so a page HMM had already mapped
