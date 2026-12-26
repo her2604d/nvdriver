@@ -12005,14 +12005,19 @@ fn policy_target_validation_precedes_table_reservation() {
     const OUT: u64 = 0x5500_0000_0000;
     const LEN: u64 = 0x20_0000;
 
-    let cases: [(u32, [u8; 16], i32, bool, NvStatus, usize); 9] = [
-        // A CPU node below -1 is INVALID_ARGUMENT even when the reservation would fail.
+    // An invalid target reserves no table and does not escalate to the RM-locked pass: the ioctl defers to
+    // the kernel side, which checks the VMAs first and then answers the target error (stock's order), with
+    // no memory for the table or not. Only a valid target reserves, and only its failed reservation is
+    // NO_MEMORY.
+    let cases: [(u32, [u8; 16], i32, bool, NvStatus, Option<NvStatus>, usize); 9] = [
+        // A CPU node below -1 is INVALID_ARGUMENT.
         (
             ioctl::UVM_SET_PREFERRED_LOCATION,
             CPU_UUID,
             -2,
             true,
-            status::INVALID_ARGUMENT,
+            status::OK,
+            Some(status::INVALID_ARGUMENT),
             0,
         ),
         (
@@ -12020,16 +12025,18 @@ fn policy_target_validation_precedes_table_reservation() {
             CPU_UUID,
             -2,
             false,
-            status::INVALID_ARGUMENT,
+            status::OK,
+            Some(status::INVALID_ARGUMENT),
             0,
         ),
-        // An unregistered GPU is INVALID_DEVICE even when the reservation would fail.
+        // An unregistered GPU is INVALID_DEVICE.
         (
             ioctl::UVM_SET_PREFERRED_LOCATION,
             UUID_B,
             -1,
             true,
-            status::INVALID_DEVICE,
+            status::OK,
+            Some(status::INVALID_DEVICE),
             0,
         ),
         (
@@ -12037,7 +12044,8 @@ fn policy_target_validation_precedes_table_reservation() {
             UUID_B,
             -1,
             false,
-            status::INVALID_DEVICE,
+            status::OK,
+            Some(status::INVALID_DEVICE),
             0,
         ),
         (
@@ -12045,7 +12053,8 @@ fn policy_target_validation_precedes_table_reservation() {
             UUID_B,
             -1,
             true,
-            status::INVALID_DEVICE,
+            status::OK,
+            Some(status::INVALID_DEVICE),
             0,
         ),
         (
@@ -12053,16 +12062,18 @@ fn policy_target_validation_precedes_table_reservation() {
             UUID_B,
             -1,
             false,
-            status::INVALID_DEVICE,
+            status::OK,
+            Some(status::INVALID_DEVICE),
             0,
         ),
-        // A valid GPU target still reports the reservation failure as NO_MEMORY.
+        // A valid GPU target still reports the reservation failure as NO_MEMORY and does not defer.
         (
             ioctl::UVM_SET_ACCESSED_BY,
             UUID_A,
             -1,
             true,
             status::NO_MEMORY,
+            None,
             0,
         ),
         // The CPU-node check applies only to CPU targets: a GPU target ignores cpu_nid = -2.
@@ -12072,6 +12083,7 @@ fn policy_target_validation_precedes_table_reservation() {
             -2,
             true,
             status::NO_MEMORY,
+            None,
             0,
         ),
         (
@@ -12080,10 +12092,13 @@ fn policy_target_validation_precedes_table_reservation() {
             -2,
             false,
             status::OK,
+            Some(status::OK),
             1,
         ),
     ];
-    for (command, target_uuid, cpu_nid, no_memory, expected, tables_added) in cases {
+    for (command, target_uuid, cpu_nid, no_memory, ioctl_status, handler_status, tables_added) in
+        cases
+    {
         let route = ioctl::route_of(command).unwrap();
         let mut mock = Mock::default();
         let mut target = KernelFile::<16, 4>::new();
@@ -12094,9 +12109,13 @@ fn policy_target_validation_precedes_table_reservation() {
         mock.no_table_memory = no_memory;
         let mut block = policy_block(OUT, LEN, &target_uuid, cpu_nid).to_vec();
         block.truncate(route.size);
+        // Only a valid target reserving its table escalates to the RM-locked pass.
+        let valid_target = ioctl_status == status::NO_MEMORY || handler_status == Some(status::OK);
         assert_eq!(
             target.try_ioctl_without_rm(&MM_ENV, command, &mut block),
-            Some(Ok(None))
+            if valid_target { Some(Ok(None)) } else { None },
+            "command {command:#x} uuid {:x} nid {cpu_nid} no_memory {no_memory}",
+            target_uuid[0]
         );
         assert_eq!(
             target.ioctl(&MM_ENV, &mut mock, command, &mut block, false, None, None, false),
@@ -12104,23 +12123,36 @@ fn policy_target_validation_precedes_table_reservation() {
         );
         assert_eq!(
             ioctl::get32(&block, route.status),
-            expected.0,
+            ioctl_status.0,
             "command {command:#x} uuid {:x} nid {cpu_nid} no_memory {no_memory}",
             target_uuid[0]
         );
-        assert_eq!(mock.tables, tables + tables_added);
-        if expected == status::OK {
-            assert_eq!(mock.taken(), ["defer_pageable_policy"]);
-            assert_eq!(
-                target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, command, &block, true),
-                status::OK
-            );
-            assert_eq!(
-                target.hmm_policy_at(OUT).preferred_location,
-                Some(ProcessorId::Gpu(0))
-            );
-        } else {
-            assert!(mock.taken().is_empty());
+        assert_eq!(
+            mock.tables,
+            tables + tables_added,
+            "command {command:#x} uuid {:x}",
+            target_uuid[0]
+        );
+        match handler_status {
+            Some(st) => {
+                assert_eq!(mock.taken(), ["defer_pageable_policy"]);
+                assert_eq!(
+                    target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, command, &block, true),
+                    st,
+                    "command {command:#x} uuid {:x}",
+                    target_uuid[0]
+                );
+                if st == status::OK {
+                    assert_eq!(
+                        target.hmm_policy_at(OUT).preferred_location,
+                        Some(ProcessorId::Gpu(0))
+                    );
+                } else {
+                    // The deferred handler's target error reserves no table either.
+                    assert_eq!(mock.tables, tables + tables_added);
+                }
+            }
+            None => assert!(mock.taken().is_empty()),
         }
     }
 }

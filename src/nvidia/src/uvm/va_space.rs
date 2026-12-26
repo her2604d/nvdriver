@@ -1947,28 +1947,49 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// Whether a pageable range-policy set (`UVM_SET_PREFERRED_LOCATION` or `UVM_SET_ACCESSED_BY`) over a `Cdmm`
-    /// span still has to allocate the HMM policy table ([`Table`]): a set always stores a non-default piece, so an
-    /// empty table is built while the ioctl holds the RM API node lock (the two-phase escalation of
+    /// span still has to allocate the HMM policy table ([`Table`]): a set to a valid target always stores a non-default
+    /// piece, so an empty table is built while the ioctl holds the RM API node lock (the two-phase escalation of
     /// [`KernelFile::try_ioctl_without_rm`]) instead of under the deferred handler's UVM lock and `mmap_lock`. An
-    /// unset over an empty table changes nothing and needs no table.
+    /// unset over an empty table changes nothing and needs no table, and a target that fails its own checks reserves
+    /// no table either ([`Self::check_pageable_policy_target`]).
     fn hmm_policy_allocates_table(
         &self,
         environment: &Environment,
         command: u32,
         block: &[u8],
     ) -> bool {
-        matches!(
+        if !matches!(
             command,
             ioctl::UVM_SET_PREFERRED_LOCATION | ioctl::UVM_SET_ACCESSED_BY
-        ) && self.hmm_policies.is_empty()
-            && block.len() >= 16
-            && self.policy_range_type(environment, get64(block, 0), get64(block, 8))
-                == PolicyRangeType::Cdmm
+        ) || !self.hmm_policies.is_empty()
+            || block.len() < 32
+        {
+            return false;
+        }
+        let base = get64(block, 0);
+        let length = get64(block, 8);
+        if self.policy_range_type(environment, base, length) != PolicyRangeType::Cdmm {
+            return false;
+        }
+        let cpu_nid = if command == ioctl::UVM_SET_PREFERRED_LOCATION {
+            if block.len() < 36 {
+                return false;
+            }
+            get32(block, 32) as i32
+        } else {
+            -1
+        };
+        self.check_pageable_policy_target(environment, base, length, &uuid(block, 16), cpu_nid)
+            .is_ok()
     }
 
-    /// Checks the target of a pageable range-policy set before it reserves its table ([`Table`]): a target error
-    /// keeps precedence over `NO_MEMORY` from the reservation, as [`Self::hmm_policy_range_ioctl`] would answer it
-    /// after the reservation. The CPU-node check applies only to a CPU target; a GPU target ignores `cpu_nid`.
+    /// Checks the target of a pageable range-policy set before it reserves its table ([`Table`]). Stock checks the
+    /// VMAs (`uvm_is_valid_vma_range`) before it looks up the target, and the deferred handler makes that check
+    /// under `mmap_lock` before [`Self::hmm_policy_range_ioctl`] answers target errors; the early ioctl path
+    /// therefore reports no target error and only asks this before reserving: an invalid target reserves no
+    /// table (the deferred handler returns the target error, or `INVALID_ADDRESS` for an uncovered span, in that
+    /// order). A valid target still reports a failed reservation as `NO_MEMORY`. The CPU-node check applies only
+    /// to a CPU target; a GPU target ignores `cpu_nid`.
     fn check_pageable_policy_target(
         &self,
         environment: &Environment,
@@ -4924,19 +4945,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         match self.policy_range_type(environment, base, length) {
             PolicyRangeType::Invalid => return status::INVALID_ADDRESS,
             PolicyRangeType::Cdmm => {
-                if let Err(st) = self.check_pageable_policy_target(
-                    environment,
-                    base,
-                    length,
-                    &proc_uuid,
-                    cpu_nid,
-                ) {
-                    return st;
-                }
-                // Reserve the table now, under the RM API node lock on the ioctl path, rather than under the
-                // deferred handler's UVM lock and mmap_lock (where a reclaim-capable allocation can wait on a
-                // returning GPU that needs those locks).
-                if !self.hmm_policies.allocate(backend, || None) {
+                // Stock validates the VMAs before it looks up the target; the kernel side makes that check
+                // under mmap_lock and the deferred handler answers the target error after it, so no target
+                // error is returned from here. A target that fails its own checks reserves no table; a valid
+                // target's table is reserved now, under the RM API node lock on the ioctl path, rather than
+                // under the deferred handler's UVM lock and mmap_lock (where a reclaim-capable allocation can
+                // wait on a returning GPU that needs those locks), and its reservation failure is NO_MEMORY.
+                if self
+                    .check_pageable_policy_target(environment, base, length, &proc_uuid, cpu_nid)
+                    .is_ok()
+                    && !self.hmm_policies.allocate(backend, || None)
+                {
                     return status::NO_MEMORY;
                 }
                 backend.defer_pageable_policy();
@@ -5069,12 +5088,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         match self.policy_range_type(environment, base, length) {
             PolicyRangeType::Invalid => return Ok(status::INVALID_ADDRESS),
             PolicyRangeType::Cdmm => {
-                if let Err(st) =
-                    self.check_pageable_policy_target(environment, base, length, &proc_uuid, -1)
+                // As in set_preferred_location: an invalid target reserves no table and is answered by the
+                // deferred handler after the kernel side checked the VMAs; a valid target's failed table
+                // reservation (sets only) is NO_MEMORY.
+                if self
+                    .check_pageable_policy_target(environment, base, length, &proc_uuid, -1)
+                    .is_ok()
+                    && set_bit
+                    && !self.hmm_policies.allocate(backend, || None)
                 {
-                    return Ok(st);
-                }
-                if set_bit && !self.hmm_policies.allocate(backend, || None) {
                     return Ok(status::NO_MEMORY);
                 }
                 backend.defer_pageable_policy();

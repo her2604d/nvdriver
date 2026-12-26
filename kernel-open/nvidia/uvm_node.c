@@ -2640,8 +2640,13 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
      * copied: its own mapping (a video PTE, perhaps with an invalidate still unconfirmed) is written again below, as
      * fill_dst_pfn's same_devmem case leaves the page where it is (uvm_hmm.c:2141-2149 [OGKM 615]); H3's
      * hmm_range_fault would move it back to system memory instead. Another block's that is not confirmed is held
-     * (not -EBUSY: a kept tree's never confirms). */
-    if ((what == NV_RS_HMM_MIGRATE_COPY && test_bit(page, block->mapped)) ||
+     * (not -EBUSY: a kept tree's never confirms).
+     * The migration setup above ran without nv_rs_uvm_lock: a preferred-GPU ioctl whose TLB invalidate failed in
+     * between clears `mapped` and holds the page (`held`) on this block too, so `held` must refuse the COPY as well:
+     * the copy could overwrite a translation the GPU may still write through, and the held-page branch after the copy
+     * cannot undo that. A held COPY page waits for the next pass, as the map step does not map a held page either. */
+    if ((what == NV_RS_HMM_MIGRATE_COPY &&
+         (test_bit(page, block->mapped) || test_bit(page, block->held))) ||
         !nv_rs_uvm_hmm_retire_others(block, d->addr)) {
         nv_rs_hmm_unlock();
         mutex_unlock(&nv_rs_uvm_lock);
