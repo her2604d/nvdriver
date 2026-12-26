@@ -1311,6 +1311,19 @@ void nv_rs_hmm_pfn_unlink(u64 hmm_pfn, void *block)
         page->zone_device_data = NULL;
 }
 
+/* The device page of `hmm_pfn` still names `block` (nv_rs_uvm_hmm_own_resident, nv_rs_uvm_hmm_preferred_unmap): a
+ * stale dev_pfn entry whose page moved back to system memory is not a device page, and one linked elsewhere names
+ * another block. Under nv_rs_hmm_lock, as the links. */
+bool nv_rs_hmm_devmem_linked(u64 hmm_pfn, void *block)
+{
+    struct page *page;
+
+    if (!(hmm_pfn & HMM_PFN_VALID))
+        return false;
+    page = hmm_pfn_to_page((unsigned long)hmm_pfn);
+    return is_device_private_page(page) && READ_ONCE(page->zone_device_data) == block;
+}
+
 /* A _COPY migration that does not reach migrate_vma_pages gives its destination back, so migrate_vma_finalize does not
  * install an uncopied page: unlocked and released, it returns to its root (page_free). */
 void nv_rs_hmm_migrate_drop_dst(struct nv_rs_hmm_migration *m)
@@ -1353,6 +1366,11 @@ void nv_rs_hmm_devmem_set_block(struct nv_rs_hmm_devmem *devmem, u64 offset, voi
 
 void nv_rs_hmm_pfn_unlink(u64 hmm_pfn, void *block)
 {
+}
+
+bool nv_rs_hmm_devmem_linked(u64 hmm_pfn, void *block)
+{
+    return false;
 }
 
 void nv_rs_hmm_migrate_drop_dst(struct nv_rs_hmm_migration *m)

@@ -4378,3 +4378,72 @@ a new entry starts at SD-26.
   requests an unimplemented instruction and sees `INVALID_ARGUMENT`.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_system_execute_v2`).
 - **Status:** open.
+
+## HMM pageable range policy (H4f-3)
+
+### SD-282: the range policy ioctls over pageable memory run after the ioctl's locks, keep their policy in a fixed table, and act on it at faults
+
+- **Stock:** `uvm_api_set_preferred_location`, `uvm_api_unset_preferred_location`, `uvm_api_set_accessed_by`,
+  `uvm_api_unset_accessed_by` and `uvm_api_enable/disable_read_duplication` (`uvm_policy.c:290-961`, open-gpu-kernel-
+  modules 615.71.09) hold the VA space's mm (`mmap_lock`) and the VA space lock for the whole call. A span no VA range
+  covers with pageable memory access and the VA space's mm is `UVM_API_RANGE_TYPE_NUMA` (ATS) or
+  `UVM_API_RANGE_TYPE_CDMM` (`uvm_policy.c:60-104`): `uvm_api_range_type_check` checks `uvm_is_valid_vma_range` over the
+  span, `uvm_hmm_set_preferred_location` and `uvm_hmm_set_accessed_by` (`uvm_hmm.c:1198-1347`) create or find a 2 MiB
+  HMM va_block and its notifier for every block of the span (`hmm_va_block_find_create`, which also checks
+  `uvm_hmm_vma_is_valid(..., allow_unreadable_vma = true)` per block), split the block's policy nodes at the bounds
+  and write `uvm_va_policy_t` (preferred location and CPU nid, accessed-by processors, read duplication);
+  `uvm_va_block_set_preferred_location_locked` (`uvm_policy.c:178-225`) unmaps the preferred GPU's mappings of the
+  pages not resident on it, and `uvm_va_block_set_accessed_by_locked` (`uvm_policy.c:439-461`) adds the processor's
+  mappings of the pages resident elsewhere. Subsequent faults choose the page's residency with
+  `block_select_processor_residency` (`uvm_va_block.c:11297-11434`). `uvm_hmm_set_read_duplication`
+  (`uvm_hmm.h:212-220`) answers `NV_OK` and stores nothing for HMM (TODO Bug 3660922).
+- **nvdriver:** the ioctl's checks under its locks (`VaSpace::policy_range_type`) are stock's `Managed`/`Cdmm`/invalid
+  classification; the rest runs after the ioctl's locks (`nv_rs_uvm_hmm_policy_api`): the mm retained, `mmap_read_lock`,
+  `nv_rs_hmm_vma_range_valid` (= `uvm_is_valid_vma_range`) over the span, then `nv_rs_uvm_lock` and
+  `nv_rs_uvm_hmm_policy_apply` (`KernelFile::hmm_policy_range_ioctl`). The differences:
+  1. The VMA check is `uvm_is_valid_vma_range` only: a userfaultfd-armed or `/dev/nvidia-uvm` VMA inside the span
+     passes the ioctl and fails at the first fault, where stock's per-block `hmm_va_block_find_create` gives
+     `NV_ERR_INVALID_ADDRESS` before any policy is stored.
+  2. The policy is a per-VA-space table of at most `HMM_POLICY_RANGES` (32) address pieces
+     (`VaSpace::hmm_policies`, allocated on first use), not heap policy nodes on HMM blocks; a piece equal to the
+     default policy is dropped (stock never merges nodes), and an edit that cannot fit gives `NV_ERR_NO_MEMORY`
+     before changing anything. No HMM va_block or notifier is created by the ioctl: blocks are created lazily at the
+     first fault, so a span that never faults has no block, and allocation failures stock could report at the ioctl
+     happen at that fault instead.
+  3. NUMA (ATS) is not modeled (all pageable VA spaces are `CDMM`; stock's `NV_WARN_NOTHING_TO_DO` for preferred
+     location and `NV_OK` for accessed-by/read duplication on NUMA never arise). A CPU preferred-location NUMA node
+     (`preferredCpuNumaNode != -1`) is only checked as not below -1 (the managed handler's check); stock also
+     refuses a node without memory, not in `node_possible_map`, or a GPU's memory node. An integrated GPU as the
+     preferred location is not modeled (stock maps it to the CPU and its nearest node).
+  4. `UVM_SET_PREFERRED_LOCATION` with a GPU unmaps that GPU's mappings of the span's pages not resident on it
+     (`nv_rs_uvm_hmm_preferred_unmap`, over the existing blocks of the GPU VA space) with one TLB invalidate per
+     block; a mapping whose clear or invalidate is not confirmed is held, as a retirement leaves it.
+     `UVM_SET_ACCESSED_BY` adds no mapping in the ioctl: the processor's first fault after it takes the mapping, with
+     the page kept where it is (`VaSpace::hmm_policy_migrates_to`). `UVM_UNSET_PREFERRED_LOCATION` does not re-add
+     accessed-by mappings for the old preferred processor.
+  5. Residency has no resident masks, access counters or thrashing hints: `accessible_from` is the CPU from every
+     GPU and a GPU from itself only (no remote mapping between GPUs). A preferred location on another GPU is
+     therefore not accessible and a fault from another GPU takes the page; a page in another GPU's video memory
+     faults in through the H4c path's `MIGRATE_NONE` and `hmm_range_fault`, which pulls it back to system memory
+     (as SD-172/H4c already do). A page resident on the faulting GPU itself stays there whatever the policy; a CPU
+     access of a device page still brings it back through `migrate_to_ram`. Read duplication has no HMM policy
+     (stock 615 stores none either).
+- **Why:** `nv_rs_uvm_lock` sits below `mmap_lock` in the lock order and RM calls (the `UVM_SET_ACCESSED_BY` managed
+  path) cannot run under the `mmap_lock`; the policy lives with the VA space's Rust state and its table, and the CPU
+  side has no per-processor block mappings outside the HMM page trees it serves.
+- **Stock's likely reason:** its VA space lock is a rwsem below the `mmap_lock`, policy nodes belong to `uvm_va_block_t`,
+  and the GPU topology it serves has NUMA and P2P accessibility masks.
+- **Suspect it when:** `cudaMemAdvise` over `malloc()` memory returns `NV_OK` and a later fault (or `SIGSEGV` from
+  the userfaultfd handler) reports the bad VMA; a 33rd policy boundary fails with `NV_ERR_NO_MEMORY`; a policy ioctl
+  on a span that never faults reports no allocation failure; `cudaMemAdvise` with a NUMA node id other than -1 is
+  accepted where stock refuses it; `SetAccessedBy` has no effect until the processor faults the page; `SetPreferred
+  Location` to a second GPU does not keep the page in video memory on that GPU.
+- **Code:** `src/nvidia/src/uvm/va_space.rs` (`HmmPolicy`, `HmmPolicyRange`, `HMM_POLICY_RANGES`, `PolicyRangeType`,
+  `VaSpace::policy_range_type`, `hmm_policy_at`, `split_hmm_policy`, `edit_hmm_policy`, `hmm_policy_migrates_to`,
+  `hmm_policy_range_ioctl`, `set_preferred_location`, `unset_preferred_location`, `set_accessed_by`,
+  `KernelFile::hmm_policy_range_ioctl`); `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_hmm_policy_apply`,
+  `nv_rs_uvm_hmm_next`'s `migrate`); `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_hmm_policy_api`,
+  `nv_rs_uvm_hmm_preferred_unmap`, `nv_rs_uvm_hmm_own_resident`); `kernel-open/nvidia/hmm_adapter.c`
+  (`nv_rs_hmm_devmem_linked`).
+
+- **Status:** open.

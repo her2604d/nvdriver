@@ -540,6 +540,18 @@ static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, s
     (void)handle; (void)buf; (void)size; (void)to_gpu; (void)serial;
     abort();
 }
+/* only for a pageable UVM_ENABLE/DISABLE_READ_DUPLICATION or a range policy ioctl, which this fixture's ioctl
+ * never defers */
+static int nv_rs_uvm_hmm_read_duplication_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size)
+{
+    (void)handle; (void)buf; (void)size;
+    abort();
+}
+static int nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *handle, u32 cmd, u8 *buf, size_t size)
+{
+    (void)handle; (void)cmd; (void)buf; (void)size;
+    abort();
+}
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *handle, const u8 *buf, size_t size)
 {
     (void)handle; (void)buf; (void)size;
@@ -710,6 +722,8 @@ class DeferredRemoveTest(unittest.TestCase):
                 define(source, "NV_RS_UVM_MIGRATE"),
                 define(source, "NV_RS_UVM_PAGEABLE_MIGRATE_CPU"),
                 define(source, "NV_RS_UVM_PAGEABLE_MIGRATE_GPU"),
+                define(source, "NV_RS_UVM_PAGEABLE_READ_DUPLICATION"),
+                define(source, "NV_RS_UVM_PAGEABLE_POLICY"),
                 "struct rw_semaphore { int unused; };",
                 "struct list_head { struct list_head *next, *prev; };",
                 "typedef struct { int unused; } spinlock_t;",

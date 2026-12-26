@@ -183,6 +183,10 @@ const PAGEABLE_MIGRATE_GPU: i32 = 3;
 /// pageable memory that the C side finishes after the ioctl's locks (`nv_rs_uvm_hmm_read_duplication_api`,
 /// `NV_RS_UVM_PAGEABLE_READ_DUPLICATION`).
 const PAGEABLE_READ_DUPLICATION: i32 = 4;
+/// [`nv_rs_uvm_file_ioctl`]'s return for `UVM_SET_PREFERRED_LOCATION`, `UVM_UNSET_PREFERRED_LOCATION`,
+/// `UVM_SET_ACCESSED_BY` or `UVM_UNSET_ACCESSED_BY` over pageable memory that the C side finishes after the ioctl's
+/// locks (`nv_rs_uvm_hmm_policy_api`, `NV_RS_UVM_PAGEABLE_POLICY`).
+const PAGEABLE_POLICY: i32 = 5;
 
 #[derive(Clone, Copy)]
 struct PtPage {
@@ -5130,6 +5134,10 @@ struct KernelUvmBackend {
     /// [`Backend::defer_pageable_read_duplication`]: the `UVM_ENABLE/DISABLE_READ_DUPLICATION` over pageable memory
     /// the C side finishes.
     pageable_read_duplication: bool,
+    /// [`Backend::defer_pageable_policy`]: a range policy ioctl over pageable memory the C side finishes.
+    pageable_policy: bool,
+    /// [`Backend::hmm_preferred_unmap`]: the preferred GPU and the span whose mappings not resident on it go.
+    hmm_preferred_unmap: Option<(u8, u64, u64)>,
 }
 
 impl KernelUvmBackend {
@@ -6487,6 +6495,14 @@ impl Backend for KernelUvmBackend {
 
     fn defer_pageable_read_duplication(&mut self) {
         self.pageable_read_duplication = true;
+    }
+
+    fn defer_pageable_policy(&mut self) {
+        self.pageable_policy = true;
+    }
+
+    fn hmm_preferred_unmap(&mut self, gpu: u8, start: u64, end: u64) {
+        self.hmm_preferred_unmap = Some((gpu, start, end));
     }
 
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
@@ -8214,9 +8230,25 @@ unsafe fn hmm_tree(gpu_id: u32, va_space: u64) -> Option<(&'static mut SysmemPag
     (tree.owner != KEPT_OWNER && valid(file)).then_some((tree, file))
 }
 
+/// The HMM page tree of `gpu_id` owned by `owner` (a UVM file): its key in `PAGE_TREES` (`hmm_tree`'s conditions,
+/// by owner), if the tree is live and still has its video memory.
+///
+/// # Safety
+/// The caller holds `nv_rs_uvm_lock`, under which alone the trees change.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn hmm_va_space_key(owner: usize, gpu_id: u32) -> Option<u64> {
+    // SAFETY: the caller holds `nv_rs_uvm_lock`.
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    trees
+        .iter_mut()
+        .find(|t| t.active && !t.vid_lost && t.gpu_id == gpu_id && t.owner == owner)
+        .map(|t| t.va_space_key())
+}
+
 /// HMM H3b-3: the next deferred page for the fault worker's pass (now being resolved), with the file of its VA
-/// space (`state`, the C handle's `state`), the GPU, the VA space's key, its address, whether a write faulted and
-/// whether the VA space lets its pageable memory move (`migrations`).
+/// space (`state`, the C handle's `state`), the GPU, the VA space's key, its address, whether a write faulted,
+/// whether the VA space lets its pageable memory move (`migrations`) and whether the HMM policy at the page asks
+/// for the faulting GPU to take a page not resident on it (`migrate`: [`KernelFile::hmm_policy_migrates_to`]).
 /// A page whose tree or owner went meanwhile fails at once and is skipped. False when none is queued.
 ///
 /// # Safety
@@ -8230,6 +8262,7 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_next(
     address: *mut u64,
     write: *mut bool,
     migrations: *mut bool,
+    migrate: *mut bool,
 ) -> bool {
     unsafe {
         // SAFETY: the caller holds `nv_rs_uvm_lock`.
@@ -8251,10 +8284,67 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_next(
             ptr::write(address, key.page);
             ptr::write(write, w);
             // `uvm_hmm_must_use_sysmem` (uvm_hmm.c:4027-4028): a VA space without pageable migrations keeps the page
-            ptr::write(migrations, (&*file).pageable_migrations(&environment(&*file)));
+            let env = environment(&*file);
+            ptr::write(migrations, (&*file).pageable_migrations(&env));
+            ptr::write(
+                migrate,
+                u8::try_from(key.gpu).map_or(true, |gpu| (&*file).hmm_policy_migrates_to(gpu, key.page)),
+            );
             return true;
         }
         false
+    }
+}
+
+/// HMM H4f-3b/c: the policy half of `UVM_SET_PREFERRED_LOCATION`, `UVM_UNSET_PREFERRED_LOCATION`,
+/// `UVM_SET_ACCESSED_BY` and `UVM_UNSET_ACCESSED_BY` over a `Cdmm` span, from the C side after it checked the VMAs
+/// under `mmap_lock` (`nv_rs_uvm_hmm_policy_api`): [`KernelFile::hmm_policy_range_ioctl`]. Returns the NV status to
+/// write into the parameter block; when `unmap_gpu` is not `u32::MAX` it, `unmap_va_space` and the span
+/// `unmap_start..=unmap_end` are the preferred GPU, its HMM page tree's key for this file and the range whose
+/// mappings not resident on it the C side unmaps (`nv_rs_uvm_hmm_preferred_unmap`).
+///
+/// # Safety
+/// The caller holds `nv_rs_uvm_lock`, is in the calling process's context and has checked the VMAs; `file` is an open
+/// UVM file (or null), `block` holds `length` bytes, and the out pointers are writable.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_policy_apply(
+    file: *mut UvmFile,
+    command: u32,
+    block: *const u8,
+    length: usize,
+    mm_same: bool,
+    unmap_gpu: *mut u32,
+    unmap_va_space: *mut u64,
+    unmap_start: *mut u64,
+    unmap_end: *mut u64,
+) -> u32 {
+    unsafe {
+        ptr::write(unmap_gpu, u32::MAX);
+        if !valid(file) || (block.is_null() && length != 0) {
+            return status::INVALID_ADDRESS.0;
+        }
+        let slice = if length == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(block, length)
+        };
+        let mut backend = KernelUvmBackend::default();
+        let st = {
+            let state = &mut *file;
+            let env = environment(state);
+            state.hmm_policy_range_ioctl(&env, &mut backend, command, slice, mm_same)
+        };
+        if st == status::OK
+            && let Some((gpu, start, end)) = backend.hmm_preferred_unmap
+            && let Some(key) = hmm_va_space_key(file as usize, u32::from(gpu))
+        {
+            ptr::write(unmap_gpu, u32::from(gpu));
+            ptr::write(unmap_va_space, key);
+            ptr::write(unmap_start, start);
+            ptr::write(unmap_end, end);
+        }
+        st.0
     }
 }
 
@@ -8801,6 +8891,9 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         if backend.pageable_read_duplication && rc == 0 {
             return PAGEABLE_READ_DUPLICATION;
+        }
+        if backend.pageable_policy && rc == 0 {
+            return PAGEABLE_POLICY;
         }
         match backend.pageable_migrate {
             Some(true) if rc == 0 => PAGEABLE_MIGRATE_GPU,
