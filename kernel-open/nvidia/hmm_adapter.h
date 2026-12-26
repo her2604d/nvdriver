@@ -118,6 +118,9 @@ u64 nv_rs_hmm_devmem_hmm_pfn(const struct nv_rs_hmm_devmem *devmem, u64 offset);
  * given back when it does not reach migrate_vma_pages */
 void nv_rs_hmm_devmem_set_block(struct nv_rs_hmm_devmem *devmem, u64 offset, void *block);
 void nv_rs_hmm_pfn_unlink(u64 hmm_pfn, void *block);
+/* HMM H4f-3b: the device page of `hmm_pfn` still names `block` (a page of its GPU's video memory); false for a
+ * system page, another block's page or one that went back to system memory. Under nv_rs_hmm_lock. */
+bool nv_rs_hmm_devmem_linked(u64 hmm_pfn, void *block);
 void nv_rs_hmm_migrate_drop_dst(struct nv_rs_hmm_migration *m);
 /* a copy nv_rs_uvm_hmm_copy could not see complete (-ETIMEDOUT): its system page stays referenced and DMA-mapped, and
  * its destination device page allocated, until the GPU's DMA is confirmed stopped (nv_rs_hmm_kept_release); under the

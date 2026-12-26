@@ -2615,8 +2615,15 @@ void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address) {
 }
 void nv_rs_uvm_file_refuse_pageable(void *file) { (void)file; }
 bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write,
-                        bool *migrations) {
-    (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; (void)migrations; return false;
+                        bool *migrations, bool *migrate) {
+    (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; (void)migrations; (void)migrate;
+    return false;
+}
+u32 nv_rs_uvm_hmm_policy_apply(void *file, u32 command, const u8 *block, size_t length, bool mm_same,
+                               u32 *unmap_gpu, u64 *unmap_va_space, u64 *unmap_start, u64 *unmap_end) {
+    (void)file; (void)command; (void)block; (void)length; (void)mm_same;
+    (void)unmap_gpu; (void)unmap_va_space; (void)unmap_start; (void)unmap_end;
+    return 0x1eu;
 }
 u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma, bool video,
                            bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot) {
@@ -2695,6 +2702,7 @@ static void nv_rs_hmm_devmem_set_block(struct nv_rs_hmm_devmem *devmem, u64 offs
     (void)devmem; (void)offset; (void)block;
 }
 static void nv_rs_hmm_pfn_unlink(u64 hmm_pfn, void *block) { (void)hmm_pfn; (void)block; }
+static bool nv_rs_hmm_devmem_linked(u64 hmm_pfn, void *block) { (void)hmm_pfn; (void)block; return false; }
 static void nv_rs_hmm_migrate_drop_dst(struct nv_rs_hmm_migration *m) { (void)m; }
 static u32 nv_rs_hmm_devmem_evict(struct nv_rs_hmm_devmem *devmem,
                                   bool (*evictable)(void *block, u64 hmm_pfn, void *ctx), void *ctx, bool rm_locked) {
@@ -3498,7 +3506,7 @@ int main(void) {
             m.group(0)
             for m in re.finditer(
                 r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|REGISTER_GPU|MIGRATE|MAP_EXTERNAL_ALLOCATION"
-                r"|EXPORT_DMABUF|PAGEABLE_MIGRATE_(?:CPU|GPU))\b[^\n]*",
+                r"|EXPORT_DMABUF|PAGEABLE_(?:MIGRATE_(?:CPU|GPU)|READ_DUPLICATION|POLICY))\b[^\n]*",
                 raw_uvm_c,
                 flags=re.M,
             )
@@ -3748,6 +3756,16 @@ static int nv_rs_uvm_file_tools_copy(void *st, u32 cmd, u8 *buf, size_t sz) {{
 /* only for a pageable UVM_MIGRATE, which the mock ioctl never defers */
 static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz, bool to_gpu, u64 serial) {{
     (void)h; (void)buf; (void)sz; (void)to_gpu; (void)serial;
+    abort();
+}}
+/* only for a pageable UVM_ENABLE/DISABLE_READ_DUPLICATION or a range policy ioctl, which the mock ioctl never
+ * defers */
+static int nv_rs_uvm_hmm_read_duplication_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz) {{
+    (void)h; (void)buf; (void)sz;
+    abort();
+}}
+static int nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *h, u32 cmd, u8 *buf, size_t sz) {{
+    (void)h; (void)cmd; (void)buf; (void)sz;
     abort();
 }}
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *h, const u8 *buf, size_t sz) {{
