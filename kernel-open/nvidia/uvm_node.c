@@ -3228,12 +3228,16 @@ static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, s
 #define NV_RS_UVM_READ_DUPLICATION_PARAMS_SIZE 0x18
 #define NV_RS_UVM_READ_DUPLICATION_STATUS 0x10
 
+extern bool nv_rs_uvm_hmm_cdmm(void *file, u64 base, u64 length);
+
 /* HMM H4f-3: the rest of uvm_api_enable/disable_read_duplication for a UVM_API_RANGE_TYPE_CDMM range (uvm_policy.c:
  * 799-878 [OGKM 615]), with neither the RM API node lock nor nv_rs_uvm_lock held. For HMM the ioctl stores no policy:
  * read_duplication_set calls uvm_hmm_set_read_duplication, which answers NV_OK (615.71.09 uvm_hmm.h:212-220, TODO Bug
  * 3660922). What is left is the VMA half of uvm_api_range_type_check (uvm_is_valid_vma_range, uvm_policy.c:40-58) over
  * the span under the mmap_lock, which comes first (uvm_va_space_mm.h's lock order); the VA space's mm is retained as
- * uvm_va_space_mm_or_current_retain_lock does it. The status replaces the one the ioctl wrote. */
+ * uvm_va_space_mm_or_current_retain_lock does it. The VMA check and the range classification (nv_rs_uvm_hmm_cdmm, under
+ * nv_rs_uvm_lock too) see one state: a VA range created after the ioctl's locks were dropped gives
+ * NV_ERR_INVALID_ADDRESS. The status replaces the one the ioctl wrote. */
 static int nv_rs_uvm_hmm_read_duplication_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size)
 {
     struct mm_struct *mm;
@@ -3250,8 +3254,14 @@ static int nv_rs_uvm_hmm_read_duplication_api(struct nv_rs_uvm_handle *handle, u
         err = -EFAULT;
     } else {
         mmap_read_lock(mm);
-        if (!nv_rs_hmm_vma_range_valid(mm, base, length))
+        if (!nv_rs_hmm_vma_range_valid(mm, base, length)) {
             err = -EFAULT;
+        } else {
+            mutex_lock(&nv_rs_uvm_lock);
+            if (!nv_rs_uvm_hmm_cdmm(handle->state, base, length))
+                err = -EFAULT;
+            mutex_unlock(&nv_rs_uvm_lock);
+        }
         mmap_read_unlock(mm);
         nv_rs_uvm_mm_release(handle);
     }

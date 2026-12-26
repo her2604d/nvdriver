@@ -8296,6 +8296,27 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_next(
     }
 }
 
+/// HMM H4f-3a: whether the span `[base, base + length)` still is a `Cdmm` one for `file` (no VA range covers it,
+/// pageable memory access and the VA space's mm): [`KernelFile::hmm_cdmm_span`]. The kernel side calls it under the
+/// mm's `mmap_lock` and `nv_rs_uvm_lock` after its VMA check (`nv_rs_uvm_hmm_read_duplication_api`), so the range
+/// classification and the VMA check see one state: a VA range created after the ioctl's locks were dropped turns the
+/// answer into `NV_ERR_INVALID_ADDRESS`.
+///
+/// # Safety
+/// The caller holds `nv_rs_uvm_lock`; `file` is an open UVM file (or null).
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_cdmm(file: *mut UvmFile, base: u64, length: u64) -> bool {
+    unsafe {
+        if !valid(file) {
+            return false;
+        }
+        let state = &*file;
+        let env = environment(state);
+        state.hmm_cdmm_span(&env, base, length)
+    }
+}
+
 /// HMM H4f-3b/c: the policy half of `UVM_SET_PREFERRED_LOCATION`, `UVM_UNSET_PREFERRED_LOCATION`,
 /// `UVM_SET_ACCESSED_BY` and `UVM_UNSET_ACCESSED_BY` over a `Cdmm` span, from the C side after it checked the VMAs
 /// under `mmap_lock` (`nv_rs_uvm_hmm_policy_api`): [`KernelFile::hmm_policy_range_ioctl`]. Returns the NV status to

@@ -1615,6 +1615,28 @@ fn a_pageable_read_duplication_needs_the_mm_pageable_access_and_no_range() {
         assert!(mock.taken().is_empty());
     }
     bind_mm(&mut target, &mut mock);
+    // with a live mm the malformed spans are still refused by the span check, not by the missing mm
+    for cmd in [
+        ioctl::UVM_ENABLE_READ_DUPLICATION,
+        ioctl::UVM_DISABLE_READ_DUPLICATION,
+    ] {
+        for (base, len) in [
+            (OUT + 8, 0x20_0000u64),
+            (OUT, 0),
+            (OUT, 8),
+            (u64::MAX - 0xfff, 0x2000),
+        ] {
+            put64(&mut block, 0, base);
+            put64(&mut block, 8, len);
+            assert_eq!(
+                pageable_read_duplication(&mut target, &mut mock, &MM_ENV, cmd, &mut block),
+                status::INVALID_ADDRESS.0
+            );
+        }
+        assert!(mock.taken().is_empty());
+        put64(&mut block, 0, OUT);
+        put64(&mut block, 8, 0x20_0000);
+    }
     for cmd in [
         ioctl::UVM_ENABLE_READ_DUPLICATION,
         ioctl::UVM_DISABLE_READ_DUPLICATION,
@@ -1757,6 +1779,32 @@ fn a_pageable_policy_ioctl_needs_the_mm_pageable_access_and_no_range() {
         assert!(mock.taken().is_empty());
     }
     bind_mm(&mut target, &mut mock);
+    // with a live mm the malformed spans are still refused by the span check, not by the missing mm
+    for command in [
+        ioctl::UVM_SET_PREFERRED_LOCATION,
+        ioctl::UVM_UNSET_PREFERRED_LOCATION,
+        ioctl::UVM_SET_ACCESSED_BY,
+        ioctl::UVM_UNSET_ACCESSED_BY,
+    ] {
+        let size = ioctl::route_of(command).unwrap().size;
+        let mut block = [0u8; 0x28];
+        block[16..32].copy_from_slice(&CPU_UUID);
+        put32(&mut block, 32, (-1i32) as u32);
+        for (base, length) in [
+            (OUT + 8, 0x20_0000u64),
+            (OUT, 0),
+            (OUT, 8),
+            (u64::MAX - 0xfff, 0x2000),
+        ] {
+            put64(&mut block, 0, base);
+            put64(&mut block, 8, length);
+            assert_eq!(
+                pageable_policy_ioctl(&mut target, &mut mock, &MM_ENV, command, &mut block[..size]),
+                status::INVALID_ADDRESS.0
+            );
+        }
+        assert!(mock.taken().is_empty());
+    }
     for command in [
         ioctl::UVM_SET_PREFERRED_LOCATION,
         ioctl::UVM_UNSET_PREFERRED_LOCATION,

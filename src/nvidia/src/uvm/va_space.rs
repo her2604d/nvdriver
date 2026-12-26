@@ -5704,6 +5704,16 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         }
     }
 
+    /// Whether the span is still a `Cdmm` one ([`VaSpace::policy_range_type`]): no VA range covers it and the VA
+    /// space has pageable memory access and its mm. The kernel side re-checks it under `mmap_lock` and
+    /// `nv_rs_uvm_lock` at the end of a deferred range ioctl, so the classification and the VMA check see one state
+    /// (`nv_rs_uvm_hmm_cdmm`): a range created after the ioctl's locks were dropped turns the answer into
+    /// `NV_ERR_INVALID_ADDRESS`.
+    pub fn hmm_cdmm_span(&self, environment: &Environment, base: u64, length: u64) -> bool {
+        self.is_va_space()
+            && self.va_space.policy_range_type(environment, base, length) == PolicyRangeType::Cdmm
+    }
+
     /// [`VaSpace::hmm_policy_migrates_to`]; a file that is not a VA space has no policy, so a GPU fault from a GPU
     /// that is not already resident migrates the page to it.
     pub fn hmm_policy_migrates_to(&self, gpu: u8, address: u64) -> bool {
