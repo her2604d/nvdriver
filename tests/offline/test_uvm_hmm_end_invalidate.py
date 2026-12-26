@@ -302,7 +302,7 @@ typedef uint64_t u64;
 struct nv_rs_hmm_block {
     unsigned gpu_id, slot[2];
     void *dev;
-    bool mapped[2], held[2];
+    bool mapped[2], held[2], pref_retire[2];
     u64 dma[2], pfn[2], stale_dma[2], stale_pfn[2];
 };
 #define test_bit(i, bits) ((bits)[i])
