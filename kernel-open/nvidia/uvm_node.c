@@ -2608,6 +2608,15 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
         nv_rs_rmapi_node_unlock();
         goto drop;
     }
+    /* The first check used the policy collected before the locks were dropped; a policy ioctl (the policy edit and
+     * its preferred-GPU unmap under nv_rs_uvm_lock) may have stored a CPU preference since. Re-check now that
+     * nv_rs_uvm_lock is held, before the copy could move the page to video memory after that ioctl returned. */
+    if (what == NV_RS_HMM_MIGRATE_COPY &&
+        !nv_rs_uvm_hmm_policy_migrates(d->gpu_id, d->va_space, d->addr)) {
+        mutex_unlock(&nv_rs_uvm_lock);
+        nv_rs_rmapi_node_unlock();
+        goto drop;
+    }
     /* as nv_rs_uvm_hmm_map: a page whose earlier replacement is still unconfirmed is not replaced again before a TLB
      * invalidate retires that one; while it fails the page stays where it is and its fault waits for the next pass */
     nv_rs_hmm_lock();
