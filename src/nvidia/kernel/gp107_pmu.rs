@@ -1634,6 +1634,9 @@ impl Session {
         let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(gp10x_boost3::PMGR_CLASS_PWR_CHANNEL);
         request[1] = gp10x_boost3::UNIT_PMGR;
         request[0x11] = 1; // GET_STATUS (copy-out)
+        // Diagnostic (T1): PMGR GET_STATUS poll is about to be sent (unit 0x18, class 0x28, op 1).
+        // Present with 028c=0 and no 028f => the PMU died on this RPC, before replying.
+        io.note(0x4c47_028e, (0x18u32 << 16) | (0x28u32 << 8) | 0x01);
         let status = transport.execute_with_scratch(
             io,
             Queue::Low,
@@ -1655,7 +1658,11 @@ impl Session {
             return Err(status);
         }
         io.surface_read(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_OFFSET, status_buf.bytes_mut())?;
-        Ok(gp10x_boost3::parse_pmgr_channel_status_mw(ina, status_buf.bytes()))
+        let mw = gp10x_boost3::parse_pmgr_channel_status_mw(ina, status_buf.bytes());
+        // Diagnostic (T1/T2): the GET_STATUS reply was received and parsed (mW; 0xffff = None).
+        // Present after 028e => the RPC completed; absent with 0274=0x65 => it timed out.
+        io.note(0x4c47_028f, mw.unwrap_or(0xffff));
+        Ok(mw)
     }
 
     #[inline(never)]
@@ -2378,6 +2385,9 @@ impl ClockHardware {
             note_pll_readback(io, 0x4c47_01af, 0x4c47_01b0);
         }
         io.note(0x4c47_01b3, self.peak.clocks.gpc_khz);
+        // Diagnostic (T1 vs T2): halt word `0x10a14c` at the end of the anchor raise.
+        // 0 = PMU alive here (the next RPC kills it); 0xa30 = the raise itself kills it.
+        note_pmu_halt_at(io, 0x4c47_028c);
         Ok(())
     }
 
@@ -2853,6 +2863,12 @@ impl ClockHardware {
         let Some(b3) = self.boost3.as_mut() else {
             return Ok(());
         };
+        let prev_refresh_ns = b3.last_refresh_ns;
+        // Diagnostic (later tick): ms elapsed since the previous curve refresh.
+        io.note(
+            0x4c47_0290,
+            (now.wrapping_sub(prev_refresh_ns) / 1_000_000) as u32 & 0xffff,
+        );
         b3.last_refresh_ns = now;
         let vrel = match Session::query_vfe_vrel_uv(io, transport, &mut b3.vfe_get_buf) {
             Ok(Some(uv)) => uv,
@@ -2877,7 +2893,7 @@ impl ClockHardware {
         let rated_point = b3.rated_point;
         let delta = b3.cfg.factory_delta_khz;
         let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
-        ladder
+        let refreshed = ladder
             .populate_from_curve(
                 rom,
                 fll,
@@ -2886,7 +2902,12 @@ impl ClockHardware {
                 delta,
                 gp10x_boost3::boost3_voltage_cap_uv(self.gp106, vrel),
             )
-            .map(|_| ())
+            .map(|_| ());
+        // Diagnostic (later tick): refreshed VFE v_rel (uV) on a successful curve rebuild.
+        if refreshed.is_ok() {
+            io.note(0x4c47_0291, vrel);
+        }
+        refreshed
     }
 
     #[inline(never)]
@@ -2918,6 +2939,13 @@ impl ClockHardware {
         }
         let pci = io.aperture.guard.pci_token();
         let now = io.clock.monotonic_ns();
+        // Diagnostic (T1/T2 timing): ms since the last curve refresh (0 after the raise
+        // reset it) | raised<<16; marks how soon after the raise this Boost3 tick poll ran.
+        io.note(
+            0x4c47_028d,
+            ((now.wrapping_sub(last_refresh_ns) / 1_000_000) as u32 & 0xffff)
+                | ((self.raised as u32) << 16),
+        );
         if !self.raised {
             // Keep hwmon power1_average live at 1 Hz while idle; publish 0 (-ENODATA) on failure.
             if last_step_ns != 0
@@ -4175,8 +4203,14 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
 /// read, safe after the transport has failed.
 #[inline(never)]
 fn note_pmu_halt(io: &mut PmuIo<'_, '_>) {
+    note_pmu_halt_at(io, 0x4c47_01c9);
+}
+
+/// Diagnostic: read the PMU halt word at `0x10a14c` and log it under `code`.
+#[inline(never)]
+fn note_pmu_halt_at(io: &mut PmuIo<'_, '_>, code: u32) {
     if let Ok(value) = io.register(0x0010_a14c) {
-        io.note(0x4c47_01c9, value);
+        io.note(code, value);
     }
 }
 
