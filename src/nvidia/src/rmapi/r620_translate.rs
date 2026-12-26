@@ -308,7 +308,8 @@ pub const SIZE_610_THERMAL_CHANNEL_INFO: usize = 15_352;
 /// 620.85.02 `0x2080_853a` (registered by `nvidia-smi -q` on a CMP 50HX): the 0x34 header with
 /// 255 entries of `0x44` B, `0x34 + 255*0x44 = 17,392`. 620 NVML reads a channel's `valid` at
 /// entry `+0x00`, channel type at `+0x01`, S24.8 range at `+0x08`/`+0x0c` (all 580 offsets), a
-/// readable-temperature bit (`0x40`) at `+0x21`, scaling at `+0x20`, the provider byte at `+0x35`
+/// readable-temperature bit (`0x40`) at `+0x21` (from the 580 channel flags byte's `0x40` at
+/// `+0x22`), scaling at `+0x20`, the provider byte at `+0x35`
 /// and the thermal device index at `+0x34` (580's `+0x24`): the 580 `0x10..0x2c` tail sits at
 /// `+0x20..0x3c` (`+0x10..0x20` are 610/620 fields the 580 reply does not have; `+0x3c..0x44`
 /// 620-only tail).
@@ -1572,7 +1573,10 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                         &mut r620_out[d + 0x20..d + 0x3c],
                         &v580_in[s + 0x10..s + 0x2c],
                     );
-                    if v580_in[s + 0x10] != 0 {
+                    // 580's readable bit is 0x40 of the channel flags byte (`+0x22`, written
+                    // as `flags << 16` at `+0x20`); `+0x10` is `scaling_supported`, which a
+                    // channel can have without the flags byte (and the flags byte without it).
+                    if v580_in[s + 0x22] & 0x40 != 0 {
                         r620_out[d + 0x21] |= 0x40;
                     }
                 } else {
@@ -3528,7 +3532,13 @@ mod tests {
         assert_eq!(rd32(&r620, d0 + 0x24), 0x100);
         assert_eq!(rd32(&r620, d0 + 0x30), 0xc1_0000);
         assert_eq!(rd32(&r620, d0 + 0x34), 5 << 8);
-        // channel 2 is not readable (`0x10` zero): no eligibility bit.
+        // channel 1 has scaling (`+0x10` = 1) but its flags byte (`580 +0x22`) is 0x01:
+        // not readable (the readable bit is the flags byte's 0x40, not scaling).
+        let d1 = THERMAL_CHANNEL_HDR_610 + THERMAL_CHANNEL_ENTRY_620;
+        assert_eq!(r620[d1 + 0x20], 1);
+        assert_eq!(r620[d1 + 0x32], 0x01);
+        assert_eq!(r620[d1 + 0x21] & 0x40, 0);
+        // channel 2 has neither scaling nor the flags byte: no eligibility bit.
         let d2 = THERMAL_CHANNEL_HDR_610 + 2 * THERMAL_CHANNEL_ENTRY_620;
         assert_eq!(r620[d2 + 0x21] & 0x40, 0);
         assert_eq!(rd32(&r620, d2 + 0x34), 2 | 5 << 8);
