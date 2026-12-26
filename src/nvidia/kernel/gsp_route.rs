@@ -8638,9 +8638,10 @@ fn post_alloc(
             }
             let len = params.len().min(0x400);
             let p = scratch(len);
-            // An R620+ userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (`hHandleVASpace` at +0x20);
-            // toward 580 GSP-RM the kernel-side channel path reads the R580 layout, so translate it first.
-            // 615's struct has the same size and is GSP-RM's own (`objs::channel_layout`).
+            // An R610+ userspace (610.43.02/610.43.03, 615, 620) sends a 376-byte
+            // `NV_CHANNEL_ALLOC_PARAMS` (`hHandleVASpace` at +0x20); toward 580 GSP-RM the kernel-side
+            // channel path reads the R580 layout, so translate it first. 615's struct has the same
+            // size and is GSP-RM's own (`objs::channel_layout`).
             let r620_alloc = !g.gmc()
                 && is_gsp_channel_class(class)
                 && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_620_CHANNEL_ALLOC;

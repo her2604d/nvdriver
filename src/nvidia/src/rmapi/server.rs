@@ -2319,9 +2319,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         if params.len() != expected {
-            // An R620+ userspace sends the 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it added
-            // `hHandleVASpace`), which the GSP route translates into this table's 368-byte struct
-            // after the handle is placed here; the extra 8 bytes are never read as R580 fields.
+            // An R610+ userspace (610.43.02/610.43.03, 615, 620) sends the 376-byte
+            // `NV_CHANNEL_ALLOC_PARAMS` (it added `hHandleVASpace`), which the GSP route translates
+            // into this table's 368-byte struct after the handle is placed here; the extra 8 bytes
+            // are never read as R580 fields.
             let r620_channel = expected == r620_translate::SIZE_580_CHANNEL_ALLOC
                 && params.len() == r620_translate::SIZE_620_CHANNEL_ALLOC;
             if !r620_channel {

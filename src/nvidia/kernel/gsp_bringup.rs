@@ -4312,10 +4312,10 @@ pub fn forward_escape(
                 } else {
                     false
                 };
-                // When an R580 GSP-RM session receives a 376-byte R620 `NV_CHANNEL_ALLOC_PARAMS`,
-                // translate it into the 368-byte R580 layout in `ws.payload_page` (unused after
-                // boot) and map the returned `cid` back to R620 +0x8c. R620 GSP-RM sessions and
-                // R580 callers forward `params` unchanged.
+                // When an R580 GSP-RM session receives a 376-byte R610+ `NV_CHANNEL_ALLOC_PARAMS`
+                // (610.43.02/610.43.03, 620), translate it into the 368-byte R580 layout in
+                // `ws.payload_page` (unused after boot) and map the returned `cid` back to +0x8c.
+                // 615/620 GSP-RM sessions and 580 callers forward `params` unchanged.
                 let translate_r620_channel = gsp_abi() == GspAbiVersion::R580
                     && nv_rs_core::rmapi::r620_translate::is_channel_alloc_class(class)
                     && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_620_CHANNEL_ALLOC;

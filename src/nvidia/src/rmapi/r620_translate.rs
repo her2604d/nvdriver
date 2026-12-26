@@ -460,13 +460,15 @@ pub const SIZE_580_BINAPI_108: usize = 992;
 pub const SIZE_620_BINAPI_108: usize = 1_376;
 
 // `NV_CHANNEL_ALLOC_PARAMS` (`NV_CHANNEL_ALLOC_PARAMS_MESSAGE_ID` `0x906f`, shared by every
-// channel class), from `src/common/sdk/nvidia/inc/alloc/alloc_channel.h` (`[A]`).
+// channel class), from `src/common/sdk/nvidia/inc/alloc/alloc_channel.h` (`[A]`): 368 bytes in
+// R580, 376 bytes since R610 (610.43.02/610.43.03, 615, 620 all carry `hHandleVASpace`).
 pub const SIZE_580_CHANNEL_ALLOC: usize = 368;
 pub const SIZE_620_CHANNEL_ALLOC: usize = 376;
-/// `hVASpace` — “pointer-based VASpace” in both; R620 added `hHandleVASpace` beside it.
+/// `hVASpace` — “pointer-based VASpace” in both; R610 added `hHandleVASpace` beside it
+/// (so R610+ is 376 bytes; R580 has only `hVASpace`).
 const CHANNEL_VASPACE: usize = 0x1c;
 const CHANNEL_620_HANDLE_VASPACE: usize = 0x20;
-/// `hUserdMemory[NV_MAX_SUBDEVICES]` (`NV_MAX_SUBDEVICES` is 8 in both): +0x20 in R580, +0x24 in R620.
+/// `hUserdMemory[NV_MAX_SUBDEVICES]` (`NV_MAX_SUBDEVICES` is 8 in both): +0x20 in R580, +0x24 in R610+.
 const CHANNEL_580_USERD_HANDLES: usize = 0x20;
 const CHANNEL_620_USERD_HANDLES: usize = 0x24;
 /// `userdOffset[NV_MAX_SUBDEVICES]` (8-aligned): +0x40 in R580, +0x48 in R620.
@@ -502,8 +504,8 @@ pub const fn is_channel_alloc_class(class: u32) -> bool {
     )
 }
 
-/// Copies the `cid` allocated by R580 GSP-RM (`+0x84`) back into the caller's R620
-/// `NV_CHANNEL_ALLOC_PARAMS` buffer (`+0x8c`), leaving all other R620 fields intact.
+/// Copies the `cid` allocated by R580 GSP-RM (`+0x84`) back into the caller's R610+ (610.43.02/
+/// 610.43.03, 620) `NV_CHANNEL_ALLOC_PARAMS` buffer (`+0x8c`), leaving all other fields intact.
 #[inline(never)]
 pub fn channel_alloc_580_cid_to_r620(v580_reply: &[u8], r620_out: &mut [u8]) -> Result<(), u32> {
     if v580_reply.len() < CHANNEL_580_CID + 4 || r620_out.len() < CHANNEL_620_CID + 4 {
@@ -517,13 +519,15 @@ pub fn channel_alloc_580_cid_to_r620(v580_reply: &[u8], r620_out: &mut [u8]) -> 
     Ok(())
 }
 
-/// Translates an R620 (`620.73.04`) `NV_CHANNEL_ALLOC_PARAMS` (376 bytes) into the R580 layout the
-/// whole kernel-side channel path (`gsp_route::channel`, `ga10x_objects::channel_alloc`) reads.
+/// Translates an R610+ (`610.43.02`, `610.43.03`, `620.73.04`) `NV_CHANNEL_ALLOC_PARAMS`
+/// (376 bytes) into the R580 layout the whole kernel-side channel path (`gsp_route::channel`,
+/// `ga10x_objects::channel_alloc`) reads.
 ///
-/// R620 inserted `NvHandle hHandleVASpace` directly after `hVASpace`, which shifts `hUserdMemory[]`
-/// by 4 bytes and every later field (`userdOffset[]`, `engineType`, `cid`, `hObjectEccError`, the
-/// four `NV_MEMORY_DESC_PARAMS` and the CC fields) by 8. Without this, an R620 caller's USERD handle
-/// at +0x24 is read from +0x20 and the channel allocation is refused with `NV_ERR_INVALID_ARGUMENT`.
+/// R610 inserted `NvHandle hHandleVASpace` directly after `hVASpace` (610.43.02/610.43.03
+/// `alloc_channel.h` of open-gpu-kernel-modules, 615/620 keep it), which shifts `hUserdMemory[]` by
+/// 4 bytes and every later field (`userdOffset[]`, `engineType`, `cid`, `hObjectEccError`, the four
+/// `NV_MEMORY_DESC_PARAMS` and the CC fields) by 8. Without this, an R610+ caller's USERD handle at
+/// +0x24 is read from +0x20 and the channel allocation is refused with `NV_ERR_INVALID_ARGUMENT`.
 #[inline(never)]
 pub fn channel_alloc_r620_to_580(r620_in: &[u8], v580_out: &mut [u8]) -> Result<(), u32> {
     // R620's own struct tail (`tpcConfigID` at +0x170) is not a field R580 has, so a truncated
