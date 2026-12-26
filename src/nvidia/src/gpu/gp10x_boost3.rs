@@ -32,7 +32,8 @@ use super::{
     gp107_clock_programs::ClockPrograms,
     gp107_clock_pstate::ClockPstates,
     gp107_clock_transition::{
-        slave_frequency, FllClocks, LogicRail, OperatingPoint, GPC2CLK, SYS2CLK, XBAR2CLK,
+        rom_pci_device_id, slave_frequency, FllClocks, LogicRail, OperatingPoint, GPC2CLK,
+        P106_090_MAX_BOOST_GPC2_MHZ, P106_090_PCI_DEVICE_ID, SYS2CLK, XBAR2CLK,
     },
     gp107_voltage,
     gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
@@ -1229,10 +1230,13 @@ impl Boost3Ladder {
             .ok_or(NvStatus::NOT_SUPPORTED)?;
 
         let delta_mhz = u16::try_from(factory_delta_khz / 1000).unwrap_or(0);
-        let max_gpc_mhz = active.clocks[usize::from(GPC_DOMAIN)]
+        let mut max_gpc_mhz = active.clocks[usize::from(GPC_DOMAIN)]
             .max_mhz
             .saturating_add(delta_mhz)
             .min(MAX_BOOST3_GPC2_MHZ);
+        if rom_pci_device_id(rom) == Some(P106_090_PCI_DEVICE_ID) {
+            max_gpc_mhz = max_gpc_mhz.min(P106_090_MAX_BOOST_GPC2_MHZ);
+        }
         let max_uv = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
         let min_uv = rated_peak.rail.minimum_uv;
 

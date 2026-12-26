@@ -11,6 +11,17 @@ use nv_rs_abi::NvStatus;
 
 pub const REQUEST_BYTES: usize = 0xd8;
 
+pub(crate) const P106_090_PCI_DEVICE_ID: u16 = 0x1c09;
+/// Highest safe P106-090 Boost 3.0 GPC2CLK target, in MHz.
+///
+/// The P106-090 V/F ladder tops out at 3771 MHz GPC2CLK (1885.5 MHz core) at
+/// 1062.5 mV. Raising card 02 to that rung halts its PMU ~3.7 s later. The
+/// next V/F rung down is 3746 MHz GPC2CLK (1873 MHz core), which the
+/// reference card and stock hold at 1050 mV (cold) or 1062.5 mV (warm). Cap
+/// by frequency rather than voltage so the warmed 1873/1062.5 point stays
+/// admissible while 1885.5 is excluded at every temperature.
+pub const P106_090_MAX_BOOST_GPC2_MHZ: u16 = 3_746;
+
 pub const GPC2CLK: u32 = 0x1000;
 pub const XBAR2CLK: u32 = 0x4000;
 pub const SYS2CLK: u32 = 0x8000;
@@ -194,7 +205,7 @@ fn highest_point_at_or_below(
     chosen.ok_or(NvStatus::NOT_SUPPORTED)
 }
 
-fn rom_pci_device_id(rom: &[u8]) -> Option<u16> {
+pub(crate) fn rom_pci_device_id(rom: &[u8]) -> Option<u16> {
     let pcir = usize::from(u16::from_le_bytes(rom.get(0x18..0x1a)?.try_into().ok()?));
     let header = rom.get(pcir..pcir.checked_add(8)?)?;
     (header.get(..4)? == b"PCIR").then(|| u16::from_le_bytes([header[6], header[7]]))
@@ -282,13 +293,13 @@ fn boost_operating_point_inner(
     // boost index: stock reaches ~1885 MHz (raw FLL units 3770) while the
     // VBIOS boost row is only 2708 (1354 MHz). Target the highest VBIOS V/F
     // point within the P0 maximum instead of the lower base-boost entry.
-    let gpc_point = if rom_pci_device_id(rom) == Some(0x1c09) && !boost3_ladder {
+    let gpc_point = if rom_pci_device_id(rom) == Some(P106_090_PCI_DEVICE_ID) && !boost3_ladder {
         highest_point_at_or_below(
             &domains,
             &programs,
             status,
             GPC_DOMAIN,
-            gpc.max_mhz,
+            gpc.max_mhz.min(P106_090_MAX_BOOST_GPC2_MHZ),
             1_068_750,
         )?
     } else {
@@ -661,5 +672,217 @@ mod tests {
             Ok(())
         );
         assert!(log.is_empty());
+    }
+
+    fn p106_090_fixture(warm: bool) -> (std::vec::Vec<u8>, std::vec::Vec<u8>, std::vec::Vec<u8>) {
+        let mut rom = std::vec![0u8; 0x1000];
+        // PCI config header: PCIR device id 0x1c09 (P106-090).
+        rom[0x18..0x1a].copy_from_slice(&0x40u16.to_le_bytes());
+        rom[0x40..0x44].copy_from_slice(b"PCIR");
+        rom[0x46..0x48].copy_from_slice(&P106_090_PCI_DEVICE_ID.to_le_bytes());
+
+        // BIT header @ 0x100, tokens 'P' v2 @ 0x200 and 'C' v2 @ 0x260.
+        let bit = 0x100usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 2;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+        let t0 = bit + 12;
+        rom[t0] = b'P';
+        rom[t0 + 1] = 2;
+        rom[t0 + 2..t0 + 4].copy_from_slice(&0x40u16.to_le_bytes());
+        rom[t0 + 4..t0 + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+        let t1 = t0 + 6;
+        rom[t1] = b'C';
+        rom[t1 + 1] = 2;
+        rom[t1 + 2..t1 + 4].copy_from_slice(&0x20u16.to_le_bytes());
+        rom[t1 + 4..t1 + 6].copy_from_slice(&0x0260u16.to_le_bytes());
+
+        // P+0x00 -> PState 5.0 @ 0x300, P+0x38 -> VPState 2.0 @ 0x480
+        rom[0x200..0x204].copy_from_slice(&0x0300u32.to_le_bytes());
+        rom[0x238..0x23c].copy_from_slice(&0x0480u32.to_le_bytes());
+        rom[0x300..0x30a].copy_from_slice(&[0x50, 10, 3, 2, 6, 9, 0, 7, 0, 5]);
+        rom[0x30a] = 7;
+        rom[0x30a + (3 + 9 * 6)] = 15;
+        let mut write_ps_dom = |slot: usize, dom: usize, nom: u16, mn: u16, mx: u16| {
+            let co = 0x30a + slot * (3 + 9 * 6) + 3 + dom * 6;
+            rom[co..co + 2].copy_from_slice(&nom.to_le_bytes());
+            let lim = u32::from(mn) | (u32::from(mx) << 14);
+            rom[co + 2..co + 6].copy_from_slice(&lim.to_le_bytes());
+        };
+        for d in 0..9 {
+            write_ps_dom(0, d, 1215, 278, 1215);
+            write_ps_dom(1, d, 1215, 278, 3822);
+        }
+        write_ps_dom(1, 0, 1139, 278, 3822);
+        write_ps_dom(1, 1, 1594, 1594, 3695);
+        write_ps_dom(1, 3, 1468, 1468, 3417);
+        write_ps_dom(1, 7, 1215, 278, 1708);
+
+        // VPState 2.0 @ 0x480: base boost row = 2708 MHz GPC2CLK (1354 MHz SM).
+        rom[0x480..0x490].copy_from_slice(&[
+            0x20, 0x10, 1, 1, 4, 10, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ]);
+        rom[0x490] = 15;
+        rom[0x493..0x495].copy_from_slice(&(2708u16 / 4).to_le_bytes());
+
+        // C+0x08 -> ClockDomains @ 0x600, C+0x0c -> ClockPrograms @ 0x680,
+        // C+0x10 -> FLL @ 0x700.
+        rom[0x268..0x26c].copy_from_slice(&0x0600u32.to_le_bytes());
+        rom[0x26c..0x270].copy_from_slice(&0x0680u32.to_le_bytes());
+        rom[0x270..0x274].copy_from_slice(&0x0700u32.to_le_bytes());
+        rom[0x600..0x607].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xe8, 0x03]);
+        let usages = [1u8, 2, 1, 2, 2, 0, 0, 1, 2];
+        for (i, u) in usages.into_iter().enumerate() {
+            let o = 0x607 + i * 9;
+            rom[o] = u;
+            if u != 0 {
+                let prog = match i {
+                    2 => 1u8,
+                    7 => 2u8,
+                    _ => 0u8,
+                };
+                rom[o + 1] = prog;
+                rom[o + 2] = prog;
+            }
+            if i == 0 {
+                rom[o + 3..o + 5].copy_from_slice(&(-400i16).to_le_bytes());
+                rom[o + 5..o + 7].copy_from_slice(&(2400i16).to_le_bytes());
+            }
+        }
+        rom[0x680..0x688].copy_from_slice(&[0x10, 8, 13, 3, 3, 4, 2, 1]);
+        let p0 = 0x688usize;
+        rom[p0] = 0xa0;
+        rom[p0 + 1..p0 + 3].copy_from_slice(&3822u16.to_le_bytes());
+        rom[p0 + 13..p0 + 16].copy_from_slice(&[1, 97, 0]);
+        rom[p0 + 16..p0 + 19].copy_from_slice(&[3, 90, 0]);
+        rom[p0 + 19..p0 + 25].fill(0xff);
+        rom[p0 + 25] = 8;
+        for extra in 1..3usize {
+            let pe = p0 + extra * 27;
+            rom[pe] = 0x00;
+            rom[pe + 1..pe + 3].copy_from_slice(&1215u16.to_le_bytes());
+            rom[pe + 13..pe + 25].fill(0xff);
+            rom[pe + 25] = 0; // valid PLL V/F point for memory/video domains
+        }
+
+        // FLL @ 0x700: 3 controllers (GPC0 id=3, SYS id=0, XBAR id=2), ref=405, div=16.
+        rom[0x700..0x706].copy_from_slice(&[0x10, 6, 15, 3, 0, 0]);
+        for (slot, (dom, id)) in [(0u8, 3u8), (3, 0), (1, 2)].into_iter().enumerate() {
+            let o = 0x706 + slot * 15;
+            rom[o] = 1;
+            rom[o + 1] = dom;
+            rom[o + 2] = id;
+            rom[o + 3] = 0x29;
+            rom[o + 5] = 0;
+            rom[o + 6] = 6;
+            rom[o + 7] = 16;
+            rom[o + 11..o + 13].copy_from_slice(&405u16.to_le_bytes());
+        }
+
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let mut fll = std::vec![0u8; gp107_clock_fll::GROUP_BYTES];
+        gp107_clock_fll::serialize_group(&rom, &domains, &mut fll).unwrap();
+
+        let mut status = std::vec![0u8; super::super::gp107_clock_points::STATUS_BYTES];
+        status[0] = 5;
+        status[1] = 0xff;
+        status[2] = 5;
+        status[4..6].copy_from_slice(&82u16.to_le_bytes());
+        let mut set_point = |index: usize, mhz: u16, uv: u32| {
+            status[8 + index / 8] |= 1 << (index % 8);
+            let off = 0x110 + index * 0xa0;
+            status[off] = 3;
+            status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
+            status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
+        };
+        for i in 0..79usize {
+            set_point(i, 607 + i as u16 * 40, 850_000 + i as u32 * 2_500);
+        }
+        // Top V/F rung: 3771 MHz GPC2CLK (1885.5 MHz core) @ 1062.5 mV.
+        set_point(78, 3746, if warm { 1_062_500 } else { 1_050_000 });
+        set_point(79, 3771, 1_062_500);
+        // Memory (index 80) and video (index 81) floor points.
+        set_point(80, 2000, 687_500);
+        set_point(81, 1708, 687_500);
+        (rom, fll, status)
+    }
+
+    #[test]
+    fn p106_090_without_boost3_caps_below_the_top_rung() {
+        let (rom, fll, status) = p106_090_fixture(false);
+        // The uncapped V/F selection would indeed choose the halting top rung.
+        assert_eq!(
+            highest_point_at_or_below(
+                &ClockDomains::from_rom(&rom).unwrap(),
+                &ClockPrograms::from_rom(&rom).unwrap(),
+                &status,
+                GPC_DOMAIN,
+                3822,
+                1_068_750,
+            )
+            .unwrap()
+            .1,
+            VfPair {
+                frequency_mhz: 3771,
+                voltage_uv: 1_062_500,
+            }
+        );
+        let point = boost_operating_point_formode(&rom, &fll, &status, false).unwrap();
+        assert_eq!(point.clocks.gpc_khz, 3_746_000);
+        assert_eq!(point.rail.target_uv, 1_050_000);
+        assert!(point.clocks.gpc_khz <= u32::from(P106_090_MAX_BOOST_GPC2_MHZ) * 1000);
+
+        // A warmed reference card asks 1062.5 mV for the same 1873 MHz rung;
+        // a voltage-only cap would drop it, a frequency cap must keep it.
+        let (warm_rom, warm_fll, warm_status) = p106_090_fixture(true);
+        let warm =
+            boost_operating_point_formode(&warm_rom, &warm_fll, &warm_status, false).unwrap();
+        assert_eq!(warm.clocks.gpc_khz, 3_746_000);
+        assert_eq!(warm.rail.target_uv, 1_062_500);
+        assert!(warm.clocks.gpc_khz <= u32::from(P106_090_MAX_BOOST_GPC2_MHZ) * 1000);
+    }
+
+    #[test]
+    fn p106_090_boost3_ladder_caps_below_the_top_rung() {
+        let (rom, fll, status) = p106_090_fixture(false);
+        let rated = boost_operating_point_formode(&rom, &fll, &status, true).unwrap();
+        assert_eq!(rated.clocks.gpc_khz, 2_727_000);
+        let mut ladder = crate::gpu::gp10x_boost3::Boost3Ladder::empty();
+        let count = ladder
+            .populate_from_curve(
+                &rom,
+                &fll,
+                &status,
+                rated,
+                0,
+                crate::gpu::gp10x_boost3::boost3_voltage_cap_uv(true, 1_068_750),
+            )
+            .unwrap();
+        assert!(count >= 2);
+        let cap_idx = ladder.cap_index_for_voltage(
+            crate::gpu::gp10x_boost3::boost3_voltage_cap_uv(true, 1_012_500),
+        );
+        let top = ladder.get(cap_idx).unwrap();
+        assert_eq!(top.clocks.gpc_khz, 3_746_000);
+        assert_eq!(top.rail.target_uv, 1_050_000);
+        assert!(top.clocks.gpc_khz <= u32::from(P106_090_MAX_BOOST_GPC2_MHZ) * 1000);
+        for index in 0..=cap_idx {
+            assert!(
+                ladder.get(index).unwrap().clocks.gpc_khz
+                    <= u32::from(P106_090_MAX_BOOST_GPC2_MHZ) * 1000
+            );
+        }
+        let mut governor = crate::gpu::gp10x_boost3::Boost3Governor::new();
+        governor.set_full_step(true);
+        let target = governor.step(Some(37), Some(56_000), count, cap_idx, 75_000, 83, false);
+        let selected = ladder.get(target).unwrap();
+        assert_eq!(selected.clocks.gpc_khz, 3_746_000);
+        assert!(selected.clocks.gpc_khz <= u32::from(P106_090_MAX_BOOST_GPC2_MHZ) * 1000);
     }
 }
