@@ -2207,6 +2207,86 @@ fn a_pageable_policy_keeps_preferred_location_and_accessed_by_across_pieces() {
     assert!(target.hmm_policy_migrates_to(1, OUT));
 }
 
+/// HMM H4f-3b/c: `uvm_hmm_unregister_gpu` -> `hmm_va_block_unregister_gpu` (`uvm_hmm.c:298-319`) clears the
+/// unregistered GPU from every HMM policy node: it is no longer the preferred location and leaves the accessed-by
+/// mask; a piece that becomes the default policy is dropped. A later registration of the same GPU id therefore
+/// starts from the default policy again, as on stock (`uvm_va_space_unregister_gpu` -> `uvm_hmm_unregister_gpu`).
+#[test]
+fn unregister_gpu_clears_hmm_policies_and_drops_default_pieces() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    bind_mm(&mut target, &mut mock);
+    register_gpu_a(&mut target, &mut mock);
+    const OUT: u64 = 0x5500_0000_0000;
+    const OUT2: u64 = 0x5500_0020_0000;
+    const LEN: u64 = 0x20_0000;
+
+    // Piece 1: accessed by GPU 0 and by the CPU (no preferred location).
+    let g0 = policy_block(OUT, LEN, &UUID_A, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, ioctl::UVM_SET_ACCESSED_BY, &g0, true),
+        status::OK
+    );
+    let cpu = policy_block(OUT, LEN, &CPU_UUID, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, ioctl::UVM_SET_ACCESSED_BY, &cpu, true),
+        status::OK
+    );
+    // Piece 2: preferred GPU 0 only (becomes the default policy on unregister).
+    let block2 = policy_block(OUT2, LEN, &UUID_A, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block2,
+            true
+        ),
+        status::OK
+    );
+    let p1 = target.hmm_policy_at(OUT);
+    assert_eq!(p1.preferred_location, None);
+    assert!(p1.accessed_by_cpu);
+    assert_eq!(p1.accessed_by_gpus, 1);
+    assert!(!target.hmm_policy_migrates_to(0, OUT));
+    assert_eq!(
+        target.hmm_policy_at(OUT2).preferred_location,
+        Some(ProcessorId::Gpu(0))
+    );
+
+    // UVM_UNREGISTER_GPU: 0x14 bytes, UUID at 0, status at 0x10.
+    let mut unreg = [0u8; 0x14];
+    unreg[..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU,
+            &mut unreg,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&unreg, 0x10), 0);
+    // Piece 1 lost the GPU's accessed-by bit but kept the CPU's: it stays.
+    let p1 = target.hmm_policy_at(OUT);
+    assert_eq!(p1.preferred_location, None);
+    assert_eq!(p1.preferred_nid, -1);
+    assert!(p1.accessed_by_cpu);
+    assert_eq!(p1.accessed_by_gpus, 0);
+    assert!(target.hmm_policy_migrates_to(0, OUT));
+    // Piece 2 had preferred GPU 0 as its only non-default field: it became the default and went.
+    assert_eq!(target.hmm_policy_at(OUT2), HmmPolicy::default_policy());
+    // Re-registering the same GPU id (minor 0) starts from the default policy: its faults migrate again.
+    register_gpu_a(&mut target, &mut mock);
+    assert!(target.hmm_policy_migrates_to(0, OUT));
+    assert!(target.hmm_policy_migrates_to(0, OUT2));
+}
+
 /// HMM H4f-3b/c: a VA space keeps at most [`HMM_POLICY_RANGES`] policy pieces ([OGKM 615] `uvm_va_policy_node_split`
 /// allocates a node per boundary and stock never merges them, TODO Bug 1707562); an edit that cannot fit fails with
 /// `NV_ERR_NO_MEMORY` before changing anything, as a failed policy node allocation fails the ioctl.

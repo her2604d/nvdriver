@@ -8239,7 +8239,10 @@ unsafe fn hmm_tree(gpu_id: u32, va_space: u64) -> Option<(&'static mut SysmemPag
 /// `gpu_id` (`tree.gpu_id`, which `hmm_tree` and the C blocks use) and its key in `PAGE_TREES` (`hmm_tree`'s
 /// conditions), if the tree is live and still has its video memory. The HMM policy names a GPU by its registered
 /// `GpuProperties::id` (that minor), so the tree's own association is what turns it into the tree's GPU identity
-/// without taking the RM API node lock under the caller's `mmap_lock`.
+/// without taking the RM API node lock under the caller's `mmap_lock`. Only a tree that takes new mappings is the
+/// registered GPU VA space: a tree in a pending-removal hold (`PendingUnset`, `PendingRootRetirement`,
+/// `PendingInvalidation`) is the old one whose owner/minor a replacement tree may already share, and must keep to its
+/// own teardown. `Unstopped` is still the registered space (its channels could not be confirmed stopped).
 ///
 /// # Safety
 /// The caller holds `nv_rs_uvm_lock`, under which alone the trees change.
@@ -8249,7 +8252,7 @@ unsafe fn hmm_va_space_key(owner: usize, minor: u8) -> Option<(u32, u64)> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     trees
         .iter_mut()
-        .find(|t| t.active && !t.vid_lost && t.hold != TreeHold::Kept && t.minor == minor && t.owner == owner)
+        .find(|t| t.active && !t.vid_lost && t.hold.takes_new_mappings() && t.minor == minor && t.owner == owner)
         .map(|t| (t.gpu_id, t.va_space_key()))
 }
 
@@ -13511,6 +13514,47 @@ mod tests {
         let (tree, owner) = unsafe { hmm_tree(0x100, key) }.expect("tree by its PCI-derived id");
         assert_eq!(tree.minor, 3);
         assert_eq!(owner as usize, state);
+    }
+
+    #[test]
+    fn hmm_policy_tree_lookup_skips_a_tree_in_a_pending_removal_hold() {
+        let file = alloc_uvm_file();
+        let _page_trees = PageTreesTestGuard::lock();
+        let state = file.0 as usize;
+        let saved = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        // SAFETY: serialized by PageTreesTestGuard; the tree's owner is this initialized UVM file.
+        unsafe { *ptr::addr_of_mut!(CURRENT_UVM_FILE) = state };
+        let token = 0x1_0000_0005u64;
+        let created = unsafe { with_rmapi_lock(|| alloc_tree(token, 0x100, 3)) };
+        unsafe { *ptr::addr_of_mut!(CURRENT_UVM_FILE) = saved };
+        assert_eq!(
+            created,
+            Ok(nv_rs_core::uvm::va_space::CreatedGpuVaSpace::New(token))
+        );
+        assert!(unsafe { hmm_va_space_key(state, 3) }.is_some());
+        for (hold, found) in [
+            (TreeHold::PendingUnset, false),
+            (TreeHold::PendingRootRetirement, false),
+            (TreeHold::PendingInvalidation, false),
+            (TreeHold::Kept, false),
+            (TreeHold::Unstopped, true),
+            (TreeHold::Normal, true),
+        ] {
+            // SAFETY: serialized by PageTreesTestGuard; the borrow ends with the block.
+            unsafe {
+                let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+                trees
+                    .iter_mut()
+                    .find(|t| t.active && t.token == token)
+                    .expect("allocated tree")
+                    .hold = hold;
+            }
+            assert_eq!(
+                unsafe { hmm_va_space_key(state, 3) }.is_some(),
+                found,
+                "hold {hold:?}"
+            );
+        }
     }
 
     #[test]

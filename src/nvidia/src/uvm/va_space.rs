@@ -2281,13 +2281,46 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         policy.preferred_location = None;
                         policy.preferred_nid = -1;
                     }
-                    policy.accessed_by_gpus &= !(1 << id);
+                    policy.accessed_by_gpus &= !(1u32 << id);
                     if policy.last_prefetch == Some(ProcessorId::Gpu(id)) {
                         policy.last_prefetch = None;
                     }
                 }
                 _ => {}
             }
+        }
+        // uvm_hmm_unregister_gpu -> hmm_va_block_unregister_gpu (uvm_hmm.c:298-319): every HMM policy node
+        // drops this GPU as its preferred location and from its accessed-by mask; a piece that is then the
+        // default policy goes (hmm_policies keeps no default pieces). A later registration of the same GPU id
+        // then starts from a default policy again, as on stock.
+        let mut i = 0;
+        while i < self.hmm_policy_count {
+            let Some(mut piece) = self.hmm_policies[i] else {
+                i += 1;
+                continue;
+            };
+            let mut changed = false;
+            if piece.policy.preferred_location == Some(ProcessorId::Gpu(id)) {
+                piece.policy.preferred_location = None;
+                piece.policy.preferred_nid = -1;
+                changed = true;
+            }
+            if piece.policy.is_accessed_by(ProcessorId::Gpu(id)) {
+                piece.policy.set_accessed_by(ProcessorId::Gpu(id), false);
+                changed = true;
+            }
+            if changed && piece.policy.is_default() {
+                for j in i..self.hmm_policy_count - 1 {
+                    self.hmm_policies[j] = self.hmm_policies[j + 1];
+                }
+                self.hmm_policy_count -= 1;
+                self.hmm_policies[self.hmm_policy_count] = None;
+                continue;
+            }
+            if changed {
+                self.hmm_policies[i] = Some(piece);
+            }
+            i += 1;
         }
         backend.release_gpu(id, &gpu.properties.uuid)?;
         Ok(status::OK)
@@ -4362,7 +4395,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
                 // stock's uvm_hmm_set_accessed_by also adds the processor's mappings of pages resident elsewhere then
                 // (uvm_va_block_set_accessed_by_locked, uvm_policy.c:439-461); here the processor's first fault after
-                // this takes them, with hmm_policy_migrates_to keeping the page where it is (SD-269)
+                // this takes them, with hmm_policy_migrates_to keeping the page where it is (SD-282)
                 status::OK
             }
             _ => status::INVALID_ADDRESS,
