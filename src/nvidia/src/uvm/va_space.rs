@@ -1931,6 +1931,32 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 == PolicyRangeType::Cdmm
     }
 
+    /// Checks the target of a pageable range-policy set before it reserves its table ([`Table`]): a target error
+    /// keeps precedence over `NO_MEMORY` from the reservation, as [`Self::hmm_policy_range_ioctl`] would answer it
+    /// after the reservation. The CPU-node check applies only to a CPU target; a GPU target ignores `cpu_nid`.
+    fn check_pageable_policy_target(
+        &self,
+        environment: &Environment,
+        base: u64,
+        length: u64,
+        proc_uuid: &[u8; 16],
+        cpu_nid: i32,
+    ) -> Result<(), NvStatus> {
+        if is_cpu_uuid(proc_uuid) {
+            if cpu_nid < -1 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            return Ok(());
+        }
+        let Some(gpu) = self.gpu_by_uuid(proc_uuid) else {
+            return Err(status::INVALID_DEVICE);
+        };
+        if !can_address(environment, &gpu.properties, base, length) {
+            return Err(status::OUT_OF_RANGE);
+        }
+        Ok(())
+    }
+
     /// `uvm_api_create_range_group`.
     fn create_range_group(&mut self, backend: &mut impl Backend, block: &mut [u8]) -> NvStatus {
         // The id is taken before the insertion can fail.
@@ -4849,6 +4875,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         match self.policy_range_type(environment, base, length) {
             PolicyRangeType::Invalid => return status::INVALID_ADDRESS,
             PolicyRangeType::Cdmm => {
+                if let Err(st) = self.check_pageable_policy_target(
+                    environment,
+                    base,
+                    length,
+                    &proc_uuid,
+                    cpu_nid,
+                ) {
+                    return st;
+                }
                 // Reserve the table now, under the RM API node lock on the ioctl path, rather than under the
                 // deferred handler's UVM lock and mmap_lock (where a reclaim-capable allocation can wait on a
                 // returning GPU that needs those locks).
@@ -4985,6 +5020,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         match self.policy_range_type(environment, base, length) {
             PolicyRangeType::Invalid => return Ok(status::INVALID_ADDRESS),
             PolicyRangeType::Cdmm => {
+                if let Err(st) =
+                    self.check_pageable_policy_target(environment, base, length, &proc_uuid, -1)
+                {
+                    return Ok(st);
+                }
                 if set_bit && !self.hmm_policies.allocate(backend, || None) {
                     return Ok(status::NO_MEMORY);
                 }

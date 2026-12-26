@@ -363,11 +363,109 @@ int main(void)
 """
 
 
+RETIRE_HELD_FIXTURE = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define NV_RS_HMM_BLOCK_PAGES 512
+#define DECLARE_BITMAP(name, bits) unsigned long name[((bits) + 63) / 64]
+#define min_t(type, a, b) ((type)((a) < (b) ? (a) : (b)))
+struct nv_rs_hmm_pte_slot { unsigned unused; };
+struct nv_rs_hmm_block {
+    u32 gpu_id;
+    struct nv_rs_hmm_pte_slot slot[2];
+    void *dev;
+    DECLARE_BITMAP(mapped, NV_RS_HMM_BLOCK_PAGES);
+    DECLARE_BITMAP(held, NV_RS_HMM_BLOCK_PAGES);
+    DECLARE_BITMAP(pref_retire, NV_RS_HMM_BLOCK_PAGES);
+    u64 dma[2], pfn[2], stale_dma[2], stale_pfn[2];
+    bool kept, lost;
+};
+static void bitmap_zero(unsigned long *bits, unsigned int n)
+{
+    for (unsigned int i = 0; i < (n + 63) / 64; i++)
+        bits[i] = 0;
+}
+static bool test_bit(unsigned int i, const unsigned long *bits) { return (bits[i / 64] >> (i % 64)) & 1ul; }
+static void set_bit(unsigned int i, unsigned long *bits) { bits[i / 64] |= 1ul << (i % 64); }
+static void clear_bit(unsigned int i, unsigned long *bits) { bits[i / 64] &= ~(1ul << (i % 64)); }
+static bool test_and_set_bit(unsigned int i, unsigned long *bits)
+{
+    bool old = test_bit(i, bits);
+    set_bit(i, bits);
+    return old;
+}
+static bool test_and_clear_bit(unsigned int i, unsigned long *bits)
+{
+    bool old = test_bit(i, bits);
+    clear_bit(i, bits);
+    return old;
+}
+static unsigned clears, flushes, gets, puts, unmaps, logs;
+static bool flush_result;
+static bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot, u32 gpu_id)
+{
+    (void)slot;
+    (void)gpu_id;
+    clears++;
+    return true;
+}
+static bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id) { assert(gpu_id == 0); flushes++; return flush_result; }
+static void nv_rs_hmm_pfn_get(u64 pfn) { assert(pfn == 10); gets++; }
+static void nv_rs_hmm_pfn_put(u64 pfn) { if (!pfn) return; assert(pfn == 10); puts++; }
+static void nv_rs_hmm_dma_unmap(void *dev, u64 dma) { (void)dev; assert(dma == 20); unmaps++; }
+#define pr_err_ratelimited(...) (logs++)
+"""
+
+RETIRE_HELD_CHECKS = r"""
+int main(void)
+{
+    struct nv_rs_hmm_block b = { .gpu_id = 0, .dma = { [0] = 20 }, .pfn = { [0] = 10 } };
+    set_bit(0, b.held);
+    set_bit(0, b.pref_retire);
+
+    /* A live, non-kept page whose PTE is already clear but is held with a pending preferred retirement still
+     * needs a confirmed TLB invalidate: a failed one keeps the hold and returns false. */
+    flush_result = false;
+    assert(!nv_rs_uvm_hmm_retire(&b, 0, 0));
+    assert(clears == 0 && flushes == 1 && logs == 1);
+    assert(!test_bit(0, b.mapped) && test_bit(0, b.held) && test_bit(0, b.pref_retire));
+    assert(b.dma[0] == 20 && b.pfn[0] == 10 && unmaps == 0 && puts == 0);
+
+    /* The retry confirms the invalidate and drops the hold, DMA mapping and pending bit. */
+    flush_result = true;
+    assert(nv_rs_uvm_hmm_retire(&b, 0, 0));
+    assert(clears == 0 && flushes == 2);
+    assert(!test_bit(0, b.mapped) && !test_bit(0, b.held) && !test_bit(0, b.pref_retire));
+    assert(!b.dma[0] && !b.pfn[0] && gets == 0 && unmaps == 1 && puts == 1);
+
+    /* A kept tree's held page still does not confirm and is not dropped or invalidated. */
+    struct nv_rs_hmm_block k = { .gpu_id = 0, .kept = true, .dma = { [0] = 20 }, .pfn = { [0] = 10 } };
+    set_bit(0, k.held);
+    set_bit(0, k.pref_retire);
+    flush_result = true;
+    assert(!nv_rs_uvm_hmm_retire(&k, 0, 0));
+    assert(clears == 0 && flushes == 2);
+    assert(test_bit(0, k.held) && test_bit(0, k.pref_retire) && k.dma[0] == 20 && k.pfn[0] == 10);
+    return 0;
+}
+"""
+
+
 class HmmEndInvalidateTest(unittest.TestCase):
     def test_confirmed_flush_retries_failed_pte_clear_before_release(self):
         source = SOURCE.read_text(encoding="utf-8")
         helpers = ("stale_drop", "page_drop", "page_hold", "retire_unmap", "retire_release", "retire_pass")
-        self.run_fixture((RETIRE_FIXTURE, *(function(source, "nv_rs_uvm_hmm_" + h) for h in helpers), RETIRE_CHECKS))
+        self.run_fixture([RETIRE_FIXTURE, *(function(source, "nv_rs_uvm_hmm_" + h) for h in helpers), RETIRE_CHECKS])
+
+    def test_held_unmapped_page_requires_confirmed_invalidate(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        helpers = ("stale_drop", "page_drop", "page_hold", "retire_clear", "retire_finish", "retire")
+        self.run_fixture(
+            [RETIRE_HELD_FIXTURE, *(function(source, "nv_rs_uvm_hmm_" + h) for h in helpers), RETIRE_HELD_CHECKS]
+        )
 
     def test_an_invalidation_during_the_end_waits_while_the_gpu_can_confirm(self):
         self.run_fixture(program(SOURCE.read_text(encoding="utf-8")))

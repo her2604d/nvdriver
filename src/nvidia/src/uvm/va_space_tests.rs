@@ -11973,6 +11973,131 @@ fn the_first_pageable_policy_set_allocates_its_table_under_the_rm_lock() {
 }
 
 #[test]
+fn policy_target_validation_precedes_table_reservation() {
+    const OUT: u64 = 0x5500_0000_0000;
+    const LEN: u64 = 0x20_0000;
+
+    let cases: [(u32, [u8; 16], i32, bool, NvStatus, usize); 9] = [
+        // A CPU node below -1 is INVALID_ARGUMENT even when the reservation would fail.
+        (
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            CPU_UUID,
+            -2,
+            true,
+            status::INVALID_ARGUMENT,
+            0,
+        ),
+        (
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            CPU_UUID,
+            -2,
+            false,
+            status::INVALID_ARGUMENT,
+            0,
+        ),
+        // An unregistered GPU is INVALID_DEVICE even when the reservation would fail.
+        (
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            UUID_B,
+            -1,
+            true,
+            status::INVALID_DEVICE,
+            0,
+        ),
+        (
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            UUID_B,
+            -1,
+            false,
+            status::INVALID_DEVICE,
+            0,
+        ),
+        (
+            ioctl::UVM_SET_ACCESSED_BY,
+            UUID_B,
+            -1,
+            true,
+            status::INVALID_DEVICE,
+            0,
+        ),
+        (
+            ioctl::UVM_SET_ACCESSED_BY,
+            UUID_B,
+            -1,
+            false,
+            status::INVALID_DEVICE,
+            0,
+        ),
+        // A valid GPU target still reports the reservation failure as NO_MEMORY.
+        (
+            ioctl::UVM_SET_ACCESSED_BY,
+            UUID_A,
+            -1,
+            true,
+            status::NO_MEMORY,
+            0,
+        ),
+        // The CPU-node check applies only to CPU targets: a GPU target ignores cpu_nid = -2.
+        (
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            UUID_A,
+            -2,
+            true,
+            status::NO_MEMORY,
+            0,
+        ),
+        (
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            UUID_A,
+            -2,
+            false,
+            status::OK,
+            1,
+        ),
+    ];
+    for (command, target_uuid, cpu_nid, no_memory, expected, tables_added) in cases {
+        let route = ioctl::route_of(command).unwrap();
+        let mut mock = Mock::default();
+        let mut target = KernelFile::<16, 4>::new();
+        assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+        bind_mm(&mut target, &mut mock);
+        register_gpu_a(&mut target, &mut mock);
+        let tables = mock.tables;
+        mock.no_table_memory = no_memory;
+        let mut block = policy_block(OUT, LEN, &target_uuid, cpu_nid).to_vec();
+        block.truncate(route.size);
+        assert_eq!(
+            target.try_ioctl_without_rm(&MM_ENV, command, &mut block),
+            Some(Ok(None))
+        );
+        assert_eq!(
+            target.ioctl(&MM_ENV, &mut mock, command, &mut block, false, None, None, false),
+            Ok(0)
+        );
+        assert_eq!(
+            ioctl::get32(&block, route.status),
+            expected.0,
+            "command {command:#x} uuid {:x} nid {cpu_nid} no_memory {no_memory}",
+            target_uuid[0]
+        );
+        assert_eq!(mock.tables, tables + tables_added);
+        if expected == status::OK {
+            assert_eq!(mock.taken(), ["defer_pageable_policy"]);
+            assert_eq!(
+                target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, command, &block, true),
+                status::OK
+            );
+            assert_eq!(
+                target.hmm_policy_at(OUT).preferred_location,
+                Some(ProcessorId::Gpu(0))
+            );
+        } else {
+            assert!(mock.taken().is_empty());
+        }
+    }
+}
+
+#[test]
 fn two_phase_try_ioctl_without_rm_fast_paths_and_escalations() {
     let (mut kfile, mut mock) = setup_initialized_gpu_a_vas_file();
 

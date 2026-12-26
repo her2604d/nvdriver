@@ -1392,27 +1392,37 @@ static void nv_rs_uvm_hmm_retire_finish(struct nv_rs_hmm_block *block, u64 first
 /* The GPU side of retiring pages [first, last] of block (hmm_invalidate's unmap, uvm_hmm.c [OGKM 615]), with
  * nv_rs_hmm_lock held: the recorded PTEs cleared, one TLB invalidate of the GPU, then the pages' dma unmapped. A page
  * whose PTE could not be cleared, or whose clear the TLB invalidate did not confirm, or a page of a kept tree, is held
- * instead (nv_rs_uvm_hmm_page_hold): the caller may let the CPU side reuse the range once this returns. */
+ * instead (nv_rs_uvm_hmm_page_hold): the caller may let the CPU side reuse the range once this returns. A live page
+ * already unmapped but held by an earlier unconfirmed retirement (e.g. a preferred-GPU unmap's failed TLB invalidate)
+ * still needs a confirmed TLB invalidate before its hold goes: this retirement confirms it or returns false. */
 static bool nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 last)
 {
     DECLARE_BITMAP(cleared, NV_RS_HMM_BLOCK_PAGES);
-    bool flushed = true, confirmed;
+    bool flushed = true, held_only = false, confirmed;
     u64 i;
 
     bitmap_zero(cleared, NV_RS_HMM_BLOCK_PAGES);
     last = min_t(u64, last, NV_RS_HMM_BLOCK_PAGES - 1);
-    if (nv_rs_uvm_hmm_retire_clear(block, first, last, cleared)) {
+    if (!block->kept && !block->lost) {
+        for (i = first; i <= last; i++) {
+            if (!test_bit(i, block->mapped) && test_bit(i, block->held)) {
+                set_bit(i, cleared);
+                held_only = true;
+            }
+        }
+    }
+    if (nv_rs_uvm_hmm_retire_clear(block, first, last, cleared) || held_only) {
         flushed = nv_rs_uvm_hmm_tlb_invalidate(block->gpu_id);
         if (!flushed)
             pr_err_ratelimited("nvidia_rs: UVM: HMM invalidate: TLB invalidate of GPU %x failed; pages kept\n",
                                block->gpu_id);
     }
     nv_rs_uvm_hmm_retire_finish(block, first, last, cleared, flushed);
-    /* confirmed: no page of the range is left mapped (a PTE that could not be cleared, or a kept tree's) and every
-     * clear was flushed */
-    confirmed = flushed && !block->kept;
+    /* confirmed: no page of the range is left mapped (a PTE that could not be cleared, or a kept or lost tree's),
+     * every clear was flushed, and no held page of a live tree is left waiting for an invalidate */
+    confirmed = flushed && !block->kept && !block->lost;
     for (i = first; i <= last && confirmed; i++)
-        confirmed = !test_bit(i, block->mapped);
+        confirmed = !test_bit(i, block->mapped) && !test_bit(i, block->held);
     return confirmed;
 }
 
