@@ -101,7 +101,7 @@ static const struct mmu_interval_notifier_ops nv_rs_hmm_notifier_ops = {
     .invalidate = nv_rs_hmm_invalidate,
 };
 
-int nv_rs_hmm_register_mm(struct mm_struct *mm)
+int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn)
 {
     int ret;
 
@@ -109,11 +109,13 @@ int nv_rs_hmm_register_mm(struct mm_struct *mm)
         return -EINVAL;
     mmap_write_lock(mm);
     ret = __mmu_notifier_register(NULL, mm);
+    if (!ret && mn)
+        ret = __mmu_notifier_register(mn, mm);
     mmap_write_unlock(mm);
     return ret;
 }
 
-int nv_rs_hmm_register_mm_try(struct mm_struct *mm)
+int nv_rs_hmm_register_mm_try(struct mm_struct *mm, struct mmu_notifier *mn)
 {
     int ret;
 
@@ -122,6 +124,8 @@ int nv_rs_hmm_register_mm_try(struct mm_struct *mm)
     if (!down_write_trylock(&mm->mmap_lock))
         return -EBUSY;
     ret = __mmu_notifier_register(NULL, mm);
+    if (!ret && mn)
+        ret = __mmu_notifier_register(mn, mm);
     mmap_write_unlock(mm);
     return ret;
 }

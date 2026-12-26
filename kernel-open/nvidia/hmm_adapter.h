@@ -15,13 +15,17 @@
 
 struct mm_struct;
 struct nv_rs_hmm_notifier;
+struct mmu_notifier;
 
 /* uvm_va_space_mm_register's __mmu_notifier_register(NULL, mm) (uvm_va_space_mm.c:199-213): lets
- * mmu_interval_notifier_insert run later under the mmap_lock held for read. Takes the mmap_lock for write. */
-int nv_rs_hmm_register_mm(struct mm_struct *mm);
+ * mmu_interval_notifier_insert run later under the mmap_lock held for read. Takes the mmap_lock for write.
+ * `mn`, when not NULL, is a caller-owned whole-mm mmu_notifier registered in the same write-locked section (its
+ * invalidate_range_start runs for every invalidation of the mm); NULL registers only the itree support. A failure
+ * of the second registration is returned, the first one's effect standing. */
+int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn);
 /* The same without sleeping on the mmap_lock (returns -EBUSY when it is held): the fault worker may run while a
  * CPU invalidation callback holds the mmap_lock and GPU teardown waits for the worker to stop. */
-int nv_rs_hmm_register_mm_try(struct mm_struct *mm);
+int nv_rs_hmm_register_mm_try(struct mm_struct *mm, struct mmu_notifier *mn);
 
 /* hmm_va_block_find_create's mmu_interval_notifier_insert over [start, start + length) (uvm_hmm.c:667-673); cookie is
  * handed to the invalidate path. Caller holds the mmap_lock for read, after nv_rs_hmm_register_mm. */

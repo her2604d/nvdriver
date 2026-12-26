@@ -4792,7 +4792,14 @@ Existing entries keep their original numbers.
      `NV_ERR_NO_MEMORY` before changing anything (a no-op or a drop, such as an unset in a full table, needs no slot).
      No HMM va_block or notifier is created by the ioctl: blocks are created lazily at the first fault, so a span
      that never faults has no block, and allocation failures stock could report at the ioctl happen at that fault
-     instead.
+     instead. The policy's lifetime still follows the mapping: a whole-mm `mmu_notifier` registered on the VA
+     space's mm with its pageable access (`nv_rs_uvm_hmm_policy_mn_invalidate`, `nv_rs_hmm_register_mm`) clears the
+     policy over an invalidated range on `MMU_NOTIFY_UNMAP` / `MMU_NOTIFY_CLEAR` (`nv_rs_uvm_hmm_policy_clear` ->
+     `VaSpace::clear_hmm_policy`), as stock's `hmm_invalidate` clears the blocks' policy nodes: a piece inside the
+     span is dropped, one crossing a bound is trimmed, one spanning the span is split in two (with the table full it
+     keeps only its part before the span and the tail is forgotten, as stock's failed `uvm_va_policy_node_split`
+     fallback does). A span advised and never faulted is cleared as well, and an address mapped again starts with
+     the default policy. A non-blockable invalidation (the OOM reaper) skips the clear.
   3. NUMA (ATS) is not modeled (all pageable VA spaces are `CDMM`; stock's `NV_WARN_NOTHING_TO_DO` for preferred
      location and `NV_OK` for accessed-by/read duplication on NUMA never arise). A CPU preferred-location NUMA node
      (`preferredCpuNumaNode != -1`) is only checked as not below -1 (the managed handler's check); stock also
@@ -4803,7 +4810,10 @@ Existing entries keep their original numbers.
      block; a mapping whose clear or invalidate is not confirmed is held, as a retirement leaves it, marked in the
      block (`pref_retire`), and the ioctl answers `NV_ERR_BUSY_RETRY` while any stays pending; the same or next policy
      ioctl of the file retries the clear/invalidate under `nv_rs_uvm_lock` and drops the hold once confirmed (the
-     block's policy node stock retries from is not present, hence the block bitmap). `UVM_SET_ACCESSED_BY` adds no
+     block's policy node stock retries from is not present, hence the block bitmap). A GPU fault on such a held page
+     retries that page's retirement from `nv_rs_uvm_hmm_map` too: confirmed, the hold is gone and the page maps;
+     still unconfirmed, the fault is queued for the next pass instead of answered `NotManaged`. A kept or lost
+     tree's pending page is not retried (its bit is dropped as the ioctl does) and the fault fails as before. `UVM_SET_ACCESSED_BY` adds no
      mapping in the ioctl: the processor's first fault after it takes the mapping, with the page kept where it is
      (`VaSpace::hmm_policy_migrates_to`; the faulted page's tree carries the GPU's registered minor for the policy,
      while the blocks and trees keep their PCI-derived identity). A deferred fault re-reads the policy under
@@ -4827,13 +4837,16 @@ Existing entries keep their original numbers.
   the userfaultfd handler) reports the bad VMA; a 33rd policy boundary fails with `NV_ERR_NO_MEMORY`; a policy ioctl
   on a span that never faults reports no allocation failure; `cudaMemAdvise` with a NUMA node id other than -1 is
   accepted where stock refuses it; `SetAccessedBy` has no effect until the processor faults the page; `SetPreferred
-  Location` to a second GPU does not keep the page in video memory on that GPU.
+  Location` to a second GPU does not keep the page in video memory on that GPU; a policy outlives
+  `munmap`/`madvise(DONTNEED)` of its span, or a fault on a page held by an unconfirmed preferred-GPU retirement
+  fails with `NotManaged` until a later policy ioctl.
 - **Code:** `src/nvidia/src/uvm/va_space.rs` (`HmmPolicy`, `HmmPolicyRange`, `HMM_POLICY_RANGES`, `PolicyRangeType`,
-  `VaSpace::policy_range_type`, `hmm_policy_at`, `split_hmm_policy`, `edit_hmm_policy`, `hmm_policy_migrates_to`,
-  `hmm_policy_range_ioctl`, `set_preferred_location`, `unset_preferred_location`, `set_accessed_by`,
-  `KernelFile::hmm_policy_range_ioctl`); `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_hmm_policy_apply`,
-  `nv_rs_uvm_hmm_next`'s `migrate`); `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_hmm_policy_api`,
-  `nv_rs_uvm_hmm_preferred_unmap`, `nv_rs_uvm_hmm_own_resident`); `kernel-open/nvidia/hmm_adapter.c`
-  (`nv_rs_hmm_devmem_linked`).
+  `VaSpace::policy_range_type`, `hmm_policy_at`, `clear_hmm_policy`, `split_hmm_policy`, `edit_hmm_policy`,
+  `hmm_policy_migrates_to`, `hmm_policy_range_ioctl`, `set_preferred_location`, `unset_preferred_location`,
+  `set_accessed_by`, `KernelFile::hmm_policy_range_ioctl`, `KernelFile::clear_hmm_policy`); `src/nvidia/kernel/uvm_node.rs`
+  (`nv_rs_uvm_hmm_policy_apply`, `nv_rs_uvm_hmm_policy_clear`, `nv_rs_uvm_hmm_next`'s `migrate`);
+  `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_hmm_policy_api`, `nv_rs_uvm_hmm_policy_mn_invalidate`,
+  `nv_rs_uvm_hmm_policy_mn_ops`, `nv_rs_uvm_hmm_preferred_unmap`, `nv_rs_uvm_hmm_map`, `nv_rs_uvm_hmm_own_resident`);
+  `kernel-open/nvidia/hmm_adapter.c` (`nv_rs_hmm_register_mm`, `nv_rs_hmm_devmem_linked`).
 
 - **Status:** open.

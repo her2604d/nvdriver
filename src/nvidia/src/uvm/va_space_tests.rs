@@ -13491,3 +13491,133 @@ fn failed_register_channel_retains_unmapped_va_and_custom_sort_orders_ties() {
         2
     );
 }
+
+/// HMM H4f-3b/c: a policy goes with the mapping over which the mm invalidates it (`clear_hmm_policy`, the
+/// whole-mm notifier `nv_rs_uvm_hmm_policy_mn_invalidate`; stock `uvm_va_block_munmap_region` ->
+/// `uvm_va_policy_clear`, [OGKM 615] `uvm_va_block.c:9604`, `uvm_va_policy.c:374-414`): a piece inside the
+/// cleared span is dropped, a piece extending past a side is trimmed, a piece spanning the span is split in two,
+/// and with the table full a spanning piece keeps only its part before the span (stock's failed
+/// `uvm_va_policy_node_split` fallback forgets the tail). An address mapped again gets the default policy.
+#[test]
+fn clearing_the_policy_of_an_unmapped_span_trims_splits_drops_and_forgets_a_tail() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    bind_mm(&mut target, &mut mock);
+    register_gpu_a(&mut target, &mut mock);
+    const OUT: u64 = 0x5500_0000_0000;
+    let default = HmmPolicy::default_policy();
+    let cpu = HmmPolicy {
+        preferred_location: Some(ProcessorId::Cpu),
+        ..default
+    };
+
+    // preferred CPU over [OUT, OUT+0x4000), GPU 0 over [OUT+0x8000, OUT+0xC000), accessed-by GPU 0 over
+    // [OUT+0x10000, OUT+0x14000), preferred CPU over [OUT+0x20000, OUT+0x26000)
+    for (base, len, uuid, cmd) in [
+        (OUT, 0x4000u64, &CPU_UUID, ioctl::UVM_SET_PREFERRED_LOCATION),
+        (
+            OUT + 0x8000,
+            0x4000,
+            &UUID_A,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+        ),
+        (OUT + 0x10000, 0x4000, &UUID_A, ioctl::UVM_SET_ACCESSED_BY),
+        (
+            OUT + 0x20000,
+            0x6000,
+            &CPU_UUID,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+        ),
+    ] {
+        let block = policy_block(base, len, uuid, -1);
+        assert_eq!(
+            target.hmm_policy_range_ioctl(
+                &MM_ENV,
+                &mut mock,
+                cmd,
+                &block,
+                cmd == ioctl::UVM_SET_PREFERRED_LOCATION
+            ),
+            status::OK
+        );
+    }
+
+    // the third piece's accessed-by bit is there before the clear
+    assert!(!target.hmm_policy_migrates_to(0, OUT + 0x10000));
+    assert!(target.hmm_policy_migrates_to(0, OUT + 0x8000));
+
+    // the tail of the first piece, the whole second piece and the head of the third (through OUT+0x10fff)
+    target.clear_hmm_policy(OUT + 0x1000, OUT + 0x10fff);
+    assert_eq!(target.hmm_policy_at(OUT), cpu);
+    assert_eq!(target.hmm_policy_at(OUT + 0xfff), cpu);
+    assert_eq!(target.hmm_policy_at(OUT + 0x1000), default);
+    assert_eq!(target.hmm_policy_at(OUT + 0x8fff), default);
+    assert_eq!(target.hmm_policy_at(OUT + 0x10fff), default);
+    // the third piece keeps its tail: accessed-by GPU 0, no preferred location
+    assert!(!target.hmm_policy_migrates_to(0, OUT + 0x11000));
+    assert!(target.hmm_policy_migrates_to(1, OUT + 0x11000));
+    assert!(!target.hmm_policy_migrates_to(0, OUT + 0x13fff));
+    assert_eq!(target.hmm_policy_at(OUT + 0x14000), default);
+    // the fourth piece is untouched
+    assert_eq!(target.hmm_policy_at(OUT + 0x20000), cpu);
+
+    // a span strictly inside the fourth piece splits it in two
+    target.clear_hmm_policy(OUT + 0x22000, OUT + 0x23fff);
+    assert_eq!(target.hmm_policy_at(OUT + 0x21fff), cpu);
+    assert_eq!(target.hmm_policy_at(OUT + 0x22000), default);
+    assert_eq!(target.hmm_policy_at(OUT + 0x23fff), default);
+    assert_eq!(target.hmm_policy_at(OUT + 0x24000), cpu);
+    assert_eq!(target.hmm_policy_at(OUT + 0x25fff), cpu);
+
+    // fill the table, then clear a span strictly inside the right piece [OUT+0x24000, OUT+0x25fff]: with no
+    // free slot the piece keeps only [OUT+0x24000, OUT+0x24fff] and its tail after the span is forgotten
+    let mut extra = 0u64;
+    loop {
+        let base = OUT + 0x10_0000 + extra * 0x2000;
+        let block = policy_block(base, 0x1000, &CPU_UUID, -1);
+        let st = target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            true,
+        );
+        if st != status::OK {
+            assert_eq!(st, status::NO_MEMORY);
+            break;
+        }
+        extra += 1;
+        assert!(extra < HMM_POLICY_RANGES as u64);
+    }
+    target.clear_hmm_policy(OUT + 0x25000, OUT + 0x25000);
+    assert_eq!(target.hmm_policy_at(OUT + 0x24000), cpu);
+    assert_eq!(target.hmm_policy_at(OUT + 0x24fff), cpu);
+    assert_eq!(target.hmm_policy_at(OUT + 0x25000), default);
+    assert_eq!(target.hmm_policy_at(OUT + 0x25fff), default);
+    // the cleared span took nothing the table could not keep: the pieces stay full
+    let block = policy_block(OUT + 0x3000_0000, 0x1000, &CPU_UUID, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            true
+        ),
+        status::NO_MEMORY
+    );
+    // dropping a whole piece frees its slot
+    target.clear_hmm_policy(OUT + 0x10_0000, OUT + 0x10_0fff);
+    assert_eq!(target.hmm_policy_at(OUT + 0x10_0000), default);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            true
+        ),
+        status::OK
+    );
+}

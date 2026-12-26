@@ -4423,6 +4423,78 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(())
     }
 
+    /// Drops the HMM policy of `[start, end]` (inclusive), as stock's `uvm_va_policy_clear` does for a region an
+    /// `MMU_NOTIFY_UNMAP` / `MMU_NOTIFY_CLEAR` invalidation unmaps ([OGKM 615] `uvm_va_policy.c:374-414`, called from
+    /// `uvm_va_block_munmap_region`, `uvm_va_block.c:9604`, on `hmm_invalidate`'s UNMAP/CLEAR, `uvm_hmm.c:502-503`):
+    /// a piece inside the span goes, a piece extending past one side is trimmed, and a piece spanning the whole span
+    /// is split in two, which needs a free piece slot; with a full table the piece keeps only its part before
+    /// `start` and its tail after `end` is forgotten, as stock's failed `uvm_va_policy_node_split` fallback does.
+    /// Allocates nothing: called from the MMU-notifier callback under `nv_rs_uvm_lock` (with `mmap_lock` held),
+    /// [`KernelFile::clear_hmm_policy`].
+    pub fn clear_hmm_policy(&mut self, start: u64, end: u64) {
+        if start > end {
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.hmm_policy_count {
+            let Some(piece) = self.hmm_policies[i] else {
+                i += 1;
+                continue;
+            };
+            if piece.start > end {
+                break;
+            }
+            if piece.end < start {
+                i += 1;
+                continue;
+            }
+            if piece.start >= start && piece.end <= end {
+                // wholly within the cleared span: drop it; the next piece shifts into this slot
+                for j in i..self.hmm_policy_count - 1 {
+                    self.hmm_policies[j] = self.hmm_policies[j + 1];
+                }
+                self.hmm_policy_count -= 1;
+                self.hmm_policies[self.hmm_policy_count] = None;
+                continue;
+            }
+            if piece.start < start && piece.end <= end {
+                // only its left part is cleared
+                let mut kept = piece;
+                kept.end = start - 1;
+                self.hmm_policies[i] = Some(kept);
+                i += 1;
+                continue;
+            }
+            if piece.start >= start && piece.end > end {
+                // only its tail is cleared
+                let mut kept = piece;
+                kept.start = end + 1;
+                self.hmm_policies[i] = Some(kept);
+                break;
+            }
+            // the span lies strictly inside the piece: split it, or keep the left part and forget the tail
+            if self.hmm_policy_count < HMM_POLICY_RANGES {
+                for j in (i + 1..=self.hmm_policy_count).rev() {
+                    self.hmm_policies[j] = self.hmm_policies[j - 1];
+                }
+                let mut left = piece;
+                left.end = start - 1;
+                self.hmm_policies[i] = Some(left);
+                self.hmm_policies[i + 1] = Some(HmmPolicyRange {
+                    start: end + 1,
+                    end: piece.end,
+                    policy: piece.policy,
+                });
+                self.hmm_policy_count += 1;
+            } else {
+                let mut kept = piece;
+                kept.end = start - 1;
+                self.hmm_policies[i] = Some(kept);
+            }
+            break;
+        }
+    }
+
     /// Whether a GPU fault from `gpu` at `address` on a pageable page not resident on that GPU serves it by moving the
     /// page to the GPU instead of mapping it in system memory: `block_select_processor_residency`'s outcome ([OGKM
     /// 615] `uvm_va_block.c:11297-11434`) is the faulting GPU unless the HMM policy at the address keeps the page
@@ -5969,6 +6041,15 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             self.va_space.hmm_policy_at(address)
         } else {
             HmmPolicy::default_policy()
+        }
+    }
+
+    /// [`VaSpace::clear_hmm_policy`]: drops the pageable range policy over `[start, end]` (inclusive) after the
+    /// mm unmapped that range (`nv_rs_uvm_hmm_policy_mn_invalidate` in `kernel-open/nvidia/uvm_node.c`). A file that is
+    /// not a VA space has no policy.
+    pub fn clear_hmm_policy(&mut self, start: u64, end: u64) {
+        if self.is_va_space() {
+            self.va_space.clear_hmm_policy(start, end);
         }
     }
 

@@ -1997,6 +1997,7 @@ class TestNodeLockOrder(unittest.TestCase):
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2066,6 +2067,19 @@ struct file {
 };
 typedef struct { int v; } atomic_t;
 struct mm_struct { int id; atomic_t mm_users; int mm_count; };
+/* the HMM whole-mm policy notifier and its invalidation (nv_rs_uvm_hmm_policy_mn_invalidate / ops) */
+struct mmu_notifier_ops;
+struct mmu_notifier { const struct mmu_notifier_ops *ops; int unused; };
+struct mmu_notifier_range { unsigned int event; unsigned long start, end; unsigned int flags; };
+struct mmu_notifier_ops {
+    int (*invalidate_range_start)(struct mmu_notifier *, const struct mmu_notifier_range *);
+};
+#define MMU_NOTIFY_UNMAP 1
+#define MMU_NOTIFY_CLEAR 2
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+static bool mmu_notifier_range_blockable(const struct mmu_notifier_range *range) { (void)range; return true; }
+static void mmu_notifier_unregister(struct mmu_notifier *mn, struct mm_struct *mm) { (void)mn; (void)mm; }
+static void nv_rs_uvm_hmm_policy_clear(void *file, u64 start, u64 end) { (void)file; (void)start; (void)end; }
 struct task_struct { struct mm_struct *mm; };
 static struct task_struct g_task;
 static struct task_struct *current = &g_task;
@@ -2592,8 +2606,17 @@ static int nv_rs_hmm_notifier_insert(struct mm_struct *mm, u64 start, u64 size, 
     (void)mm; (void)start; (void)size; (void)cookie; (void)out; return 0;
 }
 static int nv_rs_hmm_notifier_remove(struct nv_rs_hmm_notifier *n) { (void)n; return 0; }
-static bool nv_rs_hmm_register_mm(struct mm_struct *mm) { (void)mm; return false; }
-static int nv_rs_hmm_register_mm_try(struct mm_struct *mm) { (void)mm; return -16; }
+struct nv_rs_hmm_block;
+static bool nv_rs_uvm_hmm_pref_retire_range(struct nv_rs_hmm_block *block, u64 first, u64 last, u32 gpu_id,
+                                            bool fresh) {
+    (void)block; (void)first; (void)last; (void)gpu_id; (void)fresh; return false;
+}
+static bool nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn) {
+    (void)mm; (void)mn; return false;
+}
+static int nv_rs_hmm_register_mm_try(struct mm_struct *mm, struct mmu_notifier *mn) {
+    (void)mm; (void)mn; return -16;
+}
 static int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *n, u64 addr, u32 npages, bool write,
                                  u64 *pfn, unsigned long *seq) {
     (void)n; (void)addr; (void)npages; (void)write; (void)pfn; (void)seq; return -EFAULT;
@@ -3557,6 +3580,7 @@ struct file {{
 }};
 /* users: mm_users with the process's own; grabs: the mmgrab references */
 struct mm_struct {{ int users; int grabs; }};
+struct mmu_notifier {{ int unused; }};
 struct task_struct {{ struct mm_struct *mm; }};
 static struct mm_struct mock_mm;
 static struct task_struct mock_task = {{ &mock_mm }};
@@ -3825,11 +3849,16 @@ static bool nv_rs_uvm_file_pageable_access(void *st) {{
     assert(nv_rs_uvm_lock.held == 1);
     return pageable_access;
 }}
-static int nv_rs_hmm_register_mm(struct mm_struct *mm) {{
+static int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn) {{
     no_lock_held(); /* __mmu_notifier_register takes the mmap_lock */
     assert(mm == &mock_mm);
+    (void)mn;
     hmm_registers++;
     return hmm_register_result;
+}}
+static void mmu_notifier_unregister(struct mmu_notifier *mn, struct mm_struct *mm) {{
+    (void)mn; (void)mm;
+    no_lock_held(); /* waits for a running invalidate, which takes nv_rs_uvm_lock */
 }}
 static bool nv_rs_uvm_proc_tree_exists(void) {{
     no_lock_held(); /* the path lookup can block */

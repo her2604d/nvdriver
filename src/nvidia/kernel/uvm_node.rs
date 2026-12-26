@@ -8419,6 +8419,27 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_policy_migrates(
     }
 }
 
+/// HMM H4f-3b/c: drops the pageable range policy over `[start, end]` (inclusive) of the VA space of `file`: the
+/// whole-mm notifier `nv_rs_uvm_hmm_policy_mn_invalidate` (`kernel-open/nvidia/uvm_node.c`) calls it when the mm
+/// invalidates (`MMU_NOTIFY_UNMAP` / `MMU_NOTIFY_CLEAR`) a range, as stock's `hmm_invalidate` ->
+/// `uvm_va_block_munmap_region` -> `uvm_va_policy_clear` does ([OGKM 615] `uvm_hmm.c:502-503`, `uvm_va_block.c:9604`,
+/// `uvm_va_policy.c:374-414`): an address mapped again starts with the default policy and the table keeps no piece
+/// of a mapping that is gone ([`KernelFile::clear_hmm_policy`]).
+///
+/// # Safety
+/// The caller holds `nv_rs_uvm_lock` (and the mm's `mmap_lock`, as the notifier is called); `file` is an open UVM
+/// file (or null).
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_policy_clear(file: *mut UvmFile, start: u64, end: u64) {
+    unsafe {
+        if !valid(file) {
+            return;
+        }
+        (&mut *file).clear_hmm_policy(start, end);
+    }
+}
+
 /// HMM H3b-3: the fault worker's outcome for a page [`nv_rs_uvm_hmm_next`] gave it. `dma` 0: the page could not be
 /// made resident (no valid VMA, `hmm_range_fault` failed, no DMA mapping), and the GPU's next fault there is
 /// cancelled. With `video` (HMM H4c) `dma` is instead the video memory offset of the device page the page migrated to

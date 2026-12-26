@@ -492,7 +492,7 @@ static bool nv_rs_uvm_file_mm_enabled(const void *file) { (void)file; return fal
 /* only a UVM_INITIALIZE that binds an mm gets here */
 #define pr_warn_ratelimited(...) ((void)0)
 static bool nv_rs_uvm_file_pageable_access(const void *file) { (void)file; abort(); }
-static int nv_rs_hmm_register_mm(struct mm_struct *mm) { (void)mm; abort(); }
+static int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn) { (void)mm; (void)mn; abort(); }
 static void nv_rs_uvm_refuse_pageable(struct nv_rs_uvm_handle *handle) { (void)handle; abort(); }
 static struct file *fget(int fd) { (void)fd; return NULL; }
 static void fput(struct file *file) { (void)file; }
@@ -732,6 +732,7 @@ class DeferredRemoveTest(unittest.TestCase):
                 "typedef struct { int unused; } wait_queue_head_t;",
                 "static void spin_lock(spinlock_t *lock) { (void)lock; }",
                 "static void spin_unlock(spinlock_t *lock) { (void)lock; }",
+                "struct mmu_notifier { int unused; };",
                 struct(source, "nv_rs_uvm_handle"),
                 IOCTL_FIXTURE,
                 function(source, "nv_rs_uvm_cmd_needs_rm_lock"),
