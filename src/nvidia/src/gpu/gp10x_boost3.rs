@@ -1090,36 +1090,59 @@ pub fn init_pmgr_channel_status_request(
     Ok(())
 }
 
+/// One decoded `PMGR` class `0x28` channel-status record from the `0x03_8690` status buffer.
+///
+/// Channel records start at `0x10 + ch * 0x60`; the existing parser reads `+0x0c`
+/// (average power, mW) and `+0x14` (bus voltage, uV). The raw word at `+0x00` is
+/// logged alongside them for silicon validation (unused by the production getter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PmgrChannelStatus {
+    pub status: u32,
+    pub power_mw: u32,
+    pub voltage_uv: u32,
+}
+
+pub const PMGR_STATUS_CHANNEL_BASE: usize = 0x10;
+pub const PMGR_STATUS_CHANNEL_STRIDE: usize = 0x60;
+
+/// Parse per-channel `PMGR` class `0x28` `GET_STATUS` records for the enabled INA3221 channels.
+pub fn parse_pmgr_channel_status(
+    cfg: Ina3221Config,
+    status: &[u8],
+) -> Option<[PmgrChannelStatus; 3]> {
+    if status.len() != PMGR_PWR_CHANNEL_STATUS_BYTES {
+        return None;
+    }
+    let mut channels = [PmgrChannelStatus::default(); 3];
+    for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
+        if mohm == 0 {
+            continue;
+        }
+        let base = PMGR_STATUS_CHANNEL_BASE + ch * PMGR_STATUS_CHANNEL_STRIDE;
+        channels[ch] = PmgrChannelStatus {
+            status: read_u32(status, base)?,
+            power_mw: read_u32(status, base + 0x0c)?,
+            voltage_uv: read_u32(status, base + 0x14)?,
+        };
+    }
+    Some(channels)
+}
+
 /// Parse total board power in milliwatts from a completed `PMGR` class `0x28` `GET_STATUS` buffer.
 /// Verifies at least one INA3221 channel reports a sane 12 V bus voltage (`9..=15 V`) so an
 /// uninitialized or dead I2C sensor cannot pass as 0 W.
 pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option<u32> {
-    if status.len() != PMGR_PWR_CHANNEL_STATUS_BYTES {
-        return None;
-    }
+    let channels = parse_pmgr_channel_status(cfg, status)?;
     let mut total_mw = 0u32;
     let mut valid_bus = false;
     for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
         if mohm == 0 {
             continue;
         }
-        let base = 0x10 + ch * 0x60;
-        let pwrmw = u32::from_le_bytes([
-            status[base + 0x0c],
-            status[base + 0x0d],
-            status[base + 0x0e],
-            status[base + 0x0f],
-        ]);
-        let volt_uv = u32::from_le_bytes([
-            status[base + 0x14],
-            status[base + 0x15],
-            status[base + 0x16],
-            status[base + 0x17],
-        ]);
-        if (9_000_000..=15_000_000).contains(&volt_uv) {
+        if (9_000_000..=15_000_000).contains(&channels[ch].voltage_uv) {
             valid_bus = true;
         }
-        total_mw = total_mw.saturating_add(pwrmw);
+        total_mw = total_mw.saturating_add(channels[ch].power_mw);
     }
     if valid_bus && (5_000..=500_000).contains(&total_mw) {
         Some(total_mw)
@@ -2499,6 +2522,33 @@ mod tests {
             status[base + 0x14..base + 0x18].copy_from_slice(&uv.to_le_bytes());
         }
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), Some(21_937));
+
+        let samples = parse_pmgr_channel_status(cfg, &status).unwrap();
+        assert_eq!(samples[0].power_mw, 4_889);
+        assert_eq!(samples[0].voltage_uv, 11_984_000);
+        assert_eq!(samples[1].power_mw, 4_314);
+        assert_eq!(samples[2].power_mw, 12_734);
+        assert_eq!(samples[2].voltage_uv, 11_968_000);
+
+        // Raw status word at the record base (logged by the bring-up diagnostic)
+        // and zero-shunt channel skipped.
+        let status_word = 0x0303u32;
+        status[0x10..0x14].copy_from_slice(&status_word.to_le_bytes());
+        assert_eq!(
+            parse_pmgr_channel_status(cfg, &status).unwrap()[0].status,
+            status_word
+        );
+        let partial_cfg = Ina3221Config {
+            port: 2,
+            addr_7bit: 0x40,
+            shunt_mohm: [5, 0, 2],
+        };
+        let partial = parse_pmgr_channel_status(partial_cfg, &status).unwrap();
+        assert_eq!(partial[1], PmgrChannelStatus::default());
+        assert_eq!(
+            parse_pmgr_channel_status_mw(partial_cfg, &status),
+            Some(4_889 + 12_734)
+        );
     }
 
     #[test]

@@ -1570,7 +1570,10 @@ impl Session {
             gp10x_boost3::Boost3InjectFault::Off,
             None,
         ) {
-            Ok(Some(mw)) => Ok((status_buf, mw)),
+            Ok(Some(mw)) => {
+                Self::note_pmgr_channel_status(io, ina, &mut status_buf);
+                Ok((status_buf, mw))
+            }
             Ok(None) => {
                 let _ = Self::unload_pmgr_power(io, transport);
                 Err(INVALID_STATE)
@@ -1582,6 +1585,46 @@ impl Session {
                 Err(err)
             }
         }
+    }
+
+    /// Diagnostic: read back the `PMGR` class `0x28` status buffer after a successful
+    /// `PMGR_LOAD` + `GET_STATUS` and log each enabled channel's raw status word,
+    /// power (mW) and bus voltage (uV), plus their sum. A read error is recorded in
+    /// one note and never fails the open path.
+    #[inline(never)]
+    fn note_pmgr_channel_status(
+        io: &mut PmuIo<'_, '_>,
+        ina: gp10x_boost3::Ina3221Config,
+        status_buf: &mut ImageBuffer,
+    ) {
+        use pmu_fbq::Io;
+        if let Err(err) = io.surface_read(
+            gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_OFFSET,
+            status_buf.bytes_mut(),
+        ) {
+            io.note(0x4c47_028b, err.0);
+            return;
+        }
+        let Some(channels) = gp10x_boost3::parse_pmgr_channel_status(ina, status_buf.bytes())
+        else {
+            io.note(0x4c47_028b, 0xffff_ffff);
+            return;
+        };
+        let mut mask = 0u32;
+        let mut sum_mw = 0u32;
+        for (ch, sample) in channels.iter().enumerate() {
+            if ina.shunt_mohm[ch] == 0 {
+                continue;
+            }
+            mask |= 1 << ch;
+            sum_mw = sum_mw.saturating_add(sample.power_mw);
+            let base = 0x4c47_0281 + ch as u32 * 3;
+            io.note(base, sample.status);
+            io.note(base + 1, sample.power_mw);
+            io.note(base + 2, sample.voltage_uv);
+        }
+        io.note(0x4c47_0280, mask);
+        io.note(0x4c47_028a, sum_mw);
     }
 
     #[inline(never)]
