@@ -31,25 +31,6 @@ void fixture_operation_destroy(void*p){assert(!pthread_mutex_destroy(p));free(p)
 static u64 boot_trace[8];
 static unsigned boot_reads, boot_fail_at;
 static u32 boot4;
-static bool vpr_mock_enabled, vpr_pmc_sticky;
-static u32 vpr_pmc_enable;
-static unsigned vpr_pmc_reads;
-static bool vpr_identity_enabled;
-static u32 vpr_identity_seed;
-void fixture_vpr_config(bool enabled, u32 pmc_enable, bool pmc_sticky)
-{
-    vpr_mock_enabled = enabled;
-    vpr_pmc_enable = pmc_enable;
-    vpr_pmc_sticky = pmc_sticky;
-    vpr_pmc_reads = 0;
-}
-unsigned fixture_vpr_pmc_reads(void) { return vpr_pmc_reads; }
-u32 fixture_vpr_pmc_value(void) { return vpr_pmc_enable; }
-void fixture_vpr_identity(u32 seed)
-{
-    vpr_identity_enabled = seed != 0;
-    vpr_identity_seed = seed;
-}
 void fixture_boot_config(u32 value, unsigned fail_at)
 {
     boot4 = value;
@@ -62,21 +43,6 @@ int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value)
 {
     if (pci->removed)
         return -ENODEV;
-    if (vpr_identity_enabled && offset >= 0x2125c && offset <= 0x21274) {
-        *value = vpr_identity_seed + (u32)((offset - 0x2125c) / 4);
-        return 0;
-    }
-    if (vpr_mock_enabled) {
-        if (offset == 0x200) {
-            vpr_pmc_reads++;
-            *value = vpr_pmc_enable;
-            return 0;
-        }
-        if ((offset & 0xfff) == 0x048) {
-            *value = 3;
-            return 0;
-        }
-    }
     if (offset != 0 && offset != 4 && offset != 0xa00 && offset != 0x8f020)
         return foundation_read32(pci, offset, value);
     boot_trace[boot_reads++ % 8] = offset;
@@ -94,14 +60,5 @@ int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value)
 {
     if (pci->removed)
         return -ENODEV;
-    if (vpr_mock_enabled) {
-        if (offset == 0x200) {
-            if (!vpr_pmc_sticky)
-                vpr_pmc_enable = value;
-            return 0;
-        }
-        if ((offset & 0xfff) == 0x048 || (offset & 0xfff) == 0x014)
-            return 0;
-    }
     return foundation_write32(pci, offset, value);
 }
