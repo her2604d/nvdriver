@@ -342,3 +342,299 @@ fn several_type_2_devices_are_refused() {
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_device_status_shape(&vb), None);
 }
+
+/// P106-090 P[15] v2.0 shape: 20 entries, 10 nonzero, three type-0x02 summation
+/// entries (rails f5/f6/f1) and four type-0x01 sensors (rails ff/fc/01/01).
+fn rom_with_gp106_p15() -> Vec<u8> {
+    let mut rom = rom_with_pwr_devices(&[0u8; 20], &[]);
+    rom.resize(0x800, 0);
+    // Default scale u16 at +6..+8 = 0x1000.
+    for i in 0..20 {
+        rom[0x106 + i * 22 + 6] = 0x00;
+        rom[0x106 + i * 22 + 7] = 0x10;
+    }
+    let entries: [(usize, u8, u8, u8, u8); 7] = [
+        (0, 0x02, 0xf5, 0, 1),
+        (1, 0x02, 0xf6, 1, 1),
+        (3, 0x01, 0xff, 0, 0),
+        (4, 0x01, 0xfc, 0, 1),
+        (7, 0x02, 0xf1, 5, 6),
+        (10, 0x01, 0x01, 5, 0),
+        (11, 0x01, 0x01, 6, 0),
+    ];
+    for &(i, ty, rail, a, b) in &entries {
+        let e = 0x106 + i * 22;
+        rom[e] = ty;
+        rom[e + 1] = rail;
+        rom[e + 14] = a;
+        rom[e + 15] = b;
+    }
+    rom[0x106 + 22 + 7] = 0x18; // entry 1 scale 0x1800
+    rom[0x106 + 10] = 0x34; // entry 0 descriptor +0x1c
+                            // P[15] v2.0 header bytes 4/5: relation row stride 27, count 15. Rows at 0x2be;
+                            // active rows 0/1/5/6 give flags 3/4/1/0 and weights +1/+1/-1/+1.
+    rom[0x100 + 4] = 27;
+    rom[0x100 + 5] = 15;
+    let rel = 0x106 + 20 * 22;
+    let rows = [
+        (0usize, 1u8, 3u8, 0x0000_1000u32),
+        (1, 1, 4, 0x0000_1000),
+        (2, 0, 6, 0xffff_f000),
+        (4, 0, 1, 0xffff_0000),
+        (5, 1, 1, 0xffff_f000),
+        (6, 1, 0, 0x0000_1000),
+        (7, 0, 4, 0),
+        (9, 0, 4, 0),
+    ];
+    for &(i, active, flag, weight) in &rows {
+        let r = rel + i * 27;
+        rom[r] = active;
+        rom[r + 1] = flag;
+        rom[r + 2..r + 6].copy_from_slice(&weight.to_le_bytes());
+    }
+    rom
+}
+
+#[test]
+fn gp106_p15_shape_and_pwr_device_mapping_match_the_p106_tables() {
+    let rom = rom_with_gp106_p15();
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let shape = gp106_pmgr_shape(&vb).expect("P[15] v2.0 shape");
+    assert_eq!(shape.mask, 0xc9b);
+    assert_eq!(shape.slots, 12);
+    assert_eq!(shape.smask, 0x63);
+    assert_eq!(shape.top, 7);
+    assert_eq!(shape.total_gpu_slot, Some(0));
+
+    // The stock GV100 mapping still refuses a multi-type-2 table.
+    let idx = GROUPS.iter().position(|g| g.class == 0x28).unwrap();
+    assert_eq!(emit(&vb, idx, &mut |_, _| {}), None);
+
+    let mut buf = vec![0u8; GROUPS[idx].region as usize];
+    emit_pmgr_gp106(&vb, idx, &mut |at, b| buf[at as usize] = b).expect("GP106 pwr_device");
+    assert_eq!(&buf[0..4], &[0x01, 0xff, 0x28, 0x00]);
+    assert_eq!(u16::from_le_bytes([buf[4], buf[5]]), 12);
+    assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 0xc9b);
+
+    let slot = |s: usize| 0x30 + s * 0x150;
+    let e0 = slot(0);
+    assert_eq!(u32::from_le_bytes(buf[e0..e0 + 4].try_into().unwrap()), 1);
+    assert_eq!(
+        u32::from_le_bytes(buf[e0 + 4..e0 + 8].try_into().unwrap()),
+        0xf5
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[e0 + 0x0c..e0 + 0x10].try_into().unwrap()),
+        0x1000
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[e0 + 0x18..e0 + 0x1c].try_into().unwrap()),
+        0x1000
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[e0 + 0x1c..e0 + 0x20].try_into().unwrap()),
+        0x34
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[e0 + 0x20..e0 + 0x24].try_into().unwrap()),
+        3
+    );
+    assert_eq!((buf[e0 + 0x30], buf[e0 + 0x31]), (0, 1));
+
+    let e1 = slot(1);
+    assert_eq!(u32::from_le_bytes(buf[e1..e1 + 4].try_into().unwrap()), 1);
+    assert_eq!(
+        u32::from_le_bytes(buf[e1 + 4..e1 + 8].try_into().unwrap()),
+        0xf6
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[e1 + 0x0c..e1 + 0x10].try_into().unwrap()),
+        0x1800
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[e1 + 0x18..e1 + 0x1c].try_into().unwrap()),
+        0x1000
+    );
+    assert_eq!((buf[e1 + 0x30], buf[e1 + 0x31]), (1, 1));
+
+    let e3 = slot(3);
+    assert_eq!(u32::from_le_bytes(buf[e3..e3 + 4].try_into().unwrap()), 3);
+    assert_eq!(
+        u32::from_le_bytes(buf[e3 + 4..e3 + 8].try_into().unwrap()),
+        0xff
+    );
+    let e7 = slot(7);
+    assert_eq!(u32::from_le_bytes(buf[e7..e7 + 4].try_into().unwrap()), 1);
+    assert_eq!(
+        u32::from_le_bytes(buf[e7 + 4..e7 + 8].try_into().unwrap()),
+        0xf1
+    );
+    assert_eq!((buf[e7 + 0x30], buf[e7 + 0x31]), (5, 6));
+    let e10 = slot(10);
+    assert_eq!(u32::from_le_bytes(buf[e10..e10 + 4].try_into().unwrap()), 3);
+    assert_eq!(
+        u32::from_le_bytes(buf[e10 + 4..e10 + 8].try_into().unwrap()),
+        0x01
+    );
+    assert_eq!((buf[e10 + 0x30], buf[e10 + 0x31]), (5, 0));
+
+    let sub = 0x30 + 32 * 0x150;
+    assert_eq!(&buf[sub..sub + 4], &[0x01, 0xff, 0xff, 0x00]);
+    assert_eq!(u16::from_le_bytes([buf[sub + 4], buf[sub + 5]]), 7);
+    assert_eq!(
+        u32::from_le_bytes(buf[sub + 8..sub + 12].try_into().unwrap()),
+        0x63
+    );
+    let rel = |i: usize| sub + 0x10 + i * 0x40;
+    assert_eq!(
+        u32::from_le_bytes(buf[rel(0) + 4..rel(0) + 8].try_into().unwrap()),
+        3
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[rel(0) + 8..rel(0) + 12].try_into().unwrap()),
+        0x0000_1000
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[rel(1) + 4..rel(1) + 8].try_into().unwrap()),
+        4
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[rel(1) + 8..rel(1) + 12].try_into().unwrap()),
+        0x0000_1000
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[rel(5) + 4..rel(5) + 8].try_into().unwrap()),
+        1
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[rel(5) + 8..rel(5) + 12].try_into().unwrap()),
+        0xffff_f000
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[rel(6) + 4..rel(6) + 8].try_into().unwrap()),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(buf[rel(6) + 8..rel(6) + 12].try_into().unwrap()),
+        0x0000_1000
+    );
+}
+
+#[test]
+fn gp106_p15_rejects_bad_version_esz_count_and_input_bounds() {
+    let rom = rom_with_gp106_p15();
+    let idx = GROUPS.iter().position(|g| g.class == 0x28).unwrap();
+    for (at, val) in [
+        (0x100usize, 0x21u8), // version
+        (0x102, 15),          // esz
+        (0x103, 33),          // ecnt
+    ] {
+        let mut bad = rom.clone();
+        bad[at] = val;
+        let vb = Vbios::new(&bad, 0, bad.len() as u32, 0).unwrap();
+        assert_eq!(gp106_pmgr_shape(&vb), None, "byte {at:#x} = {val}");
+        assert_eq!(emit_pmgr_gp106(&vb, idx, &mut |_, _| {}), None);
+    }
+    let mut bad = rom.clone();
+    let e7 = 0x106 + 7 * 22;
+    bad[e7 + 14] = 32;
+    let vb = Vbios::new(&bad, 0, bad.len() as u32, 0).unwrap();
+    assert_eq!(gp106_pmgr_shape(&vb), None);
+    assert_eq!(emit_pmgr_gp106(&vb, idx, &mut |_, _| {}), None);
+}
+
+/// P[11] v3.0 (hsz 39, esz 54, cnt 20) with the P106 policy entry types; the
+/// sub-tables used by the group are present at BIT P slots 0x44 and 0x4c.
+fn rom_with_gp106_p11(version: u8, count: u8) -> Vec<u8> {
+    let mut rom = vec![0u8; 0x2000];
+    rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+    rom[12..18].copy_from_slice(&[0x50, 2, 0x80, 0, 0x40, 0]);
+    let put = |rom: &mut [u8], slot: usize, ptr: u32| {
+        rom[0x40 + slot..0x40 + slot + 4].copy_from_slice(&ptr.to_le_bytes());
+    };
+    put(&mut rom, 0x2c, 0x100);
+    put(&mut rom, 0x4c, 0x1000);
+    put(&mut rom, 0x44, 0x1100);
+    let t = 0x100usize;
+    rom[t] = version;
+    rom[t + 1] = 39;
+    rom[t + 2] = 54;
+    rom[t + 3] = count;
+    let types: [(usize, u8); 5] = [(0, 0x0a), (1, 0x04), (3, 0x04), (4, 0x04), (15, 0x0a)];
+    for &(i, ty) in &types {
+        if i < usize::from(count) {
+            rom[t + 39 + i * 54] = ty;
+        }
+    }
+    let rel = 0x1000usize;
+    rom[rel..rel + 4].copy_from_slice(&[0x10, 4, 5, 2]);
+    let empty = 0x1100usize;
+    rom[empty..empty + 4].copy_from_slice(&[0x10, 14, 65, 2]);
+    rom
+}
+
+#[test]
+fn gp106_policy_uses_the_p11_v3_table_count_instead_of_the_gv100_literal() {
+    let rom = rom_with_gp106_p11(0x30, 20);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let idx = GROUPS.iter().position(|g| g.class == 0x29).unwrap();
+    let mut buf = vec![0u8; GROUPS[idx].region as usize];
+    emit_pmgr_gp106(&vb, idx, &mut |at, b| buf[at as usize] = b).expect("GP106 pwr_policy");
+    assert_eq!(&buf[0..4], &[0x01, 0xff, 0x29, 0x00]);
+    assert_eq!(u16::from_le_bytes([buf[4], buf[5]]), 20);
+    assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 0x801b);
+
+    // A non-v3.0 P[11] is refused by the GP106 mapping (GV100 path unchanged).
+    let old = rom_with_gp106_p11(0x20, 16);
+    let vb = Vbios::new(&old, 0, old.len() as u32, 0).unwrap();
+    assert_eq!(emit_pmgr_gp106(&vb, idx, &mut |_, _| {}), None);
+    assert!(emit(&vb, idx, &mut |_, _| {}).is_some());
+}
+
+#[test]
+fn gp106_real_vbios_builds_all_five_pmgr_groups_when_fixture_present() {
+    let Ok(path) = std::env::var("NV_RS_P106_VBIOS") else {
+        return;
+    };
+    let rom = std::fs::read(path).unwrap();
+    let vb = Vbios::from_rom(&rom).expect("BIT 'P'");
+    let shape = gp106_pmgr_shape(&vb).expect("P[15] v2.0");
+    assert_eq!(
+        shape,
+        Gp106PmgrShape {
+            mask: 0xc9b,
+            slots: 12,
+            smask: 0x63,
+            top: 7,
+            total_gpu_slot: Some(0),
+        }
+    );
+    for (index, count, mask) in [
+        (4usize, 1u16, 1u32),
+        (5, 2, 0x5),
+        (6, 7, 0x61),
+        (7, 12, 0xc9b),
+        (8, 20, 0x801b),
+    ] {
+        let g = &GROUPS[index];
+        let mut buf = vec![0u8; g.region as usize];
+        assert_eq!(
+            emit_pmgr_gp106_into(&vb, index, &mut buf),
+            Some(()),
+            "class {:#x}",
+            g.class
+        );
+        assert_eq!(
+            u16::from_le_bytes([buf[4], buf[5]]),
+            count,
+            "class {:#x} count",
+            g.class
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+            mask,
+            "class {:#x} mask",
+            g.class
+        );
+    }
+}

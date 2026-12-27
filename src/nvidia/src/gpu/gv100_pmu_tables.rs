@@ -74,6 +74,39 @@ pub const GROUPS: [Group; 9] = [
     },
 ];
 
+/// Indices into [`GROUPS`] of the five PMGR board-object groups in the order stock
+/// loads them: `0x2a` I2C_DEVICE, `0x26` PWR_EQUATION, `0x27` PWR_SENSOR,
+/// `0x28` PWR_DEVICE, `0x29` PWR_POLICY.
+pub const PMGR_GROUP_INDICES: [usize; 5] = [4, 5, 6, 7, 8];
+
+/// Super-surface entry stride (also the PMU scratch size) for a PMGR group.
+pub fn pmgr_entry_bytes(index: usize) -> Option<usize> {
+    match GROUPS.get(index)?.class {
+        0x2a => Some(0x10),
+        0x26 => Some(0x30),
+        0x27 => Some(0x3f0),
+        0x28 => Some(0x150),
+        0x29 => Some(0x1e0),
+        _ => None,
+    }
+}
+
+/// Decoded shape of the GP106 `P[15]` v2.0 power-channel table needed by the
+/// two step PMGR upload and the status readback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp106PmgrShape {
+    /// Active descriptor slots (bit `i` = P[15] entry `i` is type `0x01`/`0x02`).
+    pub mask: u32,
+    /// Highest active slot + 1 (the E32 group slot count).
+    pub slots: u16,
+    /// Provider inputs referenced by type-`0x02` (summation) entries.
+    pub smask: u32,
+    /// Highest referenced provider input + 1 (the relation sub-group count).
+    pub top: u16,
+    /// Slot of the type-`0x02` rail `0xf5` TOTAL_GPU summation channel, if present.
+    pub total_gpu_slot: Option<u8>,
+}
+
 /// A VBIOS image with its BIT 'P' (v2) data located.
 #[derive(Clone, Copy)]
 pub struct Vbios<'a> {
@@ -115,6 +148,16 @@ impl<'a> Vbios<'a> {
             i += 1;
         }
         None
+    }
+
+    /// Locates the BIT header (`rom_bit::locate`) and its `'P'` v2 token, for a raw
+    /// VBIOS image whose pointers are image-relative (no extended-image remap).
+    pub fn from_rom(rom: &'a [u8]) -> Option<Self> {
+        let bit = super::rom_bit::locate(rom, 0).ok()?;
+        if bit.status != nv_rs_abi::NvStatus::OK {
+            return None;
+        }
+        Self::new(rom, bit.offset, 0, 0)
     }
 
     fn b(&self, at: usize) -> Option<u8> {
@@ -814,10 +857,33 @@ struct PwrDevices {
     mask: u32,
     smask: u32,
     top: u16,
+    total_gpu_slot: Option<u8>,
+    /// P[15] v2.0 trailing relationship table (`rel_base`, entry stride, entry count).
+    /// `rel_count == 0` uses the type-`0x02` fallback below.
+    rel_base: usize,
+    rel_stride: usize,
+    rel_count: usize,
 }
 
 fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
+    pwr_devices_with(vb, false)
+}
+
+/// GP106 `P[15]` v2.0 (`version == 0x20`) mapping: accepts more than one type-`0x02`
+/// summation entry (the P106-090 table has three: rails `0xf5`, `0xf6`, `0xf1`) and
+/// records the TOTAL_GPU slot (the type-`0x02` entry whose rail byte is `0xf5`).
+/// Evidence: the P106-090 VBIOS table decode and its stock `0x2080a612` descriptor
+/// (7 active slots, mask `0xc9b`, relations mask `0x63`); the raw PMU sub-group bytes
+/// are not captured against stock offline.
+fn pwr_devices_gp106(vb: &Vbios<'_>) -> Option<PwrDevices> {
+    pwr_devices_with(vb, true)
+}
+
+fn pwr_devices_with(vb: &Vbios<'_>, gp106: bool) -> Option<PwrDevices> {
     let t = vb.table(0x3c)?;
+    if gp106 && vb.b(t)? != 0x20 {
+        return None;
+    }
     let (hs, es, n) = (
         usize::from(vb.b(t + 1)?),
         usize::from(vb.b(t + 2)?),
@@ -827,6 +893,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         return None;
     }
     let (mut mask, mut smask, mut top, mut derived) = (0u32, 0u32, 0u16, 0u32);
+    let mut total_gpu_slot = None;
     let mut i = 0;
     while i < n {
         let v = t + hs + i * es;
@@ -835,6 +902,9 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
             0x02 => {
                 mask |= 1 << i;
                 derived += 1;
+                if gp106 && vb.b(v + 1)? == 0xf5 && total_gpu_slot.is_none() {
+                    total_gpu_slot = Some(i as u8);
+                }
                 let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
                 if a >= 32 || b >= 32 {
                     return None;
@@ -849,9 +919,44 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     // [O] The sub-group layout (one entry per input index) was matched on a board with a
     // single type-2 device. A table with several (one PCIe board in #136 has four, sharing
     // inputs) has no stock reference, and the PMU halted on it, so refuse it: no power
-    // reading rather than a PMU fault.
-    if derived > 1 {
+    // reading rather than a PMU fault. The GP106 mapping above handles the P106-090
+    // three-entry table; other boards keep the refusal.
+    if derived > 1 && !gp106 {
         return None;
+    }
+    let (mut rel_base, mut rel_stride, mut rel_count) = (0usize, 0usize, 0usize);
+    if gp106 {
+        // P[15] v2.0 header bytes 4/5: trailing relationship row stride and count
+        // (`0x1b` / `0x0f` on the P106-090 VBIOS). When present, rows with a nonzero
+        // enable byte define the relation sub-group (provider index = row index;
+        // +0x04 = row byte 1, +0x08 = row u32 weight at bytes 2..6). Its active mask
+        // and count must agree with the type-0x02 inputs (both 0x63 / 7 on P106).
+        let stride = usize::from(vb.b(t + 4)?);
+        let count = usize::from(vb.b(t + 5)?);
+        if stride != 0 || count != 0 {
+            if stride < 6 || count == 0 || count > 32 {
+                return None;
+            }
+            let base = t.checked_add(hs)?.checked_add(n.checked_mul(es)?)?;
+            let (mut rmask, mut rtop) = (0u32, 0u16);
+            let mut i = 0;
+            while i < count {
+                let r = base.checked_add(i.checked_mul(stride)?)?;
+                if vb.b(r)? != 0 {
+                    // Validate the weight bytes are present.
+                    let _ = (vb.b(r + 2)?, vb.b(r + 3)?, vb.b(r + 4)?, vb.b(r + 5)?);
+                    rmask |= 1 << i;
+                    rtop = (i as u16) + 1;
+                }
+                i += 1;
+            }
+            if rmask != smask || rtop != top {
+                return None;
+            }
+            rel_base = base;
+            rel_stride = stride;
+            rel_count = count;
+        }
     }
     Some(PwrDevices {
         t,
@@ -861,11 +966,28 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         mask,
         smask,
         top,
+        total_gpu_slot,
+        rel_base,
+        rel_stride,
+        rel_count,
     })
 }
 
 fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let d = pwr_devices(vb)?;
+    pwr_device_emit(vb, o, &d)
+}
+
+fn pwr_device_gp106<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+    let d = pwr_devices_gp106(vb)?;
+    pwr_device_emit(vb, o, &d)
+}
+
+fn pwr_device_emit<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    o: &mut Out<'_, S>,
+    d: &PwrDevices,
+) -> Option<()> {
     let mut i = 0;
     while i < d.n {
         let v = d.t + d.hs + i * d.es;
@@ -902,16 +1024,31 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     // bytes 14 / 15 weighted -1.0 / +1.0 (FXP4.12). [O] one card; [D] PMU firmware
     // 0x17a0f halts when this header's type byte does not match.
     let sub = 0x30 + 32 * 0x150;
-    let mut i = 0;
-    while i < d.n {
-        let v = d.t + d.hs + i * d.es;
-        if vb.b(v)? == 0x02 {
-            let (a, b) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
-            o.u32(sub + 0x10 + a * 0x40 + 4, 1)?;
-            o.u32(sub + 0x10 + a * 0x40 + 8, 0xffff_f000)?;
-            o.u32(sub + 0x10 + b * 0x40 + 8, 0x1000)?;
+    if d.rel_count != 0 {
+        let mut i = 0;
+        while i < d.rel_count {
+            let r = d.rel_base + i * d.rel_stride;
+            if vb.b(r)? != 0 {
+                let e = sub + 0x10 + i * 0x40;
+                o.u32(e + 4, u32::from(vb.b(r + 1)?))?;
+                let weight =
+                    u32::from_le_bytes([vb.b(r + 2)?, vb.b(r + 3)?, vb.b(r + 4)?, vb.b(r + 5)?]);
+                o.u32(e + 8, weight)?;
+            }
+            i += 1;
         }
-        i += 1;
+    } else {
+        let mut i = 0;
+        while i < d.n {
+            let v = d.t + d.hs + i * d.es;
+            if vb.b(v)? == 0x02 {
+                let (a, b) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
+                o.u32(sub + 0x10 + a * 0x40 + 4, 1)?;
+                o.u32(sub + 0x10 + a * 0x40 + 8, 0xffff_f000)?;
+                o.u32(sub + 0x10 + b * 0x40 + 8, 0x1000)?;
+            }
+            i += 1;
+        }
     }
     o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;
     o.u16(sub + 4, d.top)?; // [O] count = highest index + 1
@@ -919,13 +1056,28 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
 }
 
 fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+    pwr_policy_with(vb, o, false)
+}
+
+/// GP106 `P[11]` v3.0 (`version == 0x30`) power-policy mapping. The E32 group
+/// slot count is the table's own entry count (`20` on the P106-090 VBIOS), not
+/// the GV100 literal `16`.
+fn pwr_policy_gp106<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+    pwr_policy_with(vb, o, true)
+}
+
+fn pwr_policy_with<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    o: &mut Out<'_, S>,
+    gp106: bool,
+) -> Option<()> {
     let t = vb.table(0x2c)?;
     let (hs, es, n) = (
         usize::from(vb.b(t + 1)?),
         usize::from(vb.b(t + 2)?),
         usize::from(vb.b(t + 3)?),
     );
-    if es < 42 || n > 32 {
+    if (gp106 && vb.b(t)? != 0x30) || es < 42 || n > 32 {
         return None;
     }
     let mut mask = 0u32;
@@ -973,7 +1125,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
         }
         i += 1;
     }
-    o.e32_header(0x29, 16, mask, 0)?;
+    o.e32_header(0x29, if gp106 { n as u16 } else { 16 }, mask, 0)?;
     // Header extras. Derived: +0x24/+0x26 = VBIOS header u16s at 4/6; +0x28 mask of
     // type-0x0a policies, split by entry byte 34 into +0x2c (0) / +0x30 (1); +0x34 mask
     // of type-0x04 policies. [O] AMBIGUOUS on one card: +0x0c (= hdr[0]), +0x0d/+0x0e
@@ -1045,6 +1197,65 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     let empty = vb.table(0x44)?;
     o.u32(sub2, 0x01 | 0xff << 8 | 0xff << 16)?;
     o.u16(sub2 + 4, u16::from(vb.b(empty + 3)?)) // [O] count only
+}
+
+/// Writes only the PMGR groups stock loads (`PMGR_GROUP_INDICES`), using the GP106
+/// `P[15]` v2.0 / `P[11]` v3.0 mappings. All other group indices return `None`.
+pub fn emit_pmgr_gp106<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    index: usize,
+    sink: &mut S,
+) -> Option<()> {
+    let g = GROUPS.get(index)?;
+    let mut o = Out {
+        sink,
+        len: g.region,
+    };
+    match g.class {
+        0x2a => i2c_dev(vb, &mut o),
+        0x26 => pwr_equation(vb, &mut o),
+        0x27 => pwr_sensor(vb, &mut o),
+        0x28 => pwr_device_gp106(vb, &mut o),
+        0x29 => pwr_policy_gp106(vb, &mut o),
+        _ => None,
+    }
+}
+
+/// Shape of the GP106 `P[15]` v2.0 table used by the group upload and the status
+/// request/parser. `None` if the table is absent, not v2.0, or out of bounds.
+pub fn gp106_pmgr_shape(vb: &Vbios<'_>) -> Option<Gp106PmgrShape> {
+    let d = pwr_devices_gp106(vb)?;
+    Some(Gp106PmgrShape {
+        mask: d.mask,
+        slots: (32 - d.mask.leading_zeros()) as u16,
+        smask: d.smask,
+        top: d.top,
+        total_gpu_slot: d.total_gpu_slot,
+    })
+}
+
+/// Zero-fills a PMGR group buffer without letting LLVM emit `memset` (the kernel
+/// module gate refuses it).
+#[inline(never)]
+pub fn clear_pmgr_region(buf: &mut [u8]) {
+    let zero = core::hint::black_box(0u8);
+    for b in buf.iter_mut() {
+        *b = core::hint::black_box(zero);
+    }
+}
+
+/// Zero-fills a full group region buffer and emits the GP106 group into it.
+pub fn emit_pmgr_gp106_into(vb: &Vbios<'_>, index: usize, buf: &mut [u8]) -> Option<()> {
+    let g = GROUPS.get(index)?;
+    if !PMGR_GROUP_INDICES.contains(&index) || buf.len() != g.region as usize {
+        return None;
+    }
+    clear_pmgr_region(buf);
+    emit_pmgr_gp106(vb, index, &mut |off, byte| {
+        if let Some(dst) = buf.get_mut(off as usize) {
+            *dst = byte;
+        }
+    })
 }
 
 /// The PWR_DEVICE status region stock rewrites before each power copy-out: an E32 header

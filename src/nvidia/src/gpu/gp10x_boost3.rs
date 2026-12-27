@@ -1146,6 +1146,52 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
     }
 }
 
+/// Initialize the `PMGR` class `0x28` `GET_STATUS` super-surface request buffer from the
+/// GP106 `P[15]` v2.0 shape: header slots = highest active slot + 1, mask = active
+/// descriptor slots, and the relation sub-group header at `+0x0c10` with the provider
+/// input count. Matches the stock `0x2080a612` shape applied to the status surface.
+pub fn init_pmgr_channel_status_request_gp106(
+    shape: super::gv100_pmu_tables::Gp106PmgrShape,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    if out.len() != PMGR_PWR_CHANNEL_STATUS_BYTES || shape.mask == 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    zero_bytes(out);
+    write_bytes(out, 0x00, &[0x01, 0xff, PMGR_CLASS_PWR_CHANNEL, 0x00]);
+    write_bytes(out, 0x04, &shape.slots.to_le_bytes());
+    write_bytes(out, 0x08, &shape.mask.to_le_bytes());
+    write_bytes(out, 0x0c10, &[0x01, 0xff, 0xff, 0x00]);
+    write_bytes(out, 0x0c14, &shape.top.to_le_bytes());
+    Ok(())
+}
+
+/// Parse the TOTAL_GPU summation channel power (mW) from a completed GP106 `PMGR`
+/// class `0x28` `GET_STATUS` buffer at `slot` (the `P[15]` entry whose type is
+/// `0x02` and rail is `0xf5`). The summation record carries the total board power
+/// (`0x2080a613` slot 0) and a ~12 V bus voltage; it replaces summing raw INA3221
+/// channels, which does not equal the policy summation.
+pub fn parse_pmgr_total_gpu_mw(
+    shape: super::gv100_pmu_tables::Gp106PmgrShape,
+    status: &[u8],
+) -> Option<u32> {
+    if status.len() != PMGR_PWR_CHANNEL_STATUS_BYTES {
+        return None;
+    }
+    let slot = usize::from(shape.total_gpu_slot?);
+    if slot >= 32 || shape.mask & (1u32 << slot) == 0 {
+        return None;
+    }
+    let base = 0x10 + slot * 0x60;
+    let pwrmw = read_u32(status, base + 0x0c)?;
+    let volt_uv = read_u32(status, base + 0x14)?;
+    if (9_000_000..=15_000_000).contains(&volt_uv) && (5_000..=500_000).contains(&pwrmw) {
+        Some(pwrmw)
+    } else {
+        None
+    }
+}
+
 /// Sorted ladder of PMU-evaluated Boost 3.0 operating points, anchored at entry 0 = rated boost.
 pub struct Boost3Ladder {
     points: [OperatingPoint; MAX_LADDER_POINTS],
@@ -2979,5 +3025,65 @@ mod tests {
         assert!(!therm1.p0_denied());
         assert!(gov0.is_latched());
         assert!(!gov1.is_latched());
+    }
+
+    #[test]
+    fn gp106_total_gpu_status_request_and_parser_select_the_policy_slot() {
+        use crate::gpu::gv100_pmu_tables::Gp106PmgrShape;
+        let shape = Gp106PmgrShape {
+            mask: 0xc9b,
+            slots: 12,
+            smask: 0x63,
+            top: 7,
+            total_gpu_slot: Some(0),
+        };
+        let mut req = std::vec![0u8; PMGR_PWR_CHANNEL_STATUS_BYTES];
+        init_pmgr_channel_status_request_gp106(shape, &mut req).unwrap();
+        assert_eq!(&req[0..4], &[0x01, 0xff, PMGR_CLASS_PWR_CHANNEL, 0x00]);
+        assert_eq!(u16::from_le_bytes([req[4], req[5]]), 12);
+        assert_eq!(u32::from_le_bytes(req[8..12].try_into().unwrap()), 0xc9b);
+        assert_eq!(&req[0x0c10..0x0c14], &[0x01, 0xff, 0xff, 0x00]);
+        assert_eq!(u16::from_le_bytes([req[0x0c14], req[0x0c15]]), 7);
+
+        let mut status = std::vec![0u8; PMGR_PWR_CHANNEL_STATUS_BYTES];
+        let put_slot = |st: &mut [u8], slot: usize, mw: u32, uv: u32| {
+            let base = 0x10 + slot * 0x60;
+            st[base..base + 2].copy_from_slice(&0x0101u16.to_le_bytes());
+            st[base + 0x0c..base + 0x10].copy_from_slice(&mw.to_le_bytes());
+            st[base + 0x14..base + 0x18].copy_from_slice(&uv.to_le_bytes());
+        };
+        put_slot(&mut status, 0, 6269, 12_149_000);
+        put_slot(&mut status, 1, 5991, 12_177_000);
+        put_slot(&mut status, 3, 1643, 12_080_000);
+        put_slot(&mut status, 4, 3994, 12_176_000);
+        assert_eq!(parse_pmgr_total_gpu_mw(shape, &status), Some(6269));
+
+        // Selects the shape's policy slot rather than summing raw channels.
+        let slot7 = Gp106PmgrShape {
+            total_gpu_slot: Some(7),
+            ..shape
+        };
+        put_slot(&mut status, 7, 6289, 11_583_000);
+        assert_eq!(parse_pmgr_total_gpu_mw(slot7, &status), Some(6289));
+
+        // Missing TOTAL_GPU slot, inactive mask bit, bad bus voltage or power refuse.
+        let no_slot = Gp106PmgrShape {
+            total_gpu_slot: None,
+            ..shape
+        };
+        assert_eq!(parse_pmgr_total_gpu_mw(no_slot, &status), None);
+        let masked_off = Gp106PmgrShape {
+            mask: 0xc9a,
+            ..shape
+        };
+        assert_eq!(parse_pmgr_total_gpu_mw(masked_off, &status), None);
+        let mut bad = status.clone();
+        let base = 0x10;
+        bad[base + 0x14..base + 0x18].copy_from_slice(&8_000_000u32.to_le_bytes());
+        assert_eq!(parse_pmgr_total_gpu_mw(shape, &bad), None);
+        let mut zero = status.clone();
+        zero[base + 0x0c..base + 0x10].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_pmgr_total_gpu_mw(shape, &zero), None);
+        assert_eq!(parse_pmgr_total_gpu_mw(shape, &status[..0x10]), None);
     }
 }

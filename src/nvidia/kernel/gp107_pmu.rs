@@ -17,8 +17,9 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp104_mclk, gp106_mclk, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
-    pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
+    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp104_mclk, gp106_mclk,
+    gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, gv100_pmu_tables, pmu_bar2, pmu_events,
+    pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 
 use super::{
@@ -394,6 +395,7 @@ impl Boost3Box {
         vf_status: ImageBuffer,
         vfe_get_buf: ImageBuffer,
         pmgr_status: ImageBuffer,
+        pmgr_shape: Option<gv100_pmu_tables::Gp106PmgrShape>,
         last_refresh_ns: u64,
         last_logged_khz: u32,
     ) -> Result<Self, NvStatus> {
@@ -409,6 +411,7 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).vf_status).write(vf_status);
             core::ptr::addr_of_mut!((*ptr).vfe_get_buf).write(vfe_get_buf);
             core::ptr::addr_of_mut!((*ptr).pmgr_status).write(pmgr_status);
+            core::ptr::addr_of_mut!((*ptr).pmgr_shape).write(pmgr_shape);
             core::ptr::addr_of_mut!((*ptr).last_step_ns).write(0);
             core::ptr::addr_of_mut!((*ptr).last_refresh_ns).write(last_refresh_ns);
             core::ptr::addr_of_mut!((*ptr).last_logged_khz).write(last_logged_khz);
@@ -451,6 +454,7 @@ struct Boost3State {
     vf_status: ImageBuffer,
     vfe_get_buf: ImageBuffer,
     pmgr_status: ImageBuffer,
+    pmgr_shape: Option<gv100_pmu_tables::Gp106PmgrShape>,
     last_step_ns: u64,
     last_refresh_ns: u64,
     last_logged_khz: u32,
@@ -1504,7 +1508,34 @@ impl Session {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
         ina: gp10x_boost3::Ina3221Config,
-    ) -> Result<(ImageBuffer, u32), NvStatus> {
+        rom: &[u8],
+        gp106: bool,
+    ) -> Result<
+        (
+            ImageBuffer,
+            u32,
+            Option<gv100_pmu_tables::Gp106PmgrShape>,
+        ),
+        NvStatus,
+    > {
+        if gp106 {
+            if let Some(vb) = gv100_pmu_tables::Vbios::from_rom(rom) {
+                if let Some(shape) = gv100_pmu_tables::gp106_pmgr_shape(&vb) {
+                    let mut valid = shape.total_gpu_slot.is_some();
+                    let mut i = 0;
+                    while valid && i < gv100_pmu_tables::PMGR_GROUP_INDICES.len() {
+                        let index = gv100_pmu_tables::PMGR_GROUP_INDICES[i];
+                        valid = gv100_pmu_tables::emit_pmgr_gp106(&vb, index, &mut |_, _| {})
+                            .is_some();
+                        i += 1;
+                    }
+                    if valid {
+                        return Self::init_pmgr_power_gp106(io, transport, &vb, shape, ina);
+                    }
+                }
+            }
+        }
+        // Fallback template for boards whose VBIOS is not this GP106 P[15] v2.0 shape.
         // Upload PMGR I2C_DEVICE (0x2a), PWR_DEVICE (0x27), PWR_CHANNEL (0x28), then PMGR_LOAD.
         // Required on GP102 because NV_PMGR_I2C2_PRIV_LEVEL_MASK (0xd7a8=0xcf) locks I2C port 2
         // writes to the signed LS PMU falcon.
@@ -1569,8 +1600,90 @@ impl Session {
             &mut status_buf,
             gp10x_boost3::Boost3InjectFault::Off,
             None,
+            None,
         ) {
-            Ok(Some(mw)) => Ok((status_buf, mw)),
+            Ok(Some(mw)) => Ok((status_buf, mw, None)),
+            Ok(None) => {
+                let _ = Self::unload_pmgr_power(io, transport);
+                Err(INVALID_STATE)
+            }
+            Err(err) => {
+                if !transport.has_failed() {
+                    let _ = Self::unload_pmgr_power(io, transport);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// GP106 stock-equivalent PMGR upload: the five board-object groups from the
+    /// card's BIT `'P'` tables (`0x2a`, `0x26`, `0x27`, `0x28`, `0x29`) then `PMGR_LOAD`.
+    #[inline(never)]
+    fn init_pmgr_power_gp106(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        vb: &gv100_pmu_tables::Vbios<'_>,
+        shape: gv100_pmu_tables::Gp106PmgrShape,
+        ina: gp10x_boost3::Ina3221Config,
+    ) -> Result<
+        (
+            ImageBuffer,
+            u32,
+            Option<gv100_pmu_tables::Gp106PmgrShape>,
+        ),
+        NvStatus,
+    > {
+        // Notes: 0270/0271/0272 keep the existing 0x2a/0x27/0x28 codes; 02a6/02a7
+        // record the new 0x26/0x29 group SET statuses.
+        const NOTES: [u32; 5] = [
+            0x4c47_0270,
+            0x4c47_02a6,
+            0x4c47_0271,
+            0x4c47_02a7,
+            0x4c47_0272,
+        ];
+        let mut i = 0;
+        while i < gv100_pmu_tables::PMGR_GROUP_INDICES.len() {
+            let index = gv100_pmu_tables::PMGR_GROUP_INDICES[i];
+            let group = gv100_pmu_tables::GROUPS
+                .get(index)
+                .ok_or(INVALID_STATE)?;
+            let scratch = gv100_pmu_tables::pmgr_entry_bytes(index).ok_or(INVALID_STATE)?;
+            let mut buf = ImageBuffer::allocate(group.region as usize)
+                .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+            gv100_pmu_tables::emit_pmgr_gp106_into(vb, index, buf.bytes_mut())
+                .ok_or(INVALID_STATE)?;
+            BoardGroups::upload_group(
+                io,
+                transport,
+                gp10x_boost3::UNIT_PMGR,
+                group.class,
+                group.surface,
+                scratch,
+                buf.bytes(),
+                NOTES[i],
+            )?;
+            drop(buf);
+            i += 1;
+        }
+        let mut load = gp10x_boost3::build_pmgr_load_rpc();
+        let status = transport.execute(io, &mut load)?;
+        io.note(0x4c47_0273, status.0);
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        let mut status_buf = ImageBuffer::allocate(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_BYTES)
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        match Self::query_pmgr_power_mw(
+            io,
+            transport,
+            ina,
+            &mut status_buf,
+            gp10x_boost3::Boost3InjectFault::Off,
+            None,
+            Some(shape),
+        ) {
+            Ok(Some(mw)) => Ok((status_buf, mw, Some(shape))),
             Ok(None) => {
                 let _ = Self::unload_pmgr_power(io, transport);
                 Err(INVALID_STATE)
@@ -1603,6 +1716,7 @@ impl Session {
         status_buf: &mut ImageBuffer,
         inject: gp10x_boost3::Boost3InjectFault,
         inject_56_out: Option<&mut bool>,
+        shape: Option<gv100_pmu_tables::Gp106PmgrShape>,
     ) -> Result<Option<u32>, NvStatus> {
         use pmu_fbq::{Io, Queue};
         match inject {
@@ -1629,7 +1743,11 @@ impl Session {
             }
             _ => {}
         }
-        gp10x_boost3::init_pmgr_channel_status_request(ina, status_buf.bytes_mut())?;
+        if let Some(shape) = shape {
+            gp10x_boost3::init_pmgr_channel_status_request_gp106(shape, status_buf.bytes_mut())?;
+        } else {
+            gp10x_boost3::init_pmgr_channel_status_request(ina, status_buf.bytes_mut())?;
+        }
         io.surface_write(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_OFFSET, status_buf.bytes())?;
         let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(gp10x_boost3::PMGR_CLASS_PWR_CHANNEL);
         request[1] = gp10x_boost3::UNIT_PMGR;
@@ -1655,7 +1773,10 @@ impl Session {
             return Err(status);
         }
         io.surface_read(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_OFFSET, status_buf.bytes_mut())?;
-        Ok(gp10x_boost3::parse_pmgr_channel_status_mw(ina, status_buf.bytes()))
+        Ok(match shape {
+            Some(shape) => gp10x_boost3::parse_pmgr_total_gpu_mw(shape, status_buf.bytes()),
+            None => gp10x_boost3::parse_pmgr_channel_status_mw(ina, status_buf.bytes()),
+        })
     }
 
     #[inline(never)]
@@ -1683,13 +1804,21 @@ impl Session {
                 return Ok(None);
             }
         };
-        let (pmgr_status, idle_power_mw) = match Self::init_pmgr_power(io, transport, cfg.ina3221) {
-            Ok(pair) => pair,
-            Err(err) => {
-                io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::Ina3221LiveProbe as u32);
-                return if transport.has_failed() { Err(err) } else { Ok(None) };
-            }
-        };
+        let (pmgr_status, idle_power_mw, pmgr_shape) =
+            match Self::init_pmgr_power(io, transport, cfg.ina3221, tables.rom, gp106) {
+                Ok(triple) => triple,
+                Err(err) => {
+                    io.note(
+                        0x4c47_0260,
+                        gp10x_boost3::Boost3Refusal::Ina3221LiveProbe as u32,
+                    );
+                    return if transport.has_failed() {
+                        Err(err)
+                    } else {
+                        Ok(None)
+                    };
+                }
+            };
         io.note(0x4c47_0261, idle_power_mw);
 
         let mut vfe_set_buf = ImageBuffer::allocate(gp10x_boost3::VFE_MONITOR_SET_BYTES)
@@ -1766,6 +1895,7 @@ impl Session {
             status,
             vfe_get_buf,
             pmgr_status,
+            pmgr_shape,
             io.clock.monotonic_ns(),
             rated_peak.clocks.gpc_khz,
         )?))
@@ -2596,6 +2726,7 @@ impl ClockHardware {
             let (io_ref, transport_ref, _, _, _) = ctx;
             self.current = self.baseline;
             if let Some(b3) = self.boost3.as_mut() {
+                let pmgr_shape = b3.pmgr_shape;
                 let idle_mw = if !transport_ref.has_failed() {
                     Session::query_pmgr_power_mw(
                         io_ref,
@@ -2604,6 +2735,7 @@ impl ClockHardware {
                         &mut b3.pmgr_status,
                         gp10x_boost3::Boost3InjectFault::Off,
                         None,
+                        pmgr_shape,
                     )
                     .ok()
                     .flatten()
@@ -2927,6 +3059,7 @@ impl ClockHardware {
             }
             if let Some(b3) = self.boost3.as_mut() {
                 b3.last_step_ns = now;
+                let pmgr_shape = b3.pmgr_shape;
                 let mw = Session::query_pmgr_power_mw(
                     io,
                     transport,
@@ -2934,6 +3067,7 @@ impl ClockHardware {
                     &mut b3.pmgr_status,
                     gp10x_boost3::Boost3InjectFault::Off,
                     None,
+                    pmgr_shape,
                 )
                 .ok()
                 .flatten()
@@ -3002,6 +3136,7 @@ impl ClockHardware {
         };
         let power_mw = if let Some(b3) = self.boost3.as_mut() {
             let b3: &mut Boost3State = b3;
+            let pmgr_shape = b3.pmgr_shape;
             match Session::query_pmgr_power_mw(
                 io,
                 transport,
@@ -3009,6 +3144,7 @@ impl ClockHardware {
                 &mut b3.pmgr_status,
                 inject_mode,
                 Some(&mut b3.inject_transition_56),
+                pmgr_shape,
             ) {
                 Ok(Some(mw)) => Some(mw),
                 Ok(None) => {
