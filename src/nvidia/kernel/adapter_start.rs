@@ -2221,7 +2221,7 @@ unsafe fn scrub_protected_video(
         error: None,
     };
     let adopt_and_recover = |io: &mut ScrubIo<'_>| -> Result<(), i32> {
-        if io.guard.adopt_waiting_vpr_recovery() {
+        if io.guard.adopt_waiting_vpr_recovery_for_open()? {
             let mut recovery = io.guard.vpr_recovery();
             let result = recovery.recover(&mut *io);
             io.guard.store_vpr_recovery(recovery);
@@ -2243,7 +2243,10 @@ unsafe fn scrub_protected_video(
         // VPR can be clear while a retained stop is still outstanding: a Falcon
         // boot failure may have taken the best-effort stop path. If this GPU's
         // identity became readable after probe, adopt and resolve that matching
-        // waiting record through the live fuse identity before returning.
+        // waiting record through the live fuse identity before returning. A
+        // matching older reservation (`-16`) or unverifiable identity with older
+        // records (`-95`) refuses the open so pre-GSP setup cannot proceed past
+        // the unresolved stop.
         adopt_and_recover(&mut io)?;
         return Ok(());
     }
@@ -6032,6 +6035,112 @@ mod pm_verify_tests {
             }
             gpu::fixture_reset_vpr_retention();
             fixture_firmware_file_set(0, core::ptr::null(), core::ptr::null(), 0);
+            fixture_vpr_config(false, 0, false);
+            assert_eq!(fixture_module_pins(), 0);
+            assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        }
+    }
+
+    #[test]
+    fn clear_vpr_open_refuses_while_older_lease_reserves_same_device_stop() {
+        use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
+
+        // SAFETY: this test exclusively owns its fixtures and VPR retention table.
+        unsafe {
+            gpu::fixture_reset_vpr_retention();
+            fixture_vpr_config(false, 0, false);
+            let seed = 0x5570;
+            let engine = Engine {
+                base: 0x84000,
+                reset: 1 << 15,
+            };
+            let mut older = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1320_0000);
+            set_vpr_fuses(seed);
+            older.set_probe_identity(0x1a, false);
+            let old_lease = older.lease();
+            {
+                let mut guard = old_lease.lock_register_io().unwrap();
+                guard.reserve_vpr_recovery().unwrap();
+                guard.store_vpr_recovery(Recovery::from_pending(Some(engine)));
+            }
+            assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+            assert_eq!(fixture_module_pins(), 2);
+            older.retire();
+            {
+                let fixture =
+                    GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1320_0000);
+                set_vpr_fuses(seed);
+                fixture.set_probe_identity(0x1a, false);
+                let lease = fixture.lease();
+                assert_eq!(fixture_module_pins(), 3);
+                // The older lease still reserves the matching slot, so this
+                // clear-VPR open must refuse instead of returning success.
+                assert_eq!(
+                    super::scrub_protected_video(&lease, ChipId::Gp102),
+                    Err(-16)
+                );
+                assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+                assert_eq!(fixture_module_pins(), 3);
+                // The older lease's close hands the reserved stop off as waiting.
+                drop(old_lease);
+                assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
+                assert_eq!(fixture_module_pins(), 2);
+                // The next clear-VPR open adopts and resolves the waiting stop.
+                fixture_vpr_config(true, engine.reset | 1, false);
+                assert_eq!(
+                    super::scrub_protected_video(&lease, ChipId::Gp102),
+                    Ok(())
+                );
+                assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+                assert_eq!(
+                    fixture_module_pins(),
+                    1,
+                    "the adopted stop must be resolved and its slot pin released"
+                );
+                drop(lease);
+            }
+            drop(older);
+            gpu::fixture_reset_vpr_retention();
+            fixture_vpr_config(false, 0, false);
+            assert_eq!(fixture_module_pins(), 0);
+            assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        }
+    }
+
+    #[test]
+    fn clear_vpr_open_refuses_unverifiable_identity_with_waiting_stop() {
+        use nv_rs_core::gpu::gp10x_vpr_scrub::Engine;
+
+        // SAFETY: this test exclusively owns its fixtures and VPR retention table.
+        unsafe {
+            gpu::fixture_reset_vpr_retention();
+            fixture_vpr_config(false, 0, false);
+            let seed = 0x6680;
+            let engine = Engine {
+                base: 0x84000,
+                reset: 1 << 15,
+            };
+            seed_waiting_vpr_stop(seed, engine);
+            {
+                let fixture =
+                    GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1320_0000);
+                set_vpr_fuses(seed);
+                // Probe cannot read the fuse UUID and there is no usable DSN.
+                fixture.set_probe_identity(0x1a, true);
+                // Keep the live adoption attempt unreadable as well.
+                fixture_mmio_fail_read_nth(0x2125c, 1);
+                let lease = fixture.lease();
+                assert_eq!(fixture_module_pins(), 2);
+                assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
+                assert_eq!(
+                    super::scrub_protected_video(&lease, ChipId::Gp102),
+                    Err(-95)
+                );
+                assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
+                assert_eq!(fixture_module_pins(), 2);
+                drop(lease);
+            }
+            gpu::fixture_reset_vpr_retention();
             fixture_vpr_config(false, 0, false);
             assert_eq!(fixture_module_pins(), 0);
             assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);

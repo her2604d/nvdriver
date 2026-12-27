@@ -833,7 +833,7 @@ fn live_adoption_copies_readable_uuid_into_dsn_only_slot() {
         fixture_vpr_identity(seed);
         {
             let mut guard_b = lease_b.lock_register_io().unwrap();
-            assert!(guard_b.adopt_waiting_vpr_recovery());
+            assert!(guard_b.adopt_waiting_vpr_recovery_for_open().unwrap());
             assert_eq!(guard_b.vpr_recovery().pending_engine(), Some(engine));
             assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
         }

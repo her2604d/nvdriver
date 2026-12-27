@@ -1803,12 +1803,15 @@ impl LockedGpuRegisters {
         // SAFETY: `self.registers.gpu` owns the live lease behind this register guard.
         unsafe { reserve_vpr_recovery_slot(self.registers.gpu.raw.as_ptr()) }
     }
-    /// Adopts a matching older waiting NVDEC stop through the live fuse identity,
-    /// including when that identity only became readable after probe.
-    pub(crate) fn adopt_waiting_vpr_recovery(&mut self) -> bool {
+    /// Adopts a matching older waiting NVDEC stop through the live fuse
+    /// identity, including when that identity only became readable after probe.
+    /// Returns `-16` while another owner still reserves a matching verified die,
+    /// or `-95` when an unverifiable identity cannot rule out an older retained
+    /// record, so a clear-VPR open cannot proceed past an unresolved stop.
+    pub(crate) fn adopt_waiting_vpr_recovery_for_open(&mut self) -> Result<bool, i32> {
         let gpu = self.registers.gpu.raw.as_ptr();
         // SAFETY: `self` owns the live lease and serialized register guard for `gpu`.
-        unsafe { adopt_waiting_vpr_recovery_live(gpu) }
+        unsafe { adopt_waiting_vpr_recovery_for_open_live(gpu) }
     }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
         Ok((
@@ -2866,13 +2869,6 @@ fn vpr_module_put() {
     unsafe { nv_rs_gpu_module_put() };
 }
 
-fn has_any_waiting_vpr_recovery() -> bool {
-    let _guard = VprRetentionGuard::lock();
-    // SAFETY: `_guard` holds `RETAINED_VPR_LOCK`, so exclusive access is safe.
-    let slots = unsafe { &*RETAINED_VPR_RECOVERY.0.get() };
-    slots.iter().any(|slot| slot.occupied && !slot.reserved)
-}
-
 fn vpr_identity_cached(gpu: *mut KernelGpu) -> VprIdentity {
     // SAFETY: `gpu` points to a live or retaining `KernelGpu` and the cached
     // identity fields are only written during probe setup.
@@ -3035,29 +3031,49 @@ unsafe fn claim_waiting_vpr_recovery_on_probe(storage: *mut KernelGpu) {
 
 /// Adopts a matching older waiting stop through the live fuse identity, so a GPU whose
 /// UUID became readable only after probe still takes ownership on a VPR-clear open.
+/// Refuses with `-16` while a verified matching older reservation is still owned by
+/// another live lease, and `-95` when no verified identity can rule out any older
+/// retained record (a mismatched nonzero identity is never adopted).
 /// # Safety
 /// `gpu` is a live `KernelGpu` whose serialized operation lock and live PCI access are held.
-unsafe fn adopt_waiting_vpr_recovery_live(gpu: *mut KernelGpu) -> bool {
+unsafe fn adopt_waiting_vpr_recovery_for_open_live(gpu: *mut KernelGpu) -> Result<bool, i32> {
     unsafe {
         let owner_gen = (*gpu).vpr_owner_gen;
         if owner_gen == 0
             || !is_gp10x_vpr_boot0((*gpu).boot.boot0)
             || (*gpu).vpr_slot_owned.get()
-            || !has_any_waiting_vpr_recovery()
         {
-            return false;
+            return Ok(false);
         }
         let id = vpr_identity_live(gpu);
-        if !id.has_identity() {
-            return false;
-        }
         let _guard = VprRetentionGuard::lock();
         // SAFETY: `_guard` holds `RETAINED_VPR_LOCK`, so exclusive access is safe.
         let slots = &mut *RETAINED_VPR_RECOVERY.0.get();
+        if !id.has_identity() {
+            // Cannot verify ownership or non-ownership of an older record: do not
+            // let a clear-VPR open proceed past a possibly same-device stop.
+            if slots
+                .iter()
+                .any(|slot| slot.occupied && slot.owner_gen < owner_gen)
+            {
+                return Err(-95);
+            }
+            return Ok(false);
+        }
+        if slots.iter().any(|slot| {
+            slot.occupied
+                && slot.owner_gen < owner_gen
+                && slot.reserved
+                && id.matches_slot(slot)
+        }) {
+            // Another live lease still holds the matching reservation. Do not
+            // reuse its slot; the open must fail rather than complete silently.
+            return Err(-16);
+        }
         if let Some(slot) = slots.iter_mut().find(|slot| {
             slot.occupied
-                && !slot.reserved
                 && slot.owner_gen < owner_gen
+                && !slot.reserved
                 && id.matches_slot(slot)
         }) {
             slot.reserved = true;
@@ -3071,9 +3087,9 @@ unsafe fn adopt_waiting_vpr_recovery_live(gpu: *mut KernelGpu) -> bool {
             let raw = u64::from(slot.engine_base) | (u64::from(slot.engine_reset) << 32);
             (*gpu).vpr_recovery.store(raw, Ordering::Release);
             (*gpu).vpr_slot_owned.set(true);
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 }
 
