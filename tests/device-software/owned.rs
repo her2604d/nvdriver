@@ -622,6 +622,65 @@ fn unconfirmed_vpr_stop_survives_removal_by_identity_not_bdf() {
 }
 
 #[test]
+fn first_open_reservation_adopts_waiting_vpr_stop_when_uuid_reads_recover() {
+    use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
+
+    let _lock = LOCK.lock().unwrap();
+    setup();
+    unsafe {
+        vpr_fixture_reset();
+        let seed = 0x0010_0000;
+        let engine = Engine {
+            base: 0x84000,
+            reset: 1 << 15,
+        };
+        let (raw_a, pci_a, counts_a) = make_vpr_at(0x1a, seed);
+        let lease_a = gpu::GpuLease::acquire_pinned(raw_a).unwrap();
+        let mut guard_a = lease_a.lock_register_io().unwrap();
+        guard_a.reserve_vpr_recovery().unwrap();
+        guard_a.store_vpr_recovery(Recovery::from_pending(Some(engine)));
+        drop(guard_a);
+        fixture_vpr_config(true, engine.reset | 1, true);
+        gpu::nv_rs_gpu_mark_removed(raw_a);
+        fixture_pci_remove(pci_a);
+        gpu::nv_rs_gpu_release_driver(raw_a);
+        drop(lease_a);
+        assert_eq!(counts_a.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
+        assert_eq!(fixture_module_pins(), 1);
+
+        // The same GPU returns with an unreadable UUID at probe, so it misses its
+        // UUID-keyed waiting record; UUID reads recover before the first open.
+        fixture_vpr_config(false, 0, false);
+        fixture_vpr_identity(0);
+        let (raw_b, pci_b, counts_b) =
+            make_custom(0x1a, 0x1bb0, 0x1340_00a1, 0x1340_0000);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
+        assert_eq!(fixture_module_pins(), 1);
+        fixture_vpr_identity(seed);
+        let lease_b = gpu::GpuLease::acquire_pinned(raw_b).unwrap();
+        let mut guard_b = lease_b.lock_register_io().unwrap();
+        assert_eq!(guard_b.vpr_recovery().pending_engine(), None);
+        guard_b.reserve_vpr_recovery().unwrap();
+        assert_eq!(guard_b.vpr_recovery().pending_engine(), Some(engine));
+        assert_eq!(fixture_module_pins(), 3);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        drop(guard_b);
+
+        fixture_vpr_config(true, 1, false);
+        assert_eq!(gpu::nv_rs_gpu_retry_vpr_recovery(raw_b), 0);
+        assert_eq!(fixture_module_pins(), 1);
+        remove(raw_b, pci_b);
+        drop(lease_b);
+        assert_eq!(counts_b.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(fixture_module_pins(), 0);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        vpr_fixture_reset();
+    }
+    teardown();
+}
+
+#[test]
 fn per_owner_vpr_reservations_are_identity_keyed_and_shared_table_has_capacity() {
     use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
 

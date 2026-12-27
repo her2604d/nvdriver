@@ -2783,10 +2783,15 @@ impl VprIdentity {
         if self.boot0 != slot.boot0 || !self.has_identity() {
             return false;
         }
-        if self.silicon_uuid != [0u8; 16] {
-            // Prefer the 128-bit fuse UUID whenever this probe could read it.
-            return slot.silicon_uuid != [0u8; 16] && self.silicon_uuid == slot.silicon_uuid;
+        if slot.silicon_uuid != [0u8; 16] {
+            // Prefer the 128-bit fuse UUID whenever both records carry it.
+            if self.silicon_uuid != [0u8; 16] {
+                return self.silicon_uuid == slot.silicon_uuid;
+            }
+            return self.dsn != 0 && slot.dsn == self.dsn;
         }
+        // A record reserved while the fuse UUID was unreadable can still be
+        // claimed through its verified nonzero DSN once UUID reads recover.
         self.dsn != 0 && slot.dsn == self.dsn
     }
 }
@@ -2933,6 +2938,11 @@ unsafe fn reserve_vpr_recovery_slot(gpu: *mut KernelGpu) -> Result<(), i32> {
                 }
                 slot.module_pinned = true;
             }
+            // Adopt any pending stop retained in this waiting slot before reusing
+            // it for a new scrub; an empty local state must not discard it.
+            let retained = u64::from(slot.engine_base) | (u64::from(slot.engine_reset) << 32);
+            let pending = if retained != 0 { retained } else { raw };
+            let (pending_base, pending_reset) = (pending as u32, (pending >> 32) as u32);
             slot.reserved = true;
             slot.owner_gen = owner_gen;
             slot.boot0 = id.boot0;
@@ -2942,8 +2952,9 @@ unsafe fn reserve_vpr_recovery_slot(gpu: *mut KernelGpu) -> Result<(), i32> {
             if id.dsn != 0 {
                 slot.dsn = id.dsn;
             }
-            slot.engine_base = engine_base;
-            slot.engine_reset = engine_reset;
+            slot.engine_base = pending_base;
+            slot.engine_reset = pending_reset;
+            (*gpu).vpr_recovery.store(pending, Ordering::Release);
             (*gpu).vpr_slot_owned.set(true);
             return Ok(());
         }
@@ -3084,6 +3095,78 @@ impl KernelGpu {
         self.vpr_slot_owned.set(false);
         self.vpr_recovery.store(0, Ordering::Release);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod vpr_identity_tests {
+    use super::*;
+
+    fn slot(silicon_uuid: [u8; 16], dsn: u64) -> RetainedVprSlot {
+        RetainedVprSlot {
+            occupied: true,
+            reserved: false,
+            owner_gen: 1,
+            silicon_uuid,
+            dsn,
+            boot0: 0x1340_00a1,
+            engine_base: 0x84000,
+            engine_reset: 1 << 15,
+            module_pinned: true,
+        }
+    }
+
+    #[test]
+    fn dsn_matches_a_dsn_only_slot_after_uuid_reads_recover() {
+        let mut uuid = [0u8; 16];
+        uuid[0] = 0x42;
+        let stored = slot([0u8; 16], 0x1122_3344_5566_7788);
+        let probe = VprIdentity {
+            silicon_uuid: uuid,
+            dsn: 0x1122_3344_5566_7788,
+            boot0: 0x1340_00a1,
+        };
+        assert!(probe.matches_slot(&stored));
+        assert!(
+            !VprIdentity {
+                dsn: 0x99,
+                ..probe
+            }
+            .matches_slot(&stored)
+        );
+    }
+
+    #[test]
+    fn conflicting_stored_uuid_is_rejected_even_with_matching_dsn() {
+        let mut stored_uuid = [0u8; 16];
+        stored_uuid[0] = 1;
+        let mut probe_uuid = [0u8; 16];
+        probe_uuid[0] = 2;
+        let stored = slot(stored_uuid, 0x1122);
+        assert!(
+            !VprIdentity {
+                silicon_uuid: probe_uuid,
+                dsn: 0x1122,
+                boot0: 0x1340_00a1,
+            }
+            .matches_slot(&stored)
+        );
+        assert!(
+            VprIdentity {
+                silicon_uuid: stored_uuid,
+                dsn: 0,
+                boot0: 0x1340_00a1,
+            }
+            .matches_slot(&stored)
+        );
+        assert!(
+            VprIdentity {
+                silicon_uuid: [0u8; 16],
+                dsn: 0x1122,
+                boot0: 0x1340_00a1,
+            }
+            .matches_slot(&stored)
+        );
     }
 }
 

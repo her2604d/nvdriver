@@ -186,8 +186,12 @@ impl<'a> Scrubber<'a> {
         Some(Self {
             image,
             signatures: [
-                range(blob, production.checked_add(select)?, size)?,
-                range(blob, debug.checked_add(select)?, size)?,
+                range(
+                    blob,
+                    production.checked_add(select.checked_mul(size)?)?,
+                    size,
+                )?,
+                range(blob, debug.checked_add(select.checked_mul(size)?)?, size)?,
             ],
             patch: patch as usize,
             plain_base,
@@ -595,6 +599,24 @@ mod tests {
         let mut partial = blob.clone();
         partial[0x148 + 6 * 4..][..4].copy_from_slice(&0x1f0u32.to_le_bytes());
         assert_eq!(Scrubber::parse(&partial), None);
+    }
+
+    #[test]
+    fn nonzero_signature_selector_is_scaled_by_the_signature_size() {
+        let mut blob = blob(0x200);
+        for (offset, value) in [(0x3f0usize, 0x5555_0000u32), (0x400, 0x6666_0000)] {
+            for index in 0..4 {
+                blob[offset + index * 4..offset + index * 4 + 4]
+                    .copy_from_slice(&(value + index as u32).to_le_bytes());
+            }
+        }
+        // debug base 0x3e0, production base 0x3f0, selector 1, signature size 0x10.
+        blob[0x100..0x104].copy_from_slice(&0x3e0u32.to_le_bytes());
+        blob[0x108..0x10c].copy_from_slice(&0x3f0u32.to_le_bytes());
+        blob[0x144..0x148].copy_from_slice(&1u32.to_le_bytes());
+        let scrubber = Scrubber::parse(&blob).unwrap();
+        assert_eq!(scrubber.word(0x300, false), 0x6666_0000);
+        assert_eq!(scrubber.word(0x300, true), 0x5555_0000);
     }
 
     #[test]

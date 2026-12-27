@@ -2225,14 +2225,22 @@ unsafe fn scrub_protected_video(
     let blob = unsafe { FirmwareBytes::request(pci, path)? };
     // SAFETY: the caller holds a live lease and the serialized register guard.
     let mut guard = unsafe { lease.lock_register_io()? };
-    let mut recovery = guard.vpr_recovery();
     // Reserve the identity-keyed retention slot BEFORE any NVDEC write can leave
     // an unconfirmed stop pending.
     guard.reserve_vpr_recovery()?;
+    // Reservation may adopt a pending stop from a matching waiting slot; reload
+    // the local recovery and resolve it before starting another scrub.
+    let mut recovery = guard.vpr_recovery();
     let mut io = ScrubIo {
         guard: &mut guard,
         error: None,
     };
+    let recovered = recovery.recover(&mut io);
+    io.guard.store_vpr_recovery(recovery);
+    recovered.map_err(|error| match error {
+        Error::Timeout => -110,
+        _ => io.error.unwrap_or(-5),
+    })?;
     let result = scrub::scrub(&mut io, blob.bytes(), &mut recovery);
     io.guard.store_vpr_recovery(recovery);
     let (code, error) = match result {
