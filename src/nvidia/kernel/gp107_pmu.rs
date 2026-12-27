@@ -1683,7 +1683,10 @@ impl Session {
             None,
             Some(shape),
         ) {
-            Ok(Some(mw)) => Ok((status_buf, mw, Some(shape))),
+            Ok(Some(mw)) => {
+                io.note(0x4c47_028a, mw);
+                Ok((status_buf, mw, Some(shape)))
+            }
             Ok(None) => {
                 let _ = Self::unload_pmgr_power(io, transport);
                 Err(INVALID_STATE)
