@@ -574,14 +574,14 @@ fn rom_with_gp106_p11(version: u8, count: u8) -> Vec<u8> {
 }
 
 #[test]
-fn gp106_policy_uses_the_p11_v3_table_count_instead_of_the_gv100_literal() {
+fn gp106_policy_uses_the_e32_slot_span_instead_of_the_gv100_literal() {
     let rom = rom_with_gp106_p11(0x30, 20);
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     let idx = GROUPS.iter().position(|g| g.class == 0x29).unwrap();
     let mut buf = vec![0u8; GROUPS[idx].region as usize];
     emit_pmgr_gp106(&vb, idx, &mut |at, b| buf[at as usize] = b).expect("GP106 pwr_policy");
     assert_eq!(&buf[0..4], &[0x01, 0xff, 0x29, 0x00]);
-    assert_eq!(u16::from_le_bytes([buf[4], buf[5]]), 20);
+    assert_eq!(u16::from_le_bytes([buf[4], buf[5]]), 16);
     assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 0x801b);
 
     // A non-v3.0 P[11] is refused by the GP106 mapping (GV100 path unchanged).
@@ -589,6 +589,43 @@ fn gp106_policy_uses_the_p11_v3_table_count_instead_of_the_gv100_literal() {
     let vb = Vbios::new(&old, 0, old.len() as u32, 0).unwrap();
     assert_eq!(emit_pmgr_gp106(&vb, idx, &mut |_, _| {}), None);
     assert!(emit(&vb, idx, &mut |_, _| {}).is_some());
+}
+
+/// P[16] v1.0 with active entries at slots 0 (type 0x05) and 2 (type 0x03),
+/// leaving slot 1 as a hole, as on the P106-090 VBIOS.
+fn rom_with_gp106_p16() -> Vec<u8> {
+    let mut rom = rom_with_p(0x180);
+    rom[0x40 + 0x40..0x40 + 0x44].copy_from_slice(&0x100u32.to_le_bytes());
+    rom[0x40 + 0x6c..0x40 + 0x70].copy_from_slice(&0x180u32.to_le_bytes());
+    rom[0x100..0x105].copy_from_slice(&[0x10, 5, 25, 3, 0]);
+    let e0 = 0x100 + 5;
+    let e2 = e0 + 2 * 25;
+    rom[e0] = 0x05;
+    rom[e0 + 1..e0 + 5].copy_from_slice(&[0x00, 0x10, 0x00, 0x10]);
+    rom[e2] = 0x03;
+    // Volt device table: header 4 bytes, entry 0 max uV at +12 past the header.
+    rom[0x180..0x184].copy_from_slice(&[0x10, 4, 0x18, 1]);
+    rom[0x180 + 4 + 12..0x180 + 4 + 16].copy_from_slice(&1_300_000u32.to_le_bytes());
+    rom
+}
+
+#[test]
+fn gp106_pwr_equation_header_count_covers_the_highest_active_slot() {
+    let rom = rom_with_gp106_p16();
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let idx = GROUPS.iter().position(|g| g.class == 0x26).unwrap();
+    let mut buf = vec![0u8; GROUPS[idx].region as usize];
+    emit_pmgr_gp106_into(&vb, idx, &mut buf).expect("GP106 PWR_EQUATION");
+    assert_eq!(&buf[0..4], &[0x01, 0xff, 0x26, 0x00]);
+    assert_eq!(u16::from_le_bytes([buf[4], buf[5]]), 3);
+    assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 0x5);
+    assert_eq!(
+        e32_slot_span(0x5),
+        3,
+        "active slots 0 and 2 have a hole at 1"
+    );
+    assert_eq!(e32_slot_span(0x1), 1);
+    assert_eq!(e32_slot_span(0x8000_0000), 32);
 }
 
 #[test]
@@ -611,10 +648,10 @@ fn gp106_real_vbios_builds_all_five_pmgr_groups_when_fixture_present() {
     );
     for (index, count, mask) in [
         (4usize, 1u16, 1u32),
-        (5, 2, 0x5),
+        (5, 3, 0x5),
         (6, 7, 0x61),
         (7, 12, 0xc9b),
-        (8, 20, 0x801b),
+        (8, 16, 0x801b),
     ] {
         let g = &GROUPS[index];
         let mut buf = vec![0u8; g.region as usize];

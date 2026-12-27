@@ -773,7 +773,10 @@ fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option
         }
         i += 1;
     }
-    o.e32_header(0x26, mask.count_ones() as u16, mask, 0)
+    // The E32 header count is the slot span (highest active slot + 1), not the
+    // number of active objects: the PMU walks slots 0..count and would miss a
+    // sparse table's highest object (GP106 P[16] mask 0x5 needs 3, not 2).
+    o.e32_header(0x26, e32_slot_span(mask), mask, 0)
 }
 
 fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
@@ -841,7 +844,7 @@ fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
         }
         i += 1;
     }
-    o.e32_header(0x27, n as u16, mask, 0)?;
+    o.e32_header(0x27, e32_slot_span(mask), mask, 0)?;
     o.u32(0x0c, 1)?; // [O] constant
     o.u32(0x10, 108_000) // [A] _nv020519rm: clock domain 0x17 -> 108000 kHz
 }
@@ -1125,7 +1128,7 @@ fn pwr_policy_with<S: FnMut(u32, u8)>(
         }
         i += 1;
     }
-    o.e32_header(0x29, if gp106 { n as u16 } else { 16 }, mask, 0)?;
+    o.e32_header(0x29, if gp106 { e32_slot_span(mask) } else { 16 }, mask, 0)?;
     // Header extras. Derived: +0x24/+0x26 = VBIOS header u16s at 4/6; +0x28 mask of
     // type-0x0a policies, split by entry byte 34 into +0x2c (0) / +0x30 (1); +0x34 mask
     // of type-0x04 policies. [O] AMBIGUOUS on one card: +0x0c (= hdr[0]), +0x0d/+0x0e
@@ -1310,7 +1313,14 @@ pub fn request_byte(cmd: usize, i: usize) -> u8 {
 /// (mask 0x83); 16 for mask 0x83ff on a PCIe board in #136, where the hard-coded 8 made the
 /// PMU fault in the device walk and the derived count let the group SET return status 0.
 pub fn pwr_device_slots(mask: u32) -> u16 {
-    (32 - mask.leading_zeros()) as u16
+    e32_slot_span(mask)
+}
+
+/// E32 group slot count: the highest active slot + 1. The PMU walks this many
+/// slots of the group, so a mask with a hole below its highest bit needs the
+/// span, not the number of set bits.
+pub fn e32_slot_span(mask: u32) -> u16 {
+    (u32::BITS - mask.leading_zeros()) as u16
 }
 
 /// What the copy-out region needs from the VBIOS: the PWR_DEVICE mask (devices of type
