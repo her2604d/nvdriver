@@ -3325,14 +3325,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         None
     };
 
-    // SAFETY: `lease` owns a live PCI probe and the call runs in sleepable context
-    // before any runtime engine or ACR/WPR setup writes; GP10x path is gated by chip id.
-    unsafe { scrub_protected_video(lease, profile.id)? };
-
+    // Reconcile a leftover GP104-family PMU I2C recovery obligation before the VPR
+    // gate, as the base order does: a VPR refusal (for example a missing scrubber
+    // file with VPR locked) must not leave PMU recovery cleanup (SEC2 obligation,
+    // image unmap, interrupt mask, pin) retained. The reconcile never runs an ACR
+    // unload against a foreign locked WPR1, so it cannot bypass the VPR gate.
     #[cfg(not(nv_rs_edu_guest))]
     if pascal_pmu_i2c_chip(profile.id) {
         crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())?;
     }
+
+    // SAFETY: `lease` owns a live PCI probe and the call runs in sleepable context
+    // before any runtime engine or ACR/WPR setup writes; GP10x path is gated by chip id.
+    unsafe { scrub_protected_video(lease, profile.id)? };
 
     // The firmware of a GP100's signed graphics start (`gp100_signed_gr`) is requested here for the
     // same reason; a missing or damaged file fails the open. On a board nobody has tested it on, and
