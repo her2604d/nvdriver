@@ -2220,6 +2220,18 @@ unsafe fn scrub_protected_video(
         guard: &mut guard,
         error: None,
     };
+    let adopt_and_recover = |io: &mut ScrubIo<'_>| -> Result<(), i32> {
+        if io.guard.adopt_waiting_vpr_recovery() {
+            let mut recovery = io.guard.vpr_recovery();
+            let result = recovery.recover(&mut *io);
+            io.guard.store_vpr_recovery(recovery);
+            result.map_err(|error| match error {
+                Error::Timeout => -110,
+                _ => io.error.unwrap_or(-5),
+            })?;
+        }
+        Ok(())
+    };
     let result = recovery.recover(&mut io);
     io.guard.store_vpr_recovery(recovery);
     result.map_err(|error| match error {
@@ -2232,17 +2244,12 @@ unsafe fn scrub_protected_video(
         // boot failure may have taken the best-effort stop path. If this GPU's
         // identity became readable after probe, adopt and resolve that matching
         // waiting record through the live fuse identity before returning.
-        if io.guard.adopt_waiting_vpr_recovery() {
-            let mut recovery = io.guard.vpr_recovery();
-            let result = recovery.recover(&mut io);
-            io.guard.store_vpr_recovery(recovery);
-            result.map_err(|error| match error {
-                Error::Timeout => -110,
-                _ => io.error.unwrap_or(-5),
-            })?;
-        }
+        adopt_and_recover(&mut io)?;
         return Ok(());
     }
+    // Adopt any matching waiting stop before requesting the scrubber firmware so
+    // a missing file cannot leave an already recoverable obligation retained.
+    adopt_and_recover(&mut io)?;
     drop(guard);
     // SAFETY: `pci` is the live adapter token of `lease`; this is sleepable process
     // context with no spinlocks held, and `path` is a NUL-terminated static path.
@@ -5975,6 +5982,56 @@ mod pm_verify_tests {
                 assert_eq!(fixture_module_pins(), 1);
             }
             gpu::fixture_reset_vpr_retention();
+            fixture_vpr_config(false, 0, false);
+            assert_eq!(fixture_module_pins(), 0);
+            assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        }
+    }
+
+    #[test]
+    fn locked_vpr_missing_scrubber_adopts_pending_stop_before_request() {
+        use nv_rs_core::gpu::gp10x_vpr_scrub::Engine;
+
+        // SAFETY: this test exclusively owns its fixtures and VPR retention table.
+        unsafe {
+            gpu::fixture_reset_vpr_retention();
+            fixture_vpr_config(false, 0, false);
+            fixture_firmware_file_set(0, core::ptr::null(), core::ptr::null(), 0);
+            let seed = 0x4460;
+            let engine = Engine {
+                base: 0x84000,
+                reset: 1 << 15,
+            };
+            seed_waiting_vpr_stop(seed, engine);
+            {
+                let fixture =
+                    GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1320_0000);
+                set_vpr_fuses(seed);
+                fixture.set_probe_identity(0x1a, true);
+                // The waiting record is matched only after the live UUID becomes readable.
+                set_vpr_fuses(seed);
+                fixture_vpr_config(true, engine.reset | 1, false);
+                fixture_vpr_info(0x10);
+                let lease = fixture.lease();
+                assert_eq!(fixture_module_pins(), 2);
+                // No scrubber.bin is installed, so the firmware request fails with -ENOENT
+                // only after live adoption has resolved the pending stop.
+                assert_eq!(
+                    super::scrub_protected_video(&lease, ChipId::Gp102),
+                    Err(-2)
+                );
+                assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+                assert_eq!(
+                    fixture_module_pins(),
+                    1,
+                    "adopted stop must be resolved and its slot pin released"
+                );
+                let guard = lease.lock_register_io().unwrap();
+                assert_eq!(guard.vpr_recovery().pending_engine(), None);
+                drop(guard);
+            }
+            gpu::fixture_reset_vpr_retention();
+            fixture_firmware_file_set(0, core::ptr::null(), core::ptr::null(), 0);
             fixture_vpr_config(false, 0, false);
             assert_eq!(fixture_module_pins(), 0);
             assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);

@@ -186,12 +186,8 @@ impl<'a> Scrubber<'a> {
         Some(Self {
             image,
             signatures: [
-                range(
-                    blob,
-                    production.checked_add(select.checked_mul(size)?)?,
-                    size,
-                )?,
-                range(blob, debug.checked_add(select.checked_mul(size)?)?, size)?,
+                range(blob, production.checked_add(select)?, size)?,
+                range(blob, debug.checked_add(select)?, size)?,
             ],
             patch: patch as usize,
             plain_base,
@@ -602,21 +598,29 @@ mod tests {
     }
 
     #[test]
-    fn nonzero_signature_selector_is_scaled_by_the_signature_size() {
+    fn nonzero_signature_selector_is_a_byte_offset() {
         let mut blob = blob(0x200);
-        for (offset, value) in [(0x3f0usize, 0x5555_0000u32), (0x400, 0x6666_0000)] {
+        for (offset, value) in [
+            (0x3e0usize, 0x5555_0000u32),
+            (0x400, 0x6666_0000),
+            (0x4d0, 0x9999_0000),
+            (0x4f0, 0x8888_0000),
+        ] {
             for index in 0..4 {
                 blob[offset + index * 4..offset + index * 4 + 4]
                     .copy_from_slice(&(value + index as u32).to_le_bytes());
             }
         }
-        // debug base 0x3e0, production base 0x3f0, selector 1, signature size 0x10.
-        blob[0x100..0x104].copy_from_slice(&0x3e0u32.to_le_bytes());
+        // debug base 0x3d0, production base 0x3f0, selector 0x10 as a byte offset,
+        // signature size 0x10. Scaling the selector by size would read 0x4d0/0x4f0.
+        blob[0x100..0x104].copy_from_slice(&0x3d0u32.to_le_bytes());
         blob[0x108..0x10c].copy_from_slice(&0x3f0u32.to_le_bytes());
-        blob[0x144..0x148].copy_from_slice(&1u32.to_le_bytes());
+        blob[0x144..0x148].copy_from_slice(&0x10u32.to_le_bytes());
         let scrubber = Scrubber::parse(&blob).unwrap();
         assert_eq!(scrubber.word(0x300, false), 0x6666_0000);
+        assert_eq!(scrubber.word(0x304, false), 0x6666_0001);
         assert_eq!(scrubber.word(0x300, true), 0x5555_0000);
+        assert_eq!(scrubber.word(0x304, true), 0x5555_0001);
     }
 
     #[test]

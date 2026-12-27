@@ -3019,6 +3019,12 @@ unsafe fn claim_waiting_vpr_recovery_on_probe(storage: *mut KernelGpu) {
         }) {
             slot.reserved = true;
             slot.owner_gen = owner_gen;
+            if id.silicon_uuid != [0u8; 16] {
+                slot.silicon_uuid = id.silicon_uuid;
+            }
+            if id.dsn != 0 {
+                slot.dsn = id.dsn;
+            }
             let raw =
                 u64::from(slot.engine_base) | (u64::from(slot.engine_reset) << 32);
             (*storage).vpr_recovery.store(raw, Ordering::Release);
@@ -3056,6 +3062,12 @@ unsafe fn adopt_waiting_vpr_recovery_live(gpu: *mut KernelGpu) -> bool {
         }) {
             slot.reserved = true;
             slot.owner_gen = owner_gen;
+            if id.silicon_uuid != [0u8; 16] {
+                slot.silicon_uuid = id.silicon_uuid;
+            }
+            if id.dsn != 0 {
+                slot.dsn = id.dsn;
+            }
             let raw = u64::from(slot.engine_base) | (u64::from(slot.engine_reset) << 32);
             (*gpu).vpr_recovery.store(raw, Ordering::Release);
             (*gpu).vpr_slot_owned.set(true);

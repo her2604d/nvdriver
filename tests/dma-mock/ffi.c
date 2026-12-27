@@ -98,6 +98,8 @@ static u32 fixture_vpr_pmc_enable, fixture_vpr_info_value;
 static unsigned fixture_vpr_pmc_reads_count;
 static bool fixture_vpr_identity_enabled;
 static u32 fixture_vpr_identity_seed;
+static u64 fixture_vpr_dsn_value;
+void fixture_vpr_dsn(u64 dsn) { fixture_vpr_dsn_value = dsn; }
 void fixture_vpr_config(bool enabled, u32 pmc_enable, bool pmc_sticky)
 {
  fixture_vpr_mock_enabled = enabled;
@@ -317,8 +319,8 @@ static int fixture_gp104_write(u64 offset,u32 value)
 void fixture_register_reset(void){fixture_register_calls=0;fixture_register_value=0;}
 unsigned fixture_register_accesses(void){return fixture_register_calls;}
 #include "vram_model.h"
-/* No PCI Device Serial Number capability in the fixture; pci_get_dsn() returns 0 in that case. */
-u64 nv_rs_pci_dsn(struct nv_rs_pci *p){(void)p;return 0;}
+/* The DSN fixture defaults to 0 (no PCI Device Serial Number capability). */
+u64 nv_rs_pci_dsn(struct nv_rs_pci *p){(void)p;return fixture_vpr_dsn_value;}
 static atomic_bool fixture_dma_revoked;
 void fixture_suspend_dma_revoke(bool revoked){atomic_store(&fixture_dma_revoked,revoked);}
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p){return p&&atomic_load(&fixture_dma_revoked);}

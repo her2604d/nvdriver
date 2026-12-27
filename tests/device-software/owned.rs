@@ -61,6 +61,7 @@ unsafe extern "C" {
     fn fixture_vpr_pmc_reads() -> u32;
     fn fixture_vpr_pmc_value() -> u32;
     fn fixture_vpr_identity(seed: u32);
+    fn fixture_vpr_dsn(dsn: u64);
 }
 struct Counts {
     destroyed: AtomicU32,
@@ -170,6 +171,7 @@ unsafe fn vpr_fixture_reset() {
     unsafe {
         fixture_vpr_config(false, 0, false);
         fixture_vpr_identity(0);
+        fixture_vpr_dsn(0);
         gpu::fixture_reset_vpr_retention();
     }
 }
@@ -714,6 +716,146 @@ fn per_owner_vpr_reservations_are_identity_keyed_and_shared_table_has_capacity()
         }
         assert_eq!(fixture_module_pins(), 0);
         assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        vpr_fixture_reset();
+    }
+    teardown();
+}
+
+#[test]
+fn probe_claim_copies_readable_identity_into_dsn_only_slot() {
+    use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
+
+    let _lock = LOCK.lock().unwrap();
+    setup();
+    unsafe {
+        vpr_fixture_reset();
+        let seed = 0x0040_0000;
+        let dsn = 0x1122_3344_5566_7788;
+        let engine = Engine {
+            base: 0x84000,
+            reset: 1 << 15,
+        };
+
+        // Probe A reserves a DSN-only slot while the fuse UUID is unreadable.
+        fixture_vpr_identity(0);
+        fixture_vpr_dsn(dsn);
+        let (raw_a, pci_a, counts_a) =
+            make_custom(0x1a, 0x1bb0, 0x1340_00a1, 0x1340_0000);
+        let lease_a = gpu::GpuLease::acquire_pinned(raw_a).unwrap();
+        let mut guard_a = lease_a.lock_register_io().unwrap();
+        guard_a.reserve_vpr_recovery().unwrap();
+        guard_a.store_vpr_recovery(Recovery::from_pending(Some(engine)));
+        drop(guard_a);
+        fixture_vpr_config(true, engine.reset | 1, true);
+        gpu::nv_rs_gpu_mark_removed(raw_a);
+        fixture_pci_remove(pci_a);
+        gpu::nv_rs_gpu_release_driver(raw_a);
+        drop(lease_a);
+        assert_eq!(counts_a.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
+        assert_eq!(fixture_module_pins(), 1);
+
+        // Probe B sees the UUID and claims the waiting slot through its DSN.
+        fixture_vpr_config(false, 0, false);
+        fixture_vpr_identity(seed);
+        fixture_vpr_dsn(dsn);
+        let (raw_b, pci_b, counts_b) =
+            make_custom(0x1a, 0x1bb0, 0x1340_00a1, 0x1340_0000);
+        let lease_b = gpu::GpuLease::acquire_pinned(raw_b).unwrap();
+        let guard_b = lease_b.lock_register_io().unwrap();
+        assert_eq!(guard_b.vpr_recovery().pending_engine(), Some(engine));
+        drop(guard_b);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        remove(raw_b, pci_b);
+        drop(lease_b);
+        assert_eq!(counts_b.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
+        assert_eq!(fixture_module_pins(), 1);
+
+        // Probe C reads the UUID but no DSN; it must still claim through the UUID
+        // copied into the slot when B claimed it.
+        fixture_vpr_config(false, 0, false);
+        fixture_vpr_identity(seed);
+        fixture_vpr_dsn(0);
+        let (raw_c, pci_c, counts_c) =
+            make_custom(0x1a, 0x1bb0, 0x1340_00a1, 0x1340_0000);
+        let lease_c = gpu::GpuLease::acquire_pinned(raw_c).unwrap();
+        let guard_c = lease_c.lock_register_io().unwrap();
+        assert_eq!(guard_c.vpr_recovery().pending_engine(), Some(engine));
+        drop(guard_c);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        remove(raw_c, pci_c);
+        drop(lease_c);
+        assert_eq!(counts_c.destroyed.load(Ordering::Acquire), 1);
+        vpr_fixture_reset();
+    }
+    teardown();
+}
+
+#[test]
+fn live_adoption_copies_readable_uuid_into_dsn_only_slot() {
+    use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
+
+    let _lock = LOCK.lock().unwrap();
+    setup();
+    unsafe {
+        vpr_fixture_reset();
+        let seed = 0x0050_0000;
+        let dsn = 0x2233_4455_6677_8899;
+        let engine = Engine {
+            base: 0x84000,
+            reset: 1 << 15,
+        };
+
+        // Probe A reserves a DSN-only slot while the fuse UUID is unreadable.
+        fixture_vpr_identity(0);
+        fixture_vpr_dsn(dsn);
+        let (raw_a, pci_a, counts_a) =
+            make_custom(0x1a, 0x1bb0, 0x1340_00a1, 0x1340_0000);
+        let lease_a = gpu::GpuLease::acquire_pinned(raw_a).unwrap();
+        let mut guard_a = lease_a.lock_register_io().unwrap();
+        guard_a.reserve_vpr_recovery().unwrap();
+        guard_a.store_vpr_recovery(Recovery::from_pending(Some(engine)));
+        drop(guard_a);
+
+        // Probe B starts while A's slot is still reserved, so probe cannot claim it.
+        let (raw_b, pci_b, counts_b) =
+            make_custom(0x1a, 0x1bb0, 0x1340_00a1, 0x1340_0000);
+        let lease_b = gpu::GpuLease::acquire_pinned(raw_b).unwrap();
+        remove(raw_a, pci_a);
+        drop(lease_a);
+        assert_eq!(counts_a.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
+        assert_eq!(fixture_module_pins(), 2);
+
+        // B's UUID becomes readable after probe; live adoption matches through
+        // its DSN and copies the UUID into the waiting slot.
+        fixture_vpr_identity(seed);
+        {
+            let mut guard_b = lease_b.lock_register_io().unwrap();
+            assert!(guard_b.adopt_waiting_vpr_recovery());
+            assert_eq!(guard_b.vpr_recovery().pending_engine(), Some(engine));
+            assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        }
+        remove(raw_b, pci_b);
+        drop(lease_b);
+        assert_eq!(counts_b.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
+        assert_eq!(fixture_module_pins(), 1);
+
+        // Probe C reads the UUID but no DSN and claims through the copied UUID.
+        fixture_vpr_identity(seed);
+        fixture_vpr_dsn(0);
+        let (raw_c, pci_c, counts_c) =
+            make_custom(0x1a, 0x1bb0, 0x1340_00a1, 0x1340_0000);
+        let lease_c = gpu::GpuLease::acquire_pinned(raw_c).unwrap();
+        let guard_c = lease_c.lock_register_io().unwrap();
+        assert_eq!(guard_c.vpr_recovery().pending_engine(), Some(engine));
+        drop(guard_c);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        remove(raw_c, pci_c);
+        drop(lease_c);
+        assert_eq!(counts_c.destroyed.load(Ordering::Acquire), 1);
         vpr_fixture_reset();
     }
     teardown();
