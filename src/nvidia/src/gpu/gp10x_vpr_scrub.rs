@@ -360,10 +360,14 @@ pub fn scrub<I: Io>(io: &mut I, blob: &[u8], recovery: &mut Recovery) -> Result<
         let _ = recovery.recover(io);
         return Err(error);
     }
-    recovery.engine = None;
+    // Keep the reset obligation through the VPR verification: a halted engine whose
+    // lock is still set (or whose status read fails) has not proved it released the
+    // region, so the caller must store the pending engine for a later open or the
+    // removal retry to reset.
     if scrub_required(io)? {
         return Err(Error::StillLocked);
     }
+    recovery.engine = None;
     Ok(())
 }
 
@@ -988,6 +992,28 @@ mod tests {
         assert_eq!(recovery.pending_engine(), None);
         assert_eq!(device.pmc & (1 << 15), 0);
         assert_eq!(device.enables, 0);
+    }
+
+    #[test]
+    fn still_locked_after_halt_keeps_the_reset_obligation() {
+        let mut device = Device::new();
+        device.releases = false;
+        let mut recovery = Recovery::default();
+        assert_eq!(
+            super::scrub(&mut device, &blob(0x100), &mut recovery),
+            Err(Error::StillLocked)
+        );
+        // The Falcon halted but VPR stayed locked: the engine stays owned so the
+        // caller stores a pending stop that a later open or the removal retry resets.
+        let pending = Some(Engine {
+            base: NVDEC,
+            reset: 1 << 15,
+        });
+        assert_eq!(recovery.pending_engine(), pending);
+        assert!(
+            device.locked,
+            "VPR is still locked after the scrubber halted"
+        );
     }
 
     #[test]
