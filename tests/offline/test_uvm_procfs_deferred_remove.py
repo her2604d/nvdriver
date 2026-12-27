@@ -492,7 +492,7 @@ static bool nv_rs_uvm_file_mm_enabled(const void *file) { (void)file; return fal
 /* only a UVM_INITIALIZE that binds an mm gets here */
 #define pr_warn_ratelimited(...) ((void)0)
 static bool nv_rs_uvm_file_pageable_access(const void *file) { (void)file; abort(); }
-static int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn) { (void)mm; (void)mn; abort(); }
+static int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn, bool *mn_registered) { (void)mm; (void)mn; (void)mn_registered; abort(); }
 static void nv_rs_uvm_refuse_pageable(struct nv_rs_uvm_handle *handle) { (void)handle; abort(); }
 static struct file *fget(int fd) { (void)fd; return NULL; }
 static void fput(struct file *file) { (void)file; }

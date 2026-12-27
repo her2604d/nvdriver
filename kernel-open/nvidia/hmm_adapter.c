@@ -101,31 +101,41 @@ static const struct mmu_interval_notifier_ops nv_rs_hmm_notifier_ops = {
     .invalidate = nv_rs_hmm_invalidate,
 };
 
-int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn)
+int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn, bool *mn_registered)
 {
-    int ret;
+    int ret = 0;
 
-    if (!mm)
+    if (!mm || !mn_registered)
         return -EINVAL;
     mmap_write_lock(mm);
-    ret = __mmu_notifier_register(NULL, mm);
-    if (!ret && mn)
-        ret = __mmu_notifier_register(mn, mm);
+    if (!READ_ONCE(*mn_registered)) {
+        ret = __mmu_notifier_register(NULL, mm);
+        if (!ret && mn) {
+            ret = __mmu_notifier_register(mn, mm);
+            if (!ret)
+                WRITE_ONCE(*mn_registered, true);
+        }
+    }
     mmap_write_unlock(mm);
     return ret;
 }
 
-int nv_rs_hmm_register_mm_try(struct mm_struct *mm, struct mmu_notifier *mn)
+int nv_rs_hmm_register_mm_try(struct mm_struct *mm, struct mmu_notifier *mn, bool *mn_registered)
 {
-    int ret;
+    int ret = 0;
 
-    if (!mm)
+    if (!mm || !mn_registered)
         return -EINVAL;
     if (!down_write_trylock(&mm->mmap_lock))
         return -EBUSY;
-    ret = __mmu_notifier_register(NULL, mm);
-    if (!ret && mn)
-        ret = __mmu_notifier_register(mn, mm);
+    if (!READ_ONCE(*mn_registered)) {
+        ret = __mmu_notifier_register(NULL, mm);
+        if (!ret && mn) {
+            ret = __mmu_notifier_register(mn, mm);
+            if (!ret)
+                WRITE_ONCE(*mn_registered, true);
+        }
+    }
     mmap_write_unlock(mm);
     return ret;
 }
@@ -368,14 +378,19 @@ struct nv_rs_hmm_notifier {
     u64 cookie;
 };
 
-int nv_rs_hmm_register_mm(struct mm_struct *mm)
+int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn, bool *mn_registered)
 {
+    (void)mm;
+    (void)mn;
+    (void)mn_registered;
     return -EOPNOTSUPP;
 }
 
-int nv_rs_hmm_register_mm_try(struct mm_struct *mm)
+int nv_rs_hmm_register_mm_try(struct mm_struct *mm, struct mmu_notifier *mn, bool *mn_registered)
 {
     (void)mm;
+    (void)mn;
+    (void)mn_registered;
     return -EOPNOTSUPP;
 }
 

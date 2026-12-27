@@ -1075,7 +1075,7 @@ extern void nv_rs_uvm_hmm_policy_clear(void *file, u64 start, u64 end);
  * region on MMU_NOTIFY_UNMAP / MMU_NOTIFY_CLEAR (hmm_invalidate -> uvm_va_block_munmap_region -> uvm_va_policy_clear,
  * uvm_hmm.c:502-503, uvm_va_block.c:9604, uvm_va_policy.c:374-414 [OGKM 615]); its blocks exist for every advised
  * span from the policy ioctl on. Here the policy is a table in the VA space without a block or interval notifier of
- * its own (SD-323), so this whole-mm notifier, registered with the pageable access, drops the policy over the range
+ * its own (SD-3344), so this whole-mm notifier, registered with the pageable access, drops the policy over the range
  * the mm unmaps: a span advised and never faulted is cleared as well, an address mapped again starts with the
  * default policy, and the table keeps no piece of a mapping that is gone. Only UNMAP and CLEAR clear the policy,
  * as stock's hmm_invalidate (MIGRATE/EXCLUSIVE of our own migrations, PROTECTION and SOFT_DIRTY leave it). Called
@@ -2802,13 +2802,13 @@ static void nv_rs_uvm_hmm_fault(struct nv_rs_uvm_deferred *d)
      * callback holds it while it waits for the GPU to retire, and GPU teardown stops this worker before reporting
      * quiescence; -EBUSY requeues the page instead. */
     if (!READ_ONCE(d->va->mm_notifier)) {
-        int nrc = nv_rs_hmm_register_mm_try(d->mm, &d->va->hmm_policy_mn);
+        int nrc = nv_rs_hmm_register_mm_try(d->mm, &d->va->hmm_policy_mn,
+                                             &d->va->hmm_policy_mn_on);
         if (nrc == -EBUSY) {
             d->err = -EBUSY;
             return;
         }
         if (!nrc) {
-            d->va->hmm_policy_mn_on = true;
             WRITE_ONCE(d->va->mm_notifier, true);
         } else {
             /* no notifier, no block: the VA space stops advertising pageable access, and the page fails */
@@ -3112,6 +3112,13 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
         /* the last retainer is done with the mm before it goes (uvm_va_space_mm_shutdown), and so are the HMM blocks
          * on it (uvm_hmm_va_space_destroy) */
         wait_event(va->mm_wait, nv_rs_uvm_mm_unretained(va));
+        /* the VA space's whole-mm policy notifier goes while its mm is still valid; the VA-space file release later
+         * sees va->mm cleared and would not unregister it. No driver lock is held; the callback takes
+         * nv_rs_uvm_lock only. */
+        if (va->hmm_policy_mn_on) {
+            mmu_notifier_unregister(&va->hmm_policy_mn, mm);
+            va->hmm_policy_mn_on = false;
+        }
         /* uvm_hmm_unregister_gpu: device pages back to system memory first (H4e) */
         nv_rs_uvm_hmm_evict(va);
         nv_rs_uvm_hmm_blocks_free(va);
@@ -3428,7 +3435,7 @@ extern u32 nv_rs_uvm_hmm_policy_apply(void *file, u32 command, const u8 *block, 
  * nv_rs_hmm_lock. With `fresh` the pages of [first, last] are this call's targets; without it only pages left pending
  * by an earlier unconfirmed attempt are retired. `block->pref_retire` marks a page whose PTE was cleared or failed to
  * clear and whose retirement is not confirmed: the page stays held and its bit lets a later policy ioctl retry it
- * (nvidia_rs has no block policy node to retry from, SD-323). True when nothing in [first, last] is left pending. */
+ * (nvidia_rs has no block policy node to retry from, SD-3344). True when nothing in [first, last] is left pending. */
 static bool nv_rs_uvm_hmm_pref_retire_range(struct nv_rs_hmm_block *block, u64 first, u64 last, u32 gpu_id,
                                             bool fresh)
 {
@@ -3851,11 +3858,11 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     /* uvm_va_space_mm_register's __mmu_notifier_register for pageable access, with none of our locks held (it takes
      * the mmap_lock for write); without it the pageable-fault service leaves this VA space's faults alone */
     if (register_mm) {
-        int nrc = nv_rs_hmm_register_mm(register_mm, &handle->hmm_policy_mn);
+        int nrc = nv_rs_hmm_register_mm(register_mm, &handle->hmm_policy_mn,
+                                        &handle->hmm_policy_mn_on);
 
         if (nrc == 0)
-            handle->hmm_policy_mn_on = true;
-        WRITE_ONCE(handle->mm_notifier, nrc == 0);
+            WRITE_ONCE(handle->mm_notifier, true);
         if (nrc)
             nv_rs_uvm_refuse_pageable(handle);
         if (nrc)

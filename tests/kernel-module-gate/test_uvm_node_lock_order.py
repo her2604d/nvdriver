@@ -2611,11 +2611,11 @@ static bool nv_rs_uvm_hmm_pref_retire_range(struct nv_rs_hmm_block *block, u64 f
                                             bool fresh) {
     (void)block; (void)first; (void)last; (void)gpu_id; (void)fresh; return false;
 }
-static bool nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn) {
-    (void)mm; (void)mn; return false;
+static bool nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn, bool *mn_registered) {
+    (void)mm; (void)mn; (void)mn_registered; return false;
 }
-static int nv_rs_hmm_register_mm_try(struct mm_struct *mm, struct mmu_notifier *mn) {
-    (void)mm; (void)mn; return -16;
+static int nv_rs_hmm_register_mm_try(struct mm_struct *mm, struct mmu_notifier *mn, bool *mn_registered) {
+    (void)mm; (void)mn; (void)mn_registered; return -16;
 }
 static int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *n, u64 addr, u32 npages, bool write,
                                  u64 *pfn, unsigned long *seq) {
@@ -3615,6 +3615,9 @@ static bool pageable_access = false; /* nv_rs_uvm_file_pageable_access: the VA s
 static int hmm_register_result = 0;
 static int hmm_registers = 0;
 static int hmm_refusals = 0;
+static int hmm_unregisters = 0;
+static struct mmu_notifier *hmm_unregistered_mn = NULL;
+static struct mm_struct *hmm_unregistered_mm = NULL;
 static unsigned int nv_rs_uvm_proc_live = 0;
 static unsigned int nv_rs_uvm_proc_gen = 0;
 static bool nv_rs_uvm_proc_exists = false;
@@ -3650,6 +3653,9 @@ static void reset_state(void) {{
     hmm_register_result = 0;
     hmm_registers = 0;
     hmm_refusals = 0;
+    hmm_unregisters = 0;
+    hmm_unregistered_mn = NULL;
+    hmm_unregistered_mm = NULL;
     nv_rs_uvm_proc_live = 0;
     nv_rs_uvm_proc_gen = 0;
     nv_rs_uvm_proc_exists = false;
@@ -3849,16 +3855,21 @@ static bool nv_rs_uvm_file_pageable_access(void *st) {{
     assert(nv_rs_uvm_lock.held == 1);
     return pageable_access;
 }}
-static int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn) {{
+static int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn, bool *mn_registered) {{
     no_lock_held(); /* __mmu_notifier_register takes the mmap_lock */
     assert(mm == &mock_mm);
-    (void)mn;
+    assert(mn != NULL && mn_registered != NULL && !*mn_registered);
     hmm_registers++;
+    if (hmm_register_result == 0)
+        *mn_registered = true;
     return hmm_register_result;
 }}
 static void mmu_notifier_unregister(struct mmu_notifier *mn, struct mm_struct *mm) {{
-    (void)mn; (void)mm;
     no_lock_held(); /* waits for a running invalidate, which takes nv_rs_uvm_lock */
+    assert(mock_mm.users > 0 && mock_mm.grabs > 0); /* unregistered while its mm is still valid */
+    hmm_unregisters++;
+    hmm_unregistered_mn = mn;
+    hmm_unregistered_mm = mm;
 }}
 static bool nv_rs_uvm_proc_tree_exists(void) {{
     no_lock_held(); /* the path lookup can block */
@@ -4007,9 +4018,40 @@ static void mm_references(void) {{
             assert(handle_of(&mock_target_file)->mm_notifier == !failed);
             close_file(&mm_file);
             close_file(&second_mm_file);
+            struct mmu_notifier *va_mn = &handle_of(&mock_target_file)->hmm_policy_mn;
             close_file(&mock_target_file);
+            assert(hmm_unregisters == !failed);
+            if (!failed) {{
+                assert(hmm_unregistered_mn == va_mn);
+                assert(hmm_unregistered_mm == &mock_mm);
+            }}
             check_references(1, 1, 1);
         }}
+    }}
+
+    /* 7b. Pageable access with the mm file bound: closing the mm file unregisters the VA space's
+     *     whole-mm policy notifier after the last retainer drained and before any mm or file
+     *     reference is dropped, with no driver lock held. */
+    for (int failed = 0; failed < 2; failed++) {{
+        open_files(false);
+        pageable_access = true;
+        hmm_register_result = failed ? -12 : 0;
+        initialize_va_space();
+        assert(hmm_registers == 1 && hmm_refusals == failed);
+        assert(handle_of(&mock_target_file)->hmm_policy_mn_on == !failed);
+        bind_mm_file();
+        assert(handle_of(&mock_target_file)->mm_alive);
+        assert(handle_of(&mock_target_file)->hmm_policy_mn_on == !failed);
+        close_file(&mm_file);
+        assert(hmm_unregisters == !failed);
+        if (!failed) {{
+            assert(hmm_unregistered_mn == &handle_of(&mock_target_file)->hmm_policy_mn);
+            assert(hmm_unregistered_mm == &mock_mm);
+            assert(!handle_of(&mock_target_file)->hmm_policy_mn_on);
+        }}
+        close_file(&second_mm_file);
+        close_file(&mock_target_file);
+        check_references(1, 1, 1);
     }}
 
     /* 8. Another thread between the two passes of an escalated ioctl: */

@@ -4763,7 +4763,7 @@ Existing entries keep their original numbers.
 
 ## HMM pageable range policy (H4f-3)
 
-### SD-323: the range policy ioctls over pageable memory run after the ioctl's locks, keep their policy in a fixed table, and act on it at faults
+### SD-3344: the range policy ioctls over pageable memory run after the ioctl's locks, keep their policy in a fixed table, and act on it at faults
 
 - **Stock:** `uvm_api_set_preferred_location`, `uvm_api_unset_preferred_location`, `uvm_api_set_accessed_by`,
   `uvm_api_unset_accessed_by` and `uvm_api_enable/disable_read_duplication` (`uvm_policy.c:290-961`, open-gpu-kernel-
@@ -4799,7 +4799,11 @@ Existing entries keep their original numbers.
      span is dropped, one crossing a bound is trimmed, one spanning the span is split in two (with the table full it
      keeps only its part before the span and the tail is forgotten, as stock's failed `uvm_va_policy_node_split`
      fallback does). A span advised and never faulted is cleared as well, and an address mapped again starts with
-     the default policy. A non-blockable invalidation (the OOM reaper) skips the clear.
+     the default policy. A non-blockable invalidation (the OOM reaper) skips the clear. The whole-mm notifier is
+     registered at most once (its registration flag is rechecked under the mmap write lock by the registration
+     helper, so `UVM_INITIALIZE` after dropping its locks and a fault worker cannot both register it) and is
+     unregistered while the mm is still valid on the mm file's release, after the last retainer drained and before
+     `mmput`/the VA-space file's `fput`, or on the VA-space file's own release when it was never bound.
   3. NUMA (ATS) is not modeled (all pageable VA spaces are `CDMM`; stock's `NV_WARN_NOTHING_TO_DO` for preferred
      location and `NV_OK` for accessed-by/read duplication on NUMA never arise). A CPU preferred-location NUMA node
      (`preferredCpuNumaNode != -1`) is only checked as not below -1 (the managed handler's check); stock also

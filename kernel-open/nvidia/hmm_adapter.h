@@ -21,11 +21,15 @@ struct mmu_notifier;
  * mmu_interval_notifier_insert run later under the mmap_lock held for read. Takes the mmap_lock for write.
  * `mn`, when not NULL, is a caller-owned whole-mm mmu_notifier registered in the same write-locked section (its
  * invalidate_range_start runs for every invalidation of the mm); NULL registers only the itree support. A failure
- * of the second registration is returned, the first one's effect standing. */
-int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn);
+ * of the second registration is returned, the first one's effect standing. `mn_registered` is the caller's state
+ * of that registration: it is read and set under the mmap write lock, so concurrent callers (UVM_INITIALIZE after
+ * dropping its locks and a fault worker) register the embedded notifier exactly once; an already-registered
+ * notifier is left alone and the call succeeds. */
+int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn, bool *mn_registered);
 /* The same without sleeping on the mmap_lock (returns -EBUSY when it is held): the fault worker may run while a
- * CPU invalidation callback holds the mmap_lock and GPU teardown waits for the worker to stop. */
-int nv_rs_hmm_register_mm_try(struct mm_struct *mm, struct mmu_notifier *mn);
+ * CPU invalidation callback holds the mmap_lock and GPU teardown waits for the worker to stop. `mn_registered` is
+ * rechecked under the same write lock. */
+int nv_rs_hmm_register_mm_try(struct mm_struct *mm, struct mmu_notifier *mn, bool *mn_registered);
 
 /* hmm_va_block_find_create's mmu_interval_notifier_insert over [start, start + length) (uvm_hmm.c:667-673); cookie is
  * handed to the invalidate path. Caller holds the mmap_lock for read, after nv_rs_hmm_register_mm. */
