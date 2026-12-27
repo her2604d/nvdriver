@@ -57,6 +57,10 @@ unsafe extern "C" {
     fn fixture_boot_config(boot4: u32, fail_at: u32);
     fn fixture_boot_reads() -> u32;
     fn fixture_boot_offset(index: u32) -> u64;
+    fn fixture_vpr_config(enabled: bool, pmc_enable: u32, pmc_sticky: bool);
+    fn fixture_vpr_pmc_reads() -> u32;
+    fn fixture_vpr_pmc_value() -> u32;
+    fn fixture_vpr_identity(seed: u32);
 }
 struct Counts {
     destroyed: AtomicU32,
@@ -101,6 +105,14 @@ unsafe extern "C" fn unlock(p: *mut c_void) {
     unsafe { fixture_operation_unlock((*p.cast::<Owner>()).operation) }
 }
 unsafe fn make() -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
+    unsafe { make_custom(0x1a, 0x1db5, 0x140000a1, 0x14000000) }
+}
+unsafe fn make_custom(
+    bus: u32,
+    device: u16,
+    boot0: u32,
+    boot42: u32,
+) -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
     unsafe {
         let pci = fixture_pci_create();
         let raw = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
@@ -117,12 +129,12 @@ unsafe fn make() -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
         }));
         let info = gpu::ProbeInfo {
             vendor: 0x10de,
-            device: 0x1db5,
+            device,
             subvendor: 0x10de,
             subdevice: 0,
-            boot0: 0x140000a1,
+            boot0,
             boot1: 0,
-            boot42: 0x14000000,
+            boot42,
         };
         assert_eq!(
             gpu::nv_rs_gpu_prepare_owned(
@@ -139,10 +151,26 @@ unsafe fn make() -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
         );
         // Identical PCI tuples deliberately do not collapse distinct storage owners.
         assert_eq!(
-            gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 0, 0x1a, 0, 0, 0),
+            gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 0, bus, 0, 0, 0),
             0
         );
         (raw.cast(), pci, counts)
+    }
+}
+unsafe fn make_vpr_at(
+    bus: u32,
+    seed: u32,
+) -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
+    unsafe {
+        fixture_vpr_identity(seed);
+        make_custom(bus, 0x1bb0, 0x1340_00a1, 0x1340_0000)
+    }
+}
+unsafe fn vpr_fixture_reset() {
+    unsafe {
+        fixture_vpr_config(false, 0, false);
+        fixture_vpr_identity(0);
+        gpu::fixture_reset_vpr_retention();
     }
 }
 unsafe fn remove(raw: *mut gpu::KernelGpu, pci: *mut c_void) {
@@ -480,6 +508,154 @@ fn factory_samples_current_boot_registers_before_allocating() {
         remove(raw, pci);
         drop(lease);
         assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
+    }
+    teardown();
+}
+
+#[test]
+fn vpr_recovery_completes_while_pci_is_live_and_releases_reservation() {
+    use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
+
+    let _lock = LOCK.lock().unwrap();
+    setup();
+    unsafe {
+        vpr_fixture_reset();
+        let engine = Engine {
+            base: 0x84000,
+            reset: 1 << 15,
+        };
+        let (raw, pci, counts) = make_vpr_at(0x1a, 0x0010_0000);
+        let lease = gpu::GpuLease::acquire_pinned(raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        guard.reserve_vpr_recovery().unwrap();
+        assert_eq!(fixture_module_pins(), 3);
+        guard.store_vpr_recovery(Recovery::from_pending(Some(engine)));
+        assert_eq!(fixture_module_pins(), 3);
+        drop(guard);
+
+        fixture_vpr_config(true, engine.reset | 1, false);
+        assert_eq!(gpu::nv_rs_gpu_retry_vpr_recovery(raw), 0);
+        assert_eq!(fixture_vpr_pmc_value() & engine.reset, 0);
+        assert!(fixture_vpr_pmc_reads() >= 2);
+        assert_eq!(fixture_module_pins(), 1);
+
+        remove(raw, pci);
+        drop(lease);
+        assert_eq!(fixture_module_pins(), 0);
+        assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(counts.retries.load(Ordering::Acquire), 0);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        vpr_fixture_reset();
+    }
+    teardown();
+}
+
+#[test]
+fn unconfirmed_vpr_stop_survives_removal_by_identity_not_bdf() {
+    use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
+
+    let _lock = LOCK.lock().unwrap();
+    setup();
+    unsafe {
+        vpr_fixture_reset();
+        let engine = Engine {
+            base: 0x84000,
+            reset: 1 << 15,
+        };
+        let (raw, pci, counts) = make_vpr_at(0x1a, 0x0010_0000);
+        let lease = gpu::GpuLease::acquire_pinned(raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        guard.reserve_vpr_recovery().unwrap();
+        guard.store_vpr_recovery(Recovery::from_pending(Some(engine)));
+        drop(guard);
+
+        // The PMC readback never clears while the stop is retried before removal.
+        fixture_vpr_config(true, engine.reset | 1, true);
+        gpu::nv_rs_gpu_mark_removed(raw);
+        for attempt in 1..=3 {
+            assert_eq!(gpu::nv_rs_gpu_retry_vpr_recovery(raw), -110);
+            assert!(fixture_vpr_pmc_reads() >= attempt * 2);
+        }
+        // PCI is now removed; teardown must finish but retain the obligation.
+        fixture_pci_remove(pci);
+        gpu::nv_rs_gpu_release_driver(raw);
+        drop(lease);
+        assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(counts.retries.load(Ordering::Acquire), 0);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
+        assert_eq!(fixture_module_pins(), 1);
+
+        // A different physical GPU at the SAME BDF has a different fuse UUID and
+        // must not inherit the stale reset.
+        fixture_vpr_config(false, 0, false);
+        let (raw_b, pci_b, counts_b) = make_vpr_at(0x1a, 0x0020_0000);
+        let lease_b = gpu::GpuLease::acquire_pinned(raw_b).unwrap();
+        let guard_b = lease_b.lock_register_io().unwrap();
+        assert_eq!(guard_b.vpr_recovery().pending_engine(), None);
+        drop(guard_b);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
+        assert_eq!(fixture_module_pins(), 2);
+        remove(raw_b, pci_b);
+        drop(lease_b);
+        assert_eq!(fixture_module_pins(), 1);
+        assert_eq!(counts_b.destroyed.load(Ordering::Acquire), 1);
+
+        // The original device returns at the same BDF and claims its own record.
+        let (raw_c, pci_c, counts_c) = make_vpr_at(0x1a, 0x0010_0000);
+        let lease_c = gpu::GpuLease::acquire_pinned(raw_c).unwrap();
+        let guard_c = lease_c.lock_register_io().unwrap();
+        assert_eq!(guard_c.vpr_recovery().pending_engine(), Some(engine));
+        drop(guard_c);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        fixture_vpr_config(true, engine.reset | 1, false);
+        assert_eq!(gpu::nv_rs_gpu_retry_vpr_recovery(raw_c), 0);
+        assert_eq!(fixture_vpr_pmc_value() & engine.reset, 0);
+        assert_eq!(fixture_module_pins(), 1);
+        remove(raw_c, pci_c);
+        drop(lease_c);
+        assert_eq!(fixture_module_pins(), 0);
+        assert_eq!(counts_c.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        vpr_fixture_reset();
+    }
+    teardown();
+}
+
+#[test]
+fn per_owner_vpr_reservations_are_identity_keyed_and_shared_table_has_capacity() {
+    use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
+
+    let _lock = LOCK.lock().unwrap();
+    setup();
+    unsafe {
+        vpr_fixture_reset();
+        let mut owners = Vec::new();
+        for bus in 0..20u32 {
+            let seed = 0x0100_0000 + bus * 0x1000;
+            let (raw, pci, counts) = make_vpr_at(bus, seed);
+            let lease = gpu::GpuLease::acquire_pinned(raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            let engine = Engine {
+                base: 0x84000 + bus * 0x1000,
+                reset: 1 << 15,
+            };
+            guard.reserve_vpr_recovery().unwrap();
+            guard.store_vpr_recovery(Recovery::from_pending(Some(engine)));
+            assert_eq!(guard.vpr_recovery().pending_engine(), Some(engine));
+            drop(guard);
+            owners.push((raw, pci, counts, lease, engine));
+        }
+        assert_eq!(fixture_module_pins(), owners.len() as u32 * 2);
+        for (raw, pci, counts, lease, _engine) in owners {
+            fixture_vpr_config(true, 1 << 15, false);
+            assert_eq!(gpu::nv_rs_gpu_retry_vpr_recovery(raw), 0);
+            remove(raw, pci);
+            drop(lease);
+            assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(fixture_module_pins(), 0);
+        assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        vpr_fixture_reset();
     }
     teardown();
 }

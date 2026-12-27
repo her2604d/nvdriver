@@ -132,6 +132,24 @@ mokutil --sb-state
 
 ## Step 4 — Build & Install
 
+### GP10x VPR scrubber prerequisite
+
+Before switching drivers on GP102, GP104, GP106, GP107, or GP108, check whether
+your distro's `linux-firmware` package provides the matching file below in the
+kernel firmware search path (normally under `/lib/firmware/`):
+
+- `nvidia/gp102/nvdec/scrubber.bin`
+- `nvidia/gp104/nvdec/scrubber.bin`
+- `nvidia/gp106/nvdec/scrubber.bin`
+- `nvidia/gp107/nvdec/scrubber.bin`
+- `nvidia/gp108/nvdec/scrubber.bin`
+
+Only the file matching your GPU is needed, and only when the VBIOS leaves the
+video protected region (VPR) locked. The runtime skips scrubbing when VPR is
+already clear. A locked VPR with missing scrubber firmware fails bring-up.
+`install.sh` and the pre-GSP firmware-pack extraction steps do not install these
+files; the scrubber is separate from `gp10x.fw`.
+
 ### Read-only installation preflight
 
 Before building or replacing a working driver, run:
@@ -552,7 +570,7 @@ sudo systemctl restart nvidia-cdi-refresh.service
 
 Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_MODVERSIONS`. Update to the latest `master` (or pass `BUILD_BRIDGES=0 ./install.sh` to use `nvidia_rs.ko`'s built-in UVM).
 
-### Firmware file not found (`gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
+### Firmware file not found (`gv100.fw` / `gp10x.fw` / `scrubber.bin` / `gsp_*.bin`)
 
 - **Pre-GSP cards (Maxwell / Pascal / Volta):** Extract the signed firmware packs from your installed 580.178.04 driver package. With another version installed, or none, run `sh tools/fetch_580_kernel_object.sh` first and add `--rm-object target/stock-580.178.04/nv-kernel.o_binary` to the first command:
   ```sh
@@ -561,6 +579,7 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   ```
   Run both commands again after an update that adds records to a pack. `install.sh` extracts only the packs that are missing, so it keeps an older file. `gp100.fw` has 24 records; the older one had 10 and no graphics firmware.
   With `gp100_signed_gr=1` a Tesla P100 PCIe 16 GB also needs `nvidia/gp100/acr/bl.bin` and `nvidia/gp100/acr/ucode_unload.bin` of your distribution's `linux-firmware`. When one of the three files is missing or its structure is wrong, the GPU does not open and the kernel log names the file. Only the records of `gp100.fw` are compared with checksums: a changed byte in one of the two `linux-firmware` files is not noticed as long as the structure is intact. This version only checks the files; it does not put the protected region together from them, so a later version that does can still refuse a file.
+- **GP102–GP108 with locked VPR:** A missing `nvidia/<chip>/nvdec/scrubber.bin` blocks bring-up even if `gp10x.fw` is installed. Check the [GP10x VPR scrubber prerequisite](#gp10x-vpr-scrubber-prerequisite) and your distro's `linux-firmware` package contents. Re-extracting `gp10x.fw` does not supply the scrubber.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package). Turing (TU10x/TU11x) release matching, module options and verification are covered in [TURING_GUIDE.md](TURING_GUIDE.md).
   Minimal cloud images (Debian/Fedora/Arch `cloud` images) ship none of it; on Ada the `nvidia/ad102/gsp/*-580.bin` boot files can be extracted from the NVIDIA `.run` with `tools/extract_gsp_boot_ucode.py` (see [the multi-distro field report](FIELD-REPORT-ad107-multi-distro.md)).
 

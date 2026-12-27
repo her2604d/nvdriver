@@ -55,6 +55,29 @@ impl Drop for FirmwareFile {
     }
 }
 
+/// Owner of one NUL-terminated firmware file requested for a raw path (not a packed container).
+pub(crate) struct FirmwareBytes(FirmwareFile);
+
+impl FirmwareBytes {
+    /// Request the firmware named by the NUL-terminated `name` through Linux.
+    /// # Safety
+    /// `pci` is the live adapter token of the calling owner and the caller is
+    /// in sleepable process context without spinlocks held.
+    pub(crate) unsafe fn request(pci: *mut c_void, name: &[u8]) -> Result<Self, i32> {
+        if name.last() != Some(&0) {
+            return Err(-22);
+        }
+        // SAFETY: the caller's contract, and `name` ends in NUL.
+        unsafe { FirmwareFile::request(pci, name.as_ptr()) }
+            .map(Self)
+            .map_err(|error| error.errno())
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
+
 /// A failed request holds nothing; any returned handle was released.
 pub(crate) use nv_rs_core::gpu::gsp_image::FirmwareRequestError as RequestError;
 

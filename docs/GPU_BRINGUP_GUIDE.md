@@ -56,6 +56,24 @@ unload. The render nodes matter because a compositor or a compute process can ho
   - **`gsp_bringup` path (`ga10x_gsp=0`):** `gsp_abi` defaults to `620`, which loads only R620 releases; set `gsp_abi=580` to load an R580 image. Ada, Hopper and Blackwell also need the external GSP bootloader (`nvidia/<chip>/gsp/bootloader-580.bin`) here; without it the load fails with `ENOENT`. This path tries the release named by `driver_version` first when it belongs to the selected ABI, then the other releases of that ABI in a fixed order.
   - **GA10x R620 diagnostic (GA102–GA107 with `ga10x_gsp=0`, `gsp_abi=620`, bring-up levels 1 to 8):** tries the R620 release named by `driver_version` first. Levels 0 and 9 are refused with `-95` (`EOPNOTSUPP`); with `bringup` unset the level is 9, so set it explicitly. It needs `gsp_ga10x.bin` and `ucodes_ga10x.bin` of the same release, and a boot pack such as `nvidia/nvdriver/ga102_boot.fw` (`python3 tools/extract_gsp_boot_firmware.py --help`).
 
+### GP10x VPR scrubber prerequisite
+
+Before switching drivers on GP102, GP104, GP106, GP107, or GP108, check whether
+your distro's `linux-firmware` package provides the matching file below in the
+kernel firmware search path (normally under `/lib/firmware/`):
+
+- `nvidia/gp102/nvdec/scrubber.bin`
+- `nvidia/gp104/nvdec/scrubber.bin`
+- `nvidia/gp106/nvdec/scrubber.bin`
+- `nvidia/gp107/nvdec/scrubber.bin`
+- `nvidia/gp108/nvdec/scrubber.bin`
+
+Only the file matching your GPU is needed, and only when the VBIOS leaves the
+video protected region (VPR) locked. The runtime skips scrubbing when VPR is
+already clear. A locked VPR with missing scrubber firmware fails bring-up.
+`install.sh` and the pre-GSP firmware-pack extraction steps do not install these
+files; the scrubber is separate from `gp10x.fw`.
+
 ---
 
 ## 3. Step 1 — Run Offline Validation First

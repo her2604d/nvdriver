@@ -1,7 +1,7 @@
 //! CPU timeout configuration at the adapter factory boundary.
 use crate::{
     acr_bringup, bar1_bringup, device_software, fifo_bringup,
-    firmware_pack::{self, LoadedPack},
+    firmware_pack::{self, FirmwareBytes, LoadedPack},
     gpu::{GpuLease, LockedGpuRegisters},
     gpu_registry, gr_bringup,
     hypervisor::BuildProduct,
@@ -2143,6 +2143,119 @@ const NOTE_LEGACY_GR_UNLOAD_FAIL: u32 = 0x4c47_000b;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0025;
+const NOTE_LEGACY_VPR_SCRUB: u32 = 0x4c47_0230;
+const NOTE_LEGACY_VPR_SCRUB_MB0: u32 = 0x4c47_0231;
+
+struct ScrubIo<'a> {
+    guard: &'a mut LockedGpuRegisters,
+    error: Option<i32>,
+}
+
+impl nv_rs_core::gpu::registers::RegisterIo for ScrubIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.guard.read(offset).map_err(|error| {
+            self.error.get_or_insert(error);
+            NvStatus(0x40)
+        })
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.guard.write(offset, value).map_err(|error| {
+            self.error.get_or_insert(error);
+            NvStatus(0x40)
+        })
+    }
+}
+
+impl nv_rs_core::gpu::gp10x_vpr_scrub::Io for ScrubIo<'_> {
+    fn delay_us(&mut self, microseconds: u32) {
+        // SAFETY: `nv_rs_os_busy_us` is a pure delay with no pointer arguments.
+        unsafe { nv_rs_os_busy_us(microseconds) };
+    }
+}
+
+const fn gp10x_vpr_scrubber_path(
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+) -> Option<&'static [u8]> {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    match chip_id {
+        ChipId::Gp102 => Some(b"nvidia/gp102/nvdec/scrubber.bin\0"),
+        ChipId::Gp104 => Some(b"nvidia/gp104/nvdec/scrubber.bin\0"),
+        ChipId::Gp106 => Some(b"nvidia/gp106/nvdec/scrubber.bin\0"),
+        ChipId::Gp107 => Some(b"nvidia/gp107/nvdec/scrubber.bin\0"),
+        ChipId::Gp108 => Some(b"nvidia/gp108/nvdec/scrubber.bin\0"),
+        _ => None,
+    }
+}
+
+/// Runs the NVDEC scrubber before ACR/WPR or VRAM writes. A failed stop remains a
+/// recovery obligation even if a later open observes VPR clear.
+/// # Safety
+/// The caller holds a live lease on the PCI probe owner and is in sleepable
+/// process context without spinlocks held.
+#[inline(never)]
+unsafe fn scrub_protected_video(
+    lease: &GpuLease,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::gp10x_vpr_scrub::{self as scrub, Error};
+    let Some(path) = gp10x_vpr_scrubber_path(chip_id) else {
+        return Ok(());
+    };
+    // SAFETY: the caller holds a live lease and the serialized register guard.
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let pci = guard.pci_token();
+    let mut recovery = guard.vpr_recovery();
+    let mut io = ScrubIo {
+        guard: &mut guard,
+        error: None,
+    };
+    let result = recovery.recover(&mut io);
+    io.guard.store_vpr_recovery(recovery);
+    result.map_err(|error| match error {
+        Error::Timeout => -110,
+        _ => io.error.unwrap_or(-5),
+    })?;
+    let required = scrub::scrub_required(&mut io);
+    if !required.map_err(|_| io.error.unwrap_or(-5))? {
+        return Ok(());
+    }
+    drop(guard);
+    // SAFETY: `pci` is the live adapter token of `lease`; this is sleepable process
+    // context with no spinlocks held, and `path` is a NUL-terminated static path.
+    let blob = unsafe { FirmwareBytes::request(pci, path)? };
+    // SAFETY: the caller holds a live lease and the serialized register guard.
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let mut recovery = guard.vpr_recovery();
+    // Reserve the identity-keyed retention slot BEFORE any NVDEC write can leave
+    // an unconfirmed stop pending.
+    guard.reserve_vpr_recovery()?;
+    let mut io = ScrubIo {
+        guard: &mut guard,
+        error: None,
+    };
+    let result = scrub::scrub(&mut io, blob.bytes(), &mut recovery);
+    io.guard.store_vpr_recovery(recovery);
+    let (code, error) = match result {
+        Ok(()) => (0, 0),
+        Err(Error::Register(_)) => (1, io.error.unwrap_or(-5)),
+        Err(Error::Image) => (2, -22),
+        Err(Error::NoEngine) => (3, -19),
+        Err(Error::Timeout) => (4, -110),
+        Err(Error::Mailbox(mailbox)) => {
+            // SAFETY: `pci` is the live adapter token and the note is a plain diagnostic.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_VPR_SCRUB_MB0, mailbox) };
+            (5, -5)
+        }
+        Err(Error::StillLocked) => (6, -5),
+    };
+    // SAFETY: `pci` is the live adapter token and the note is a plain diagnostic.
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_VPR_SCRUB, code) };
+    if error == 0 {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
 /// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
 const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
@@ -3167,6 +3280,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         None
     };
+
+    // SAFETY: `lease` owns a live PCI probe and the call runs in sleepable context
+    // before any runtime engine or ACR/WPR setup writes; GP10x path is gated by chip id.
+    unsafe { scrub_protected_video(lease, profile.id)? };
 
     #[cfg(not(nv_rs_edu_guest))]
     if pascal_pmu_i2c_chip(profile.id) {
@@ -5427,6 +5544,32 @@ mod pm_verify_tests {
             ChipId::Gp108,
         ] {
             assert!(!pascal_pmu_i2c_chip(chip), "{chip:?}");
+        }
+    }
+
+    #[test]
+    fn gp10x_vpr_scrubber_paths_cover_gp102_through_gp108_only() {
+        use super::gp10x_vpr_scrubber_path;
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        for (chip, path) in [
+            (ChipId::Gp102, &b"nvidia/gp102/nvdec/scrubber.bin\0"[..]),
+            (ChipId::Gp104, &b"nvidia/gp104/nvdec/scrubber.bin\0"[..]),
+            (ChipId::Gp106, &b"nvidia/gp106/nvdec/scrubber.bin\0"[..]),
+            (ChipId::Gp107, &b"nvidia/gp107/nvdec/scrubber.bin\0"[..]),
+            (ChipId::Gp108, &b"nvidia/gp108/nvdec/scrubber.bin\0"[..]),
+        ] {
+            assert_eq!(gp10x_vpr_scrubber_path(chip), Some(path), "{chip:?}");
+        }
+        for chip in [
+            ChipId::Gp100,
+            ChipId::Gm107,
+            ChipId::Gm108,
+            ChipId::Gm200,
+            ChipId::Gm204,
+            ChipId::Gm206,
+        ] {
+            assert_eq!(gp10x_vpr_scrubber_path(chip), None, "{chip:?}");
         }
     }
 
