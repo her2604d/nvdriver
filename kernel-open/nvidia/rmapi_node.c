@@ -5858,6 +5858,26 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
 }
 
+/* Asks the worker for one service pass on `gpu_id` without queueing a fault: a completed GR
+ * reset that lifts a fence woken from the runtime kthread has no fault record of its own. */
+void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id)
+{
+    unsigned long flags;
+    struct nv_rs_pgraph_rc_gpu_queue *q;
+
+    if (!gpu_id)
+        return;
+    spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+    if (!nv_rs_pgraph_rc_stopping) {
+        q = nv_rs_pgraph_rc_find_or_alloc_gpu_locked(gpu_id);
+        if (q) {
+            q->poll_retry_needed = true;
+            queue_work(system_unbound_wq, &nv_rs_pgraph_rc_work);
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+}
+
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
 {
     (void)work;

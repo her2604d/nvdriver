@@ -2717,6 +2717,7 @@ pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) 
 fn park_legacy_runtime(
     pci: *mut core::ffi::c_void,
     mut clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
+    gr_reset: Option<&crate::gp107_firmware::GrReset<'_>>,
 ) -> bool {
     unsafe extern "C" {
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
@@ -2737,7 +2738,16 @@ fn park_legacy_runtime(
         }
         loop {
             match nv_rs_runtime_park_wait(pci) {
-                1 => nv_rs_runtime_gr_reset_complete(pci, -95),
+                1 => {
+                    // The GP107 signed runtime resets GR itself (`GrReset`); without it the
+                    // RC path falls back.
+                    let rc = match gr_reset {
+                        Some(reset) => reset.run(clock.as_deref_mut()),
+                        None => -95,
+                    };
+                    nv_rs_runtime_gr_reset_complete(pci, rc);
+                    crate::rmapi_engine::notify_gr_reset_complete(pci);
+                }
                 2 => {
                     if nv_rs_rmapi_node_trylock() != 0 {
                         crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
@@ -2790,6 +2800,8 @@ fn serve_gp107_runtime(
     resources: &crate::gp107_firmware::Gp107RuntimeResources,
     golden: Option<crate::gp107_firmware::ImageBuffer>,
     clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
+    handback: Option<&crate::gp107_firmware::ApertureHandback>,
+    gr: Option<(&GpuLease, &crate::gp107_gr::NonContextInit)>,
 ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
     use crate::gp107_firmware::Gp107RuntimeError;
 
@@ -2816,7 +2828,10 @@ fn serve_gp107_runtime(
         if gp102 {
             crate::gp102_events::start(pci);
         }
-        let stopped = park_legacy_runtime(pci, clock);
+        let gr_reset = gr.map(|(lease, init)| {
+            crate::gp107_firmware::GrReset::new(lease, init, *resources, handback)
+        });
+        let stopped = park_legacy_runtime(pci, clock, gr_reset.as_ref());
         if gp102 {
             crate::gp102_events::stop(pci);
         }
@@ -2878,8 +2893,17 @@ fn try_gp107_runtime_clock(
         fb_bytes,
         graphics,
         &board,
-        |resources, golden, clock| {
-            serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, Some(clock))
+        |resources, golden, clock, handback| {
+            serve_gp107_runtime(
+                pci,
+                profile,
+                fb_bytes,
+                resources,
+                golden,
+                Some(clock),
+                Some(handback),
+                Some((lease, graphics)),
+            )
         },
     );
     note_gp107_retirement(pci);
@@ -3002,9 +3026,24 @@ fn try_gp107_signed_runtime(
         Err(error) => return Err(error),
     };
     note_gp107_firmware(pci, &firmware)?;
-    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
-        serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, None)
-    });
+    let result = firmware.run_runtime(
+        lease,
+        shadow,
+        fb_bytes,
+        &graphics,
+        |resources, golden, handback| {
+            serve_gp107_runtime(
+                pci,
+                profile,
+                fb_bytes,
+                resources,
+                golden,
+                None,
+                Some(handback),
+                Some((lease, &graphics)),
+            )
+        },
+    );
     note_gp107_retirement(pci);
     result.map(|()| true)
 }
@@ -3290,7 +3329,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-            park_legacy_runtime(pci, None);
+            park_legacy_runtime(pci, None, None);
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() || saved_xp_link(pcie_slot).is_some() {
                 match lease.lock_register_io() {
