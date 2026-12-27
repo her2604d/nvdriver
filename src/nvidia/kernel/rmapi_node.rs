@@ -2520,6 +2520,18 @@ pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
     }
 }
 
+/// Exported entry point for the deferred RC worker's retry poll (`queue_pascal_mmu_faults`
+/// leaves a unit pending while the ring is full; the C worker calls this under the node lock).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
+    // SAFETY: the caller holds `nv_rs_rmapi_lock`, forwarded unchanged to the engine service.
+    unsafe { service_gpu_interrupts(gpu_id) }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn legacy_bar1_retained(pci: *mut core::ffi::c_void) -> bool {
     unsafe extern "C" {

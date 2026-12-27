@@ -73,6 +73,15 @@ void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transition
 void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw);
 void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
+#ifndef NV_RS_PCI_TEST_EDU
+/* Deferred Pascal/Maxwell MMU-fault RC queue (RM API C node). The engine reserves a slot
+ * under the node lock and schedules the record; the worker takes nv_rs_rmapi_lock itself
+ * and calls the Rust nv_rs_rmapi_rc_recover_fault. */
+u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry);
+void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
+                                          u32 ex_mask, u32 detail, u32 warp_esr,
+                                          u64 reservation_epoch);
+#endif
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);

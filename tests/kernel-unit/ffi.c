@@ -53,3 +53,38 @@ void nv_rs_gpu_registry_unlock(size_t flags)
 {
     (void)flags;
 }
+
+/* Host stubs for the kernel paths exercised by the RM API engine register tests. */
+void nv_rs_uvm_kvfree(void *ptr)
+{
+    (void)ptr;
+}
+
+void *nv_rs_uvm_kvzalloc(size_t size)
+{
+    (void)size;
+    return NULL;
+}
+
+void nv_rs_rmapi_kvfree(void *ptr)
+{
+    (void)ptr;
+}
+
+void *nv_rs_rmapi_kvzalloc(size_t size)
+{
+    (void)size;
+    return NULL;
+}
+
+uint32_t nv_rs_gp10x_mclk_p0(void)
+{
+    return 0;
+}
+
+size_t nv_rs_gp10x_mclk_p0_map_copy(uint8_t *out, size_t cap)
+{
+    (void)out;
+    (void)cap;
+    return 0;
+}
