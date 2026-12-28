@@ -2790,19 +2790,17 @@ impl VprIdentity {
     }
 
     fn matches_slot(self, slot: &RetainedVprSlot) -> bool {
-        if self.boot0 != slot.boot0 || !self.has_identity() {
-            return false;
+        self.compare_slot(slot) == Some(true)
+    }
+
+    fn compare_slot(self, slot: &RetainedVprSlot) -> Option<bool> {
+        if self.boot0 != slot.boot0 {
+            return Some(false);
         }
-        if slot.silicon_uuid != [0u8; 16] {
-            // Prefer the 128-bit fuse UUID whenever both records carry it.
-            if self.silicon_uuid != [0u8; 16] {
-                return self.silicon_uuid == slot.silicon_uuid;
-            }
-            return self.dsn != 0 && slot.dsn == self.dsn;
+        if self.silicon_uuid != [0; 16] && slot.silicon_uuid != [0; 16] {
+            return Some(self.silicon_uuid == slot.silicon_uuid);
         }
-        // A record reserved while the fuse UUID was unreadable can still be
-        // claimed through its verified nonzero DSN once UUID reads recover.
-        self.dsn != 0 && slot.dsn == self.dsn
+        (self.dsn != 0 && slot.dsn != 0).then_some(self.dsn == slot.dsn)
     }
 }
 
@@ -3013,20 +3011,23 @@ unsafe fn claim_waiting_vpr_recovery_on_probe(storage: *mut KernelGpu) {
                 && slot.owner_gen < owner_gen
                 && id.matches_slot(slot)
         }) {
-            slot.reserved = true;
-            slot.owner_gen = owner_gen;
-            if id.silicon_uuid != [0u8; 16] {
-                slot.silicon_uuid = id.silicon_uuid;
-            }
-            if id.dsn != 0 {
-                slot.dsn = id.dsn;
-            }
-            let raw =
-                u64::from(slot.engine_base) | (u64::from(slot.engine_reset) << 32);
-            (*storage).vpr_recovery.store(raw, Ordering::Release);
-            (*storage).vpr_slot_owned.set(true);
+            publish_vpr_claim(&*storage, slot, id);
         }
     }
+}
+
+fn publish_vpr_claim(storage: &KernelGpu, slot: &mut RetainedVprSlot, id: VprIdentity) {
+    slot.reserved = true;
+    slot.owner_gen = storage.vpr_owner_gen;
+    if id.silicon_uuid != [0u8; 16] {
+        slot.silicon_uuid = id.silicon_uuid;
+    }
+    if id.dsn != 0 {
+        slot.dsn = id.dsn;
+    }
+    let raw = u64::from(slot.engine_base) | (u64::from(slot.engine_reset) << 32);
+    storage.vpr_recovery.store(raw, Ordering::Release);
+    storage.vpr_slot_owned.set(true);
 }
 
 /// Adopts a matching older waiting stop through the live fuse identity, so a GPU whose
@@ -3037,6 +3038,7 @@ unsafe fn claim_waiting_vpr_recovery_on_probe(storage: *mut KernelGpu) {
 /// # Safety
 /// `gpu` is a live `KernelGpu` whose serialized operation lock and live PCI access are held.
 unsafe fn adopt_waiting_vpr_recovery_for_open_live(gpu: *mut KernelGpu) -> Result<bool, i32> {
+    // SAFETY: the caller holds the live GPU operation lock and PCI access.
     unsafe {
         let owner_gen = (*gpu).vpr_owner_gen;
         if owner_gen == 0
@@ -3049,16 +3051,10 @@ unsafe fn adopt_waiting_vpr_recovery_for_open_live(gpu: *mut KernelGpu) -> Resul
         let _guard = VprRetentionGuard::lock();
         // SAFETY: `_guard` holds `RETAINED_VPR_LOCK`, so exclusive access is safe.
         let slots = &mut *RETAINED_VPR_RECOVERY.0.get();
-        if !id.has_identity() {
-            // Cannot verify ownership or non-ownership of an older record: do not
-            // let a clear-VPR open proceed past a possibly same-device stop.
-            if slots
-                .iter()
-                .any(|slot| slot.occupied && slot.owner_gen < owner_gen)
-            {
-                return Err(-95);
-            }
-            return Ok(false);
+        if slots.iter().any(|slot| {
+            slot.occupied && slot.owner_gen < owner_gen && id.compare_slot(slot).is_none()
+        }) {
+            return Err(-95);
         }
         if slots.iter().any(|slot| {
             slot.occupied
@@ -3076,17 +3072,7 @@ unsafe fn adopt_waiting_vpr_recovery_for_open_live(gpu: *mut KernelGpu) -> Resul
                 && !slot.reserved
                 && id.matches_slot(slot)
         }) {
-            slot.reserved = true;
-            slot.owner_gen = owner_gen;
-            if id.silicon_uuid != [0u8; 16] {
-                slot.silicon_uuid = id.silicon_uuid;
-            }
-            if id.dsn != 0 {
-                slot.dsn = id.dsn;
-            }
-            let raw = u64::from(slot.engine_base) | (u64::from(slot.engine_reset) << 32);
-            (*gpu).vpr_recovery.store(raw, Ordering::Release);
-            (*gpu).vpr_slot_owned.set(true);
+            publish_vpr_claim(&*gpu, slot, id);
             return Ok(true);
         }
         Ok(false)

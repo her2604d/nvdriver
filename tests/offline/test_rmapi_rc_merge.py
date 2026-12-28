@@ -80,13 +80,16 @@ int main(void)
     struct nv_rs_pgraph_rc_req pbdma = { .xid_code = 32, .ex_mask = 1, .detail = 1, .warp_esr = 0x20 };
     bad |= !merge(&pbdma, 32, 2, 2, 2);
     bad |= check("xid32 ORs every word", pbdma, 3, 3, 0x22);
+    struct nv_rs_pgraph_rc_req pbcrc = { .xid_code = 80, .ex_mask = 1, .detail = 1, .warp_esr = 0x20 };
+    bad |= !merge(&pbcrc, 80, 2, 2, 2);
+    bad |= check("xid80 ORs every word", pbcrc, 3, 3, 0x22);
     /* Another instance, runtime or Xid is another request. */
-    static const u32 xids[] = { 8, 13, 31, 32, 48 };
-    for (u32 i = 0; i < 5; i++) {
+    static const u32 xids[] = { 8, 13, 31, 32, 48, 80 };
+    for (u32 i = 0; i < 6; i++) {
         struct nv_rs_pgraph_rc_req one = { .runtime_gen = 1, .inst_ptr = 1, .xid_code = xids[i] };
         bad |= nv_rs_pgraph_rc_merge_slot(&one, 2, 1, xids[i], 1, 1, 1, 0);
         bad |= nv_rs_pgraph_rc_merge_slot(&one, 1, 2, xids[i], 1, 1, 1, 0);
-        for (u32 j = 0; j < 5; j++)
+        for (u32 j = 0; j < 6; j++)
             if (i != j)
                 bad |= merge(&one, xids[j], 1, 1, 1);
         bad |= one.xid_code != xids[i];

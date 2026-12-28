@@ -100,7 +100,7 @@ class DynBar1WriteCombined(unittest.TestCase):
             program = Path(directory) / "fixture"
             source = program.with_suffix(".c")
             source.write_text(FIXTURE.replace("@FUNCTIONS@", code))
-            subprocess.run([*cc_cmd(), "-std=c11", "-Wall", "-Wextra", "-Werror",
+            subprocess.run([*cc_cmd(), "-UNDEBUG", "-std=c11", "-Wall", "-Wextra", "-Werror",
                             "-fsanitize=address,undefined", source, "-o", program], check=True, timeout=60)
             run_probe(program, "rmapi_dyn_bar1_write_combined", timeout=60)
 

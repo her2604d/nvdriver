@@ -399,7 +399,7 @@ class Bar1:
         self.statuses = []
 
     def environment(self, record):
-        status, unused, unused = run("bar2", **V100)  # noqa: F821
+        status, _, _ = run("bar2", **V100)  # noqa: F821
         rows.pop()
         require(status == 0)
         if record:
@@ -607,7 +607,7 @@ def script(name, text, record=False):
             descriptor, flags, start, length, unused = mappings[numbers[0]]
             case.unmap_single(descriptor, start, length)
         elif key == "U":
-            descriptor, flags, unused, unused, area = mappings[numbers[0]]
+            descriptor, flags, _, _, area = mappings[numbers[0]]
             case.unmap_managed(descriptor, area)
         elif key == "b":
             case.userd_base(numbers[0], numbers[1])

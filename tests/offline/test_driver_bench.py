@@ -106,7 +106,7 @@ class DriverBenchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             paths = [Path(tmp) / f"{n}.json" for n in range(2)]
             for path, module, duration, reported_vram in zip(
-                    paths, ("nvidia", "nvidia_rs"), (10, 5), (vram, vram * 99 // 100)):
+                    paths, ("nvidia", "nvidia_rs"), (10, 5), (vram, vram * 99 // 100), strict=True):
                 report = capture(module, {"init_us": samples([duration] * 5)})
                 report["driver"].update(pci_device_id="10de:28ba", pci_bdf="0000:01:00.0",
                                         compute_capability=[8, 9], vram_bytes=reported_vram)

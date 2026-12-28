@@ -45,10 +45,18 @@ impl From<NvStatus> for Error {
     }
 }
 
+fn read_status<I: RegisterIo>(io: &mut I, offset: u32) -> Result<u32, NvStatus> {
+    let value = io.read32(offset)?;
+    if value == u32::MAX || value >> 20 == 0xbad {
+        return Err(NvStatus(0x40));
+    }
+    Ok(value)
+}
+
 /// gp102_fb_vpr_scrub_required (fb/gp102.c:35-41).
 pub fn scrub_required<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
     io.write32(VPR_INFO, 2)?;
-    Ok(io.read32(VPR_INFO)? & 0x10 != 0)
+    Ok(read_status(io, VPR_INFO)? & 0x10 != 0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +218,7 @@ impl<'a> Scrubber<'a> {
 }
 
 fn mask<I: RegisterIo>(io: &mut I, register: u32, bits: u32, value: u32) -> Result<(), NvStatus> {
-    let previous = io.read32(register)?;
+    let previous = read_status(io, register)?;
     io.write32(register, (previous & !bits) | (value & bits))
 }
 
@@ -242,7 +250,7 @@ fn disable<I: Io>(io: &mut I, engine: Engine, best_effort_falcon: bool) -> Resul
         io.write32(engine.base + 0x014, u32::MAX)?;
     }
     mask(io, PMC_ENABLE, engine.reset, 0)?;
-    if io.read32(PMC_ENABLE)? & engine.reset != 0 {
+    if read_status(io, PMC_ENABLE)? & engine.reset != 0 {
         return Err(Error::Timeout);
     }
     Ok(())
@@ -387,6 +395,7 @@ mod tests {
     /// when started, and VPR that the scrubber releases.
     struct Device {
         writes: Vec<(u32, u32)>,
+        fault_at: Option<usize>,
         pmc: u32,
         vpr_index: u32,
         locked: bool,
@@ -411,6 +420,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 writes: Vec::new(),
+                fault_at: None,
                 pmc: 0x4000_2121,
                 vpr_index: 0,
                 locked: true,
@@ -455,6 +465,9 @@ mod tests {
     impl RegisterIo for Device {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             self.access()?;
+            if self.fault_at == Some(self.accesses) {
+                return Ok(0xbad0_0000);
+            }
             if (self.fail_cleanup && self.started && offset == NVDEC + 0x048)
                 || (self.fail_pmc_cleanup && self.started && offset == PMC_ENABLE)
                 || (self.mailbox_read_fails
@@ -555,6 +568,22 @@ mod tests {
         assert_eq!(device.writes, [(VPR_INFO, 2)]);
         device.locked = false;
         assert_eq!(scrub_required(&mut device), Ok(false));
+    }
+
+    #[test]
+    fn pri_fault_cannot_confirm_vpr_clear_or_nvdec_reset() {
+        let mut device = Device::new();
+        device.fault_at = Some(2);
+        assert_eq!(scrub_required(&mut device), Err(NvStatus(0x40)));
+
+        let engine = Some(Engine {
+            base: NVDEC,
+            reset: 1 << 15,
+        });
+        let mut recovery = Recovery::from_pending(engine);
+        device.fault_at = Some(device.accesses + 6);
+        assert_eq!(recovery.recover(&mut device), Err(Error::Register(NvStatus(0x40))));
+        assert_eq!(recovery.pending_engine(), engine);
     }
 
     #[test]

@@ -1,10 +1,15 @@
 """Host C unit tests compiling clock_adapter.c and clock_store_adapter.c verbatim."""
 
-import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+_VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -284,7 +289,7 @@ class ClockAdapterTests(unittest.TestCase):
         header_dir = ROOT / "kernel-open/nvidia"
         clock_c = header_dir / "clock_adapter.c"
         store_c = header_dir / "clock_store_adapter.c"
-        cc = os.environ.get("CC", "cc")
+        cc = cc_cmd()
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
             inc = p / "include" / "linux"
@@ -307,7 +312,8 @@ class ClockAdapterTests(unittest.TestCase):
             exe = p / "test_clock_adapters"
             subprocess.run(
                 [
-                    cc,
+                    *cc,
+"-UNDEBUG",
                     "-std=c11",
                     "-O2",
                     "-UNDEBUG",

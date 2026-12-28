@@ -5,8 +5,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+
+_VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFETCH_SRC = ROOT / "tools/uvm_prefetch_advise_test.c"
@@ -90,12 +96,12 @@ class UvmExactDeviceTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.root = Path(cls.tmp.name)
-        cc = os.environ.get("CC", "cc")
+        cc = cc_cmd()
         cls.bins = {}
         for name, src in (("prefetch", PREFETCH_SRC), ("fault", FAULT_SRC)):
             out = cls.root / name
             subprocess.run(
-                [cc, "-O2", "-Wall", "-Wextra", "-Werror", str(src), "-ldl", "-o", str(out)],
+                [*cc, "-O2", "-Wall", "-Wextra", "-Werror", str(src), "-ldl", "-o", str(out)],
                 check=True,
                 timeout=COMPILE_TIMEOUT,
             )
@@ -106,7 +112,7 @@ class UvmExactDeviceTests(unittest.TestCase):
         cls.libdir.mkdir()
         subprocess.run(
             [
-                cc, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+                *cc, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
                 str(stub_src), "-o", str(cls.libdir / "libcuda.so.1"),
             ],
             check=True,

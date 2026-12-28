@@ -27,7 +27,7 @@
 //!
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
-use crate::fifo::{self, RamfcParameters, RamfcServices};
+use crate::fifo::{self, RamfcParameters};
 use crate::gpu::sm_errors::{self, SmError, SmErrorWords};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
@@ -1398,21 +1398,10 @@ pub fn zero_client_heap<A: RmAlloc>(
     }
     let mut from = heap.base;
     let queued = loop {
-        let gap = match memory.free_video_gap(gpu, heap, from) {
-            Ok(Some(gap)) => gap,
+        let run = match next_free_run(memory, gpu, heap, from) {
+            Ok(Some(run)) => run,
             Ok(None) => break true,
             Err(_) => break false,
-        };
-        // A frame a dynamic BAR1 translation still reaches is left for its own release.
-        let run = match memory.clip_pinned(gpu, gap) {
-            Some(run) => run,
-            None => match gap.last.checked_add(1) {
-                Some(next) if gap.last < heap.last => {
-                    from = next;
-                    continue;
-                }
-                _ => break true,
-            },
         };
         let len = run.last - run.base + 1;
         if !submit(run.base, len, &mut |base, len, seq| {
@@ -1430,6 +1419,26 @@ pub fn zero_client_heap<A: RmAlloc>(
     }
     memory.disarm_scrub(gpu);
     false
+}
+
+/// The first free run of `heap` at or above `from`. A frame a dynamic BAR1 translation still reaches is not free: it is
+/// left for its own release.
+fn next_free_run<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    gpu: u32,
+    heap: memory::VideoRegion,
+    mut from: u64,
+) -> Result<Option<memory::Extent>, NvStatus> {
+    while let Some(gap) = memory.free_video_gap(gpu, heap, from)? {
+        if let Some(run) = memory.clip_pinned(gpu, gap) {
+            return Ok(Some(run));
+        }
+        match gap.last.checked_add(1) {
+            Some(next) if gap.last < heap.last => from = next,
+            _ => break,
+        }
+    }
+    Ok(None)
 }
 
 /// What [`settle_scrub_fault`] did with a stopped scrubber.
@@ -2089,6 +2098,15 @@ pub struct Notifier {
     pub base: u64,
 }
 
+/// Per-notifier results at the time the retirement drain returns.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct XidDelivery {
+    pub written: u32,
+    pub pending: u32,
+    pub failed: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct XidNotification {
     time: [u32; 2],
@@ -2460,22 +2478,6 @@ fn quad(params: &[u8], offset: usize) -> u64 {
 }
 fn put(params: &mut [u8], offset: usize, value: u32) {
     crate::le::idx::put_u32(params, offset, value);
-}
-
-/// The RAMFC services of `fifo::initialize_ramfc` for a channel that is being built: the
-/// timeslice registration and the copy-engine runlist lookup belong to the provider's
-/// schedule path, and the flush follows the write of the words.
-struct ImageOnly;
-impl RamfcServices for ImageOnly {
-    fn register_timeslice(&mut self) -> Result<NvStatus, NvStatus> {
-        Ok(status::OK)
-    }
-    fn resolve_copy_engine_runlist(&mut self) -> Result<NvStatus, NvStatus> {
-        Ok(status::OK)
-    }
-    fn flush_system_memory(&mut self, _: &[u8]) -> Result<NvStatus, NvStatus> {
-        Ok(status::OK)
-    }
 }
 
 /// A group request after the resource server.
@@ -5737,12 +5739,14 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    fn fault_rc_matches(c: &Channel, gpu: u32, instance: u64, xid: u32) -> bool {
+        Self::is_live_rc_channel(c, gpu, instance) && c.fault_rc_queued == Some(xid)
+    }
+
     /// Clears `fault_rc_queued` on the live channel matching `(gpu, instance_address, xid)`.
     pub fn clear_fault_rc_queued(&mut self, gpu: u32, instance_address: u64, xid: u32) -> bool {
         let mut live = self.channels.iter_mut().flatten();
-        let Some(ch) = live.find(|c| {
-            Self::is_live_rc_channel(c, gpu, instance_address) && c.fault_rc_queued == Some(xid)
-        }) else {
+        let Some(ch) = live.find(|c| Self::fault_rc_matches(c, gpu, instance_address, xid)) else {
             return false;
         };
         ch.fault_rc_queued = None;
@@ -6007,31 +6011,72 @@ impl<A: RmAlloc> Table<A> {
         }
         self.keep_sm_errors(engine, gpu, instance_address);
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
+        let mut delivery = XidDelivery::default();
+        self.notify_rc_group(
+            engine,
+            os,
+            gpu,
+            (client, group_handle),
+            (xid_code, engine_type, Some(fault_chid)),
+            &mut delivery,
+        );
+        Some((fault_chid, group_id, runlist, delivery.written))
+    }
+
+    /// Attempts queued notifications before runtime invalidation, consuming each queue marker.
+    /// Pending counts sysmem writes handed to the DMA-unmap retry worker.
+    pub fn notify_retiring_fault_groups(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        xid: u32,
+    ) -> XidDelivery {
+        let mut delivery = XidDelivery::default();
+        for idx in 0..self.channels.len() {
+            if let Some(ch) = self.channels[idx].as_mut()
+                && Self::fault_rc_matches(ch, gpu, ch.instance.address, xid)
+            {
+                let group = (ch.client, ch.group);
+                ch.fault_rc_queued = None;
+                self.notify_rc_group(engine, os, gpu, group, (xid, 1, None), &mut delivery);
+            }
+        }
+        delivery
+    }
+
+    fn notify_rc_group(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        (client, group_handle): (u32, u32),
+        (xid_code, engine_type, fault_chid): (u32, u16, Option<u32>),
+        delivery: &mut XidDelivery,
+    ) {
         let xid = XidNotification {
             time: engine.timestamp(gpu),
             code: xid_code,
             engine_type,
         };
-        let mut notified = 0u32;
         let stop_confirmed = self
             .group(client, group_handle)
-            .is_some_and(|group| !self.recovery_unconfirmed(&group));
+            .is_some_and(|group| fault_chid.is_some() && !self.recovery_unconfirmed(&group));
         for ch in self.channels.iter_mut().flatten() {
             if ch.retire_pending || ch.client != client || ch.group != group_handle {
                 continue;
             }
             ch.stop_confirmed |= stop_confirmed;
             ch.stopped_by_mmu_fault |= stop_confirmed
-                && ch.id == fault_chid
+                && Some(ch.id) == fault_chid
                 && xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
             let Some(notifier) = ch.notifier else {
                 continue;
             };
-            if NOTIFICATION_BYTES > notifier.size {
-                continue;
-            }
-            if let Some(address) = notifier.video {
-                if engine.video_notify_begin(gpu, address, notifier.size) == status::OK {
+            let st = if NOTIFICATION_BYTES > notifier.size {
+                status::INVALID_LIMIT
+            } else if let Some(address) = notifier.video {
+                let ok = if engine.video_notify_begin(gpu, address, notifier.size) == status::OK {
                     let ok = xid.writes().into_iter().all(|(offset, value, bytes)| {
                         engine.video_notify_write(
                             gpu,
@@ -6041,19 +6086,28 @@ impl<A: RmAlloc> Table<A> {
                         ) == status::OK
                     });
                     engine.video_notify_end(gpu, address);
-                    if ok {
-                        notified = notified.saturating_add(1);
-                    }
+                    ok
+                } else {
+                    false
+                };
+                // No video mapping survives retirement for the sysmem retry worker.
+                if ok {
+                    status::OK
+                } else {
+                    status::INVALID_STATE
                 }
             } else {
                 let st = xid.write(os, gpu, notifier);
                 ch.pending_xid = (st == status::BUSY_RETRY).then_some(xid);
-                if st == status::OK {
-                    notified = notified.saturating_add(1);
-                }
-            }
+                st
+            };
+            let count = match st {
+                status::OK => &mut delivery.written,
+                status::BUSY_RETRY => &mut delivery.pending,
+                _ => &mut delivery.failed,
+            };
+            *count = count.saturating_add(1);
         }
-        Some((fault_chid, group_id, runlist, notified))
     }
 
     pub fn retry_xid_notifications(&mut self, os: &mut dyn OsMemory) {
@@ -7252,14 +7306,10 @@ struct Physical<'a> {
 }
 
 /// The RAMFC of a new channel as the write sequence of `_nv028300rm`; the values are
-/// those of `fifo::initialize_ramfc`.
+/// those of `fifo::ramfc_words` / `fifo::initialize_ramfc`.
 #[inline(never)]
 fn ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {
-    let mut memory = [0u8; image::RAMFC_IMAGE_BYTES];
-    if fifo::initialize_ramfc(&mut memory, *parameters, &mut ImageOnly).is_err() {
-        return status::INVALID_ARGUMENT;
-    }
-    image::ramfc_words(&memory, parameters, sink)
+    image::ramfc_from_parameters(parameters, sink)
 }
 
 impl<A: RmAlloc> RunlistOwner for Table<A> {
@@ -7598,6 +7648,8 @@ mod unit_tests {
 
     struct ScheduleRetryEngine {
         fail_submit: Option<NvStatus>,
+        video_statuses: [NvStatus; 2],
+        video_ends: u32,
         fail_enable_channel: Option<u32>,
         fail_disable_channel: Option<u32>,
         enables_owed: u32,
@@ -7617,6 +7669,8 @@ mod unit_tests {
         fn new(fail_submit: Option<NvStatus>) -> Self {
             Self {
                 fail_submit,
+                video_statuses: [status::NOT_SUPPORTED; 2],
+                video_ends: 0,
                 fail_enable_channel: None,
                 fail_disable_channel: None,
                 enables_owed: 0,
@@ -7657,6 +7711,15 @@ mod unit_tests {
         }
         fn timestamp(&mut self, _: u32) -> [u32; 2] {
             [0, 0]
+        }
+        fn video_notify_begin(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            self.video_statuses[0]
+        }
+        fn video_notify_write(&mut self, _: u32, _: u64, _: u64, _: &[u8]) -> NvStatus {
+            self.video_statuses[1]
+        }
+        fn video_notify_end(&mut self, _: u32, _: u64) {
+            self.video_ends += 1;
         }
         fn dummy_page(&mut self, _: u32) -> Option<u64> {
             Some(0x1000)
@@ -7880,35 +7943,90 @@ mod unit_tests {
 
     #[test]
     fn rc_retry_delivers_the_pending_xid_after_dma_unmap() {
-        let (client, group, handle) = (1, 2, 3);
-        let mut table = Table::new();
-        seed_group_and_channel(&mut table, client, group, handle);
-        let mut os = crate::rmapi::channel_tests::TestOs::default();
-        let pages = os.alloc_pages(0, 1, 0x1000, false, 0, -1).unwrap();
-        table.channel_mut(client, handle).unwrap().notifier = Some(Notifier {
-            memory: 4,
-            pages,
-            video: None,
-            size: NOTIFICATION_BYTES,
-            kernel_mapped: false,
-            base: 0,
-        });
-        let mut engine = ScheduleRetryEngine::new(None);
-        os.busy_write = true;
-        assert_eq!(
-            table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1),
-            Some((2, 1, 0, 0))
-        );
-        table.retry_xid_notifications(&mut os);
-        assert!(table.channel(client, handle).unwrap().pending_xid.is_some());
-        assert!(os.stored.is_empty());
+        for xid in [31u32, 62] {
+            let (client, group, handle) = (1, 2, 3);
+            let mut table = Table::new();
+            seed_group_and_channel(&mut table, client, group, handle);
+            let mut os = crate::rmapi::channel_tests::TestOs::default();
+            let pages = os.alloc_pages(0, 1, 0x1000, false, 0, -1).unwrap();
+            table.channel_mut(client, handle).unwrap().notifier = Some(Notifier {
+                memory: 4,
+                pages,
+                video: None,
+                size: NOTIFICATION_BYTES,
+                kernel_mapped: false,
+                base: 0,
+            });
+            let mut engine = ScheduleRetryEngine::new(None);
+            os.busy_write = true;
+            if xid == 62 {
+                table.channel_mut(client, handle).unwrap().fault_rc_queued = Some(xid);
+                let out = table.notify_retiring_fault_groups(&mut engine, &mut os, 0, xid);
+                assert_eq!((out.written, out.pending, out.failed), (0, 1, 0));
+                assert!(!table.stop_confirmed(0, 0x4000));
+                assert!(table
+                    .channel(client, handle)
+                    .unwrap()
+                    .fault_rc_queued
+                    .is_none());
+            } else {
+                assert_eq!(
+                    table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1),
+                    Some((2, 1, 0, 0))
+                );
+                assert!(table.stopped_by_mmu_fault(0, 0x4000));
+            }
+            table.retry_xid_notifications(&mut os);
+            assert!(table.channel(client, handle).unwrap().pending_xid.is_some());
+            assert!(os.stored.is_empty());
 
-        os.busy_write = false;
-        table.retry_xid_notifications(&mut os);
-        assert!(table.channel(client, handle).unwrap().pending_xid.is_none());
-        assert_eq!(os.stored[&(pages, 8)], 31u32.to_le_bytes());
-        assert_eq!(os.stored[&(pages, 12)], 1u16.to_le_bytes());
-        assert_eq!(os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
+            os.busy_write = false;
+            table.retry_xid_notifications(&mut os);
+            assert!(table.channel(client, handle).unwrap().pending_xid.is_none());
+            assert_eq!(os.stored[&(pages, 8)], xid.to_le_bytes());
+            assert_eq!(os.stored[&(pages, 12)], 1u16.to_le_bytes());
+            assert_eq!(os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
+            os.stored.clear();
+            assert_eq!(
+                table.notify_retiring_fault_groups(&mut engine, &mut os, 0, 62),
+                XidDelivery::default()
+            );
+            assert!(os.stored.is_empty());
+
+            let sibling = table.channel(client, handle).unwrap();
+            let slot = table.channels.alloc_slot().unwrap();
+            table.channels[slot] = Some(Channel {
+                handle: 6,
+                ..sibling
+            });
+            let (ok, err) = (status::OK, status::INVALID_STATE);
+            for (video, statuses, written, ended) in [
+                (None, [err, err], 0, 0),
+                (Some(0x4000), [err, ok], 1, 0),
+                (Some(0x4000), [ok, err], 1, 1),
+                (Some(0x4000), [ok, ok], 2, 1),
+            ] {
+                let ch = table.channel_mut(client, handle).unwrap();
+                ch.notifier.as_mut().unwrap().video = video;
+                ch.fault_rc_queued = Some(62);
+                engine.video_statuses = statuses;
+                engine.video_ends = 0;
+                os.write_error = video.is_none().then_some(err);
+                let out = table.notify_retiring_fault_groups(&mut engine, &mut os, 0, 62);
+                assert_eq!(
+                    (out.written, out.pending, out.failed),
+                    (written, 0, 2 - written)
+                );
+                assert_eq!(engine.video_ends, ended);
+                assert!(table.channel(client, handle).unwrap().pending_xid.is_none());
+                table.retry_xid_notifications(&mut os);
+                assert_eq!(os.stored.contains_key(&(pages, 8)), video.is_some());
+                os.stored.clear();
+                let second = table.notify_retiring_fault_groups(&mut engine, &mut os, 0, 62);
+                assert_eq!(second, XidDelivery::default());
+                assert!(os.stored.is_empty());
+            }
+        }
     }
 
     #[test]

@@ -153,6 +153,7 @@ impl MapperFixture {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            made: None,
         };
         assert_eq!(self.node.classes.record_dma_map(record), Ok(None));
         record
@@ -300,14 +301,25 @@ fn mem_mapper_unmap_rejects_live_rmapi_dma_overlap_and_allows_sparse_mapper_rang
     let adjacent = VA + SPAN;
     let pin = f.admit(f.client, DMA, adjacent, PHYS).unwrap();
     assert_eq!(
-        f.node.complete_mem_mapper_dma_map(&mut f.os, &mut f.engine, pin, true, Ok(())),
+        f.node
+            .complete_mem_mapper_dma_map(&mut f.os, &mut f.engine, pin, true, Ok(())),
         Ok(true)
     );
     assert_eq!(
-        f.node.check_mem_mapper_dma_ownership(f.client, DMA, GPU, PDB, SPACE, adjacent..adjacent + SPAN),
+        f.node.check_mem_mapper_dma_ownership(
+            f.client,
+            DMA,
+            GPU,
+            PDB,
+            SPACE,
+            adjacent..adjacent + SPAN
+        ),
         Ok(())
     );
-    assert_eq!(f.node.classes.find_dma_map(f.client, DMA, PHYS, VA), Some(record));
+    assert_eq!(
+        f.node.classes.find_dma_map(f.client, DMA, PHYS, VA),
+        Some(record)
+    );
     assert_eq!(f.node.classes.memory.export_pin_count(), 1);
 }
 
@@ -419,10 +431,14 @@ fn mem_mapper_sync_timeout_aborts_fifo_and_transfers_unconfirmed_rollback_pin() 
         let mut pool = [MemMapperNode::EMPTY; 2];
         let mut pending = MemMapperPoolState::default();
         for op_type in [1, 4] {
-            assert!(queue.push(&mut pool, &mut pending, MemMapperNode {
-                op_type,
-                ..MemMapperNode::EMPTY
-            }));
+            assert!(queue.push(
+                &mut pool,
+                &mut pending,
+                MemMapperNode {
+                    op_type,
+                    ..MemMapperNode::EMPTY
+                }
+            ));
         }
         f.engine.fail_unmap = true;
         f.free(f.device, PHYS);
@@ -441,7 +457,10 @@ fn mem_mapper_sync_timeout_aborts_fifo_and_transfers_unconfirmed_rollback_pin() 
         assert_eq!(queue.failed_status, status::TIMEOUT.0);
         assert!(queue.peek(&pool).is_none());
         assert_eq!(pending.pending, 0);
-        assert_eq!(f.node.classes.memory.export_pin_count(), usize::from(!rollback_confirmed));
+        assert_eq!(
+            f.node.classes.memory.export_pin_count(),
+            usize::from(!rollback_confirmed)
+        );
         assert_eq!(f.os.freed_pages.contains(&pages), rollback_confirmed);
         assert!(f.engine.unmap_space_ids.is_empty());
 

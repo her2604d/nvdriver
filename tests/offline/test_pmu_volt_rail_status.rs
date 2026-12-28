@@ -24,6 +24,7 @@ use pmu_volt::{
     SS_OFF_VOLT_RAIL_GET_STATUS as BASE, SS_SIZE_VOLT_RAIL_GET_STATUS as SIZE,
     VOLT_RAIL_STATUS_ENTRY_BYTES as ENTRY, VOLT_RAIL_STATUS_HDR_BYTES as HDR,
 };
+use rmapi_node::live_fan;
 use std::collections::BTreeMap;
 
 mod clock {
@@ -56,11 +57,15 @@ struct State {
     power_req_buf: RefCell<Vec<u8>>,
     pmu_vbios: RefCell<Option<PmuVbios>>,
     vbios_volt_bounds: RefCell<Option<(u32, u32)>>,
+    vbios_standard_pwm: RefCell<bool>,
     fan_channel_row: RefCell<Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>>,
     fan: RefCell<Option<FanSession>>,
     therm_loaded: RefCell<bool>,
     volt_groups_loaded: RefCell<Option<bool>>,
+    volt_standard_loaded: RefCell<bool>,
     clk_groups_loaded: RefCell<bool>,
+    perf_loaded: RefCell<bool>,
+    clock_notice: RefCell<Option<ClockNotice>>,
     kernel_state: RefCell<u32>,
     events: RefCell<pmu_events::Tally>,
     deferred: RefCell<u32>,
@@ -157,8 +162,11 @@ struct Reg {
     pwm0: Cell<u32>,
     pwm1: Cell<u32>,
     pwm_reads: Vec<u32>,
+    pending_pwm_reads: usize,
+    pwm_writes: usize,
     fail_read: Option<u32>,
-    half_fault: bool,
+    gpc_read_fault: Option<(u16, u8)>,
+    pwm_writes_at_gpc_fault: usize,
     temp_reads: usize,
     icd_sel: Cell<u32>,
     icd_writes: RefCell<Vec<u32>>,
@@ -176,9 +184,14 @@ struct Reg {
 
 impl RegisterIo for Reg {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        if offset == GPC_REQUEST && self.half_fault && self.gpc_ndiv() == 174 {
-            self.half_fault = false;
-            return Ok(0xbad0_0001);
+        if offset == GPC_REQUEST {
+            if let Some((ndiv, reads)) = self.gpc_read_fault.filter(|&(ndiv, _)| self.gpc_ndiv() == ndiv) {
+                self.gpc_read_fault = (reads > 1).then_some((ndiv, reads - 1));
+                if reads == 1 {
+                    self.pwm_writes_at_gpc_fault = self.pwm_writes;
+                    return Ok(0xbad0_0001);
+                }
+            }
         }
         self.temp_reads += usize::from(offset == gv100_p0_boost::THERM_TEMP_C);
         if self.clocks.contains_key(&offset) || matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
@@ -207,7 +220,9 @@ impl RegisterIo for Reg {
             self.gpc_writes.push(((value >> 4) as u16 & 0x1ff, self.rail_uv()));
         }
         // Only the PMU moves the rail: a direct write to its PWM is lost.
-        if !matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
+        if matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
+            self.pwm_writes += 1;
+        } else {
             assert!(self.clocks.insert(offset, value).is_some(), "unexpected register write {offset:#x}");
         }
         Ok(())
@@ -222,8 +237,11 @@ impl Default for Reg {
             pwm0: Cell::new(0x00a0),
             pwm1: Cell::new(0x0043),
             pwm_reads: Vec::new(),
+            pending_pwm_reads: 0,
+            pwm_writes: 0,
             fail_read: None,
-            half_fault: false,
+            gpc_read_fault: None,
+            pwm_writes_at_gpc_fault: 0,
             temp_reads: 0,
             icd_sel: Cell::new(0),
             icd_writes: RefCell::new(Vec::new()),
@@ -319,6 +337,10 @@ impl Reg {
             },
             fan_cooler::NV_PGC6_SCI_FAN_CFG0 => self.fan_source,
             VID0_PWM_0 => self.pwm0.get(),
+            VID0_PWM_1 if self.pending_pwm_reads != 0 => {
+                self.pending_pwm_reads -= 1;
+                self.pwm1.get() | gv100_p0_boost::VID_PWM_TRIGGER
+            }
             VID0_PWM_1 => self.pwm1.get(),
             0x0008_8000 => (0x1dba << 16) | 0x10de,
             other if self.clocks.contains_key(&other) => self.clocks[&other],
@@ -592,6 +614,36 @@ mod rmapi_node {
         if !valid || failed { return None; }
         policy.memory_power_policy()
     }
+    /// The fan facts of the RM node: what the worker published, in its order.
+    pub mod live_fan {
+        use super::super::*;
+        use fan_cooler::{LiveFanCoolerIdentity, LivePmuFanStatus};
+        thread_local! {
+            /// `None` while the runtime is not active.
+            pub static GENERATION: Cell<Option<u32>> = const { Cell::new(Some(7)) };
+            pub static SAMPLE: Cell<Option<(Option<u32>, Result<LivePmuFanStatus, NvStatus>)>> = const { Cell::new(None) };
+            pub static COOLER: Cell<Option<LiveFanCoolerIdentity>> = const { Cell::new(None) };
+        }
+        pub fn live_fan_generation(_: u32) -> Option<u32> {
+            GENERATION.get()
+        }
+        pub fn publish_live_fan_status(
+            _: u32,
+            generation: u32,
+            pwm: Option<u32>,
+            status: Result<LivePmuFanStatus, NvStatus>,
+        ) -> bool {
+            assert_eq!(Some(generation), GENERATION.get());
+            assert!(COOLER.get().is_none() || SAMPLE.get().is_some(), "the status comes first");
+            SAMPLE.set(Some((pwm, status)));
+            true
+        }
+        pub fn publish_live_fan_info(_: u32, generation: u32, cooler: Option<LiveFanCoolerIdentity>) -> bool {
+            assert_eq!(Some(generation), GENERATION.get());
+            COOLER.set(cooler);
+            true
+        }
+    }
     pub fn gpu_locked_gpc_clocks(_: u32) -> (GpcClockLock, u32) {
         ASKED.get().lock
     }
@@ -731,6 +783,7 @@ enum ClaimLoss {
 
 struct Post {
     seq: u8,
+    element: u32,
     command: [u8; 4],
     heap_bytes: u16,
 }
@@ -773,6 +826,7 @@ struct PmuIo<'a, 'b> {
     perf_mode: Option<([u8; 2], Mode)>,
     interrupt_passes: usize,
     pwm_on_message: Option<(u32, u32)>,
+    pwm_period_on_volt_load: Option<u32>,
     auto_replied: usize,
     set_rpcs: Vec<u32>,
     set_fault: Option<(u32, SetFault)>,
@@ -791,6 +845,7 @@ struct PmuIo<'a, 'b> {
     fail_on_func: Option<u8>,
     fw_on_func: Option<(u8, u8)>,
     cmd_mode: Option<([u8; 4], usize, Mode)>,
+    bad_vf_curve: bool,
     number: u16,
     /// The channel whose copy-out record cannot be read.
     copy_out_read_fails: Option<u8>,
@@ -869,6 +924,8 @@ impl<'a, 'b> PmuIo<'a, 'b> {
         command_bytes: u16,
     ) -> Self {
         state.vbios_volt_bounds.replace(Some((pmu_volt::MIN_SAFE_VOLT_UV, pmu_volt::MAX_SAFE_VOLT_UV)));
+        state.vbios_standard_pwm.replace(true);
+        state.volt_standard_loaded.replace(true);
         let mut io = Self {
             state,
             parts: Parts { notes: Notes },
@@ -901,6 +958,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             perf_mode: None,
             interrupt_passes: 0,
             pwm_on_message: None,
+            pwm_period_on_volt_load: None,
             auto_replied: 0,
             set_rpcs: Vec::new(),
             set_fault: None,
@@ -917,6 +975,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             fail_on_func: None,
             fw_on_func: None,
             cmd_mode: None,
+            bad_vf_curve: false,
             number: 1,
             copy_out_read_fails: None,
             copy_out_power: Vec::new(),
@@ -1152,6 +1211,7 @@ impl Io for PmuIo<'_, '_> {
             let seq = self.surface[start as usize + 0xb];
             self.posts.push(Post {
                 seq,
+                element: start,
                 command: [
                     self.surface[req + 1],
                     func,
@@ -1250,8 +1310,7 @@ impl Io for PmuIo<'_, '_> {
             clock::NS.set(at_ns);
         }
         self.auto_replied = self.posts.len();
-        let idx = (self.regs[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
-        let at = (LPQ_OFFSET + idx * COMMAND_ELEMENT + REQUEST_OFFSET) as usize;
+        let at = (self.posts.last().unwrap().element + REQUEST_OFFSET) as usize;
         let func = self.surface[at + 2];
         let copy_out = self.surface[at + 0x11];
         if copy_out == 1 && self.surface[at + 0x10] == gv100_pmu_tables::COPY_OUT.class {
@@ -1266,6 +1325,20 @@ impl Io for PmuIo<'_, '_> {
             self.surface[row] = 7;
             self.surface[row + 0x10..][..4].copy_from_slice(&1949u32.to_le_bytes());
         }
+        if self.surface[at + 1] == 0x0d && func == 0 && copy_out == 1 && self.surface[at + 0x10] == 5 {
+            use nv_rs_core::gpu::pmu_clk_vf_status as vf;
+            let base = vf::CLK_VF_POINT_STATUS_OFFSET;
+            assert_eq!((self.surface[base], self.surface[base + 2]), (5, 5), "VF status header not staged");
+            let gpc = (0..128u32).map(|i| (405 + 15 * i.saturating_sub(1), (450_000 + 6250 * i).max(650_000)));
+            let fixed = [(877, 693_750), (810, 650_000), (1080, 693_750), (1325, 768_750)];
+            for (slot, (freq, volt)) in gpc.chain(fixed).enumerate() {
+                let s = base + vf::HEADER_BYTES + slot * vf::ENTRY_STRIDE;
+                self.surface[s] = if slot < 128 { 3 } else { 2 };
+                let f = if self.bad_vf_curve && slot == 1 { 0 } else { freq };
+                self.surface[s + 0x0c..][..4].copy_from_slice(&f.to_le_bytes());
+                self.surface[s + 0x10..][..4].copy_from_slice(&volt.to_le_bytes());
+            }
+        }
         self.surface[at + 5] = if let Some((target_func, fw)) = self.fw_on_func {
             if func == target_func { fw } else { 0 }
         } else if let Mode::Fw(fw) | Mode::Unclean(_, _, fw) = self.posted_reply_mode() {
@@ -1278,6 +1351,12 @@ impl Io for PmuIo<'_, '_> {
         {
             self.surface[at + 0x10] = err_code;
             self.surface[at + 0x14..at + 0x18].copy_from_slice(&timeout_stat.to_le_bytes());
+        }
+        if self.surface[at + 1] == pmu_volt::UNIT_VOLT && func == pmu_volt::FUNC_VOLT_LOAD
+            && let Some(period) = self.pwm_period_on_volt_load.take()
+        {
+            self.registers.pwm0.set(period);
+            self.set_synced_uv(self.live_uv);
         }
         let is_voltage_get = self.is_voltage_get(at);
         let set_target = self.volt_set_target(at);
@@ -1799,11 +1878,29 @@ fn with_running_fan(test: impl FnOnce(&mut PmuIo<'_, '_>)) {
 /// One tick. The speed that the session holds after it, or why it has none.
 fn fan_rpm(io: &mut PmuIo<'_, '_>) -> Option<Result<u32, u32>> {
     HWMON_FAN.set(None);
+    live_fan::SAMPLE.set(None);
+    live_fan::COOLER.set(None);
     runtime_pmu_fan_status(io);
     let fan = io.state.fan.borrow();
     let rpm = fan.as_ref().and_then(|fan| fan.status).map(|status| status.map(|cooler| cooler.rpm));
     // 0x4c8b of 0x10000 is 30 %. Any status but a good one clears both files.
     assert_eq!(HWMON_FAN.get(), rpm.map(|rpm| rpm.map_or((0, 0, 0), |rpm| (3, 76, rpm))));
+    // The RM node gets the same answer, or the status that stock's control would return.
+    let told = live_fan::SAMPLE.get().map(|(pwm, status)| {
+        assert_eq!(pwm, status.ok().map(|_| 0x4c8b));
+        let cooler = live_fan::COOLER.get().unwrap();
+        assert_eq!((cooler.cooler_type, cooler.info.control_unit, cooler.info.pwm_freq_hz), (2, 1, 25_000));
+        status.map(|status| (status.rpm_curr, status.rpm_max, status.rpm_target))
+    });
+    let active = live_fan::GENERATION.get().is_some() && fan.as_ref().is_some_and(|fan| fan.report.is_some());
+    let want = rpm.filter(|_| active).map(|rpm| match rpm {
+        Ok(rpm) => Ok((rpm, 4000, 0x46a)),
+        Err(code @ (0x1f | 0x56 | 0xffff)) => Err(NvStatus(code)),
+        Err(0x63 | 0x8000_0065) => Err(NvStatus(0x65)),
+        Err(0x40 | 0x84 | 0x85 | 0x8000_0000 | 0x8000_001f | 0x8000_0056 | 0x8000_ffff) => Err(NvStatus(0x40)),
+        Err(other) => panic!("{other:#x}"),
+    });
+    assert_eq!(told, want);
     rpm
 }
 
@@ -1838,6 +1935,39 @@ fn fan_status_query_asks_for_the_accepted_coolers_and_keeps_the_answer() {
 }
 
 #[test]
+fn only_a_loaded_cooler_is_published_after_runtime_activation() {
+    for (generation, refused) in [(None, None), (Some(8), Some(POLICIES)), (Some(8), Some(FAN_ON)), (Some(8), None)] {
+        with_fan_image(Some(PmuVbios::with_fan()), |io| {
+            io.therm_set_mode = refused.map(|command| (command[2], Mode::Fw(1)));
+            assert!(!start_fan(io).2);
+            assert_ne!(io.state.fan.borrow().as_ref().unwrap().coolers, 0);
+            live_fan::GENERATION.set(generation);
+            assert_eq!(fan_rpm(io), Some(refused.map_or(Ok(0x469), |_| Err(NO_FAN_CONTROL))));
+            let visible = generation.is_some() && refused.is_none();
+            assert_eq!(live_fan::COOLER.get().is_some(), visible);
+            assert_eq!(live_fan::SAMPLE.get().is_some(), visible);
+        });
+    }
+}
+
+#[test]
+fn a_cooler_keeps_the_slot_of_its_rom_row() {
+    let PmuVbios(mut rom) = PmuVbios::with_fan();
+    // The cooler moves to row 1, behind an empty row, and the policy names it there.
+    rom[0x303] = 2;
+    rom.copy_within(0x304..0x31e, 0x31e);
+    rom[0x304..0x31e].fill(0);
+    rom[0x204 + 2] = 1;
+    with_fan_image(Some(PmuVbios(rom)), |io| {
+        fan_on(io);
+        assert_eq!(io.state.fan.borrow().as_ref().unwrap().coolers, 2);
+        live_fan::COOLER.set(None);
+        runtime_pmu_fan_status(io);
+        assert_eq!(live_fan::COOLER.get().unwrap().cooler_slot, 1);
+    });
+}
+
+#[test]
 fn the_fan_close_clears_the_speed_in_hwmon() {
     for mode in [Mode::AutoReply, Mode::Silent] {
         with_running_fan(|io| {
@@ -1852,7 +1982,12 @@ fn the_fan_close_clears_the_speed_in_hwmon() {
 #[test]
 fn a_fan_status_answer_that_is_not_clean_gives_no_speed() {
     for (mode, kind, status) in [
+        (Mode::Fw(1), 2, 0x56),
         (Mode::Fw(2), 2, 0x1f),
+        (Mode::Fw(0xff), 2, 0xffff),
+        (Mode::Unclean(0, 1, 1), 2, 0x8000_0056),
+        (Mode::Unclean(0, 1, 2), 2, 0x8000_001f),
+        (Mode::Unclean(0, 1, 0xff), 2, 0x8000_ffff),
         (Mode::Unclean(2, 0, 0), 2, 0x8000_0000),
         // A row that the PMU did not write, and one of another type.
         (Mode::Ack, 0, 0x85),
@@ -1862,8 +1997,16 @@ fn a_fan_status_answer_that_is_not_clean_gives_no_speed() {
             assert_eq!(fan_rpm(io), Some(Ok(0x469)));
             (io.mode, io.fan_row) = (if kind == 2 { mode } else { io.mode }, fan_row(kind, 0x500));
             assert_eq!(fan_rpm(io), Some(Err(status)), "{mode:?} {kind}");
-            assert_eq!(fan_rpm(io), Some(Err(status)), "{mode:?} {kind}");
-            assert_eq!(fan_status_logs(), [(13, 0, 0x469, 0x5c8c), (13, status, 0, 0)], "{mode:?} {kind}");
+            let mut expected = vec![(13, 0, 0x469, 0x5c8c), (13, status, 0, 0)];
+            // A bad checksum leaves the status surface held, so the next poll reports it busy.
+            let repeated = if matches!(mode, Mode::Unclean(_, 1, _)) {
+                expected.push((13, 0x63, 0, 0));
+                0x63
+            } else {
+                status
+            };
+            assert_eq!(fan_rpm(io), Some(Err(repeated)), "{mode:?} {kind}");
+            assert_eq!(fan_status_logs(), expected, "{mode:?} {kind}");
         });
     }
     for loss in [ClaimLoss::Revoked, ClaimLoss::Remapped] {
@@ -2199,7 +2342,7 @@ fn fan_on(io: &mut PmuIo<'_, '_>) {
     for mode in [None, Some(initial)] {
         let _ = pmu_fan_group_set(io, 0, &mut fan, mode);
     }
-    let _ = fan.cooling.load_pmu_fan(&mut io.state.transport.borrow_mut(), io);
+    let _ = pmu_fan_load_on(io, &mut fan);
     io.state.fan.replace(Some(fan));
 }
 
@@ -2498,12 +2641,27 @@ fn pre_park_gate_fails_active_fan_on_recorded_halt_and_keeps_passive_fallback() 
                 io.state.transport.borrow_mut().mark_falcon_halted();
             }
             assert_eq!(pmu_fan_startup_pmu_alive(io), expect_ok, "{name}");
-            let got = bar1_pre_park_gate(Ok(()), io, &|pio| pmu_fan_startup_pmu_alive(pio));
+            let got = bar1_pre_park_gate(Ok(()), io, &runtime_pmu_fan_on_active);
             assert_eq!(got, if expect_ok { Ok(()) } else { Err(-5) }, "{name}");
             // An already-failed activate_runtime error is preserved without running on_active.
             assert_eq!(bar1_pre_park_gate(Err(-12), io, &|_| panic!("must not run")), Err(-12), "{name}");
         });
     }
+    with_running_fan(|io| {
+        io.sync_pwm = true;
+        io.set_synced_uv(693_750);
+        let mut run = started(io, 750_000);
+        let posts = io.posts.len();
+        assert_eq!(bar1_pre_park_gate(Ok(()), io, &runtime_pmu_fan_on_active), Ok(()));
+        assert_eq!(io.posts.len(), posts);
+        let cooler = live_fan::COOLER.get().unwrap();
+        assert_eq!(live_fan::SAMPLE.get(), Some((None, Err(pmu_fbq::TIMEOUT))));
+        tick_once(io, &mut run);
+        assert_eq!(fan_queries(io), 1);
+        let (pwm, status) = live_fan::SAMPLE.get().unwrap();
+        assert_eq!((pwm, status.unwrap().rpm_curr), (Some(0x4c8b), 0x469));
+        assert_eq!(live_fan::COOLER.get(), Some(cooler));
+    });
 }
 
 #[test]
@@ -3370,6 +3528,23 @@ fn vid_pair_reads_both_words_in_order_on_error() {
 }
 
 #[test]
+fn pending_boot_and_volt_reads_retry_three_times_at_100_us() {
+    for pending in [0, 1, 3, 4] {
+        with_rail_set_mode(1, Mode::AutoReply, |io| {
+            let start = clock::NS.get();
+            io.registers.pending_pwm_reads = pending;
+            let (pwm0, pwm1) = read_vid0_pwm_with_retry(&mut io.registers);
+            assert_eq!(gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1), if pending <= 3 { 172 } else { 74 });
+            assert_eq!(clock::NS.get() - start, pending.min(3) as u64 * 100_000);
+            assert_eq!(io.registers.pwm_reads, [VID0_PWM_0, VID0_PWM_1].repeat(1 + pending.min(3)));
+
+            io.registers.pending_pwm_reads = pending;
+            assert_eq!(pmu_read_vid_pwm(io, false), (pending <= 3).then_some((160, 718_750)));
+        });
+    }
+}
+
+#[test]
 fn voltage_load_validates_pwm_before_service_and_after_retirement() {
     let load = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_load(io, None);
     for live in [false, true] {
@@ -3420,7 +3595,11 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                 io.registers.pwm_reads.clear();
                 io.pwm_on_message = Some((320, duty));
                 if duty == 0 {
+                    let previous = (!live).then_some(true);
+                    *io.state.volt_groups_loaded.borrow_mut() = previous;
+                    *io.state.volt_standard_loaded.borrow_mut() = !live;
                     assert_without_bar2_or_posts(io, load, (0x80, 0x80), 1);
+                    assert_eq!((*io.state.volt_groups_loaded.borrow(), *io.state.volt_standard_loaded.borrow()), (previous, !live));
                 } else {
                     let before = (io.posts.len(), io.interrupt_passes);
                     assert_eq!(load(io), (0, 0));
@@ -3447,7 +3626,17 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                     .borrow()
                     .has_unretired_voltage_mutation_or_rail_set());
 
-                if duty != 0 {
+                if duty == 0 && live {
+                    io.registers.pwm1.set(0x43);
+                    io.registers.pending_pwm_reads = 4;
+                    assert_without_bar2_or_posts(io, load, (0x80, 0x80), 0);
+                    runtime_pmu_volt_load_for_power(io);
+                    assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(true));
+                    *io.state.clk_groups_loaded.borrow_mut() = true;
+                    runtime_pmu_perf_load(io, true);
+                    let loads = [[0x0e, 3, 0, 0], PERF_LOAD];
+                    assert!(loads.into_iter().all(|cmd| io.posts.iter().any(|p| p.command == cmd)));
+                } else if duty != 0 {
                     io.registers.pwm_reads.clear();
                     let passes = io.interrupt_passes;
                     assert_eq!(load(io), (0, 0));
@@ -3849,7 +4038,7 @@ fn started_with(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<(u32
 fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<(u32, u8)>) -> Runtime {
     io.registers.set_boot_clocks();
     io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
-    let (pwm0, pwm1) = read_vid0_pwm_pair(&mut io.registers);
+    let (pwm0, pwm1) = read_vid0_pwm_with_retry(&mut io.registers);
     let boot_volt_cap = gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1);
     let (mut p0_state, volt_raised, live_volt_uv) = start_up_to(io, target_uv);
     let ndiv = 172;
@@ -4625,13 +4814,87 @@ fn a_partial_thermal_downstep_keeps_the_hot_ceiling_in_the_same_tick() {
         assert_eq!(io.registers.gpc_ndiv(), 190);
         io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
         io.registers.gpc_writes.clear();
-        io.registers.half_fault = true;
+        io.registers.gpc_read_fault = Some((174, 1));
         tick_once(io, &mut run);
-        assert!(!io.registers.half_fault, "{:?}", io.registers.gpc_writes);
+        assert!(io.registers.gpc_read_fault.is_none(), "{:?}", io.registers.gpc_writes);
         assert_eq!(run.p0_state.restore.unwrap().tier, ThermalTier::Hot);
         assert!(io.registers.gpc_ndiv() <= 174, "writes {:?}", io.registers.gpc_writes);
         seconds(io, &mut run, 2);
         assert_eq!(io.registers.gpc_ndiv(), 160);
+    });
+}
+
+/// The ramp itself completed. A failed final confirmation must keep the request pending.
+#[test]
+fn an_unconfirmed_gpc_request_at_start_or_retune_is_retried() {
+    for during_start in [true, false] {
+        runtime_case(693_750, |io| {
+            if during_start {
+                // Let the ramp read its final store. Fail the independent confirmation.
+                io.registers.gpc_read_fault = Some((172, 2));
+            }
+            let mut run = started(io, 750_000);
+            let target = if during_start {
+                172
+            } else {
+                io.copy_out_power = vec![(0, 100_000)];
+                seconds(io, &mut run, 3);
+                assert_eq!(run.tick_aux.applied_gpc_ndiv, 172);
+                // Leave the retry to the once-a-second path, without a same-tick power-cap write.
+                ask(|a| (a.gpc_ndiv, a.power_limit_mw) = (166, 0));
+                io.registers.gpc_read_fault = Some((166, 2));
+                for _ in 0..5 {
+                    tick_once(io, &mut run);
+                    if io.registers.gpc_read_fault.is_none() {
+                        break;
+                    }
+                }
+                166
+            };
+            assert!(io.registers.gpc_read_fault.is_none(), "start={during_start}");
+            assert!(run.p0_state.boost_dirty, "start={during_start}");
+            assert_ne!(run.tick_aux.applied_gpc_ndiv, target);
+            assert_eq!(run.p0_state.restore.unwrap().orig_ndiv, [74; 4]);
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 2);
+            assert_eq!((run.tick_aux.applied_gpc_ndiv, io.registers.gpc_ndiv(), run.p0_state.boost_dirty),
+                       (target, target, false), "start={during_start}");
+        });
+    }
+}
+
+#[test]
+fn thermal_recovery_respects_a_pending_lower_clock_lock() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        io.copy_out_power = vec![(0, 100_000)];
+        ask(|a| a.gpc_ndiv = 190);
+        seconds(io, &mut run, 10);
+        let rail_uv = io.registers.rail_uv();
+        assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.applied_gpc_ndiv, rail_uv), (190, 190, 837_500));
+
+        ask(|a| a.lock = (GpcClockLock { min_ndiv: 0, max_ndiv: 166 }, 1));
+        io.registers.gpc_writes.clear();
+        let (temp_reads, set_count) = (io.registers.temp_reads, io.set_rpcs.len());
+        // The first target read verifies the ramp's last store. Refuse only the next read.
+        io.registers.gpc_read_fault = Some((166, 2));
+        run.tick_aux.tick_pace = Default::default();
+        tick_once(io, &mut run);
+        assert!(io.registers.temp_reads > temp_reads);
+        assert!(io.registers.gpc_read_fault.is_none());
+        assert_eq!(io.registers.gpc_writes, [(174, rail_uv), (166, rail_uv)]);
+        assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.applied_gpc_ndiv), (166, 190));
+        assert!(run.p0_state.boost_dirty);
+        let saved = run.p0_state.restore.unwrap();
+        assert_eq!((saved.cur_gpc_ndiv, saved.max_gpc_ndiv, saved.orig_ndiv), (166, 190, [74; 4]));
+        assert_eq!(run.tick_aux.pending_volt_drop_uv, None);
+        assert_eq!((io.set_rpcs.len(), io.registers.rail_uv()), (set_count, rail_uv));
+        assert_eq!(io.registers.pwm_writes, io.registers.pwm_writes_at_gpc_fault);
+
+        seconds(io, &mut run, 2);
+        assert!(!run.p0_state.boost_dirty);
+        assert_eq!(run.tick_aux.applied_gpc_ndiv, 166);
+        assert_eq!(io.registers.gpc_ndiv(), 166);
     });
 }
 
@@ -4897,16 +5160,19 @@ fn a_cpu_sensor_and_pmu_read_that_both_fail_keep_the_ceiling() {
 }
 
 #[test]
-fn active_retune_refuses_writes_after_pwm_fault_without_permission_or_clock_preflight() {
-    for pmu_failed in [false, true] {
+fn active_retune_latches_the_failed_pmu_cap_and_requires_clock_preflight() {
+    for (pmu_failed, clocks_readable, expected_gpc) in [(false, true, 172), (true, false, 172), (true, true, 74)] {
         runtime_case(718_750, |io| {
             let mut run = started(io, 750_000);
             ask(|asked| asked.power_limit_mw = 0);
             assert_eq!((run.volt_raised, io.registers.gpc_ndiv()), (true, 172));
             if pmu_failed {
                 io.state.transport.borrow_mut().mark_falcon_halted();
+            }
+            if !clocks_readable {
                 io.registers.clocks.insert(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ, 0xbad0_0001);
             }
+            io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, u32::MAX);
             io.registers.fail_read = Some(VID0_PWM_0);
             io.registers.pwm_reads.clear();
             io.registers.p0_register_writes.clear();
@@ -4916,10 +5182,44 @@ fn active_retune_refuses_writes_after_pwm_fault_without_permission_or_clock_pref
             tick_once(io, &mut run);
             assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::Active);
             assert!(io.registers.pwm_reads.contains(&VID0_PWM_0));
-            assert!(io.registers.p0_register_writes.is_empty());
-            assert_eq!((io.registers.gpc_ndiv(), io.set_rpcs.len()), (172, posts));
+            assert_eq!(io.registers.p0_register_writes.is_empty(), expected_gpc == 172);
+            assert!(io.registers.p0_register_writes.iter().all(|addr|
+                [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC].iter().any(|base| *addr == base + NAFLL_OFF_SW_FREQ_REQ)));
+            assert_eq!((io.registers.gpc_ndiv(), io.set_rpcs.len()), (expected_gpc, posts));
+            assert_eq!(run.tick_aux.wake_fallback_cap, if pmu_failed { 74 } else { u16::MAX });
+            if pmu_failed && clocks_readable {
+                io.registers.fail_read = None;
+                ask(|asked| asked.lock = (GpcClockLock::UNLOCKED, 2));
+                seconds(io, &mut run, 2);
+                assert_eq!((run.tick_aux.wake_fallback_cap, io.registers.gpc_ndiv()), (74, 74));
+            }
         });
     }
+}
+
+#[test]
+fn idle_wake_retries_unreadable_pwm_and_obeys_the_saved_cap() {
+    runtime_case(718_750, |io| {
+        let mut run = started(io, 750_000);
+        ask(|asked| (asked.gpu_pct, asked.power_limit_mw) = (0, 0));
+        seconds(io, &mut run, 4);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        io.state.transport.borrow_mut().mark_falcon_halted();
+        run.tick_aux.wake_fallback_cap = 74;
+        io.registers.fail_read = Some(VID0_PWM_0);
+        ask(|asked| asked.gpu_pct = 100);
+        seconds(io, &mut run, 2);
+        assert!(run.tick_aux.wake_pending);
+
+        io.registers.fail_read = None;
+        io.set_synced_uv(750_000);
+        io.registers.gpc_writes.clear();
+        seconds(io, &mut run, 2);
+        assert!(!run.tick_aux.wake_pending);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::Active);
+        assert_eq!((run.tick_aux.wake_fallback_cap, io.registers.gpc_ndiv()), (74, 74));
+        no_write_above(io, 74);
+    });
 }
 
 /// A sensor that never comes back: neither time, idle, the next load, the default limit nor a clock lock and its
@@ -5056,6 +5356,8 @@ fn runtime_ask_checks_pwm_bracket_and_refuses_straddles() {
             );
         }
         assert_eq!((io.posts.len(), io.voltage_gets), (4, 2));
+        io.registers.pwm0.set(160); io.registers.pwm1.set(73); io.live_uv = 753_000; // 756,250 uV
+        for up in [true, false] { assert_eq!(runtime_pmu_volt_ask(io, 0, None, 755_000, up), (None, Some(756_250), true)); }
         assert!(io.set_rpcs.is_empty());
     });
     // One quantum of disagreement, trigger still pending, and a duty
@@ -5460,6 +5762,114 @@ fn restore_succeeds_only_if_the_rail_is_measured_at_its_target() {
             (io.max_limit_uv, io.live_uv) = (limit, pmu_uv);
             assert_eq!(runtime_pmu_volt_restore_to(io, 850_000, 800_000, true), Err(kept));
             assert!(io.set_rpcs.is_empty());
+        });
+    }
+}
+
+#[test]
+fn rollback_authority_requires_the_settled_standard_period_before_any_set() {
+    for (boot, period, duty) in [(700_000, 80, 32), (800_000, 80, 40), (750_000, 160, 72 | (1 << 31))] {
+        for loaded in [false, true] {
+            runtime_case(boot, |io| {
+                io.registers.pwm0.set(period);
+                io.registers.pwm1.set(duty);
+                assert_eq!(runtime_pmu_volt_restore_to(io, boot, 750_000, loaded), Err(boot));
+                assert_eq!(io.voltage_gets, usize::from(loaded));
+                assert!(io.rail_set_posts.is_empty() && io.set_rpcs.is_empty());
+            });
+        }
+        for (ordinal, _) in RAIL_SET_TIMEOUTS {
+            with_rail_set_mode(ordinal, Mode::Silent, |io| {
+                io.set_synced_uv(boot);
+                assert_ne!(runtime_pmu_volt_load(io, None).0, 0);
+                io.enqueue_reply(io.posts.last().unwrap().seq);
+                io.rail_set_mode = None;
+                io.pwm_on_message = Some((period, duty));
+                assert_without_bar2_or_posts(
+                    io, |io| runtime_pmu_volt_restore_to(io, boot, 750_000, false), Err(boot), 1,
+                );
+                assert!(io.set_rpcs.is_empty());
+            });
+        }
+    }
+}
+
+#[test]
+fn startup_and_runtime_set_require_an_authorized_rollback_profile() {
+    let profiles = [(true, 160, 160), (false, 160, 160), (true, 80, 160), (true, 160, 80)];
+    for (standard, load_period, live_period) in profiles {
+        let may_set = standard && load_period == 160 && live_period == 160;
+        runtime_case(700_000, |io| {
+            io.state.vbios_standard_pwm.replace(standard);
+            io.registers.pwm0.set(load_period);
+            io.set_synced_uv(700_000);
+            io.pwm_period_on_volt_load = (load_period != live_period).then_some(live_period);
+            let started = runtime_pmu_volt_init_and_scale(io, 750_000, None);
+            assert_eq!((started.loaded, io.pwm_period_on_volt_load, started.raised, io.set_rpcs.is_empty()), (true, None, may_set, !may_set));
+        });
+        runtime_case(700_000, |io| {
+            io.state.vbios_standard_pwm.replace(standard);
+            io.registers.pwm0.set(load_period);
+            io.set_synced_uv(700_000);
+            assert_eq!(runtime_pmu_volt_load(io, None), (0, 0));
+            io.registers.pwm0.set(live_period);
+            io.set_synced_uv(700_000);
+            for (target, raise_only) in [(750_000, true), (650_000, false)] {
+                let before = io.set_rpcs.len();
+                runtime_pmu_volt_ask(io, 0, None, target, raise_only);
+                assert_eq!(io.set_rpcs.len() > before, may_set, "{standard} {load_period} {live_period} -> {target}");
+            }
+        });
+    }
+}
+
+#[test]
+fn a_successful_volt_load_authorizes_rollback_after_an_unclean_therm_reply() {
+    for command in THERM {
+        runtime_case(700_000, |io| {
+            io.therm_set_mode = Some((command[2], Mode::Unclean(0, 1, 0)));
+            let started = runtime_pmu_volt_init_and_scale(io, 750_000, None);
+            assert!(started.loaded && started.raised);
+            assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(false));
+            assert_eq!(io.set_rpcs, [725_000, 750_000]);
+            assert_eq!(runtime_pmu_volt_restore_to(io, 750_000, 700_000, true), Ok(()));
+            assert_eq!(io.set_rpcs, [725_000, 750_000, 725_000, 700_000]);
+        });
+    }
+}
+
+#[test]
+fn rollback_authority_checks_the_loaded_profile_and_both_final_endpoints() {
+    runtime_case(750_000, |io| {
+        io.registers.pwm0.set(80);
+        io.set_synced_uv(750_000);
+        assert_eq!(runtime_pmu_volt_load(io, None), (0, 0));
+        io.registers.pwm0.set(160);
+        io.set_synced_uv(750_000);
+        assert_without_bar2_or_posts(
+            io, |io| runtime_pmu_volt_restore_to(io, 750_000, 750_000, true), Err(750_000), 0,
+        );
+    });
+    for (pmu, duty, min, max, target, limit, fresh, sets, result) in [
+        (750_000, 72, 650_000, 750_000, 750_000, 875_000, None, 0, Ok(())),
+        (750_000, 72, 750_000, 1_050_000, 750_000, 875_000, None, 0, Ok(())),
+        (750_001, 72, 650_000, 750_000, 750_000, 875_000, None, 1, Ok(())),
+        (749_999, 72, 750_000, 1_050_000, 750_000, 875_000, None, 1, Ok(())),
+        (750_001, 72, 650_000, 750_000, 750_000, 875_000, Some(750_001), 1, Err(750_001)),
+        (749_999, 72, 750_000, 1_050_000, 750_000, 875_000, Some(749_999), 1, Err(750_000)),
+        (750_001, 72, 650_000, 750_000, 750_000, 749_999, None, 0, Err(750_001)),
+        (753_000, 73, 650_000, 753_000, 753_000, 875_000, None, 0, Err(756_250)),
+        (747_000, 71, 747_000, 1_050_000, 747_000, 875_000, None, 0, Err(747_000)),
+        (750_000, 72, 650_000, 750_000, 750_001, 875_000, None, 0, Err(750_000)),
+    ] {
+        runtime_case(pmu, |io| {
+            io.registers.pwm1.set(duty);
+            io.state.vbios_volt_bounds.replace(Some((min, max)));
+            io.max_limit_uv = limit;
+            io.runtime_get_reply = fresh.map(|uv| (2, Ok(uv)));
+            assert_eq!(runtime_pmu_volt_restore_to(io, pmu, target, true), result, "{pmu} -> {target}, fresh {fresh:?}");
+            assert_eq!(io.set_rpcs, vec![target; sets]);
+            assert_eq!(io.voltage_gets, usize::from(target <= max) + sets);
         });
     }
 }
@@ -5925,7 +6335,7 @@ fn power_balance_sends_clk_groups_one_through_five_in_order() {
     let clk_posts = |io: &PmuIo<'_, '_>| -> Vec<([u8; 4], u16)> {
         io.posts
             .iter()
-            .filter(|p| p.command[0] == 0x0d)
+            .filter(|p| p.command[0] == 0x0d && p.command[3] == 0)
             .map(|p| (p.command, p.heap_bytes))
             .collect()
     };
@@ -6007,5 +6417,161 @@ fn power_balance_sends_clk_groups_one_through_five_in_order() {
         assert_eq!(sent, vec![[0x0d, 0, 1, 0], [0x0d, 0, 2, 0]]);
         assert!(!*io.state.clk_groups_loaded.borrow());
         assert_eq!(stage27_clk(), vec![(2, 0x202, 2)]);
+    });
+}
+
+const NOTICE: [u8; 4] = [0x13, 0x0a, 0, 0];
+
+#[test]
+fn startup_notice_shares_disp_and_retries_a_zero_sample() {
+    for (raw, expected, startup_mclk) in [(0x4000u16, 0, 877_000), (0xc000 | 1080, 1_080_000, 877_000), (0xc000 | 1080, 1_080_000, 0)] {
+        runtime_case(693_750, |io| {
+            let PmuVbios(mut rom) = PmuVbios::with_fan();
+            rom[0x40..0x42].copy_from_slice(&[0x80, 0x03]);
+            rom[0x380..0x389].copy_from_slice(&[0x50, 6, 3, 1, 6, 8, 15, 0, 0]);
+            rom[0x3b3..0x3b5].copy_from_slice(&raw.to_le_bytes());
+            let image = PmuVbios(rom);
+            let vb = image.tables().unwrap();
+            let group = gv100_pmu_tables::GROUPS.iter().position(|g| g.class == 0x1c).unwrap();
+            let mut disp = [0xff; 4];
+            let offset = 0x10 + 0x14 + 7 * 12;
+            gv100_pmu_tables::emit(&vb, group, &mut |at, byte| {
+                if (offset..offset + 4).contains(&at) { disp[(at - offset) as usize] = byte; }
+            }).unwrap();
+            assert_eq!(u32::from_le_bytes(disp), expected, "serialized DISP");
+            let (rank, disp_khz) = gv100_pmu_tables::p0_notice_data(&vb).unwrap();
+            io.registers.set_boot_clocks();
+            io.state.clock_notice.replace(Some(ClockNotice { rank, disp_khz, word: 0, changed: false }));
+            io.state.perf_loaded.replace(true);
+            let saved = level_guard::Budget::lasting(clock::NS.get(), 50_000);
+            io.state.budget.replace(Some(saved));
+            io.reply_ns = Some(S / 10);
+            runtime_clock_notice(io, 0, startup_mclk, true);
+            assert_eq!(*io.state.budget.borrow(), Some(saved));
+            assert_eq!(io.posts.len(), usize::from(expected != 0 && startup_mclk != 0));
+            assert!(io.state.clock_notice.borrow().is_some());
+            io.state.budget.replace(None);
+            runtime_clock_notice(io, 0, 877_000, false);
+            assert_eq!(io.posts.len(), usize::from(expected != 0));
+            if let Some(post) = io.posts.last() {
+                assert_eq!(post.command, NOTICE);
+                assert_eq!(nv_rs_core::le::idx::u32(&io.surface, (post.element + REQUEST_OFFSET + offset - 0x10) as usize), expected);
+            }
+        });
+    }
+}
+
+#[test]
+fn fan_goes_first_and_short_tick_defers_without_losing_the_change() {
+    for failure in [Mode::Fw(0x56), Mode::Silent] {
+        with_running_fan(|io| {
+            io.registers.set_boot_clocks();
+            io.state.perf_loaded.replace(true);
+            io.state.clock_notice.replace(Some(ClockNotice { rank: 0, disp_khz: 810_000, word: 0, changed: false }));
+            runtime_clock_notice(io, 0, 877_000, true);
+            assert_eq!(io.posts.last().unwrap().command, NOTICE);
+            let mut run = started(io, 750_000);
+            io.state.status_shape.replace(Some((1, 1)));
+            for (delay, mclk, sends) in [(1_850_000_000, 877_000, false), (0, 0, false), (0, 877_000, true)] {
+                run.tick_aux.live_mclk_khz = mclk;
+                run.tick_aux.tick_pace = Default::default();
+                io.power_reply_ns = Some(1_900_000_000);
+                io.reply_ns = Some(delay);
+                let before = io.posts.len();
+                tick_once(io, &mut run);
+                let posts: Vec<_> = io.posts[before..].iter().map(|p| p.command)
+                    .filter(|p| matches!(*p, FAN_STATUS | NOTICE)).collect();
+                assert_eq!(posts, if sends { &[FAN_STATUS, NOTICE][..] } else { &[FAN_STATUS][..] });
+            }
+            *io.registers.clocks.get_mut(&GPC_REQUEST).unwrap() ^= 1;
+            io.mode = failure;
+            runtime_clock_notice(io, 0, 877_000, false);
+            assert!(io.state.clock_notice.borrow().is_none(), "notice state after {failure:?}");
+            let count = io.posts.len();
+            io.mode = Mode::AutoReply;
+            runtime_clock_notice(io, 0, 877_000, false);
+            assert_eq!(io.posts.len(), count, "notice after {failure:?}");
+        });
+    }
+}
+
+const PERF_LOAD: [u8; 4] = [0x13, 2, 1, 0];
+const VF_STATUS: [u8; 4] = [0x0d, 0, 5, 1];
+
+#[test]
+fn power_balance_runs_perf_load_and_vf_copy_out_only_after_volt_and_clk() {
+    // Success follows a short fuse reply, with low V/F points equal at the 650 mV clamp.
+    // Admission refusals post neither command; LOAD errors skip VF, and bad VF never validates.
+    for (enabled, fault, perf_fault, curve, count, status) in [
+        (true, None, Some(([0x19, 1], Mode::Unclean(2, 0, 0))), false, 2, Some(0)),
+        (false, None, None, false, 0, None),
+        (true, Some(([0x0e, 0, 0x14, 0], Mode::Fw(0x56))), None, false, 0, None),
+        (true, Some(([0x0e, 3, 0, 0], Mode::Unclean(2, 0, 1))), None, false, 0, None),
+        (true, Some(([0x0d, 0, 3, 0], Mode::Unclean(2, 0, 1))), None, false, 0, None),
+        (true, None, Some(([0x19, 0], Mode::Unclean(2, 0, 1))), false, 0, None),
+        (true, None, Some(([0x1c, 0], Mode::Unclean(0, 1, 0))), false, 0, None),
+        (true, Some((PERF_LOAD, Mode::Fw(0x56))), None, false, 1, None),
+        (true, Some((PERF_LOAD, Mode::Unclean(2, 0, 1))), None, false, 1, Some(0xc0)),
+        (true, Some((PERF_LOAD, Mode::Unclean(0, 1, 0))), None, false, 1, Some(0xc0)),
+        (true, Some((PERF_LOAD, Mode::Silent)), None, false, 1, None),
+        (true, Some((VF_STATUS, Mode::Fw(0x56))), None, false, 2, None),
+        (true, Some((VF_STATUS, Mode::Unclean(2, 0, 1))), None, false, 2, None),
+        (true, Some((VF_STATUS, Mode::Unclean(0, 1, 0))), None, false, 2, None),
+        (true, None, None, true, 2, Some(0x209)),
+    ] {
+        runtime_case(693_750, |io| {
+            let unretired = matches!(fault, Some((PERF_LOAD, Mode::Silent) | (VF_STATUS, Mode::Unclean(0, 1, 0))));
+            setup_clk_balance(io, 2);
+            if status == Some(0) { io.state.pmu_vbios.replace(Some(PmuVbios(curve_rom::rom()))); }
+            io.cmd_mode = fault.map(|(cmd, mode)| (cmd, 1, mode));
+            io.perf_mode = perf_fault;
+            io.bad_vf_curve = curve;
+            POWER_BALANCE.set(enabled);
+            POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
+            let _ = start_up_to(io, 0);
+            POWER_ACCEPTED.set(None);
+            POWER_BALANCE.set(false);
+            let sent: Vec<_> = io.posts.iter().map(|p| p.command).filter(|c| [PERF_LOAD, VF_STATUS].contains(c)).collect();
+            assert_eq!(sent, [PERF_LOAD, VF_STATUS][..count], "{enabled} {fault:x?} {perf_fault:x?} {curve}");
+            assert_eq!(*io.state.perf_loaded.borrow(), status == Some(0));
+            let logs: Vec<_> = POWER_LOGS.with(|v| v.borrow().iter().filter(|l| l.0 == 27 && l.1 == 3).map(|l| (l.2, l.3)).collect());
+            assert_eq!(logs.len(), usize::from(count != 0));
+            if count != 0 {
+                assert!(status.map_or(logs[0].0 != 0, |st| logs[0].0 == st), "{logs:x?}");
+            }
+            if status == Some(0) {
+                assert!(io.posts.iter().any(|p| p.command == [0x13, 0, 0x19, 1]));
+                assert!(!*io.state.replies_clean.borrow());
+                assert_eq!(logs, [(0, 693_750)]);
+                assert!(pmu_handle_halted_cpuctl(io, 0, 1 << 4));
+                assert!(!*io.state.perf_loaded.borrow());
+            }
+            if unretired {
+                let held = io.posts.iter().rev().find(|p| p.command == sent[count - 1]).unwrap().element as usize;
+                let bytes = io.surface[held..][..COMMAND_ELEMENT as usize].to_vec();
+                io.state.pmu_vbios.replace(Some(PmuVbios::with_fan()));
+                io.registers.fan_source = 0x0800_0000;
+                fan_on(io);
+                io.state.status_shape.replace(Some((1, 1)));
+                io.copy_out_power = vec![(0, 200_000)];
+                for tick in 1..=u64::from(ELEMENTS) {
+                    clock::NS.set(tick * S);
+                    assert_eq!(pmu_power_read(io), Some(200_000));
+                    assert_eq!(fan_rpm(io), Some(Ok(0x469)));
+                }
+                assert_eq!(io.surface[held..][..COMMAND_ELEMENT as usize], bytes);
+                assert_eq!(io.surface_held(FixedSurface::ClkVfPointStatus), count == 2);
+            }
+        });
+    }
+}
+
+#[test]
+fn vf_status_header_write_failure_does_not_post() {
+    runtime_case(693_750, |io| {
+        setup_clk_balance(io, 2);
+        io.surface.truncate(nv_rs_core::gpu::pmu_clk_vf_status::CLK_VF_POINT_STATUS_OFFSET);
+        assert_eq!(pmu_read_vf_status(io, 0), (0x206, 0));
+        assert!(io.posts.is_empty());
     });
 }

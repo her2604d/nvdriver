@@ -110,16 +110,33 @@ class TestSymbolConformance(unittest.TestCase):
 
     def test_stock_module_fails_closed_when_no_module_is_found(self) -> None:
         for check in (uvm_check, ms_check):
-            for name, expected in (("nvidia", 2), ("unrelated", 1)):
+            for name, expected in (("nvidia", 2), ("nvidia-uvm", 2), ("unrelated", 1)):
                 with self.subTest(check=check.__name__, name=name), \
                         mock.patch.dict("os.environ", {}, clear=True), \
                         mock.patch.object(check, "find_tool", return_value="modinfo"), \
                         mock.patch.object(check, "run", side_effect=subprocess.CalledProcessError(
                             1, ("modinfo", "-n", name)
                         )) as command:
-                    with self.assertRaises(subprocess.CalledProcessError):
+                    with self.assertRaises(SystemExit) as caught:
                         check.stock_module(None, "TEST_STOCK_KO", name)
                     self.assertEqual(command.call_count, expected)
+                    msg = str(caught.exception)
+                    self.assertIn(name, msg)
+                    self.assertIn("TEST_STOCK_KO", msg)
+                    if expected == 2:
+                        self.assertIn(name.replace("nvidia", "nvidia-current", 1), msg)
+                        self.assertIn("--no-kernel-module", msg)
+
+    def test_stock_module_rejects_empty_modinfo_output(self) -> None:
+        for check in (uvm_check, ms_check):
+            with self.subTest(check=check.__name__), \
+                    mock.patch.dict("os.environ", {}, clear=True), \
+                    mock.patch.object(check, "find_tool", return_value="modinfo"), \
+                    mock.patch.object(check, "run", return_value="   \n") as command:
+                with self.assertRaises(SystemExit) as caught:
+                    check.stock_module(None, "NV_RS_STOCK_UVM_KO", "nvidia-uvm")
+                self.assertEqual(command.call_count, 2)
+                self.assertIn("NV_RS_STOCK_UVM_KO", str(caught.exception))
 
     def test_target_abi_parsing(self) -> None:
         with mock.patch.dict("os.environ", {}, clear=True):
@@ -194,6 +211,24 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertFalse(report["modversions_enabled"])
         self.assertEqual(report["exact_crc_match_count"], 0)
         self.assertEqual(report["bridge_exported_count"], 76)
+
+    def test_explicit_r620_passes_with_all_79_crcs_and_access_bits_backing(self) -> None:
+        data = self._uvm_base_inputs()
+        data["expected_symbol_count"] = 79
+        access_bits = uvm_check.R620_ACCESS_BITS_SYMBOLS
+        handlers = uvm_check.R620_ACCESS_BITS_HANDLERS
+        for key in ("stock_uvm_und", "stock_nv_def", "bridge_def"):
+            data[key].update(access_bits)
+        for key in ("stock_uvm_crcs", "bridge_symvers"):
+            data[key].update(dict.fromkeys(access_bits, "0x87654321"))
+        for key in ("bridge_und", "rust_def"):
+            data[key].update(handlers)
+        for key in ("bridge_modvers", "nv_rs_symvers"):
+            data[key].update(dict.fromkeys(handlers, "0xabcdef01"))
+
+        report = uvm_check.evaluate_conformance(**data)
+        self.assertTrue(report["passed"], report["checks"])
+        self.assertEqual(report["exact_crc_match_count"], 79)
 
     def test_explicit_r620_detects_missing_access_bits_backing(self) -> None:
         data = self._uvm_base_inputs()

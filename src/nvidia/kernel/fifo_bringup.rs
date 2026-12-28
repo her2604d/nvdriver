@@ -989,7 +989,7 @@ fn level(
         {
             let gpu_99f = state.gpu_99f;
             drop(state);
-            drop(inputs);
+            let _ = inputs;
             drop(io);
             let deferred = DeferredFifoUnload {
                 cache,

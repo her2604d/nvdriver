@@ -196,7 +196,7 @@ def surface_object(pmu, size, space, cache, contiguous):
 def pmu_case(name, record=False, **changes):  # noqa: C901
     case = dict(TRACED)
     case.update(changes)
-    status, unused, unused = run("bar2", **V100)  # noqa: F821
+    status, _, _ = run("bar2", **V100)  # noqa: F821
     rows.pop()
     require(status == 0)
     hook = None

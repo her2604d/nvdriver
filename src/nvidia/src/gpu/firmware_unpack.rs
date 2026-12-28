@@ -99,11 +99,7 @@ impl<const N: usize> Table<N> {
         if lengths.len() > N {
             return Err(Kind::InvalidTree);
         }
-        // Avoid `slice::fill(0)` which LLVM can lower to `memset` in the kernel object.
-        #[allow(clippy::manual_slice_fill)]
-        for slot in &mut self.count {
-            *slot = 0;
-        }
+        crate::mmu::fill_slice(&mut self.count, 0);
         self.bits = 0;
         for &length in lengths {
             if length > 15 {

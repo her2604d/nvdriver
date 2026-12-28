@@ -596,6 +596,10 @@ impl Engine for RecordingEngine {
         buffers[..self.buffers.len()].copy_from_slice(&self.buffers);
         Ok(self.buffers.len())
     }
+    fn video_scrub_sync_zero(&mut self, _: u32, offset: u64, bytes: u64) -> NvStatus {
+        self.log.push(format!("zero {offset:x} {bytes:x}"));
+        self.result("zero")
+    }
     fn scrub_video_memory(
         &mut self,
         gpu: u32,
@@ -619,6 +623,7 @@ pub(super) struct TestOs {
     tokens: u64,
     pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
     pub busy_write: bool,
+    pub write_error: Option<NvStatus>,
     /// Where the doorbell page is in BAR1; `None`: only in BAR0.
     pub bar1_doorbell: Option<u64>,
     pub freed: Vec<OsToken>,
@@ -781,6 +786,9 @@ impl OsMemory for TestOs {
     fn kernel_write(&mut self, _: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         if self.busy_write {
             return status::BUSY_RETRY;
+        }
+        if let Some(st) = self.write_error {
+            return st;
         }
         self.stored.insert((pages, offset), bytes.to_vec());
         status::OK
@@ -948,12 +956,16 @@ impl World {
         world
     }
 
-    /// Device, subdevice, address space, USERD block and notifier under `client`.
-    fn populate(&mut self, client: u32) {
+    fn alloc_device(&mut self, client: u32) {
         let mut device = [0u8; 56];
         put(&mut device, 4, client);
         device[48] = 2;
         assert_eq!(self.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    }
+
+    /// Device, subdevice, address space, USERD block and notifier under `client`.
+    fn populate(&mut self, client: u32) {
+        self.alloc_device(client);
         assert_eq!(
             self.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
             0
@@ -4765,12 +4777,14 @@ fn dma_map_read_only_decision() {
         pages: 1,
         writable: false,
         gpu_cacheable: false,
+        pte_kind: 0,
     };
     let rw = Backing::UserPages {
         lock: 1,
         pages: 1,
         writable: true,
         gpu_cacheable: false,
+        pte_kind: 0,
     };
     for flags in [0u32, 2, 3, 0x8_0000] {
         assert_eq!(
@@ -4815,7 +4829,7 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
     let (_, lookup_user) = lookup.split_once("Backing::UserPages {").unwrap();
     let lookup_user = lookup_user.split_once("Backing::Video").unwrap().0;
     assert!(lookup_user.contains("gpu_cacheable"));
-    assert!(lookup_user.contains("(false, pages, 0, !writable, gpu_cacheable)"));
+    assert!(lookup_user.contains("(false, pages, pte_kind, !writable, gpu_cacheable)"));
 }
 
 #[test]
@@ -5996,7 +6010,50 @@ fn ramfc_write_list_reproduces_the_encoder() {
         }
         slots.extend([0xf4, 0xf4, 0xac]);
         assert_eq!(order, slots);
+
+        let mut direct_built = [0u8; image::RAMFC_IMAGE_BYTES];
+        let mut direct_order = Vec::new();
+        let direct_result = image::ramfc_from_parameters(&parameters, &mut |op| {
+            match op {
+                image::Op::Write(words) => {
+                    for (offset, value) in words {
+                        direct_order.push(*offset);
+                        direct_built[*offset as usize..*offset as usize + 4]
+                            .copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+                image::Op::Write64 { .. } | image::Op::Flush => unreachable!(),
+                image::Op::Modify { offset, clear, set } => {
+                    direct_order.push(offset);
+                    let at = offset as usize;
+                    let old = word(&direct_built, at);
+                    put(&mut direct_built, at, old & !clear | set);
+                }
+            }
+            status::OK
+        });
+        assert_eq!(direct_result, status::OK);
+        assert_eq!(direct_built[..], expected[..]);
+        assert_eq!(direct_order, slots);
     }
+    let invalid = RamfcParameters {
+        gpfifo_va: 0,
+        gpfifo_entries: 3, // not a power of two
+        channel_id: 0,
+        veid: 0,
+        device_mask: 0,
+        default_device: 0,
+        acquire_timeout_ms: 0,
+        acquire_timeout_enabled: false,
+        privileged: false,
+        flag_3f9: false,
+        engine_mode_84c: None,
+        method_buffer: None,
+    };
+    assert_eq!(
+        image::ramfc_from_parameters(&invalid, &mut |_| unreachable!()),
+        status::INVALID_ARGUMENT
+    );
 }
 
 #[test]
@@ -8590,6 +8647,71 @@ fn volta_channel_map_stays_inside_userd_memory() {
     assert_eq!(world.os.video_maps.len(), 3);
 }
 
+/// A channel's USERD map pins the client memory object that holds the USERD, not the map's window inside
+/// it: closing the mapping file while that object lives scrubs nothing, and after the object's free the
+/// file release scrubs the whole object once. A window pin matched no backing, so its release scrubbed
+/// and freed live USERD storage.
+#[test]
+fn a_channel_userd_map_pins_its_memory_object_not_the_window() {
+    const FILE: u64 = 0xf11e;
+    let mut world = World::new();
+    world.os.file_owner = FILE;
+    let client = world.client;
+    let who = world.who;
+    world.compute_group(TSG, SHARE);
+    let userd = world.node.classes.memory.find(client, USERD).unwrap();
+    let backing = userd.backing;
+    let Backing::Video { offset, bytes, .. } = backing else {
+        panic!("USERD is video memory");
+    };
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd_offset = userd.size - 0x200;
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    assert!(world.node.classes.memory.arm_scrub(GPU));
+    assert!(world.node.classes.memory.note_heap_zeroed(GPU));
+    let map = |world: &mut World| {
+        let mut map = [0u8; 0x38];
+        put(&mut map, 0, client);
+        put(&mut map, 4, DEVICE);
+        put(&mut map, 8, CH0);
+        put(&mut map, 24, 0x200);
+        put(&mut map, 48, 17);
+        let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+        assert_eq!((rc, word(&reply, 40)), (0, 0));
+    };
+    let zeros = |world: &World| {
+        world
+            .engine
+            .log
+            .iter()
+            // scrubs (`video_scrub_sync_zero`), not instance-block clears (`zero <block>+<offset>`)
+            .filter(|line| line.starts_with("zero ") && !line.contains('+'))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    map(&mut world);
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, FILE);
+    assert_eq!(
+        zeros(&world),
+        Vec::<String>::new(),
+        "the mapping file's release scrubbed USERD of a live channel"
+    );
+    assert!(world.node.classes.memory.find(client, USERD).is_some());
+    // The map outlives the object: the object's free leaves the frames to the file release.
+    map(&mut world);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(USERD), 0);
+    assert_eq!(zeros(&world), Vec::<String>::new());
+    assert!(world.node.classes.memory.has_backing_ref(GPU, backing));
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, FILE);
+    assert_eq!(zeros(&world), [format!("zero {offset:x} {bytes:x}")]);
+    assert!(!world.node.classes.memory.has_backing_ref(GPU, backing));
+}
+
 fn user_video_map_status<A: super::slab::RmAlloc>(
     node: &mut ControlNode<8, 256, A>,
     os: &mut dyn OsMemory,
@@ -8894,6 +9016,112 @@ fn scatter_video_map_frames_stay_reserved_until_the_gpu_file_is_released() {
     assert_eq!(offset, hole);
 }
 
+/// The RM free of a mapped video object stages no scrub while the record on FILE can
+/// still reach the frames. The release of FILE zeros them before they are free again.
+#[test]
+fn video_map_frames_are_zeroed_at_the_gpu_file_release() {
+    const FILE: u64 = 0xf11e;
+    const V: u32 = 0x5c00_0090;
+    let mut world = World::new();
+    world.os.file_owner = FILE;
+    let client = world.client;
+    let who = world.who;
+    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    put(&mut video, 0, client);
+    assert_eq!(world.alloc(DEVICE, V, memory::CLASS_VIDEO, &video).0, 0);
+    let backing = world.node.classes.memory.find(client, V).unwrap().backing;
+    let Backing::Video { offset, bytes, .. } = backing else {
+        panic!("video memory");
+    };
+    let mut map = [0u8; 0x38];
+    put(&mut map, 0, client);
+    put(&mut map, 4, DEVICE);
+    put(&mut map, 8, V);
+    map[24..32].copy_from_slice(&bytes.to_le_bytes());
+    put(&mut map, 48, 17);
+    let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+    assert_eq!((rc, word(&reply, 40)), (0, 0));
+    // Armed after the grant: this engine has no scrub semaphore to fence a grant on.
+    assert!(world.node.classes.memory.arm_scrub(GPU));
+    assert!(world.node.classes.memory.note_heap_zeroed(GPU));
+    let zeros = |world: &World| {
+        world
+            .engine
+            .log
+            .iter()
+            .filter(|line| line.starts_with("zero "))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(world.free(V), 0);
+    assert_eq!(zeros(&world), Vec::<String>::new());
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, FILE);
+    assert_eq!(zeros(&world), [format!("zero {offset:x} {bytes:x}")]);
+    assert!(!world.node.classes.memory.has_backing_ref(GPU, backing));
+}
+
+/// A map of one page of a video object and a UVM pin both outlive the RM free. The
+/// record on FILE holds the whole backing: the unpin does not zero the object under
+/// that map, and the release of FILE zeros all of it, once.
+#[test]
+fn partial_video_map_defers_the_uvm_unpin_scrub_to_the_file_release() {
+    const FILE: u64 = 0xf11e;
+    const V: u32 = 0x5c00_0090;
+    let mut world = World::new();
+    world.os.file_owner = FILE;
+    let client = world.client;
+    let who = world.who;
+    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    put(&mut video, 0, client);
+    assert_eq!(world.alloc(DEVICE, V, memory::CLASS_VIDEO, &video).0, 0);
+    let backing = world.node.classes.memory.find(client, V).unwrap().backing;
+    let Backing::Video { offset, bytes, .. } = backing else {
+        panic!("video memory");
+    };
+    assert!(bytes > 0x1000);
+    let mut map = [0u8; 0x38];
+    put(&mut map, 0, client);
+    put(&mut map, 4, DEVICE);
+    put(&mut map, 8, V);
+    map[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+    put(&mut map, 48, 17);
+    let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+    assert_eq!((rc, word(&reply, 40)), (0, 0));
+    assert_eq!(world.os.video_maps, [(offset, 0x1000)]);
+    let pin = world.node.classes.memory.pin_object(client, V).unwrap();
+    // Armed after the grant: this engine has no scrub semaphore to fence a grant on.
+    assert!(world.node.classes.memory.arm_scrub(GPU));
+    assert!(world.node.classes.memory.note_heap_zeroed(GPU));
+    let zeros = |world: &World| {
+        world
+            .engine
+            .log
+            .iter()
+            .filter(|line| line.starts_with("zero "))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(world.free(V), 0);
+    world
+        .node
+        .classes
+        .memory
+        .unpin_object(pin, &mut world.os, &mut world.engine);
+    assert_eq!(
+        zeros(&world),
+        Vec::<String>::new(),
+        "the unpin zeroed frames the map on FILE still reaches"
+    );
+    assert!(world.node.classes.memory.has_backing_ref(GPU, backing));
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, FILE);
+    assert_eq!(zeros(&world), [format!("zero {offset:x} {bytes:x}")]);
+    assert!(!world.node.classes.memory.has_backing_ref(GPU, backing));
+}
+
 /// `NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD` (0x3d0b) into a used slot must release the
 /// old export's system pages once nothing else holds them (stock `os.c`
 /// `cliresCtrlCmdOsUnixExportObjectsToFd`: "If the handle already exists in this position,
@@ -8954,7 +9182,10 @@ fn get_pids_and_pid_info_answer_in_the_callers_pid_namespace() {
     for (slot, (owner, pid)) in clients.iter_mut().zip([(0x2000u64, 100u32), (0x4000, 200)]) {
         world.who.pid = pid;
         *slot = world.root(owner);
-        world.populate(*slot);
+    }
+    // Object creation runs opposite to client allocation. GET_PIDS follows the clients.
+    for client in clients.into_iter().rev() {
+        world.populate(client);
     }
     world.client = clients[0];
     world.who.owner = 0x2000;
@@ -8981,9 +9212,32 @@ fn get_pids_and_pid_info_answer_in_the_callers_pid_namespace() {
     let mut pids = vec![0u8; pi::GET_PIDS_PARAMS];
     put(&mut pids, 4, 0x2080);
     let (_, pids) = world.control(SUBDEVICE, pi::CMD_GET_PIDS, &pids);
-    let mut got = [word(&pids, 12), word(&pids, 16)];
-    got.sort();
+    let got = [word(&pids, 12), word(&pids, 16)];
     assert_eq!((word(&pids, 8), got), (2, [100, 200]));
+}
+
+#[test]
+fn mps_compute_get_pids_needs_a_device_but_no_subdevice() {
+    use super::pid_info as pi;
+    let mut world = World::new();
+    // The observer owns the subdevice used for GET_PIDS. The MPS client never opens one.
+    let observer = world.who;
+    world.who.pid = 4242;
+    let client = world.root(0x3000);
+    world.who = observer;
+    let mps = gpu::CLASS_MPS_COMPUTE;
+    assert_eq!(world.alloc_in(client, client, 0x5c00_9001, mps, &[]).0, 0);
+
+    let query = |world: &mut World| {
+        let mut pids = vec![0u8; pi::GET_PIDS_PARAMS];
+        put(&mut pids, 4, mps);
+        let (st, reply) = world.control(SUBDEVICE, pi::CMD_GET_PIDS, &pids);
+        assert_eq!(st, 0);
+        (word(&reply, 8), word(&reply, 12))
+    };
+    assert_eq!(query(&mut world).0, 0);
+    world.alloc_device(client);
+    assert_eq!(query(&mut world), (1, 4242));
 }
 
 #[test]

@@ -3,7 +3,7 @@
 The GPU's removal waits for every reference of the KMS device. A user copy made while one is held can wait on a
 page fault that never resolves, and the removal then waits with it. The ioctls that copy something besides
 their request header (the EDID override of the dynamic display query, the zero reply of NOTIFY_VBLANK, the
-per-head header of FLIP, and the ENABLE_VBLANK_SEM_CONTROL handle) must therefore do that copy before
+per-head headers of FLIP, and the ENABLE_VBLANK_SEM_CONTROL handle) must therefore do that copy before
 nv_rs_modeset_get_device_info() or kms_dev_get(), or after they dropped the reference. ENABLE also drops
 nv_rs_modeset_owner_lock and f->lock around that copy.
 """
@@ -45,13 +45,20 @@ class UserCopyBeforeKmsRefTests(unittest.TestCase):
         self.assertLess(reply, body.index("list_add_tail(&waiter->link"))
         self.assertEqual(body.count("copy_to_user("), 1)
 
-    def test_flip_reads_the_head_header_before_the_reference(self) -> None:
+    def test_flip_reads_the_head_headers_before_the_reference(self) -> None:
         body = function_body(self.source, "static long nv_rs_modeset_flip(")
-        header = body.index("copy_from_user(fh_hdr,")
-        self.assertLess(header, body.index("nv_rs_modeset_get_device_info("))
+        headers = body.index("nv_rs_modeset_read_flip_heads(")
+        self.assertLess(headers, body.index("nv_rs_modeset_get_device_info("))
+
+    def test_set_mode_and_flip_compare_the_size_before_they_read(self) -> None:
+        for name in ("set_mode", "flip"):
+            body = function_body(self.source, f"static long nv_rs_modeset_{name}(")
+            size = body.index(f"p->size != nv_rs_nvkms_param_size(NV_RS_KMS_CMD_{name.upper()}, abi)")
+            self.assertLess(size, body.index("copy_from_user("), name)
 
     def test_flip_validates_all_heads_on_one_snapshot(self) -> None:
-        body = function_body(self.source, "static long nv_rs_modeset_flip(")
+        body = "\n".join(function_body(self.source, start) for start in (
+            "static int nv_rs_modeset_read_flip_heads(", "static long nv_rs_modeset_flip("))
         preamble = r"""
 #include <assert.h>
 #include <errno.h>
@@ -65,14 +72,18 @@ typedef uint64_t u64;
 #define __user
 #define NV_RS_KMS_MAX_HEADS 4
 #define GFP_KERNEL 0
-#define BIT(n) (1UL << (n))
-struct nv_rs_modeset_file { int lock; };
+#define READ_ONCE(x) (x)
+#define NV_RS_KMS_CLIENT_620 2u
+#define NV_RS_KMS_CMD_FLIP 15u
+#define nv_rs_nvkms_param_size(cmd, abi) ((void)(abi), (cmd) == NV_RS_KMS_CMD_FLIP ? 3112u : 0u)
+struct nv_rs_modeset_file { int lock; u32 abi; };
 struct nv_rs_kms_ioctl_params { u64 address; u32 size; };
 struct nv_rs_kms_device_slot { u32 rm_device_id; };
 struct nv_rs_kms_device { bool disp_bar0, hw_channels_ready; struct { bool cpu_va; } core_pb; };
 static struct nv_rs_kms_device_slot slot;
 static struct nv_rs_kms_device kms = {true, true, {true}};
-static int refs, gets, locks, allocated, fail_alloc;
+static int refs, gets, locks, allocated, fail_alloc, copies;
+#define UNREADABLE ((const void *)8)
 static size_t readable;
 static u32 records[4][4488 / 4];
 #define mutex_lock(p) (++locks)
@@ -80,7 +91,7 @@ static u32 records[4][4488 / 4];
 #define nv_rs_modeset_find_device_locked(f, h) (&slot)
 #define nv_rs_modeset_is_owner_locked(f, dev) true
 #define nv_rs_nvkms_perm_has(...) false
-#define nv_rs_nvkms_validate_flip_580(...) 0
+#define nv_rs_nvkms_validate_flip(...) ((int)sizeof(records[0]))
 #define nv_rs_modeset_get_device_info(f, h, id, n, heads, dev) \
     (++gets, ++refs, *(heads) = 3, *(dev) = &kms, true)
 #define kms_close_device(dev) (--refs)
@@ -89,7 +100,8 @@ static u32 records[4][4488 / 4];
 static int copy_from_user(void *dst, const void *src, size_t size)
 {
     assert(!refs && !locks);
-    if (src == records && size > readable)
+    ++copies;
+    if (src == UNREADABLE || (src == records && size > readable))
         return 1;
     memcpy(dst, src, size);
     return 0;
@@ -132,6 +144,19 @@ int main(void)
     fail_alloc = 1;
     check(1, 0, -ENOMEM);
     assert(!gets);
+    /* the size is compared before the request is read: a wrong one is -EINVAL even where nothing is readable */
+    {
+        static const u32 sizes[] = { 0, 12, 24, 32, 3104, 3111, 3113 };
+        struct nv_rs_modeset_file f = {0};
+        struct nv_rs_kms_ioctl_params params = { (uintptr_t)UNREADABLE, 3112 };
+        assert(nv_rs_modeset_flip(&f, &params) == -EFAULT);
+        copies = 0;
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            params.size = sizes[i];
+            assert(nv_rs_modeset_flip(&f, &params) == -EINVAL);
+        }
+        assert(!copies);
+    }
     return 0;
 }
 """

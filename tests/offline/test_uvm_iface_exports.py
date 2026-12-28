@@ -110,8 +110,8 @@ class UvmIfaceExportsTests(unittest.TestCase):
                 line = next(line for line in original.splitlines() if line.startswith(target))
                 mutated = original.replace(line, comment.format(line), 1)
 
-                def read_mutated(file, **kwargs):
-                    return mutated if file == path else read_text(file, **kwargs)
+                def read_mutated(file, *args, _mutated=mutated, _path=path, **kwargs):
+                    return _mutated if file == _path else read_text(file, *args, **kwargs)
 
                 with patch.object(Path, "read_text", read_mutated), self.assertRaisesRegex(AssertionError, "diverged"):
                     self.test_uvm_iface_symbol_parity_across_c_rust_and_makefile()

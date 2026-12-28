@@ -867,6 +867,9 @@ impl ReplayableFaultRing {
         dropped
     }
 
+    /// The oldest identity whose cancel completed, for RC recovery. It is the owed cancel's first one too when the same
+    /// fault came back before this (the queue holds an identity once): RC recovery gets it once, not again from
+    /// [`Self::pending_first_cancelled`] when that cancel's flush completes or the ring is given back.
     fn pop_ready_cancelled(&mut self) -> Option<CoalescedFault> {
         if self.cancelled_ready_len == 0 || self.cancelled_len == 0 {
             return None;
@@ -876,6 +879,12 @@ impl ReplayableFaultRing {
         self.cancelled_head = ((head + 1) % MAX_QUEUED_CANCELLED_FAULTS) as u8;
         self.cancelled_len -= 1;
         self.cancelled_ready_len -= 1;
+        if self
+            .pending_first_cancelled
+            .is_some_and(|f| f.inst_ptr == entry.inst_ptr && f.page_va == entry.page_va)
+        {
+            self.pending_first_cancelled = None;
+        }
         Some(entry.to_coalesced())
     }
 
@@ -1119,14 +1128,16 @@ impl ReplayableFaultRing {
     /// cancel still owed is not issued: `REPLAY_CANCEL_GLOBAL` names no PDB and no address, so at the take it could
     /// cancel faults the other servicer has to answer. It waits for [`Self::resync`], which turns it into a replay;
     /// its identities stay queued for RC recovery, and its faults stay stalled until the replay or the other
-    /// servicer's next one. A replay that cannot be issued stays owed. While an earlier give-back is still unsettled
-    /// ([`Self::needs_resync`]) nothing is done: the GET and the replay owed are from before that earlier hand-over,
-    /// and the other servicer may have moved GET since.
+    /// servicer's next one. While an earlier give-back is still unsettled ([`Self::needs_resync`]) nothing is done: the
+    /// GET and the replay owed are from before that earlier hand-over, and the other servicer may have moved GET since.
     ///
     /// Fails, with the ring still this servicer's, when the owed GET cannot be written: stock nvidia-uvm.ko reads GET
     /// after the take (`fault_buffer_reinit_replayable_faults`, `uvm_gpu_replayable_faults.c:218`) and its fetch spins
     /// on an entry that is not valid (`fetch_fault_buffer_entries`, `:877`), so it would wait forever at a slot whose
-    /// `VALID` was cleared here. The caller refuses the take then, which stock handles
+    /// `VALID` was cleared here. It fails the same way when the owed replay cannot be issued, after the GET went out:
+    /// the accesses it was for faulted into this servicer's ring, which consumed their packets, so they stay stalled
+    /// until a replay, and the other servicer receives the ring and its cursors but not that obligation. The replay
+    /// stays owed and the next pass here issues it. The caller refuses the take, which stock handles
     /// (`uvm_gpu_replayable_faults.c:188-193`).
     pub fn hand_over(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         if !self.enabled || self.max_entries == 0 || self.needs_resync {
@@ -1137,7 +1148,7 @@ impl ReplayableFaultRing {
             self.pending_get_sync = false;
             self.hw_get = self.cached_get;
         }
-        let _ = self.issue_pending_replay(io);
+        self.issue_pending_replay(io)?;
         Ok(())
     }
 
@@ -3267,8 +3278,8 @@ mod tests {
     }
 
     /// An identity the queue held when the cancel was acknowledged, and that RC recovery got while the FB flush after
-    /// it was failing, is not handed on a second time at the give-back: only an identity no queue slot held then is
-    /// restored there.
+    /// it was failing, is not handed on a second time, neither at the give-back, however often the flush failed before
+    /// it, nor by a flush that completes: only an identity no queue slot held then is restored there.
     #[test]
     fn a_delivered_identity_is_not_restored_after_an_acknowledged_cancel() {
         let mut gpu = FlakyCursorGpu::new();
@@ -3302,8 +3313,21 @@ mod tests {
             Some((0x10_0000, 0x7000_0000))
         );
         assert!(ring_state.pending_cancel_global);
-        gpu.inner.fb_flush = 0;
 
+        // the flush completes: the cancel is done, with no identity left to hand on
+        let mut completed = ring_state;
+        gpu.inner.fb_flush = 0;
+        let s = completed
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut RejectAll)
+            .unwrap();
+        assert!(!completed.pending_cancel_global && s.first_cancelled.is_none());
+
+        // or it fails again, with the identity in no queue slot any more, and the ring is given back
+        gpu.inner.fb_flush = 1;
+        assert!(ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut RejectAll)
+            .is_err());
+        gpu.inner.fb_flush = 0;
         assert_eq!(ring_state.hand_over(&mut gpu), Ok(()));
         ring_state.resync(&mut gpu).unwrap();
         assert!(!ring_state.pending_cancel_global);
@@ -3331,19 +3355,19 @@ mod tests {
         assert_eq!(cancels(&gpu), 0);
         assert!(ring_state.pending_cancel_global);
 
-        // a replay that cannot be issued stays owed, like the GET
+        // a replay that cannot be issued refuses the take, like an owed GET, and stays owed
         let mut gpu = FlakyCursorGpu::new();
         let mut buf = [[0u32; 8]; 16];
         let mut stalled = ring_with_an_owed_cancel(&mut gpu, &mut buf);
         stalled.record_pending_replay_pdb(None, true);
         stalled.pending_replay_start = true;
         gpu.inner.inv_status = 0x0000_8000;
-        assert_eq!(
-            stalled.hand_over(&mut gpu),
-            Ok(()),
-            "only an owed GET refuses the take"
-        );
+        assert!(stalled.hand_over(&mut gpu).is_err());
         assert!(stalled.pending_replay_start && stalled.pending_cancel_global);
+        // once the MMU takes it again, the next take issues it and goes through
+        gpu.inner.inv_status = 0x0020_8001;
+        assert_eq!(stalled.hand_over(&mut gpu), Ok(()));
+        assert!(!stalled.pending_replay_start && stalled.pending_cancel_global);
     }
 
     /// A second take while the first give-back is still unsettled writes no GET and issues no cancel: both are from

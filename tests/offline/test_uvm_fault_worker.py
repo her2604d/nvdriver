@@ -1,5 +1,6 @@
-"""The reason of the UVM fault worker for cancelled faults that stock's nvidia-uvm.ko left to nvidia_rs
-(kernel-open/nvidia/uvm_node.c): the worker delivers them and then drops the reason itself."""
+"""The reasons of the UVM fault worker for cancelled faults that stock's nvidia-uvm.ko left to nvidia_rs, and for
+managed pages that its take left out (kernel-open/nvidia/uvm_node.c): the worker delivers the faults, maps the pages and
+then drops the reason itself."""
 
 from pathlib import Path
 import re
@@ -46,11 +47,15 @@ static bool nv_rs_rmapi_node_trylock(void) { return node_locked = true; }
 static void nv_rs_rmapi_node_unlock(void) { node_locked = false; }
 /* Cancelled faults of stock's rings, and whether their recovery asks to come again. */
 static u32 cancels, delivered;
+/* Passes until the pages that a take left out are mapped. */
+static u32 owed_passes;
 static bool busy, second;
 static u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *mapped, u32 *replays, u32 *gpu,
                                                u64 *inst, u64 *va)
 {
     (void)mapped; (void)replays;
+    if (legacy && owed_passes)
+        owed_passes--;
     if (legacy && cancels) {
         cancels--;
         *gpu = 7;
@@ -74,6 +79,7 @@ static void nv_rs_rmapi_requeue_replayable_cancelled(u32 gpu, u64 inst, u64 va)
     cancels++;
 }
 static bool nv_rs_rmapi_has_ready_cancelled(void) { assert(node_locked); return cancels != 0; }
+static bool nv_rs_rmapi_owes_take_backfill(void) { assert(node_locked); return owed_passes != 0; }
 static u32 nv_rs_uvm_service_r620(bool held) { (void)held; return 0; }
 static void nv_rs_uvm_hmm_pass(void) {}
 /* CODE */
@@ -118,6 +124,14 @@ int main(void)
     tick();
     assert(delivered == 4 && !xid[0] && strstr(note, "FaultVA 0x7000 (inst=0x1000)"));
     nv_rs_uvm_fault_poll_stop();
+    /* Pages that a take left out keep the worker, with no ring to service, until a pass has mapped them. */
+    owed_passes = 2;
+    nv_rs_uvm_fault_poll_backfill();
+    nv_rs_uvm_fault_poll_stop();
+    tick();
+    assert(queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_BACKFILL);
+    tick();
+    assert(!queued && !nv_rs_uvm_fault_poll_active);
     return 0;
 }
 """
@@ -142,6 +156,7 @@ class UvmFaultWorker(unittest.TestCase):
                 function("static void nv_rs_uvm_fault_poll_want("),
                 function("void nv_rs_uvm_fault_poll_start(void)"),
                 function("void nv_rs_uvm_fault_poll_cancels(void)"),
+                function("void nv_rs_uvm_fault_poll_backfill(void)"),
                 function("void nv_rs_uvm_fault_poll_stop(void)")]
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "uvm_fault_worker"

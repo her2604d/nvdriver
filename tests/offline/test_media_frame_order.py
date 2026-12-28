@@ -1,9 +1,14 @@
 """Exercise the parser's display callback with four software NV12 surfaces."""
-import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+
+_VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 
 SUBPROCESS_TIMEOUT = 60
@@ -14,7 +19,7 @@ class MediaFrameOrderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "frames"
             source = Path(__file__).with_name("media_frame_order.c")
-            subprocess.run([os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror", str(source),
+            subprocess.run([*cc_cmd(), "-O2", "-Wall", "-Wextra", "-Werror", str(source),
                             "-ldl", "-o", str(probe)], check=True, timeout=SUBPROCESS_TIMEOUT)
             valid = ("original", "lossy")
             invalid = ("repeat", "swap", "flat", "stale-u", "stale-v", "gray", "muted-u", "swap-uv")

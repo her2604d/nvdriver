@@ -1,24 +1,29 @@
 """Pieces of a kernel C file for the harnesses of this directory: cut out of the source as they are, then compiled and
 run on the host with a scripted model of what they call."""
 
-import os
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
+_VM_TESTS = str(Path(__file__).resolve().parents[2] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
+
 
 def run_c_harness(name: str, source: str, extra_cflags: tuple[str, ...] = ()) -> None:
-    cc = os.environ.get("CC", "cc")
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / f"{name}.c"
         exe = Path(tmp) / name
         src.write_text(source, encoding="utf-8")
         subprocess.run(
-            [cc, "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src), "-o", str(exe)],
+            [*cc_cmd(), "-UNDEBUG", "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src), "-o", str(exe)],
             check=True,
+            timeout=60,
         )
-        subprocess.run([str(exe)], check=True)
+        subprocess.run([str(exe)], check=True, timeout=60)
 
 
 class CSource:

@@ -5,15 +5,21 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 SOURCE = ROOT / "tools" / "cuda_rc_recovery_parity.c"
 
 STUB_C = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,6 +84,9 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
 }
 CUresult cuCtxSynchronize(void) {
     if (g_fault_pending) {
+        if (env_int("TRIGGER_FAULT_WATCHDOG")) {
+            raise(SIGALRM);
+        }
         g_fault_pending = 0;
         return 700; /* CUDA_ERROR_ILLEGAL_ADDRESS */
     }
@@ -152,10 +161,9 @@ def _build_probe(tmpdir: Path) -> Path:
     stub = tmpdir / "stub.c"
     probe = tmpdir / "cuda_rc_recovery_parity"
     stub.write_text(STUB_C, encoding="utf-8")
-    cc = os.environ.get("CC", "cc")
     subprocess.run(
         [
-            cc,
+            *cc_cmd(),
             "-O2",
             "-Wall",
             "-Wextra",
@@ -216,6 +224,11 @@ class CudaRcRecoveryParityTests(unittest.TestCase):
         res = self._run_probe(extra_env={"FAIL_PHASE1_FREE": "718", "FAIL_PHASE1_UNLOAD": "719"})
         self.assertEqual(res.returncode, 1)
         self.assertIn("Phase 1 failed: rc=718", res.stderr)
+
+    def test_fault_sync_watchdog_reports_timeout(self):
+        res = self._run_probe(extra_env={"TRIGGER_FAULT_WATCHDOG": "1"})
+        self.assertEqual(res.returncode, 124, res.stderr)
+        self.assertEqual(json.loads(res.stdout), {"passed": False, "error": "watchdog_timeout"})
 
     def test_ctx2_destroy_failure_marks_same_proc_failed_and_falls_back(self):
         res = self._run_probe(extra_env={"FAIL_CTX2_DESTROY": "719"})

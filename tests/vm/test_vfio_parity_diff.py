@@ -102,6 +102,26 @@ def _compare(stock_report, stock_log, rust_report, rust_log):
 
 
 class VfioParityDiffTests(unittest.TestCase):
+    def test_gsp_init_time_requires_success_on_the_first_result(self) -> None:
+        prefix = "ga10x: GSP-RM up: ms after booter-load, result "
+        failed = prefix + "1e5 40 0 0"
+        explicit = "ga10x: GSP-RM init failed: elapsed ms, result "
+        passed = prefix + "334 0 0 0"
+        for log, elapsed, status in (
+            (failed, None, 0x40),
+            (explicit + "1e5 40 0 0\n" + passed, None, 0x40),
+            (explicit + "1e5 0 0 0", None, 0),
+            (failed + "\n" + passed, None, 0x40),
+            (passed + "\n" + failed, 820, 0),
+            (prefix + "1e5\n0 0 0", None, None),
+            (prefix + "1e5 0?\n" + passed, None, None),
+            ("", None, None),
+        ):
+            with self.subTest(log=log):
+                metrics = vdiff.extract_telemetry_metrics({}, {}, {}, log)
+                self.assertEqual(metrics["gsp_init_ms"], elapsed)
+                self.assertEqual(metrics["gsp_init_status"], status)
+
     def test_compare_artifacts_ignores_volatile_fields_and_passes(self) -> None:
         stock_log = "\n".join([
             "PASS nvml_identity RTX 4060",
@@ -2032,6 +2052,49 @@ class LastRoundTests(unittest.TestCase):
             self.assertFalse(self._cmp(log, log)["passed"], line)
         self.assertEqual(vdiff.parse_workload_summary("FAILED to open\n")["counts"]["fail"], 0)  # not a result line
 
+    def test_colon_names_preserve_smoke_failures_and_occurrences(self) -> None:
+        log = "PASS: FAIL x\nSKIP: FAIL y\nPASS x\nFAIL x\nPASS: x#2\nPASS: x%232"
+        checks = vdiff.parse_workload_summary(log)["checks"]
+        self.assertEqual(len(checks), 6)
+        for key in ("PASS", "SKIP", "x#2"):
+            self.assertEqual(checks[key]["status"], "FAIL")
+
+    def test_colon_lines_keep_the_whole_check_name(self) -> None:
+        # Names and details as tools/cuda_dmabuf_uvm_export_test.c prints them.
+        lines = ["PASS: export whole allocation - fd=9 status=0x0 errno=0",
+                 "PASS: dma-buf size - lseek(SEEK_END)=4194304",
+                 "PASS: dma-buf reads what CUDA wrote - 4 MiB match",
+                 "PASS: export 1 MiB sub-range at +1 MiB - fd=10 status=0x0"]
+        self.assertEqual(vdiff.parse_workload_summary("\n".join(lines))["checks"], {
+            "export whole allocation": {"status": "PASS", "detail": "fd=9 status=0x0 errno=0"},
+            "dma-buf size": {"status": "PASS", "detail": "lseek(SEEK_END)=4194304"},
+            "dma-buf reads what CUDA wrote": {"status": "PASS", "detail": "4 MiB match"},
+            "export 1 MiB sub-range at +1 MiB": {"status": "PASS", "detail": "fd=10 status=0x0"},
+        })
+        tele = _smi_block("1 MHz")
+        stock = "\n".join(lines) + "\n" + tele
+        self.assertTrue(self._cmp(stock, stock)["passed"])
+        for index, name in ((0, "export whole allocation"), (3, "export 1 MiB sub-range at +1 MiB")):
+            for rust_line, status in (("", None), (f"SKIP: {name} - no peer", "SKIP")):
+                rust = [*lines[:index], rust_line, *lines[index + 1:]]
+                res = self._cmp(stock, "\n".join(rust) + "\n" + tele)
+                self.assertFalse(res["passed"], rust_line)
+                self.assertEqual(res["check_regressions"], [{"check": name, "stock": "PASS", "rust": status}])
+
+    def test_other_result_line_shapes_keep_their_meaning(self) -> None:
+        for line, checks in (
+            ("PASS export whole - x", {"export": {"status": "PASS", "detail": "whole - x"}}),  # no colon: first word
+            ("SKIP: vulkaninfo not installed", {"vulkaninfo not installed": {"status": "SKIP", "detail": ""}}),
+            ("PASS: a-b +1 -", {"a-b +1": {"status": "PASS", "detail": ""}}),  # an empty detail loses its blank
+            ("FAIL: cuInit(0) -> CUresult=1", {"FAIL_UNPARSED": {"status": "FAIL", "detail": "FAIL: cuInit(0) -> CUresult=1"}}),
+            ("PASS:", {}),
+        ):
+            self.assertEqual(vdiff.parse_workload_summary(line + "\n")["checks"], checks, line)
+        skips = "SKIP: export whole allocation - no peer\n" + _smi_block("1 MHz")
+        res = self._cmp(skips, skips)  # skips alone prove nothing
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["not_exercised"], ["export whole allocation"])
+
     def test_the_smi_gpu_attribute_is_not_overwritten_by_a_child_of_that_name(self) -> None:
         xml = '<nvidia_smi_log><gpu id="{}"><gpu_id>same</gpu_id><x>1</x></gpu></nvidia_smi_log>'
         ids = [vdiff.parse_nvidia_smi_xml(xml.format(i))["gpus"][0]["gpu_id"] for i in ("00:04.0", "00:05.0")]
@@ -2136,6 +2199,39 @@ class LastRoundTests(unittest.TestCase):
         self.assertFalse(res["passed"])  # @hwmon0 is an enumeration index, not a PCI BDF identity
         self.assertTrue({"hwmon.identity.stock", "hwmon.identity.rust"} <= {d["field"] for d in res["strict_diffs"]})
         res = vdiff.compare_artifacts(dict(rep), log + tagged, dict(rep), log + tagged)
+        self.assertTrue(res["passed"], res["strict_diffs"])
+
+    def test_a_repeated_gpu_hwmon_channel_is_refused_and_keeps_the_first_reading(self) -> None:
+        base = "PASS a ok\n" + _smi_block("1 MHz")
+
+        def log(*lines: str) -> str:
+            return base + "\n".join((vdiff.HWMON_START, *lines, vdiff.HWMON_END, "NV_PARITY_HWMON_TIMEOUTS=0")) + "\n"
+
+        dev = "nvdriver@0000:01:00.0"
+        good = log(f"{dev}:temp1_input=41000", f"{dev}:temp2_input=42000")
+        self.assertTrue(self._cmp(good, good)["passed"])
+        # The first reading (N/A) differs in class from the other arm's; a later line must not repair it.
+        for later in ("41000", "N/A"):  # an identical repeat is a malformed record too
+            bad = log(f"{dev}:temp1_input=N/A", f"{dev}:temp2_input=42000", f"{dev}:temp1_input={later}")
+            for arm, res in (("stock", self._cmp(bad, good)), ("rust", self._cmp(good, bad))):
+                with self.subTest(arm=arm, later=later):
+                    self.assertFalse(res["passed"])
+                    dup = [d for d in res["strict_diffs"] if d["field"].startswith("hwmon.duplicate.")]
+                    self.assertEqual([(d["field"], d["channels"]) for d in dup], [(f"hwmon.duplicate.{arm}", [f"{dev}:temp1_input"])])
+                    self.assertIn("hwmon.value_class", [d["field"] for d in res["strict_diffs"]])
+                    self.assertEqual(res[arm]["metrics"]["hwmon_values"]["0000:01:00.0/temp1_input"], "N/A")
+        both = log(f"{dev}:temp1_input=1", f"{dev}:temp1_input=2")
+        self.assertFalse(self._cmp(both, both)["passed"])  # the same repeat in both arms is not agreement
+
+    def test_same_channel_of_another_gpu_or_a_repeat_outside_the_gpu_is_no_duplicate(self) -> None:
+        lines = ("nvdriver@0000:01:00.0:temp1_input=1", "nvdriver@0000:02:00.0:temp1_input=2")
+        duplicates: list[str] = []
+        parsed = vdiff.parse_hwmon_block("\n".join(lines), duplicates)
+        self.assertEqual((len(parsed), duplicates), (2, []))
+        # CPU or NVMe readings are not compared, so a repeat there does not decide the verdict.
+        log = ("PASS a ok\n" + _smi_block("1 MHz") + f"{vdiff.HWMON_START}\nnvme@nvme0:temp1_input=1\nnvme@nvme0:temp1_input=2\n"
+               f"{lines[0]}\n{vdiff.HWMON_END}\nNV_PARITY_HWMON_TIMEOUTS=0\n")
+        res = self._cmp(log, log)
         self.assertTrue(res["passed"], res["strict_diffs"])
 
     def test_a_missing_or_garbled_probe_record_is_a_problem_not_zero(self) -> None:

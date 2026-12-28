@@ -88,7 +88,7 @@ def _probe_core(structs: list[tuple[str, list[str]]]) -> dict:
     elems = ", ".join(f"sizeof(((struct {s} *)0)->{f}[0])" for s, f in arrays)
     fmt = ",".join(["%zu"] * len(arrays))
     src = f'{head}int main(void) {{\n    printf("[{fmt}]\\n"{", " if arrays else ""}{elems});\n    return 0;\n}}\n'
-    for (s, f), elem in zip(arrays, abi.compile_and_run_c(src, [], "core_drm_elems")):
+    for (s, f), elem in zip(arrays, abi.compile_and_run_c(src, [], "core_drm_elems"), strict=True):
         probe[s]["fields"][f]["elem"] = elem
     return probe
 

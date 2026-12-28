@@ -301,6 +301,12 @@ bool nv_rs_hmm_read_retry(struct nv_rs_hmm_notifier *notifier, unsigned long seq
     return !notifier || mmu_interval_read_retry(&notifier->mni, seq);
 }
 
+void nv_rs_hmm_notifier_settle(struct nv_rs_hmm_notifier *notifier)
+{
+    if (notifier)
+        mmu_interval_read_begin(&notifier->mni);
+}
+
 bool nv_rs_hmm_pfn_writable(u64 hmm_pfn)
 {
     return (hmm_pfn & HMM_PFN_VALID) && (hmm_pfn & HMM_PFN_WRITE);
@@ -410,6 +416,10 @@ int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *notifier, u64 start, u64 np
 bool nv_rs_hmm_read_retry(struct nv_rs_hmm_notifier *notifier, unsigned long seq)
 {
     return true;
+}
+
+void nv_rs_hmm_notifier_settle(struct nv_rs_hmm_notifier *notifier)
+{
 }
 
 bool nv_rs_hmm_pfn_writable(u64 hmm_pfn)

@@ -52,6 +52,7 @@ def _extract_worker() -> str:
             "static int runtime_kthread_fn(",
             "static struct nv_rs_gpu_owner *find_runtime_owner(",
             "static void nv_rs_runtime_publish_ready_cb(",
+            "static bool nv_rs_runtime_hshub_claim(",
             "void nv_rs_runtime_gr_reset_complete(",
             "void nv_rs_runtime_hshub_get_args(",
             "void nv_rs_runtime_hshub_complete(",

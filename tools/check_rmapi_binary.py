@@ -1832,7 +1832,7 @@ def slice3_sequences(client, good, pattern):
         for poke in pokes:
             case.poke(*poke)
         run(device, 0x801402, 3)
-        for poke, value in zip(pokes, saved):
+        for poke, value in zip(pokes, saved, strict=True):
             case.poke(*poke[:3], value)
     run(subdevice, 0x801402, 3)
     run(device, 0x801402, 4)

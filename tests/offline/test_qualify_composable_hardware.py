@@ -190,6 +190,26 @@ class MatrixTests(unittest.TestCase):
                 bad.pop(field)
                 self.assertFalse(self.check([a, bad])["passes_declared_checks"])
 
+    def test_unlocked_comparison_cannot_qualify(self):
+        def declare(candidate_state, comparison):
+            def update(d):
+                d.update(schema=3, comparison=comparison)
+                for pair in d["pairs"]:
+                    for role, state in (("stock", "locked"), ("candidate", candidate_state)):
+                        pair[role].update(unlock_state=state, conditions={
+                            "workload_size": "fixture", "cache_state": "cold",
+                            "concurrent_clients": 1, "warmup_iterations": 0})
+                structured_captures(d, self.root)
+            return update
+        rows = [self.row(0x14), self.row(0x17)]
+        matched = self.modify_report(rows[1], "performance", declare("locked", "stock-matched"))
+        self.assertTrue(self.check([rows[0], matched])["passes_declared_checks"])
+        unlocked = self.modify_report(rows[1], "performance", declare("unlocked", "unlocked"))
+        result = self.check([rows[0], unlocked])
+        self.assertFalse(result["passes_declared_checks"])
+        self.assertEqual(result["rows"][1]["blockers"],
+                         ["unlocked comparison cannot qualify stock-matched performance"])
+
     def test_individual_adverse_pair_blocks_even_when_median_improves(self):
         a, b = self.row(0x17), self.row(0x19)
         bad = self.modify_report(b, "performance",

@@ -1446,6 +1446,11 @@ pub struct StaticInfo {
 }
 
 impl StaticInfo {
+    /// The decoded part of the region table.
+    pub fn regions(&self) -> &[FbRegion] {
+        &self.fb_regions[..(self.num_fb_regions as usize).min(FB_REGION_MAX)]
+    }
+
     pub const ZERO: Self = Self {
         gpu_name: [0; 64],
         gpu_short_name: [0; 64],
@@ -2635,11 +2640,7 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
         out.uuid = Some(u);
     }
     let mut best = 0u64;
-    for r in s
-        .fb_regions
-        .iter()
-        .take((s.num_fb_regions as usize).min(FB_REGION_MAX))
-    {
+    for r in s.regions() {
         if r.protected || r.limit <= r.base {
             continue;
         }
@@ -2656,7 +2657,6 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
     if best == 0 {
         return None;
     }
-    let regions = &s.fb_regions[..(s.num_fb_regions as usize).min(FB_REGION_MAX)];
-    out.pma = crate::gpu::fb_heap_gmc::PmaRegions::of(regions).unwrap_or_default();
+    out.pma = crate::gpu::fb_heap_gmc::PmaRegions::of(s.regions()).unwrap_or_default();
     Some(out)
 }

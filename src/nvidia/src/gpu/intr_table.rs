@@ -320,9 +320,7 @@ fn append_engine_rows<S: Services>(
         services.assert_failed(0x3a7);
         return Ok(NO_MEMORY);
     }
-    for slot in slots.iter_mut() {
-        *slot = None;
-    }
+    crate::mmu::fill_slice(slots, None);
     match engine_rows_body(services, state, slots, first, flags)? {
         Ended::Freed(status) => {
             services.scratch_free()?;

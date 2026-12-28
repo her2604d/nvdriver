@@ -281,6 +281,8 @@ pub(crate) struct Ga10xMem {
     /// Turing on the 580 GSP-RM path: the stock CPU-RM's total memory is not the client heap extent but its
     /// `memmgrCalcReservedFbSpaceHal_GM107` reservation off the GSP-RM heap (`fb_heap_gmc::turing_total_from_usable`).
     pub turing_580_total: bool,
+    /// R580 RTX 4090 CPU-RM total for reporting only. Zero keeps the client-heap fallback.
+    pub ad102_580_total: u64,
     map: *mut u64,
     pub int_used: u64,
     pub int_peak: u64,
@@ -424,6 +426,28 @@ pub(crate) unsafe fn pci_gone(pci: *mut c_void) -> bool {
 }
 
 impl Ga10xMem {
+    /// R580 RTX 4090 [HW]: the static heap is the usable range before the CPU-RM
+    /// carve and reserved heap. Use the map already queried for pool sizing. The
+    /// extra kernel pool (SD-177) only reduces free memory.
+    pub fn record_ad102_580_total(&mut self, device: u16, gmc: bool, access_map: Option<u64>) {
+        use nv_rs_core::gpu::fb_heap_gmc::{cpu_rm_reserved, PmaRegions};
+        self.ad102_580_total = 0;
+        if device != 0x2684
+            || gmc
+            || self.zero_fb
+            || !self.has_display
+            || self.info.pma != Default::default()
+        {
+            return;
+        }
+        if let (Some(map), Some(region)) = (
+            access_map,
+            PmaRegions::single_region(self.info.heap_base, self.info.heap_limit),
+        ) {
+            self.ad102_580_total = region.total(map, cpu_rm_reserved(self.has_display, false), 0);
+        }
+    }
+
     /// The stock CPU-RM's `HEAP_SIZE` (CUDA's total memory); 0 when no modeled region table is available.
     /// On the 580 Turing path the region table is not decoded: derive the total from the static-info heap
     /// range and the Turing reserved heap (`fb_heap_gmc::turing_total_from_usable`).
@@ -444,6 +468,27 @@ impl Ga10xMem {
             );
         }
         0
+    }
+
+    /// The CPU side of `FB_STATS_GET` for GSP-RM's reserved `regions`, with the use of the kernel-side area
+    /// (stock divergence SD-177).
+    pub fn fb_stats(
+        &self,
+        regions: nv_rs_core::gpu::fb_heap_gmc::ReservedRegions,
+    ) -> nv_rs_core::gpu::fb_heap_gmc::FbStats {
+        let reserved = nv_rs_core::gpu::fb_heap_gmc::cpu_rm_reserved(self.has_display, self.v3);
+        nv_rs_core::gpu::fb_heap_gmc::FbStats {
+            fb_length: self.info.fb_length,
+            limit: self.vram_limit_bytes,
+            regions,
+            cut: self
+                .info
+                .pma
+                .cpu_rm_cut(self.access_map, reserved, self.pma_extra_context),
+            access_map: self.access_map,
+            extra_context: self.pma_extra_context,
+            used: self.int_used,
+        }
     }
 
     /// Shrinks the client heap to the stock CPU-RM's total when that is smaller (580 Turing): the stock reserved heap
@@ -1429,9 +1474,13 @@ impl Ga10xMem {
         None
     }
 
-    /// Room the area keeps for what only it can hold while context buffers have lent chunks to go to: an eighth.
+    /// Room the area keeps for what only it can hold (page tables, instance blocks, USERD) while context buffers have
+    /// lent chunks to go to: half. Every client brings its own page tables, instance blocks and USERD, and context
+    /// buffers placed in the area stay there until their objects are freed. With an eighth, 32 concurrent Vulkan
+    /// clients filled an 80 MiB area on an RTX 3060 and page-table pages were refused (`NO_MEMORY` on their memory
+    /// allocations), where stock, which places these anywhere in its heap, ran 96.
     pub fn ctx_headroom(&self) -> u64 {
-        ((self.int_pages as u64) << 12) / 8
+        ((self.int_pages as u64) << 12) / 2
     }
 
     /// `[pa, pa + bytes)` lies in the kernel-side area and in the 1:1 BAR1 window ([`Self::zero_through_bar1`]). Not
@@ -4264,7 +4313,7 @@ mod tests {
         fn fixture_gsp_reg_touched(offset: u64) -> bool;
     }
 
-    /// A 64 KiB area at 16 MiB (16 pages, one bitmap word, 8 KiB headroom) with nothing lent.
+    /// A 64 KiB area at 16 MiB (16 pages, one bitmap word, 32 KiB headroom) with nothing lent.
     fn small_area() -> Ga10xMem {
         // SAFETY: an all-zero Ga10xMem is valid (no area, no chunks); the fields the tests use are set here.
         let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
@@ -4273,7 +4322,7 @@ mod tests {
         mem.int_floor = 16 << 20;
         mem.int_top = mem.int_floor + 0x1_0000;
         mem.int_pages = 16;
-        assert_eq!(mem.ctx_headroom(), 0x2000);
+        assert_eq!(mem.ctx_headroom(), 0x8000);
         mem
     }
 
@@ -4359,7 +4408,7 @@ mod tests {
         mem.free(small, 0x8000);
         assert_eq!(mem.spill_used, 0);
         // Empty: given back only once the area alone holds the buffers and keeps its headroom
-        // (15 pages free: 16 + 2 do not fit, 4 + 2 do).
+        // (15 pages free: 16 + 8 do not fit, 4 + 8 do).
         assert_eq!(mem.spill_take_empty(&[0x1_0000]), None);
         assert_eq!(mem.spill_take_empty(&[0x4000]), Some(7));
         assert_eq!(mem.spill_take_empty(&[]), None);
@@ -4367,9 +4416,11 @@ mod tests {
         // A full chunk: context buffers take the area only down to its headroom; page tables still get it.
         assert!(mem.spill_add(lent, 8));
         assert_eq!(mem.alloc_ctx(SPILL_CHUNK, 0x1000), Some(lent));
-        let a = mem.alloc_ctx(0xc000, 0x1000).unwrap();
+        // 15 pages free, 8 of them headroom: a 7-page context buffer still fits, then none
+        assert_eq!(mem.alloc_ctx(0x8000, 0x1000), None);
+        let a = mem.alloc_ctx(0x7000, 0x1000).unwrap();
         assert_eq!(a, mem.int_floor + 0x1000);
-        assert_eq!(mem.int_free(), 0x3000);
+        assert_eq!(mem.int_free(), 0x8000);
         assert_eq!(mem.alloc_ctx(0x2000, 0x1000), None);
         assert!(mem.alloc(0x2000, 0x1000).is_some());
 
@@ -4394,19 +4445,20 @@ mod tests {
         // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
         unsafe { fixture_gsp_regs(true) };
         let mut mem = small_area();
-        // fill the area a page at a time, then free two of every four: 8 pages (32 KiB) free, in runs of two
+        // fill the area a page at a time, then free three of every four: 12 pages (48 KiB) free, in runs of three
         let held: [u64; 16] = core::array::from_fn(|_| mem.alloc(0x1000, 0x1000).unwrap());
         for (i, &pa) in held.iter().enumerate() {
-            if i % 4 < 2 {
+            if i % 4 < 3 {
                 mem.free(pa, 0x1000);
             }
         }
-        assert_eq!(mem.int_free(), 0x8000);
+        assert_eq!(mem.int_free(), 0xc000);
         // SAFETY: `map` points at the area's one bitmap word, allocated in `small_area`.
         let before = unsafe { *mem.map };
-        // three runs of two fit above the two-page headroom; a fourth would eat into it, a four-page run is nowhere
-        assert!(mem.fits(&[0x2000, 0x2000, 0x2000], false));
-        assert!(!mem.fits(&[0x2000; 4], false));
+        // one run of three fits above the eight-page headroom; a second would eat into it, a four-page run is nowhere
+        // though 4 + 8 pages are free
+        assert!(mem.fits(&[0x3000], false));
+        assert!(!mem.fits(&[0x3000; 2], false));
         assert!(!mem.fits(&[0x4000], false));
         // SAFETY: as above.
         assert_eq!(unsafe { *mem.map }, before, "a trial placement leaves nothing marked");

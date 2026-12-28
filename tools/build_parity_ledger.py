@@ -700,7 +700,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         12: ("nv_rs_nvkms_validate_set_lut(", "test_set_lut"),
         13: ("nv_rs_nvkms_validate_check_lut_notifier(", "test_check_lut_notifier"),
         14: ("nv_rs_nvkms_validate_idle_base_channel(", "test_idle_base_channel"),
-        15: ("nv_rs_nvkms_validate_flip_580(", "test_flip"),
+        15: ("nv_rs_nvkms_validate_flip(", "test_flip"),
         16: ("nv_rs_nvkms_validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
         17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
         18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),

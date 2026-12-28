@@ -67,6 +67,8 @@ struct Mock {
     unconfirmed_quarantine_unset: bool,
     /// Optional per-token failure for `map_external` (for multi-GPU rollback tests).
     fail_map_token: Option<(u64, NvStatus)>,
+    /// This target cannot encode the recorded peer layout. A format override still fits.
+    unsupported_layout: Option<u64>,
     /// Optional pre-unmap failure returned via `unmap_external_checked` (`PreUnmapFailed`).
     pre_unmap_fail: Option<NvStatus>,
     /// Optional post-clear failure for `managed_unmap_gpu`: clears the matching mapping before
@@ -84,8 +86,8 @@ struct Mock {
     rollback_flush_calls: Vec<String>,
     /// GPU VA space whose `flush_pending_external_rollback` refuses with this status.
     not_ready: Option<(u64, NvStatus)>,
-    /// Every `external_alloc_access` call observed.
-    external_access_calls: Vec<String>,
+    /// Counts read-only layout and access checks for the RM-lock-free ioctl tests.
+    external_access_calls: core::cell::Cell<usize>,
     /// When true, `external_alloc_access` models a `device_read_only` backing (rejecting
     /// writable `mapping_type` 1/2 with `INVALID_ACCESS_TYPE`).
     read_only_backing: bool,
@@ -309,23 +311,26 @@ impl Backend for Mock {
         }
         Ok(status::OK)
     }
-    fn external_alloc_access(
-        &mut self,
+    fn external_layout_supported(
+        &self,
         token: u64,
         _memory: &RmUserObject,
         _length: u64,
         _offset: u64,
         attributes: &MappingAttributes,
-    ) -> Result<NvStatus, Unavailable> {
-        self.external_access_calls.push(format!(
-            "external_alloc_access {token:x} {}",
-            attributes.mapping_type
-        ));
+    ) -> Result<bool, NvStatus> {
+        self.external_access_calls
+            .set(self.external_access_calls.get() + 1);
+        if let Some(("external_alloc_access", st)) = self.fail
+            && token == 0x102
+        {
+            return Err(st);
+        }
         if self.read_only_backing && (attributes.mapping_type == 1 || attributes.mapping_type == 2)
         {
-            return Ok(status::INVALID_ACCESS_TYPE);
+            return Err(status::INVALID_ACCESS_TYPE);
         }
-        Ok(status::OK)
+        Ok(self.unsupported_layout != Some(token) || attributes.format_type != 0)
     }
     fn map_external(
         &mut self,
@@ -784,6 +789,9 @@ impl Backend for Mock {
     }
     fn external_map_rollback_pending(&self, _token: u64) -> bool {
         self.rollback_pending
+    }
+    fn external_map_ready_without_work(&self, token: u64, _pins: usize) -> bool {
+        !self.rollback_pending && !matches!(self.not_ready, Some((refused, _)) if refused == token)
     }
     fn flush_pending_external_rollback(&mut self, token: u64) -> Result<NvStatus, Unavailable> {
         self.rollback_flush_calls
@@ -8142,6 +8150,178 @@ fn an_unconfirmed_external_pin_is_released_with_the_page_tree() {
 }
 
 #[test]
+fn initial_external_map_rejects_a_later_unsupported_layout_before_publication() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    let base = 0x2_0000_0000;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            PAGE_SIZE
+        ),
+        0
+    );
+    mock.taken();
+    let mut both = [attributes(&UUID_A, [0; 5]), attributes(&UUID_B, [0; 5])];
+    mock.unsupported_layout = Some(0x102);
+    // A rollback of GPU A would be unconfirmed and quarantine it.
+    mock.fail = Some(("unmap_external", NvStatus(0x65)));
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &both, 2),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(mock.log.is_empty(), "unexpected GPU work: {:?}", mock.log);
+    assert!(mock.prepare_replace_calls.is_empty());
+    assert!(mock.release_replace_calls.is_empty());
+    assert!(mock.pins.is_empty());
+    assert_eq!(mock.next_pin, 0);
+    assert!(checked_maps(&file).is_empty());
+
+    // An earlier refusal still wins, even when GPU B cannot map the layout.
+    mock.fail = None;
+    mock.not_ready = Some((0x101, status::BUSY_RETRY));
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &both, 2),
+        status::BUSY_RETRY.0
+    );
+    mock.not_ready = None;
+    both[0] = attributes(&UUID_A, [4, 0, 0, 0, 0]);
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &both, 2),
+        ARGUMENT
+    );
+    both[0] = attributes(&UUID_A, [0; 5]);
+
+    // An unrelated access error with the same status still runs the normal
+    // sequential map and teardown, as does an earlier permissions refusal.
+    both[1] = attributes(&UUID_B, [1, 0, 0, 0, 0]);
+    for error in [status::NOT_SUPPORTED, status::INVALID_ACCESS_TYPE] {
+        mock.read_only_backing = error == status::INVALID_ACCESS_TYPE;
+        mock.fail = (!mock.read_only_backing).then_some(("external_alloc_access", error));
+        assert_eq!(
+            map(&mut file, &mut mock, base, PAGE_SIZE, &both, 2),
+            error.0
+        );
+        assert_eq!(
+            mock.taken(),
+            [
+                "map_external 101 5c000052 200000000 1000 0 0",
+                "unmap_external 101 200000000 1000"
+            ]
+        );
+    }
+    mock.read_only_backing = false;
+    mock.fail = None;
+    both[1] = attributes(&UUID_B, [0, 0, 1, 1, 0]);
+    assert_eq!(map(&mut file, &mut mock, base, PAGE_SIZE, &both, 2), 0);
+    assert_eq!(checked_maps(&file).len(), 2);
+    assert!(mock.prepare_replace_calls.is_empty());
+}
+
+fn three_gpu_layout_fixture<const R: usize>() -> (File<R, 4>, Mock, u64) {
+    let (mut file, mut mock) = ready_in::<R, 4>();
+    for uuid in [&UUID_B, &UUID_C] {
+        assert_eq!(register_gpu(&mut file, &mut mock, uuid).0, 0);
+        assert_eq!(register_va_space(&mut file, &mut mock, uuid), 0);
+    }
+    let base = 0x2_0000_0000;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            PAGE_SIZE
+        ),
+        0
+    );
+    mock.taken();
+    mock.unsupported_layout = Some(0x103);
+    (file, mock, base)
+}
+
+#[test]
+fn initial_external_map_keeps_an_intermediate_readiness_error_before_a_layout_refusal() {
+    let (mut file, mut mock, base) = three_gpu_layout_fixture::<3>();
+    mock.rollback_flush_calls.clear();
+    let entries = [UUID_A, UUID_B, UUID_C].map(|uuid| attributes(&uuid, [0; 5]));
+    let timeout = NvStatus(0x65);
+    mock.not_ready = Some((0x102, timeout));
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &entries, 3),
+        timeout.0
+    );
+    let mapped_then_undone = [
+        "map_external 101 5c000052 200000000 1000 0 0",
+        "unmap_external 101 200000000 1000",
+    ];
+    assert_eq!(mock.taken(), mapped_then_undone);
+    assert!(mock
+        .rollback_flush_calls
+        .iter()
+        .any(|call| call.ends_with(" 102")));
+    assert!(!mock
+        .rollback_flush_calls
+        .iter()
+        .any(|call| call.ends_with(" 103")));
+
+    // B now needs work, but its ordered readiness check succeeds. Resume at B,
+    // reject C before publishing B, and unwind A through the normal cleanup.
+    mock.not_ready = None;
+    mock.rollback_pending = true;
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &entries, 3),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(mock.taken(), mapped_then_undone);
+    assert!(checked_maps(&file).is_empty());
+    assert!(mock.pins.is_empty());
+
+    // With no work pending, the scan can reach C before A is mapped.
+    mock.rollback_pending = false;
+    mock.rollback_flush_calls.clear();
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &entries, 3),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(mock.taken().is_empty());
+    assert_eq!(
+        mock.rollback_flush_calls,
+        ["flush_pending_external_rollback 101"]
+    );
+    assert!(checked_maps(&file).is_empty());
+    assert!(mock.pins.is_empty());
+    assert!(mock.prepare_replace_calls.is_empty());
+    assert!(mock.release_replace_calls.is_empty());
+}
+
+#[test]
+fn initial_layout_scan_counts_only_distinct_targets_against_map_capacity() {
+    let (mut file, mut mock, base) = three_gpu_layout_fixture::<1>();
+    for (middle, expected) in [(UUID_B, status::NO_MEMORY), (UUID_A, status::NOT_SUPPORTED)] {
+        let entries = [UUID_A, middle, UUID_C].map(|uuid| attributes(&uuid, [0; 5]));
+        assert_eq!(
+            map(&mut file, &mut mock, base, PAGE_SIZE, &entries, 3),
+            expected.0
+        );
+        assert!(checked_maps(&file).is_empty());
+        assert!(mock.pins.is_empty());
+        let log = mock.taken();
+        if middle == UUID_A {
+            assert!(log.is_empty());
+        } else {
+            assert!(log
+                .iter()
+                .any(|call| call == "external map table full gpu=1"));
+        }
+    }
+}
+
+#[test]
 fn multi_gpu_unconfirmed_unmap_rollback_quarantines_gpu_and_preserves_map_error() {
     let mut file = TestFile::open();
     let timeout = NvStatus(0x65);
@@ -9491,7 +9671,7 @@ fn rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
     mock.prepare_replace_calls.clear();
     mock.release_replace_calls.clear();
     mock.rollback_flush_calls.clear();
-    mock.external_access_calls.clear();
+    mock.external_access_calls.set(0);
 
     // 0x2a UVM_SET_PREFERRED_LOCATION
     let mut set_pref = vec![0u8; 0x28];
@@ -9575,7 +9755,7 @@ fn rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
             && mock.prepare_replace_calls.is_empty()
             && mock.release_replace_calls.is_empty()
             && mock.rollback_flush_calls.is_empty()
-            && mock.external_access_calls.is_empty(),
+            && mock.external_access_calls.get() == 0,
         "RM-lock-free UVM opcodes must never invoke RM/GPU backend methods"
     );
 }
@@ -10174,7 +10354,7 @@ fn expanded_rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
     mock.prepare_replace_calls.clear();
     mock.release_replace_calls.clear();
     mock.rollback_flush_calls.clear();
-    mock.external_access_calls.clear();
+    mock.external_access_calls.set(0);
 
     // 0x49 UVM_CREATE_EXTERNAL_RANGE
     let ext_base = 0x2_0000_0000u64;
@@ -10599,7 +10779,7 @@ fn expanded_rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
             && mock.prepare_replace_calls.is_empty()
             && mock.release_replace_calls.is_empty()
             && mock.rollback_flush_calls.is_empty()
-            && mock.external_access_calls.is_empty(),
+            && mock.external_access_calls.get() == 0,
         "expanded RM-lock-free opcodes must never invoke RM/GPU backend methods"
     );
 
