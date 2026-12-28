@@ -152,7 +152,9 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool, gp10
     let mut state = [0; 18];
     state[0] = read(guard, gp107_voltage::VID_PERIOD_REGISTER)?;
     state[1] = read(guard, gp107_voltage::VID_DUTY_REGISTER)?;
-    let gp106_bases = if gp106 {
+    // The snapshot and restore matcher must cover both GPCs on GTX 1060.
+    let single_gpc = gp106 && read(guard, gp10x_mclk_p0::PCI_CONFIG_MIRROR)? == gp106_mclk::PCI_ID_P106_090;
+    let gp106_bases = if single_gpc {
         Some([gp106_gpc_fll_controller(guard)?.1, 0x136400, 0x136e00])
     } else {
         None
@@ -172,7 +174,7 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool, gp10
             pair[1] = read(guard, base + 0x58)?;
         }
     }
-    Ok(ClockState { words: state, gp102, gp106 })
+    Ok(ClockState { words: state, gp102, gp106: single_gpc })
 }
 
 #[inline(never)]
@@ -573,7 +575,11 @@ impl BoardGroups {
             let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
             // The board data and measured clock path are for Quadro P2000 Mobile
             // (10de:1cba, GP107) and P106-090 (10de:1c09, GP106).
-            let device_ok = gp102 || matches!(&pcir[6..8], [0xba, 0x1c] | [0x09, 0x1c]);
+            let device_ok = if gp106 && gpc_controller == 0 {
+                pcir[6..8] == [0x03, 0x1c]
+            } else {
+                gp102 || matches!(&pcir[6..8], [0xba, 0x1c] | [0x09, 0x1c])
+            };
             if pcir[..6] != *b"PCIR\xde\x10" || !device_ok || pcir[0x14] != 0 {
                 return Err(-95);
             }
@@ -654,10 +660,10 @@ impl BoardGroups {
                 1 => domains.serialize_group_with_gpc_delta(payload, boost3_delta_khz),
                 2 => programs.serialize_group(&domains, gp107_clock_fll::LUT_POINTS, payload),
                 3 => gp107_clock_vin::serialize_group(rom, fuses, payload),
-                4 if gp106 => gp107_clock_fll::serialize_group_gp106(rom, &domains, payload, gpc_controller),
+                4 if gp106 && gpc_controller != 0 => gp107_clock_fll::serialize_group_gp106(rom, &domains, payload, gpc_controller),
                 4 => gp107_clock_fll::serialize_group(rom, &domains, payload),
                 5 => gp107_clock_points::serialize_group(&programs, &domains, payload),
-                6 if gp106 => gp107_clock_control::serialize_group_gp106(rom, &domains, payload, gpc_controller),
+                6 if gp106 && gpc_controller != 0 => gp107_clock_control::serialize_group_gp106(rom, &domains, payload, gpc_controller),
                 6 => gp107_clock_control::serialize_group(rom, &domains, payload),
                 _ => Err(INVALID_STATE),
             }
@@ -1063,7 +1069,9 @@ impl BoardGroups {
             0
         };
         let gp104 = gp102 && nv_rs_core::gpu::gp107_clock_fll::gpc_fll_count(boot0) == 4;
-        let gp106_controller = if gp106 {
+        let gp106_controller = if gp106
+            && io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)? == gp106_mclk::PCI_ID_P106_090
+        {
             Some(gp106_gpc_fll_controller(io.aperture.guard)?.0)
         } else {
             None
@@ -1072,7 +1080,7 @@ impl BoardGroups {
         let mut gpc_read = 0usize;
         for &(domain, id, base) in &FLL_CONTROLLERS[..6] {
             if !gp102 && id > 4 { continue; }
-            if gp106 && Some(id) != gp106_controller { continue; }
+            if gp106_controller.is_some_and(|single| single != id) { continue; }
             let scale = match gp107_clock_fll::frequency_scale(fll, domain, Some(id)) {
                 Ok(scale) => scale,
                 Err(_) if gp104 => continue,
@@ -1796,7 +1804,7 @@ impl Session {
         mut status: ImageBuffer,
     ) -> Result<RuntimeClock, NvStatus> {
         BoardGroups::read_clock_curve(io, transport, status.bytes_mut())?;
-        let boost3_requested = (board.gp102 || board.gp106)
+        let boost3_requested = (board.gp102 || (board.gp106 && io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)? == gp106_mclk::PCI_ID_P106_090))
             && gp10x_boost3::Boost3Mode::from_param(crate::adapter_start::effective_gp10x_boost3(
                 io.aperture.guard.pci_token(),
             )) == gp10x_boost3::Boost3Mode::Enable;
@@ -1854,7 +1862,7 @@ impl Session {
         // The live boot request is the VF-floor P8 clock (P106-090: 607.5 MHz),
         // not the VBIOS P8 idle clock stock loads (139 MHz). Use the P-state
         // table's initial P8 minima as the idle baseline on GP106.
-        let idle_clocks = if board.gp106 {
+        let idle_clocks = if board.gp106 && io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)? == gp106_mclk::PCI_ID_P106_090 {
             p8_idle_clocks(&levels).filter(|&idle| idle_clocks_below_live(idle, initial))
         } else {
             None
@@ -2297,7 +2305,9 @@ impl ClockHardware {
         // Decide the MCLK scope from register reads alone, before the rail or any clock moves:
         // a board outside the observed scope boosts its core clocks and leaves DRAM at P8.
         let mclk_p0 = if self.gp106 {
-            !self.thermal_guard.p0_denied()
+            // PG418 retraining data is only valid for the P106-090.
+            io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)? == gp106_mclk::PCI_ID_P106_090
+                && !self.thermal_guard.p0_denied()
         } else {
             self.gp102
                 && crate::adapter_start::effective_gp10x_mclk_p0(io.aperture.guard.pci_token()) == 3
@@ -3659,6 +3669,9 @@ impl ClockHardware {
         }
         self.mclk_touched = false;
         if self.gp106 {
+            if io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)? != gp106_mclk::PCI_ID_P106_090 {
+                return Err(INVALID_STATE);
+            }
             return self.raise_mclk_gp106(io, transport);
         }
         if self.mclk_active_subp0 == gp104_mclk::SCOPE_TAG {
