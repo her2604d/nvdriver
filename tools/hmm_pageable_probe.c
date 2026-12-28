@@ -60,9 +60,18 @@ int main(int argc, char **argv) {
     int dev = 0;
     CHK(cuDeviceGet(&dev, 0));
     int pma = -1, hostpt = -1;
-    (void)cuDeviceGetAttribute(&pma, 88, dev);
-    (void)cuDeviceGetAttribute(&hostpt, 101, dev);
-    printf("PAGEABLE: pageableMemoryAccess=%d usesHostPageTables=%d\n", pma, hostpt);
+    char pb[32], hb[32];
+    int rpma = cuDeviceGetAttribute(&pma, 88, dev);
+    int rhost = cuDeviceGetAttribute(&hostpt, 101, dev);
+    if (rpma == 0) snprintf(pb, sizeof pb, "%d", pma); else snprintf(pb, sizeof pb, "unknown");
+    if (rhost == 0) snprintf(hb, sizeof hb, "%d", hostpt); else snprintf(hb, sizeof hb, "unknown");
+    if (rpma != 0 || rhost != 0) {
+        const char *np = "?";
+        const char *nh = "?";
+        if (rpma != 0) { cuGetErrorName(rpma, &np); printf("PAGEABLE ATTR 88: cuDeviceGetAttribute rc=%d (%s)\n", rpma, np); }
+        if (rhost != 0) { cuGetErrorName(rhost, &nh); printf("PAGEABLE ATTR 101: cuDeviceGetAttribute rc=%d (%s)\n", rhost, nh); }
+    }
+    printf("PAGEABLE: pageableMemoryAccess=%s usesHostPageTables=%s\n", pb, hb);
     fflush(stdout);
     void *ctx = NULL;
     CHK(cuCtxCreate(&ctx, 0, dev));

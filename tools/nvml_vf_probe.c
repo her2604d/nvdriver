@@ -39,22 +39,32 @@ int main(void) {
     unsigned n = 0;
     rc = count(&n);
     printf("device count rc=%d n=%u\n", rc, n);
+    if (rc != 0) { shut(); return 1; }
+    int failed = 0;
     void *dev = NULL;
     rc = handle(0, &dev);
     printf("handle[0] rc=%d (%s)\n", rc, errstr ? errstr(rc) : "?");
-    if (rc == 0) {
+    if (rc != 0) {
+        failed = 1;
+    } else {
         int v = -999, lo = -999, hi = -999;
         rc = gpc(dev, &v);
         printf("GetGpcClkVfOffset rc=%d (%s) offset=%d\n", rc, errstr ? errstr(rc) : "?", v);
+        if (rc != 0) failed = 1;
         v = -999;
         rc = mem(dev, &v);
         printf("GetMemClkVfOffset rc=%d (%s) offset=%d\n", rc, errstr ? errstr(rc) : "?", v);
+        /* rc 3 (NVML_ERROR_NOT_SUPPORTED) is the documented answer for this getter on
+         * 620.85.02 on this chip; any other non-zero rc is an unexpected failure. */
+        if (rc != 0 && rc != 3) failed = 1;
         rc = gpcmm(dev, &lo, &hi);
         printf("GetGpcClkMinMaxVfOffset rc=%d (%s) min=%d max=%d\n", rc, errstr ? errstr(rc) : "?", lo, hi);
+        if (rc != 0) failed = 1;
         lo = hi = -999;
         rc = memmm(dev, &lo, &hi);
         printf("GetMemClkMinMaxVfOffset rc=%d (%s) min=%d max=%d\n", rc, errstr ? errstr(rc) : "?", lo, hi);
+        if (rc != 0) failed = 1;
     }
     shut();
-    return 0;
+    return failed ? 1 : 0;
 }
