@@ -2007,7 +2007,7 @@ fn gp10x_clock_board(boot0: u32, pci_device_id: u32) -> bool {
         (0x132, 0x1b06_10de)
             | (0x134, 0x1b82_10de)
             | (0x134, 0x1b80_10de)
-            | (0x136, 0x1c09_10de)
+            | (0x136, 0x1c09_10de | 0x1c03_10de)
     )
 }
 
@@ -2211,7 +2211,7 @@ pub(crate) unsafe fn update_live_telemetry(
             // P8 reads the 405 MHz reference route, P0 the cascaded route.
             if boot_id.boot0_arch == 0x130
                 && boot_id.boot0_impl == 0x6
-                && f.pci_device_id == 0x1c09_10de
+                && matches!(f.pci_device_id, 0x1c09_10de | 0x1c03_10de)
             {
                 if let Some(khz) =
                     nv_rs_core::gpu::gp106_mclk::live_mclk_khz(|off| rd(u64::from(off)))

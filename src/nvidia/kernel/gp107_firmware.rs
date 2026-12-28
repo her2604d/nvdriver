@@ -2188,11 +2188,15 @@ pub(crate) fn prepare_runtime_clock(
     let gp102 = matches!(chip, ChipId::Gp102 | ChipId::Gp104);
     let gp106 = chip == ChipId::Gp106;
     // GP104: GTX 1070 Ti (10de:1b82, verified by the #554 author) and GTX 1080 (10de:1b80).
-    // GP106: P106-090 (10de:1c09) only; uses the two-GPC GP107-style board path.
+    // GP106: the ZOTAC Mini trial uses both GPCs and keeps DRAM at boot speed.
+    let dual_gp106 = gp106 && guard.read(0x0008_8000)? == 0x1c03_10de;
+    if dual_gp106 && guard.read(0x0008_802c)? != 0x1438_19da {
+        return Err(-95);
+    }
     let board_ids: &[u32] = match chip {
         ChipId::Gp102 => &[0x1b06_10de],
         ChipId::Gp104 => &[0x1b82_10de, 0x1b80_10de],
-        ChipId::Gp106 => &[0x1c09_10de],
+        ChipId::Gp106 => &[0x1c09_10de, 0x1c03_10de],
         _ => &[],
     };
     if !board_ids.is_empty() {
@@ -2209,7 +2213,7 @@ pub(crate) fn prepare_runtime_clock(
     // GP106: which GPC FLL controller the part exposes (3 or 4) is probed before the
     // board groups are serialized, so the FLL/clock-control tables keep the row of
     // the controller that is actually present.
-    let gpc_controller = if gp106 {
+    let gpc_controller = if gp106 && !dual_gp106 {
         pmu::gp106_gpc_fll_controller(&mut guard)
             .map_err(|status| pmu::errno(status))?
             .0
