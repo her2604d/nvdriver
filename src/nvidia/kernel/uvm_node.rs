@@ -2034,10 +2034,11 @@ impl SysmemPageTree {
             }
             return vid_pt_rd64(&area.window, page.phys + u64::from(offset));
         }
-        // `cpu` is the table's 4 KiB kernel mapping. The GPU only reads a table: a streaming page is mapped
-        // DMA_TO_DEVICE and a page swiotlb could bounce is coherent instead (uvm_node.c
-        // nv_rs_uvm_alloc_pt_page_for_dev), so the CPU copy holds the last `write64`, which stores it with
-        // WRITE_ONCE.
+        // `cpu` is the table's 4 KiB kernel mapping. On this tree only the CPU writes tables,
+        // so the CPU copy holds the last `write64` (stored with WRITE_ONCE). Streaming pages are
+        // mapped DMA_BIDIRECTIONAL and bounceable pages are coherent (uvm_node.c
+        // `nv_rs_uvm_alloc_pt_page_for_dev`); a future GPU writer must call
+        // `nv_rs_uvm_sync_pt_for_cpu` before a `read64` of what it wrote.
         if page.cpu.is_null() {
             return None;
         }
@@ -7143,8 +7144,13 @@ fn eager_pages_admit_now(request: u64) -> bool {
     for r in ranges.iter().filter(|r| r.active || r.pending_free) {
         in_use = in_use.saturating_add(u64::from(r.pages) * PAGE_4K);
     }
-    let budget = unsafe { nv_rs_uvm_eager_budget_bytes() };
-    nv_rs_core::uvm::va_space::eager_pages_admit(in_use, request, budget)
+    nv_rs_core::uvm::va_space::eager_pages_admit(in_use, request, eager_budget_bytes())
+}
+
+/// The RAM budget for eagerly allocated kernel pages (`nv_rs_uvm_eager_budget_bytes`, uvm_node.c).
+pub(crate) fn eager_budget_bytes() -> u64 {
+    // SAFETY: the C function takes no arguments and only reads the RAM size.
+    unsafe { nv_rs_uvm_eager_budget_bytes() }
 }
 /// How many page trees have lost their video memory tables so far ([`lose_vid_area`]). Read and written under
 /// `nv_rs_uvm_lock`.

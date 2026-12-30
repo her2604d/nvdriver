@@ -43,6 +43,7 @@ mod tests {
 
     const GP100: u32 = 0x1300_00a1;
     const GP102: u32 = 0x1320_00a1;
+    const GP104: u32 = 0x1340_00a1;
     const GP106: u32 = 0x1360_00a1;
     const GP107: u32 = 0x1370_00a1;
     const GV100: u32 = 0x1400_00a1;
@@ -101,6 +102,21 @@ mod tests {
         // [O] Tesla P40 (GP102) at P0: 0x13_2a58 = 0x1020_07a5 -> ndiv 122, one
         // NDIV step above the clock nvidia-smi reports (SW_FREQ_REQ word).
         assert_eq!(decode_nafll_khz(GP102, 0x1020_07a5), Some(1_544_062));
+    }
+
+    #[test]
+    fn p4_gp104_idle_and_p0_gpc_words_decode_and_classify() {
+        use crate::rmapi::gpu::GpuFacts;
+        // [O] Tesla P4 (GP104, 10de:1bb3): P8 idle 442 MHz (NDIV 35 -> 442,968 kHz),
+        // P0 base 885 MHz (NDIV 70), boost 1113 MHz (NDIV 88), max 1531 MHz (NDIV 121).
+        let p4_p8 = decode_nafll_khz(GP104, 35 << 4).unwrap();
+        let p4_boost = decode_nafll_khz(GP104, 88 << 4).unwrap();
+        let p4_max = decode_nafll_khz(GP104, 121 << 4).unwrap();
+        assert_eq!((p4_p8, p4_boost, p4_max), (442_968, 1_113_750, 1_531_406));
+        assert_eq!(GpuFacts::p8_ceiling_khz(GP104), 936_562);
+        assert_eq!(GpuFacts::pstate_index_for(false, p4_p8, GP104), 8);
+        assert_eq!(GpuFacts::pstate_index_for(false, p4_boost, GP104), 0);
+        assert_eq!(GpuFacts::pstate_index_for(false, p4_max, GP104), 0);
     }
 
     #[test]
