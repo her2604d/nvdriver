@@ -24,6 +24,7 @@ typedef int atomic_t;
 
 struct nv_rs_pci {
     int dummy;
+    bool aer_recovering;
 };
 
 struct task_struct {
@@ -124,6 +125,15 @@ static bool pm_lost_latched;
 static bool set_aer_on_pm_lost_verify;
 static struct nv_rs_gpu_owner *aer_hook_owner;
 
+static void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering)
+{
+    if (p)
+        p->aer_recovering = recovering;
+}
+static bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p)
+{
+    return p ? p->aer_recovering : false;
+}
 static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
 struct device;
 static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return NULL; }
@@ -284,8 +294,11 @@ static int kthread_stop(struct task_struct *t) { (void)t; return 0; }
 """
 
 CHECKS = r"""
+static struct nv_rs_pci pci;
+
 static void reset_counters(void)
 {
+    pci = (struct nv_rs_pci){ 0 };
     pci_get_calls = 0;
     pci_put_calls = 0;
     power_get_calls = 0;
@@ -314,7 +327,6 @@ static void reset_counters(void)
 
 int main(void)
 {
-    struct nv_rs_pci pci = { 0 };
     struct nv_rs_gpu_owner owner;
 
     owner = (struct nv_rs_gpu_owner){ .worker_state = 99 };
@@ -422,7 +434,7 @@ int main(void)
     set_aer_on_runtime_ready = true;
     assert(nv_rs_gpu_owner_runtime_start(&owner) == 0);
     assert(owner.runtime_started);
-    assert(owner.worker_state == NV_RS_WORKER_STARTED && owner.aer_recovering);
+    assert(owner.worker_state == NV_RS_WORKER_STARTED && pci.aer_recovering);
     assert(!owner.runtime_lock.locked);
     assert(restore_calls == 0);
 
@@ -547,6 +559,10 @@ static bool set_aer_on_runtime_trylock;
 bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *, bool);
 static struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return &pci->pdev->dev; }
+static void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *pci, bool recovering)
+{ if (pci && aer_owner && aer_owner->pci == pci) aer_owner->aer_recovering = recovering; }
+static bool nv_rs_pci_is_aer_recovering(const struct nv_rs_pci *pci)
+{ return pci && aer_owner && aer_owner->pci == pci && aer_owner->aer_recovering; }
 static void nv_rs_hwmon_worker_stop(struct device *dev) { assert(dev); }
 static struct nv_rs_gpu_owner *pci_get_drvdata(struct pci_dev *pdev) { (void)pdev; return aer_owner; }
 static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = true; }
@@ -691,6 +707,8 @@ class GpuLifecycleAndAerTests(unittest.TestCase):
         driver = CSource(ROOT / "kernel-open/nvidia/pci_driver.c")
         body = driver.function("static pci_ers_result_t nv_rs_aer_slot_reset(")
         self.assertLess(body.index("nv_rs_aer_access_closed(owner)"), body.index("pci_enable_device_mem(pdev)"))
+        self.assertIn("nv_rs_pci_aer_restore_bus_master(lease)", body)
+        self.assertNotIn("nv_rs_pci_bus_master(lease, true)", body)
 
     def test_open_lifecycle_and_aer_fail_closed(self) -> None:
         owner = CSource(ROOT / "kernel-open/nvidia/gpu_owner.c")

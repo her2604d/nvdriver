@@ -541,6 +541,10 @@ struct SysmemPageTree {
     /// External memory pins retained across a `PreUnmapFailed` VA-space teardown until
     /// [`Self::destroy`] confirms the tree is retired and invalidated.
     deferred_external_pins: KernelVec<u32>,
+    /// Native RM channel release tokens retained across `keep_gpu_va_space` for channels whose
+    /// stop was not confirmed, so RM pins stay held while the kept tree may still be walked and
+    /// are released only when [`Self::destroy`] later retires the tree.
+    kept_channel_tokens: KernelVec<u64>,
     semaphore_pools: KernelVec<Option<SemaphoreMapping>>,
     /// The windows held by a valid 2 MiB PTE that have unmapped pages ([`Pde0Entry::set_unmapped`]).
     unmapped: KernelVec<UnmappedPages>,
@@ -621,6 +625,7 @@ impl SysmemPageTree {
             reserved_pages: [const { KernelVec::new() }; 6],
             detached_tables: KernelVec::new(),
             deferred_external_pins: KernelVec::new(),
+            kept_channel_tokens: KernelVec::new(),
             semaphore_pools: KernelVec::new(),
             unmapped: KernelVec::new(),
             unmapped_lost: false,
@@ -671,6 +676,10 @@ impl SysmemPageTree {
             ptr::write_volatile(ptr::addr_of_mut!((*dst).detached_tables), KernelVec::new());
             ptr::write_volatile(
                 ptr::addr_of_mut!((*dst).deferred_external_pins),
+                KernelVec::new(),
+            );
+            ptr::write_volatile(
+                ptr::addr_of_mut!((*dst).kept_channel_tokens),
                 KernelVec::new(),
             );
             ptr::write_volatile(ptr::addr_of_mut!((*dst).semaphore_pools), KernelVec::new());
@@ -1126,6 +1135,15 @@ impl SysmemPageTree {
             unsafe { rmapi_node::uvm_unpin_memory(pin) };
         }
         self.deferred_external_pins.clear_and_free();
+        #[cfg(not(nv_rs_edu_guest))]
+        for &token in self.kept_channel_tokens.iter() {
+            if (token as u32) == 0 && (token >> 32) != 0 {
+                // SAFETY: caller holds the RM API lock; `token` is a native-UVM channel pin
+                // transferred to this tree on `keep_gpu_va_space`.
+                unsafe { rmapi_node::uvm_unpin_channel(token) };
+            }
+        }
+        self.kept_channel_tokens.clear_and_free();
         let dev = self.dev;
         #[cfg(not(nv_rs_edu_guest))]
         if self.active && crate::gsp_route::route_trace() {
@@ -6178,6 +6196,39 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
+    fn reserve_kept_channels(
+        &mut self,
+        gpu_va_space: u64,
+        count: usize,
+    ) -> Result<NvStatus, Unavailable> {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            let Some(required) = tree.kept_channel_tokens.len().checked_add(count) else {
+                return Ok(status::NO_MEMORY);
+            };
+            if !tree.kept_channel_tokens.reserve_total(required) {
+                return Ok(status::NO_MEMORY);
+            }
+        }
+        Ok(status::OK)
+    }
+
+    fn keep_channel_on_va_space(
+        &mut self,
+        gpu_va_space: u64,
+        channel: u64,
+    ) -> Result<(), Unavailable> {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            // Capacity is pre-reserved via `reserve_kept_channels` during channel registration so
+            // `remove_gpu_va_space` keep-path handoff cannot OOM and drop RM pin ownership.
+            let pushed = tree.kept_channel_tokens.push(channel);
+            debug_assert!(
+                pushed.is_some(),
+                "kept_channel_tokens must have pre-reserved capacity"
+            );
+        }
+        Ok(())
+    }
+
     fn unmap_external(
         &mut self,
         gpu_va_space: u64,
@@ -6279,7 +6330,21 @@ impl Backend for KernelUvmBackend {
             };
         // channel_alloc already wrote the exact GV100 PDB words (0x200..0x20c, 0x298, 0x2a0..)
         // via channel_image::PdbWords using the PageDir committed in set_page_directory.
-        out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
+        // Pin the authorized pre-GSP channel lifetime in `Table::uvm_pins` under a collision-free
+        // `(pin_id << 32)` token (low 32 bits 0, distinct from every `(client << 32) | object`
+        // pair where `object != 0`) so `bind_channel`, `stop_channel`, and `release_channel`
+        // track the exact pinned `(client, handle, gpu, instance)` even across `retire_pending`
+        // or wrapping `cid` reuse.
+        #[cfg(not(nv_rs_edu_guest))]
+        let retained_tok = match unsafe {
+            rmapi_node::uvm_pin_native_channel(channel.client, channel.object)
+        } {
+            Ok(tok) => tok,
+            Err(st) => return Ok(st),
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let retained_tok = (u64::from(channel.client) << 32) | u64::from(channel.object);
+        out.token = retained_tok;
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
         if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
@@ -6386,8 +6451,21 @@ impl Backend for KernelUvmBackend {
         channel: u64,
         resources: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
-        let client = (channel >> 32) as u32;
-        let handle = channel as u32;
+        let (client, handle) = if (channel as u32) == 0 && (channel >> 32) != 0 {
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                match unsafe { rmapi_node::channel_handles_by_uvm_pin(channel) } {
+                    Ok((c, h, _)) => (c, h),
+                    Err(st) => return Ok(st),
+                }
+            }
+            #[cfg(nv_rs_edu_guest)]
+            {
+                ((channel >> 32) as u32, channel as u32)
+            }
+        } else {
+            ((channel >> 32) as u32, channel as u32)
+        };
         if let Some(tree) = find_tree_mut(gpu_va_space)
             && let Err(st) = tree.ensure_ready()
         {
@@ -6423,6 +6501,10 @@ impl Backend for KernelUvmBackend {
     }
 
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if (channel as u32) == 0 && (channel >> 32) != 0 {
+            return Ok(unsafe { rmapi_node::stop_channel_context_by_uvm_pin(channel, immediate) });
+        }
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
         Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
@@ -6437,7 +6519,14 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
-    fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
+    fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if (channel as u32) == 0 && (channel >> 32) != 0 {
+            // SAFETY: UVM-pinned channel token carries a matching pin from `retain_channel`.
+            unsafe { rmapi_node::uvm_unpin_channel(channel) };
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = channel;
         Ok(())
     }
 

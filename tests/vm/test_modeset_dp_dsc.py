@@ -3846,6 +3846,9 @@ static void nv_rs_modeset_close_gpu(u32 g, void *p) {{
 }}
 static bool mock_init_rm_ok = true;
 static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
+    mutex_lock(&nv_rs_kms_lock);
+    assert(nv_rs_kms_creating && nv_rs_kms_creating_gpu == d->gpu_id);
+    mutex_unlock(&nv_rs_kms_lock);
     if (mock_init_rm_ok)
         d->h_client = 0xc1d00001U;
     if (!probe_channels)
@@ -4055,6 +4058,7 @@ static void test_partial_window_open(void) {{
         irq_calls = gpu_closes = client_frees = dma_frees = 0;
         detached_windows = freed_windows = core_frees = 0;
         assert(kms_open_device(0x10U, &dev) == -EIO && !dev);
+        assert(!nv_rs_kms_creating);
         assert(list_empty(&nv_rs_kms_devices) && list_empty(&nv_rs_kms_closing_devices));
         assert(!irq_calls && gpu_closes == 1 && client_frees == 1 && core_frees == 1);
         assert(detached_windows == (1U << missing) - 1 && freed_windows == detached_windows);
@@ -4063,6 +4067,7 @@ static void test_partial_window_open(void) {{
         fail_head = NV_RS_KMS_MAX_HEADS;
         detached_windows = freed_windows = core_frees = client_frees = 0;
         assert(kms_open_device(0x10U, &dev) == 0 && dev && dev->win_ready[missing]);
+        assert(!nv_rs_kms_creating);
         assert(irq_calls == 1 + dev->num_heads);
         /* A head whose vblank IRQ cannot be armed is recorded and does not fail the open. */
         assert(!dev->heads[0].vblank_irq_armed && dev->heads[1].vblank_irq_armed);
@@ -4077,11 +4082,13 @@ static void test_partial_window_open(void) {{
     detached_windows = freed_windows = core_frees = 0;
     mock_free_client_st = 0x56U;
     assert(kms_open_device(0x10U, &dev) == -EIO && !dev);
+    assert(!nv_rs_kms_creating);
     assert(!dma_frees && client_frees && !list_empty(&nv_rs_retained_session_list));
     assert(!irq_calls && gpu_closes == 1);
     mock_free_client_st = 0U;
     fail_head = NV_RS_KMS_MAX_HEADS;
     assert(kms_open_device(0x10U, &dev) == 0 && dev);
+    assert(!nv_rs_kms_creating);
     assert(list_empty(&nv_rs_retained_session_list) && released_client == 0xc1d00001U);
     assert(dma_frees == 3 && dev->win_ready[1]);
     detached_windows = freed_windows = core_frees = client_frees = 0;

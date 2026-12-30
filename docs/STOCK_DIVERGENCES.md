@@ -129,6 +129,7 @@ Existing entries keep their original numbers.
   - **Measured startup raise:** `runtime_pmu_volt_init_and_scale` reads `VID0_PWM_0/1` before and after each voltage reading (`runtime_pmu_volt_sample_verified_status`). It takes the boot voltage and the raised voltage only when both PWM reads are settled and equal and agree with the PMU within one 6,250 uV step, and it reports a raise only when the lower of the two values reaches the target. Once a SET went out, a startup voltage counts as confirmed only from such a reading after the last SET; an acknowledgment alone is not enough. Symptom: no raise is reported although the log line shows `set=0x0` and a higher PWM value.
   - **Measured restore:** `runtime_pmu_volt_restore_to` takes a bracketed measurement before it sends a SET, in the same way as startup. If that one fails its check, it sends none. It takes a fresh measurement only when its last SET is less than one step from the target, each SET was acknowledged, and the connection to the PMU is still usable; if no SET is needed, the first one decides. It reports success only when both values of the deciding measurement are less than one step from the target. Otherwise the retained record keeps the highest of its earlier value, the voltages sent and the valid PMU readings, also a reading whose check against the PWM fails. A PWM value counts only from a measurement that passed its check, and from the fresh one only if the connection is still usable after it. At startup, a reading is taken after the SETs only if every one was acknowledged and the connection is still usable; its PMU value then also counts if its check fails. A boot reading that fails its check is not recorded, and startup then sends no SET. Symptom of a restore whose measurement fails: the unload note `504d007b` although no SET is outstanding; the record is kept for a later try.
   - **Rollback authorization:** A PMU voltage rollback requires the standard GV100 PWM configuration (period 160, base 300,000 µV, scale +1,000,000 µV and unit duty stride). Read it from the default LOGIC device or use the same fixed profile when a usable VBIOS has an explicitly absent voltage-device table (SD-215). The starting PWM must be settled at that period before staging or stepping, the loaded configuration must use that period, and both final voltage readings must remain inside the board limits. Startup and runtime SETs require the same board, uploaded and settled live PWM profile so the driver only starts changes it can restore. Ordinary VOLT table loads can still serve power setup. A PMU reading outside the board limits can trigger one corrective SET even within one PWM step of target. The SET uses the normal authority and live rail limits. Both readings must be in bounds after it, or recovery stays pending. Symptom: startup can log `set=0x40` for an unsupported board or loaded profile at live period 160 if it reaches the SET helper after the live rail limit check. A successful GET with another live period, including one already present at LOAD, can leave `get=0x0 set=0xffff`.
+  - **Clock admission and rollback:** Before a fresh startup SET, all four saved clock requests must fit the lower of the measured startup endpoint and the rollback floor. The floor is the clamped rollback target minus 6,249 µV, bounded by the safe minimum. Each verified endpoint must be strictly less than 6,250 µV from the target. Before restoring the LOGIC rail, the driver confirms GV100 identity and checks all four locked clock requests against that floor. A saved baseline permits clock reductions before the SET. After a verified rail restore, the driver checks the saved requests against the lower measured endpoint and restores clocks without writing PWM. With no snapshot, it rereads live requests against the same endpoint. Pending voltage can make an untouched original baseline eligible for recovery. Incomplete recovery preserves the available original clock snapshot and voltage record, including across device removal. If the rail is verified but clocks cannot be restored or verified, the voltage record keeps its target and records the verified upper endpoint as its current voltage. An incompatible saved snapshot can leave recovery pending and keep the module pinned after the rail is restored. The stock SET helper above does not check clocks locally. A failed verification leaves the `504d007b` note and recovery pending.
   - **One direction per call:** `runtime_pmu_volt_ensure_for_ndiv` only raises and `runtime_pmu_volt_step_live` only lowers. A failed raise still adds the highest voltage it sent or measured, its start included, to the retained rollback record. A transport error is never followed by a reading that would count it as done.
   - **Measured runtime steps:** `runtime_pmu_volt_ask` takes a bracketed measurement before its first SET and, if it sent one, another after the last, with the same PWM period. A raise steps from the lower of the two measured values, a drop from the higher one. It sends nothing if the target lies between them. It reports the lower value after its steps, and no voltage if the target lies between the two values or if a drop ended with the lower value at the target and the higher one still above it. A reading that fails its check confirms nothing, but in a request to raise a higher PMU value is kept for the restore record. Symptom: runtime scaling has no voltage and the clocks stay at the PWM fallback, although the PMU gives a plausible reading.
   - **Limits of runtime steps:** a target at or below the cached voltage is taken without a new measurement (`runtime_pmu_volt_ensure_for_ndiv`), as long as no SET is unretired. A SET that is acknowledged but shows no measured effect is sent again at every tick, without the pause of `VoltAskPacing`; no automatic target triggers this. A request to lower the rail to a voltage that is not a whole PWM step is never confirmed, because the PWM ends up to one step above it: one SET to the same voltage and two readings at every tick. The clock table and the override give whole steps only, so this needs a VBIOS minimum above 650,000 uV or a boot voltage above 750,000 uV that is not a whole step.
@@ -594,7 +595,10 @@ Existing entries keep their original numbers.
   1410 and 1350 MHz. The percentages are constants, not read from the VBIOS. The voltage for a GPC clock comes from
   constants made for V100-SXM2 boards, not from the curve of the card. While the PMU has not confirmed the voltage, the
   driver counts the rail 25 mV below its PWM reading, and if that is less than 718.75 mV, all four run at 555 MHz until
-  the PMU confirms the voltage. With a halted PMU the reading counts as it is. The default rail is 750 mV on a Quadro
+  the PMU confirms the voltage. The open-loop thermal targets also honor an explicit fabric limit while it is in
+  effect. A retry of a reduction required by that limit cannot raise clocks, even if a GPC sample is lower than the
+  last thermal target. A hot descent can complete with followers below their targets.
+  With a halted PMU the reading counts as it is. The default rail is 750 mV on a Quadro
   once confirmed, and the boot voltage on the Tesla. A step down for heat that cannot read or move one of the three
   lowers the GPC without it or its own lock. Ramp steps check the request before and after each write. A failed descent
   records the live fixed request when readable for the next tick. Startup and the once-a-second retune confirm the
@@ -638,9 +642,31 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a post-init BAR0 PRI/provider failure makes `0x208090a2` return `NV_ERR_NOT_SUPPORTED` where stock serves cached init-time calibration.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`clk_adc_devices_control_tesla`, `stock divergence SD-4518`). **Status:** open.
 
+### SD-5070: GP104 MCLK substate busy-trigger guard and reverse-order rollback
+
+- **Stock:** 580.178.04 `nv-kernel.o_binary` `_nv017819rm` (`0x10a330`, GP104 OBJBIF slot `0x630`; same sequence in GV100 `_nv017819rm`, `reports/gpu-gv100-load-children.txt:36-42`, and GP106 `_nv017821rm`, `tools/gp106/mclk.py:456-471`) writes `0x88a10`, reads `0x88a20`, and unconditionally writes `old | 1` without checking whether `0x88a20[0]` is already busy. On timeout or mid-sequence error, stock keeps earlier partial register writes in place (`reports/gpu-gv100-load-children.txt:56-65`).
+- **nvdriver:** `substate_step` reads `0x88a20` before touching `0x88a10` and returns `INVALID_STATE` if `0x88a20[0]` (`SUBSTATE_TRIGGER_BIT`) is already set; `RollbackLog::rollback` restores earlier journaled writes in reverse first-touch order on any read/write failure, PRI fault, or substate poll timeout, recording any failed restoration writes in `Gp104LatchError`. Whether writing the saved pre-trigger `0x88a20` word cancels an in-flight hardware handshake and whether restoring `0x88a10` / latch registers after a substate timeout cleanly restores hardware timing state are **unverified** on GP104 hardware.
+- **Why:** Prevents overwriting `0x88a10` during an active `0x88a20[0]` handshake or journaling an asserted trigger bit that rollback would re-assert, and attempts best-effort cleanup of prior latch/rank writes instead of leaving a partially latched register state on failure.
+- **Stock's likely reason:** Guess: stock relies on outer RM clock/perf sequencer serialization so `0x88a20[0]` is idle on entry, and handles failed clock transitions at a higher level rather than rolling back individual BAR0 writes.
+- **Suspect it when:** `0x88a20[0]` is already asserted and `program_substate_timing` fails closed with `INVALID_STATE` and zero writes—or `execute_latch_and_rank_sequence` fails closed with `INVALID_STATE` leaving the substate registers (`0x88a10`/`0x88a20`) and FBPA `0x50` untouched after its prior latch-register writes (`0x88150`/`0x8b980`/`0x8b900`) and attempted `with_rollback` restoration—or any failed GP104 MCLK sequence issues reverse restoration writes to `0x88150`/`0x8b980`/`0x8b900`/`0x88a10`/`0x88a20`/FBPA `0x50`.
+- **Code:** `src/nvidia/src/gpu/gp104_mclk_latch.rs` (`RollbackLog::rollback`, `substate_step`, `program_substate_timing`, comment `stock divergence SD-5070`).
+- **Status:** open (handshake-cancel and post-timeout timing-restore behavior on GP104 hardware are unverified).
+
 ---
 
 ## Memory and BAR1
+
+### SD-5029 — Saved static BAR1 length in PCI sysfs
+
+- **Stock:** The 580.178.04 Linux PCI driver does not publish a per-binding sysfs field for the verified
+  static BAR1 mapping length (580.178.04 `kernel-open/nvidia/nv-pci.c`, `nv_pci_driver`).
+- **nvdriver:** `nvdriver/bar1_static_bytes` reports the verified static prefix of the current GV100 runtime.
+  The read uses saved state and returns `ENODATA` when the current runtime has no verified publication.
+- **Why:** Allow a management tool to query the current static extent without opening or waking the GPU.
+- **Stock's likely reason:** Guess: static window details are internal to RM's BAR1 manager.
+- **Suspect it when:** A tool sees the extra file under the PCI binding, or sees `ENODATA` on a cold or GSP binding.
+- **Code:** `kernel-open/nvidia/pci_driver.c` (`bar1_static_bytes`, comment `stock divergence SD-5029`).
+- **Status:** open.
 
 ### SD-26: Prepend a 4 KiB guard page to large AMD-Vi translating scatterlists to avoid `NextLevel=7` IOTLB cliffs
 
@@ -1811,7 +1837,7 @@ Existing entries keep their original numbers.
   64 objects. Only what the free memory lacks moves, also when others take what became free meanwhile, nothing more once
   others have made room, and nothing when
   all that can move is not enough. A copy holds up
-  every driver call: 0.4 s for a block of 4.35 GiB, 0.6 s for its return. The system pages for it take another 0.8 s,
+  every driver call: 0.4 s for a block of 4.35 GiB, 0.55 s for its return; its old system pages are freed after that. New ones take another 0.8 s,
   got and mapped for the GPU before the copy while others can make driver calls; what moves is chosen again after that. If that has another size, or the GPU was removed and probed
   again meanwhile, the pages are freed and got again, once. Memory in several pieces moves too, one copy for each. If it
   moved while nothing mapped it, only one free range at the place of its first piece takes it back. A request that could not use system memory
@@ -1842,7 +1868,15 @@ Existing entries keep their original numbers.
   `MoveMaxRequest` moves nothing. The lines `Stays...` show the rest of the programs' video memory by the reason why it
   stays (`Stay` in `rmapi/memory.rs`), each memory once, however many handles it has. A smaller one moves whole objects, at most 64, until it is covered, so the last one
   can take the total above the request. Memory that nothing has mapped is
-  not in `Movable` but in `StaysUnmapped`. GPUs without GSP firmware show `# unavailable`.
+  not in `Movable` but in `StaysUnmapped`. On a Quadro GV100 (`0x1dba`) or Tesla V100 PCIe 16 GiB (`0x1db4`)
+  with an active pre-GSP runtime, the file reports the client heap's total, free and largest-free space
+  from the same publication as sysfs. Both total and free exclude firmware reserves. It reports
+  `Movable: unknown` and a zero `MoveMaxRequest`. A cold, stopped, suspended or lost runtime and a missing
+  or concurrently updated snapshot yield `# unavailable`.
+  Other pre-GSP GPUs also show `# unavailable`. The same two PCI IDs expose effective VRAM capacity, client heap
+  counts and a snapshot revision under `nvdriver/vram_*`. Stock has no such PCI attributes (580.178.04 `nv-pci.c`, `nv_pci_driver`).
+  These let a monitor read a consistent sample without waking a GPU or opening an RM client. A read during
+  retirement or publication can return `ENODATA`. Stock likely expects memory queries through RM instead.
   `HEAP_FREE`, and so `cuMemGetInfo`, does not count movable memory.
 - **Why**: more than one program can use more video memory than the card has, as on Windows.
 - **Stock's likely reason**: guess: such memory may have been handed to a peer device by its physical address, so stock
@@ -1850,11 +1884,15 @@ Existing entries keep their original numbers.
 - **Suspect it when**: a CUDA program becomes much slower after a pause of some seconds in which another one started; a
   program hangs right after another one allocated (channels that were not started again); a page fault in a program
   whose memory was moved; short stalls once a second in a program that works again after a pause.
+  A monitor gets `ENODATA` from `nvdriver/vram_*`, or `/proc/driver/nvidia/gpus/<address>/memory` shows
+  `# unavailable`, while the runtime is cold, stopped, suspended or lost.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`evict_mapped_one`, `return_mapped`, comment `Stock divergence SD-243`),
   `src/nvidia/kernel/rmapi_node.rs` (`evict_mapped`, `with_mapped_eviction`, `rewrite_rm_mapped`, `nv_rs_rmapi_memory_report`), `src/nvidia/kernel/gsp_route.rs`
   (`rewrite_dma_maps`, `refuse_uncertain_start`), `src/nvidia/kernel/ga10x_objects.rs` (`starts_channel`), `src/nvidia/src/rmapi/gpu.rs`
   (`move_mapped`, `return_mapped`, `video_by_stay`, `must_stay_stopped`), `src/nvidia/src/gpu/channel_idle.rs`,
-  `src/nvidia/src/rmapi/node.rs` (`complete_mem_mapper_dma_map`, `unbind_mem_mapper`).
+  `src/nvidia/src/rmapi/node.rs` (`complete_mem_mapper_dma_map`, `unbind_mem_mapper`),
+  `kernel-open/nvidia/rmapi_node.c` (`nv_rs_proc_gpu_client_vram_show`) and `kernel-open/nvidia/pci_driver.c`
+  (`nv_rs_emit_vram`).
 - **Status**: Open. Run on an RTX 2080 with 580.178.04 firmware (2026-12-23): two CUDA programs with 11 GiB on the 8 GiB
   card, 15 blocks of 256 MiB moved from the computing one, all data correct, and neither program stands still. A round
   over a moved block takes 24 instead of 1.4 ms. The failure paths ran in host tests only. That run was before the idle
@@ -4026,7 +4064,8 @@ Existing entries keep their original numbers.
   last record. It runs at the end of the start and then about five times per second (every 200 ms). A shorter change can
   be missed, and the time is the time of the reading. The flags and the source are 0. There is no record if one of the
   two clocks cannot be read, so GP104 and GP108, whose memory clock nvdriver cannot read, have an empty log. The log
-  starts empty at each activation. The graphics clock has the domain of `0x20809064`: plain on GM107, where stock's captures (Tesla M10, Quadro K1200) have the doubled one.
+  starts empty at each activation. The graphics clock has the domain of `0x20809064`: on GM107 the
+  doubled one, as in stock's captures (Tesla M10, Quadro K1200), or the plain one when its clock tables were not read (SD-157).
   On GV100 the log uses the sampled GPC clock and the HBM session's memory clock. GV11B still returns `INVALID_STATE`.
 - **Why:** nvdriver does not program the clocks of Maxwell and Pascal, so there is no change to log. The samples are what
   the driver reads: on Maxwell the graphics clock of the PLL, on Pascal the graphics clock that is requested (`0x132a58`).
@@ -4070,19 +4109,19 @@ Existing entries keep their original numbers.
 - **Status:** open.
 
 ### SD-140: GP102 to GP108 and GM107 answer the video clock as NVDCLK, from the SYS clock
-- **Stock:** `0x20809064` gives SYS2CLK at 50 % for the public video clock (recorded on GP102, GP104 and GP106), and
-  `0x20809004` gives the actual SYS2CLK.
+- **Stock:** `0x20809064` gives SYS2CLK at 50 % for the public video clock (recorded on GP102, GP104 and GP106; GM107
+  too), and `0x20809004` gives the actual SYS2CLK.
 - **nvdriver:** on GP102 to GP108 except a Tesla P40 or P4 whose clock tables were read, `0x20809064` still names
   NVDCLK at 100 %, and `0x20809004` answers NVDCLK with the SYS clock. The shown value is the same half of SYS2CLK. It
   comes from the frequency request in `0x136e58`, which can be one step (12.7 MHz) above the actual clock in P0. Until
   the first read of that register a query for SYSCLK or NVDCLK alone (on a Tesla P4 also SYS2CLK) gets
   `NOT_SUPPORTED`, and a list gets 0 for them.
-  A GM107 with bit 27 of `0x137198` set (stock reads it when its ClockManager loads) names NVDCLK too and answers it from
-  the live SYS2CLK. Before the first read it gives the default SYS clock (1200 MHz), not `NOT_SUPPORTED`.
+  A GM107 whose clock tables were read names SYS2CLK at 50 % as stock does. One without them (SD-157) names NVDCLK, and
+  answers it from the live SYS2CLK when bit 27 of `0x137198` is set (stock reads it when its ClockManager loads). Before
+  the first read a GM107 gives the default SYS clock (1200 MHz), not `NOT_SUPPORTED`.
 - **Why:** NVML joins several clock tables by domain: a video domain that `0x20809019` does not list loses Max Clocks
-  Video. nvdriver has them in stock's doubled domains only for GP100 and
-  the Tesla P40 and P4. The status before the first read is our choice: it shows N/A in place of the clock of another
-  chip.
+  Video. nvdriver has them in stock's doubled domains only for GM107, GP100 and the Tesla P40 and P4. The status before
+  the first read is our choice: it shows N/A in place of the clock of another chip.
 - **Stock's likely reason:** guess: SYS2CLK drives the video engines on these chips.
 - **Suspect it when:** a program asks `0x20809004` for NVDCLK itself, or the video clock in P0 is 12 or 13 MHz higher
   than under stock.
@@ -4396,20 +4435,24 @@ Existing entries keep their original numbers.
 
 - **Stock:** `0x2080a613` (`_nv058590rm` `0x956080` -> `_nv051683rm` `0x955d50`) reads the PMU's
   power monitor status through the power-channel provider (call at `0x955e0e`).
-  Stock NVML reports increasing energy in millijoules while the GPU remains open.
-- **nvdriver:** gives the worker's integrated mJ at +0x01c and +0x030 on GV100 and physical
-  Maxwell/Pascal GPUs. It uses valid power readings and monotonic time, bridges gaps up to one
-  second by averaging their endpoints, and skips longer gaps.
+  Stock starts the PMGR task on GV100 (SD-189). On Quadro GV100 and Tesla V100 PCIe, live stock 580.178.04
+  energy during five-second gaps across load changes differed from an integral using only the final power
+  sample. Stock NVML reports increasing energy in millijoules while the GPU remains open.
+- **nvdriver:** gives the same host estimate in mJ at `+0x01c` and `+0x030` on GV100 and physical
+  Maxwell/Pascal GPUs. It uses valid power readings and monotonic time, bridges gaps up to one second
+  by averaging their endpoints, and skips longer gaps.
   Startup uses its first measured power for the elapsed interval because NVML 580 treats zero mJ as unsupported.
-  Concurrent opens share a monotonic, saturating 64-bit sum. A new worker or GPU removal resets it
-  (and legacy Maxwell/Pascal runtime retirement resets it too).
+  Concurrent opens and close/reopen within the same worker lifetime share a monotonic, saturating
+  64-bit sum. A new worker or GPU removal resets it (and legacy Maxwell/Pascal runtime retirement resets it too).
   Virtual non-GV100 pre-GSP chips and non-Maxwell/Pascal physical GPUs keep their existing energy template.
-- **Why:** our driver does not load stock's PMU `PMGR` power-monitor task on GV100 or legacy
-  Maxwell/Pascal boards, so energy must be integrated from the worker's polled board power readings.
-- **Stock's likely reason:** guess: the PMU tracks each power channel and samples between host polls.
+- **Why:** nvdriver leaves the PMU `PMGR` power-monitor task unloaded on GV100 and legacy Maxwell/Pascal
+  boards. The replacement GV100 COPY_OUT energy fields use the power at the next request for the elapsed
+  interval. That calculation overcounts or undercounts load changes during gaps. PCIe GV100 hwmon leaves
+  `energy1_input` absent.
+- **Stock's likely reason:** guess: background sampling can account for power changes between host queries.
 - **Suspect it when:** `nvmlDeviceGetTotalEnergyConsumption` or `NVML_FI_DEV_ENERGY` (`191`) lags
   behind stock during fast power spikes shorter than the worker tick, returns Not Supported while
-  no board power reading is available, or resets on a full close and reopen of the GPU.
+  no board power reading is available, or restarts after the GPU runtime worker has been replaced.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`EnergyAccumulator`), `src/nvidia/src/rmapi/nvml_ctrl.rs`
   (`pmgr_pwr_monitor_status_with_energy`), `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::live_energy_mj`,
   `CMD_PMGR_PWR_MONITOR_GET_STATUS`), `src/nvidia/kernel/rmapi_node.rs` (`LIVE_ENERGY_MJ`,
@@ -4586,28 +4629,42 @@ Existing entries keep their original numbers.
 - **GV100 thermal selection**: Applies SD-86 and SD-87 to the last matching P v2 entry. Stock updates the thermal fields only after unpack succeeds and retains earlier fields after a failed unpack. A later token read can replace the directory status. The thermal view rejects an inadmissible final P v2 payload so it cannot expose pointers from an earlier entry. Other checked BIT consumers retain their existing search for a usable entry.
 
 ### SD-157: the clock tables of Maxwell and Pascal are answered in the form of newer boards
-- **Stock:** on a GTX 750 Ti `0x2080a0a7` gives version `0x20`. NVML then takes the maximum clocks from `0x2080a06b`
-  and the applications clocks from `0x2080a026`, with GPC2CLK and SYS2CLK as the domains of `0x20809064`. It shows Max
-  Clocks 1293 (graphics) and 1164 (video), and Max Customer Boost N/A. `0x2080a026` reads one VBIOS row for each of
-  the virtual P-states `0x200`, `0x400` and `0x800`. `0x2080a06b` cuts the P0 limit of the BOOST table to a step of
-  the CSTEP table, and takes a percentage of the result for SYS2CLK. It can raise the SYS limits to the SYS clock of
-  the P-state table.
-- **nvdriver:** version `0x30`, so NVML uses `0x2080a0a8`, `0x2080a0a4` and `0x2080a0a6`. The rated and the boost clock
-  come from the VBIOS. Max Customer Boost shows N/A on GM107 when the VBIOS names no virtual P-state for it, and else
-  the boost clock: stock's entry number does not fit our entries. On GM107 the maximum clocks come from the VBIOS as in
-  stock, but the SYS limits are not raised: that changes nothing in the 177 images that have a P0 state. On GP102 to
-  GP108 (tables of another form) they also come from the VBIOS as in stock, but are not cut at the end of the voltage
-  curve, which the PMU calculates. On GM108 and GM20x, and when the tables have another form, Max Clocks shows the
-  boost clock and a constant for video (1372 MHz).
-  `0x800` gives the clock of `0x200`: the same on all GM107 and GM108 images looked at, different on 5 of 289 GM20x
-  images.
-- **Why:** the controls depend on each other. They must change together.
+- **Stock:** on GM107 `0x2080a0a7` gives version `0x20`. NVML then takes the maximum and the supported
+  clocks from `0x2080a060`, `0x2080a06b`, `0x2080a0a0` and `0x2080a0be`, the applications clocks from `0x2080a026`, and
+  asks for the doubled clocks GPC2CLK and SYS2CLK that `0x20809064` names.
+- **nvdriver, GM107 whose clock tables were read:** these controls and `0x20809004`, `0x20809040`, `0x2080a097`,
+  `0x2080a079` and `0x20809029` answer in stock's form, all together. The clocks come from the VBIOS: P-state table 4.0
+  (memory clock), BOOST 1.1 and CSTEP 1.0 (graphics and video), Virtual P-state 1.0 (rated and boost clock). These words
+  still differ:
+  - `0x2080a06b`: the voltages of GPC2CLK and the ranges of the clock offsets are 0.
+  - `0x2080a06b` and `0x2080a026`: the domains `0x40`, `0x4000`, `0x10000` and `0x80000`, and in `0x2080a026` also `0x2000`
+    and `0x100000`, have the clock 0.
+  - `0x2080a026` word 8: bits 5 and 6 (PCIe) and bits 16 to 19 are 0. The source of bits 16 to 19 is not known.
+  - `0x2080a060`: word 0 is `0x27` (Tesla M10: `0x37`), word `0xc` is `0xa` (stock 3, Tesla M10 1), and word `0x14`, the
+    voltage rails, is 0 (stock 5). Bit `0x40` of word `0x10` is not set (set on stock's desktop boards). On a board with
+    P5, word 8 has only the virtual P-states `0x200`, `0x400` and `0x800`; stock names more.
+  - `0x2080a0be`: the voltages of the steps are 0.
+  - `0x2080a097`: word `0x48c` is 1. Stock's word was not seen on GM107.
+  - `0x20809004` still takes the plain clocks (GPCCLK and others), which stock refuses. NVML does not ask for them.
+  - `0x20809019`, `0x2080901a`, `0x2080a0a4`, `0x2080a0a6` and `0x2080a0a8` keep the newer form. NVML does not send them after
+    version `0x20` (Tesla M10).
+  - The flags word of `0x2080a0a7` is made by a rule that fits all replies seen. The stock code for it was not found.
+- **nvdriver, all other boards:** version `0x30`, so NVML uses `0x2080a0a8`, `0x2080a0a4` and `0x2080a0a6`. This is also the
+  answer of a GM107 when one table was not read or has an unknown form (the images of Quadro M620 and M1200 looked at
+  have one more range in the CSTEP table). The rated and the boost clock come from the
+  VBIOS. Max Customer Boost shows N/A on GM107 when the VBIOS names no virtual P-state for it, and else the boost clock.
+  On GM107 and on GP102 to GP108 the maximum clocks come from the VBIOS as in stock, but on GP102 to GP108 they are not
+  cut at the end of the voltage curve, which the PMU calculates. On GM108 and GM20x, and when the tables have another
+  form, Max Clocks shows the boost clock and a constant for video (1372 MHz). `0x800` gives the clock of `0x200`: the
+  same on all GM107 and GM108 images looked at, different on 5 of 289 GM20x images.
+- **Why:** the controls depend on each other. They must change together, and only GM107 was compared with stock.
 - **Stock's likely reason:** guess: the P-state table of these boards (4.0) has no clock ranges.
-- **Suspect it when:** `nvidia-smi -q` shows other Max Clocks on a Maxwell or Pascal board, or a Max Customer Boost
-  on a Maxwell board.
-- **Code:** `prom_vpstate_v10_khz`, `prom_max_clocks`, `prom_max_clocks_gp10x`, `prom_no_customer_boost` and `perf_pstates_info` in
-  `src/nvidia/src/rmapi/nvml_ctrl.rs`,
-  `CMD_PERF_GET_VIRTUAL_PSTATE_INFO` in `src/nvidia/src/rmapi/gpu.rs`.
+- **Suspect it when:** `nvidia-smi -q` shows other Max Clocks, Applications Clocks or Supported Clocks on a Maxwell or
+  Pascal board, or a Max Customer Boost on a Maxwell board.
+- **Code:** `src/nvidia/src/rmapi/gm107_clocks.rs`; `read_prom_gm107_clocks`, `prom_vpstate_v10_khz`, `prom_max_clocks`,
+  `prom_max_clocks_gp10x`, `prom_no_customer_boost` and `perf_pstates_info` in `src/nvidia/src/rmapi/nvml_ctrl.rs`;
+  `gm107_clock_table` and `CMD_PERF_GET_VIRTUAL_PSTATE_INFO` in `src/nvidia/src/rmapi/gpu.rs`;
+  `publish_vbios_gm107_clocks` in `src/nvidia/kernel/rmapi_node.rs`.
 - **Status:** open.
 
 ### SD-137: the boost query `0x2080a084` reports auto boost when no VBIOS data was read
@@ -5718,11 +5775,11 @@ Existing entries keep their original numbers.
 ### SD-148 — Volatile GP100 LTC ECC counts, nonzero ECC fault-address logs, and on Pascal the ECC counts of every memory but DRAM fail closed (`NV_ERR_NOT_SUPPORTED`)
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary`: `_nv044860rm` (`0xc0e10101`), `_nv045005rm` (`0xc0e1010a` on GP100), `_nv045111rm`/`_nv044836rm` (`0xc0e10103`/`0xc0e10104`), and `_nv044983rm` (`0xc0e10106`) report volatile GP100 LTC ECC counts and return tracked DRAM ECC fault addresses (`addressCount`, address list) even after SBE/DBE counters become nonzero. What stock answers to `0x2080b400`, `0x2080b402` and `0xc3e00101` on a Pascal GPU was never seen: its class lists there have no `0xc3e0` or `0xc3e1` (SD-117), and on a Tesla P40 nvidia-smi sent it `0xc0e10101`, `0xc0e10108` and `0xc0e10105` instead (issue 141).
-- **nvdriver**: `fb_c0e1_get_ltc_ecc_counts` (`0xc0e1010a`) returns `NV_ERR_NOT_SUPPORTED` for all volatile queries (including GP100) and `fb_c0e1_get_ecc_counts` (`0xc0e10101`) answers with the DRAM counts and 0 LTC slices when `ltc_ecc_enabled` is true; `fb_c0e1_get_ecc_enabled_mask` (`0xc0e10108`) never sets bit 1 (LTC ECC on), which stock sets on GP100 with ECC, because nvidia-smi shows `N/A` for L2 only without it (the L2 counts of the InfoROM in `0xc0e10105` are not shown then either); `fb_c0e1_get_ecc_addresses` (`0xc0e10103`/`0xc0e10104`) and `fb_c0e1_get_latest_ecc_addresses` (`0xc0e10106`) return empty `status::OK` only while live ECC is valid and relevant subpartition SBE/DBE counts are `0`, failing closed with `NV_ERR_NOT_SUPPORTED` when any relevant count is nonzero. With ECC on, these controls follow the same rule on every Pascal GPU (nvidia-smi asks them where `0xc3e0`/`0xc3e1` are listed, so on GP106, GP107 and GP108, SD-117): `0x2080b400` flags only DRAM (unit 9) as valid, and `0x2080b402` for every other unit and `0xc3e00101` return `NV_ERR_NOT_SUPPORTED`. `0xc3e10101` still answers with the DRAM counts, 4 L2 slices in its header and 0 in their entries: it has no flag for a count that is not known, and what NVML does with 0 slices there was not seen (with stock on a Tesla P100, 0 slices in `0xc0e10101` changed no row of `nvidia-smi -q -d ECC`). A GV100 still gets valid zeros for the same units, although nothing reads those counts there either.
-- **Why**: Live GP100 LTC ECC registers and per-page ECC fault-address FIFOs are not yet wired in the kernel runtime, so returning `NV_ERR_NOT_SUPPORTED`, or 0 LTC slices and a clear LTC bit, avoids fabricating stale zero volatile LTC counts or zero `addressCount` responses once errors occur.
+- **nvdriver**: `fb_c0e1_get_ltc_ecc_counts` (`0xc0e1010a`) returns `NV_ERR_NOT_SUPPORTED` for all volatile queries (including GP100) and `fb_c0e1_get_ecc_counts` (`0xc0e10101`) answers with the DRAM counts and 0 LTC slices when `ltc_ecc_enabled` is true; `fb_c0e1_get_ecc_enabled_mask` (`0xc0e10108`) never sets bit 1 (LTC ECC on), which stock sets on GP100 with ECC, because nvidia-smi shows `N/A` for L2 only without it (the L2 counts of the InfoROM in `0xc0e10105` are not shown then either); `fb_c0e1_get_ecc_addresses` (`0xc0e10103`/`0xc0e10104`) and `fb_c0e1_get_latest_ecc_addresses` (`0xc0e10106`) return empty `status::OK` when `0x9a050c` was read validly and says ECC is off (stock has no fault-address records then), and otherwise only while live ECC is valid and relevant subpartition SBE/DBE counts are `0`, failing closed with `NV_ERR_NOT_SUPPORTED` when any relevant count is nonzero or the ECC state is unknown. With ECC on, these controls follow the same rule on every Pascal GPU (nvidia-smi asks them where `0xc3e0`/`0xc3e1` are listed, so on GP106, GP107 and GP108, SD-117): `0x2080b400` flags only DRAM (unit 9) as valid, and `0x2080b402` for every other unit and `0xc3e00101` return `NV_ERR_NOT_SUPPORTED`. `0xc3e10101` still answers with the DRAM counts, 4 L2 slices in its header and 0 in their entries: it has no flag for a count that is not known, and what NVML does with 0 slices there was not seen (with stock on a Tesla P100, 0 slices in `0xc0e10101` changed no row of `nvidia-smi -q -d ECC`). A GV100 still gets valid zeros for the same units, although nothing reads those counts there either.
+- **Why**: Live GP100 LTC ECC registers and per-page ECC fault-address FIFOs are not yet wired in the kernel runtime, so returning `NV_ERR_NOT_SUPPORTED`, or 0 LTC slices and a clear LTC bit, avoids fabricating stale zero volatile LTC counts or zero `addressCount` responses once errors occur. The ECC-off empty replies use only the unmodified hardware `0x9a050c` reading, never an unread default or only the `disable_ecc=1` reporting override.
 - **Stock's likely reason**: Guess: stock attaches IRQ-driven LTC ECC and fault-address tracking objects inside `OBJFB` on capable GPUs.
 - **Suspect it when**: A GP100 query hits `0xc0e1010a` volatile counts with `ltc_ecc_enabled` or any ECC-enabled GPU with nonzero DRAM SBE/DBE counts queries `0xc0e10103`/`0xc0e10104`/`0xc0e10106` and receives `NV_ERR_NOT_SUPPORTED`. Or `nvidia-smi -q -d ECC` on a Tesla P100 shows `N/A` for the register file or L2, where stock shows a count.
-- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fb_c0e1_get_ecc_counts`, `fb_c0e1_get_ecc_addresses`, `fb_c0e1_get_latest_ecc_addresses`, `fb_c0e1_get_ecc_enabled_mask`, `fb_c0e1_get_ltc_ecc_counts`, `ecc_aggregate_keep_dram_only`, comments `stock divergence SD-148`), `src/nvidia/src/rmapi/gpu.rs` (`counts_dram_ecc_only`).
+- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fb_c0e1_get_ecc_counts`, `fb_c0e1_get_ecc_addresses`, `fb_c0e1_get_latest_ecc_addresses`, `fb_c0e1_get_ecc_enabled_mask`, `fb_c0e1_get_ltc_ecc_counts`, `ecc_aggregate_keep_dram_only`, comments `stock divergence SD-148`), `src/nvidia/src/rmapi/gpu.rs` (`counts_dram_ecc_only`, `ecc_raw_enabled`, `c0e1_ecc_geometry`).
 - **Status**: Open.
 
 ## Pascal `GR_GET_INFO`
@@ -5823,7 +5880,8 @@ Existing entries keep their original numbers.
   is GPC2CLK, `0x1000`.
 - **nvdriver:** takes the same seven and also `0x1`. The reply is stock's: each result is the clock asked, because the
   GM107 HAL changes nothing.
-- **Why:** our `0x20809064` names the graphics clock GPCCLK, `0x1`, and NVML asks with the name it was given.
+- **Why:** without the clock tables of the VBIOS (SD-157) our `0x20809064` names the graphics clock GPCCLK, `0x1`, and NVML
+  asks with the name it was given.
 - **Stock's likely reason:** guess: GPCCLK is not a clock domain that stock's GM107 clock manager has.
 - **Suspect it when:** a caller expects `0x1` to be refused.
 - **Code:** `src/nvidia/src/rmapi/maxwell_limits.rs` (`clock_of_domain`).
@@ -5834,7 +5892,7 @@ Existing entries keep their original numbers.
 - **Stock:** 580.178.04 `_nv058435rm` gives the state of each limit from its arbiter: limits set by software, by the
   power and voltage policies and by the P-state in force.
 - **nvdriver:** reports the rated TDP limit (`0x2a`, virtual P-state 2) and the applications clocks (`0x3d`, the rated
-  clock of the VBIOS, as GPCCLK). Every other limit that stock has reads as not set, and an id that stock does not have
+  clock of the VBIOS, as GPC2CLK like stock, or as GPCCLK when the clock tables were not read, SD-157). Every other limit that stock has reads as not set, and an id that stock does not have
   reads as unknown. A board whose VBIOS names no rated TDP P-state answers `INVALID_STATE` as before.
 - **Seen by nvidia-smi:** it also asks for `0x36`, `0x43`, `0x51` and `0x52`. On an idle GTX 750 Ti stock reports `0x36`
   (P-state 1) and `0x43` (GPC2CLK 2586 MHz) as set. The text of `nvidia-smi -q` is the same when they read as not set.

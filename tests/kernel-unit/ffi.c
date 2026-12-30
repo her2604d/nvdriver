@@ -867,12 +867,6 @@ u64 nv_rs_hwmon_worker_begin(u32 gpu_id, u32 channel)
     return 0;
 }
 
-void nv_rs_hwmon_worker_update(u32 gpu_id, u32 channel,
-                               u64 acquisition, u64 acquired_ns, bool valid, int64_t value)
-{
-    (void)gpu_id; (void)channel; (void)acquisition; (void)acquired_ns; (void)valid; (void)value;
-}
-
 void nv_rs_hwmon_publish_gv100_thermal_limits(void *pci, int32_t max_mc, int32_t crit_mc, bool thermal1_sets_max)
 {
     (void)pci; (void)max_mc; (void)crit_mc; (void)thermal1_sets_max;
@@ -1328,6 +1322,8 @@ void nv_rs_test_set_current_task(
         abort(); \
     }
 
+/* This fixture grants no acquisitions, including for power samples and halt invalidations. */
+UNEXPECTED_KERNEL_CALL(void, nv_rs_hwmon_worker_update, u32, u32, u64, u64, bool, int64_t)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
 CURRENT_TASK_STUB(u32, nv_rs_current_tgid, tgid)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_bug_check, void *, u32, const uint8_t *, u32)
@@ -2663,6 +2659,7 @@ size_t nv_rs_p100_hbm_ndiv_map_copy(uint8_t *, size_t) { return 0; }
 u32 nv_rs_gddr5x_timing_profile(void) { return 0; }
 u32 nv_rs_gm107_elcg(void) { return 0; }
 u32 nv_rs_gm107_cg(void) { return 0; }
+u32 nv_rs_gm107_gddr5_profile(void) { return 0; }
 size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
 void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
 void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}

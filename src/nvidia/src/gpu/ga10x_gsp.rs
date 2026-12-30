@@ -2961,6 +2961,12 @@ pub const fn control_copies_params_on_error(cmd: u32, st: u32) -> bool {
         && st != crate::rmapi::status::NOT_SUPPORTED.0
 }
 
+/// `rmapiRpcFlags` (+0x14) of a flat `GSP_RM_CONTROL` request: bit 0 (`RMAPI_RPC_FLAGS_COPYOUT_ON_ERROR`) iff the
+/// method is exported with `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (0x800) (580.178.04 `rpc.c:10987`; `_nv054867rm`).
+pub fn control_rpc_flags(cmd: u32) -> u32 {
+    crate::rmapi::server::control_copies_out_on_error(cmd) as u32
+}
+
 /// The transport a large RPC runs on.
 pub trait LargeRpcIo {
     /// Takes the next RPC sequence.
@@ -8479,6 +8485,23 @@ mod tests {
         assert_eq!(route_control_copyback(Ok((0, false)), 0), Some(Ok(false)));
         assert_eq!(route_control_copyback(Ok((0, true)), 16), Some(Ok(true)));
         assert_eq!(route_control_copyback(Ok((unsupported, false)), 16), None);
+    }
+
+    #[test]
+    fn ga10x_control_rpc_flags_follow_copyout_on_error_exports() {
+        for cmd in [
+            0x0073_0108,
+            0x0073_1341,
+            0x0073_1343,
+            0x0073_137d,
+            0x0073_1383,
+            0x2080_1238,
+        ] {
+            assert_eq!(control_rpc_flags(cmd), 1, "{cmd:#x}");
+        }
+        for cmd in [0x0073_1360, 0x0073_1362, 0x2080_0102, 0xdead_beef] {
+            assert_eq!(control_rpc_flags(cmd), 0, "{cmd:#x}");
+        }
     }
 
     #[test]

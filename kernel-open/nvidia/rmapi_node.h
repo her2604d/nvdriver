@@ -96,6 +96,21 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+struct nv_rs_client_vram_snapshot {
+    u64 revision;
+    u64 effective_total;
+    u64 heap_total;
+    u64 heap_free;
+    u64 largest_free;
+};
+/* Reads saved counts only. Call with a pinned PCI owner and validate the same
+ * ready runtime around the read. No wake, RM mutex, or cleanup on this path. */
+int nv_rs_rmapi_read_client_vram(u32 minor, u64 pci_generation,
+                                struct nv_rs_client_vram_snapshot *out);
+u64 nv_rs_rmapi_bar1_sample_begin(const struct nv_rs_gpu_owner *owner);
+/* A NULL value retires the ticket. A value of zero is a verified empty prefix. */
+void nv_rs_rmapi_bar1_sample_update(u64 ticket, const u64 *verified_bytes);
+int nv_rs_rmapi_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 *bytes);
 void nv_rs_rmapi_node_release_power_slot(u32 gpu_id);
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
 #ifndef NV_RS_PCI_TEST_EDU

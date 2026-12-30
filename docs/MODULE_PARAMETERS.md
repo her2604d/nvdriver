@@ -64,9 +64,9 @@ Key module parameters:
   at intervals of at most 500 ms and stops at the first tick five seconds or more after the last refresh-capable
   sysfs read. A read resumes observation when the provider is available. If a sample's age cannot be established
   after a gap, the read can return `ENODATA` until a fresh measurement arrives. GSP-RM collection into the buffer
-  continues independently of host polling. On Quadro GV100 and Tesla V100 PCIe 16 GiB, `temp1_input` (die)
-  and `temp3_input` (HBM2) read only the runtime worker cache. Samples expire 2,000 ms after acquisition
-  regardless of this setting. A read never starts the worker or requests a sample.
+  continues independently of host polling. On Quadro GV100 and Tesla V100 PCIe 16 GiB, `temp1_input` (die),
+  `temp3_input` (HBM2) and `power1_input` through `power3_input` read only the runtime worker cache.
+  Samples expire 2,000 ms after acquisition regardless of this setting. A read never starts the worker or requests a sample.
 - `gsp_abi=620` *(default)*: Selects R620 MCTP+NVDM framing (`580` for `580.178.04` compat). In auto mode the separate GSP path reports `620.85.02` to userspace and probes compatible `620.70.06`, `620.73.04`, or `620.85.02` firmware in that order; the default GA10x path uses R580 firmware. See [GSP firmware](GSP_FIRMWARE.md).
 - With `driver_version=auto` and `strict_version_check=0` *(defaults)*, each open file keeps the version it negotiates. Files that skip negotiation use a shared fallback that tracks the most recently negotiated version.
   On hosts with mixed userspace versions, running a 620-series `nvidia-smi` can therefore change the version seen by a later 580-series CUDA process and cause `cuInit` to fail with error 803 ([#1581](https://github.com/nvdriver/nvdriver/issues/1581)).
@@ -130,3 +130,35 @@ profiles have no verified status for the dedicated shutdown or HBM2 critical thr
 echo 160 | sudo tee /sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv   # 1200 MHz
 echo 172 | sudo tee /sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv   # 1290 MHz
 ```
+
+### PCIe GV100 board and rail power
+
+On Quadro GV100 (`10de:1dba`) and Tesla V100 PCIe 16 GiB (`10de:1db4`), the runtime worker
+publishes three read-only inputs in µW from the same PMU COPY_OUT at startup and on subsequent ticks.
+
+| Attribute | Label | COPY_OUT source |
+| --- | --- | --- |
+| `power1_input` | — | Board total, channel 0 |
+| `power2_input` | `pcie_slot_12v` | PCIe slot, channel 3 |
+| `power3_input` | `external_12v` | Auxiliary 12 V subtotal, channel 6 |
+
+Reads return `ENODATA` until the worker is ready, on a failed or expired sample, after a confirmed
+PMU halt or when the runtime retires. A measured zero is valid. The CPU INA3221 fallback does
+not populate these files. The two rail inputs also require a matching VBIOS sensor layout,
+polling mask, three 5 mΩ shunts and verified sum relationships. Each rail can be unavailable
+independently. The external subtotal includes both auxiliary shunts. Both reference boards have
+one board-side auxiliary socket, and the port-to-pin wiring remains unverified. The slot and
+external readings sum to board power within one complete acquisition. Separate reads can cross
+acquisitions. The opt-in current and voltage pin channels are independent.
+
+On these two boards, `power1_average` remains present and returns `ENODATA` because the
+averaging window is unknown. Other providers retain their legacy behavior.
+
+`energy1_input` is absent. For NVML compatibility, RM control `0x2080a613` reports a
+worker-lifetime estimate in millijoules. The estimate skips gaps longer than one second.
+See [SD-3278](STOCK_DIVERGENCES.md#sd-3278-gv100-and-legacy-maxwellpascal-energy-counter-0x2080a613-integrates-runtime-worker-power-readings-instead-of-reading-pmu-energy-channels).
+
+`power1_cap` reports the configured override or VBIOS/default target in µW. The GV100 governor
+can use a lower per-tick target derived from input and memory power limits. Both the read-only
+hwmon cap and the replacement RM limit reply stay at the configured target during those reductions.
+See the [GV100 PCIe power qualification](../tests/offline/fixtures/power_provenance.md#live-pcie-gv100-power-qualification).

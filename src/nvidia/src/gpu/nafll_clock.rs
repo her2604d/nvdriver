@@ -153,9 +153,18 @@ mod tests {
         use crate::rmapi::gpu::GpuFacts;
         // [O] The P100 VBIOS has one performance level (P0) and nvidia-smi
         // showed P0 at 405 MHz idle and 1063 MHz load. GP100 has no P8 clock
-        // ceiling, so every decoded clock stays P0.
-        for khz in [405_000, 772_031, 835_312, 1_050_468, 1_063_125, 1_075_781] {
-            assert_eq!(GpuFacts::pstate_index_for(false, khz, GP100), 0, "{khz}");
+        // ceiling, so every decoded clock stays P0, even when the idle
+        // low-power flag is set.
+        for low_power in [false, true] {
+            for khz in [
+                0, 405_000, 772_031, 835_312, 1_050_468, 1_063_125, 1_075_781,
+            ] {
+                assert_eq!(
+                    GpuFacts::pstate_index_for(low_power, khz, GP100),
+                    0,
+                    "{low_power} {khz}"
+                );
+            }
         }
     }
 }

@@ -6096,7 +6096,7 @@ impl Ga10xGsp {
             return Err(EIO);
         }
         self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
-        if !self.riscv_active() {
+        if !self.riscv_active() && !(self.gmc && self.gsp_suspended()) {
             self.dump(b"RISC-V not active after the GSP-FMC\0");
             return Err(EIO);
         }

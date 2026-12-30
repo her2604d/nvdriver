@@ -64,7 +64,8 @@ static unsigned long wait_for_completion_timeout(struct completion *c, unsigned 
     while (!c->done) { c->w++; comp_w++; pthread_cond_broadcast(&cv); swait(); c->w--; comp_w--; }
     c->done--; pthread_mutex_unlock(&mu); return 1;
 }
-static int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p, void (*cb)(void *), void *x) { (void)p; if (cb) cb(x); return 0; }
+static int nv_rs_pci_call_while_operational(struct nv_rs_pci *p, void (*cb)(void *), void *x) { (void)p; if (cb) cb(x); return 0; }
+static bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p) { (void)p; return false; }
 struct device;
 static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return NULL; }
 static void nv_rs_hwmon_worker_ready(struct device *dev) { (void)dev; }

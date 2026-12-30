@@ -71,6 +71,12 @@ unsafe extern "C" {
     fn nv_rs_hwmon_publish_gv100_thermal_limits(
         pci: *mut c_void, max_mc: i32, crit_mc: i32, thermal1_sets_max: bool,
     );
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_bar1_sample_begin(pci: *mut c_void) -> u64;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_bar1_sample_publish(ticket: u64, bytes: u64);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_bar1_sample_retire(ticket: u64);
     fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
     fn nv_rs_runtime_hshub_get_args(pci: *mut c_void, out_cfg4: *mut u32);
     fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
@@ -181,6 +187,7 @@ struct Bar1Io<'a, 'pages> {
     check_pri_reads: bool,
     default_us: u32,
     deadline_ns: u64,
+    wait_timed_out: bool,
     /// Pages of the pool, highest first, and which are in use.
     pool: Bar1LevelPool,
     /// BAR2 offsets handed out.
@@ -263,7 +270,9 @@ impl bar2_setup::Io for Bar1Io<'_, '_> {
         self.deadline_ns = bar1_deadline(self.default_us);
     }
     fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> NvStatus {
-        bar1_wait(self.deadline_ns)
+        let status = bar1_wait(self.deadline_ns);
+        self.wait_timed_out |= status != NvStatus::OK;
+        status
     }
     /// Not used by the BAR1 module.
     fn l2_invalidate_evict(&mut self, _flags: u32) -> Result<(), NvStatus> {
@@ -450,6 +459,7 @@ pub(crate) fn run(
         check_pri_reads: false,
         default_us,
         deadline_ns: 0,
+        wait_timed_out: false,
         pool: Bar1LevelPool { pages, used },
         placed: 0,
         bar2_base: BAR2_BASE,
@@ -1311,6 +1321,7 @@ pub(crate) fn run_runtime_hold(
         check_pri_reads: true,
         default_us,
         deadline_ns: 0,
+        wait_timed_out: false,
         pool: Bar1LevelPool { pages, used: [false; POOL] },
         placed: 0,
         bar2_base: BAR2_BASE_RUNTIME,
@@ -1327,6 +1338,9 @@ pub(crate) fn run_runtime_hold(
     // SAFETY: `pci` is a live `nv_rs_pci` token owned by `guard`, and the reserved slot is
     // paired with `complete_runtime_bar1` before returning.
     let slot = unsafe { crate::rmapi_node::reserve_runtime_bar1(pci) }.map_err(RuntimeHoldError::Startup)?;
+    // SAFETY: The runtime lease pins pci through bring-up and retirement. Only
+    // the dedicated PCI worker can get a publication ticket.
+    let sample_ticket = unsafe { nv_rs_runtime_bar1_sample_begin(pci) };
     let initialized = space.instance_block_zero_checked(&mut io, plan)
         .and_then(|()| space.init_checked(&mut io, plan));
     let (started, startup) = if initialized == Ok(NvStatus::OK) {
@@ -1367,6 +1381,9 @@ pub(crate) fn run_runtime_hold(
         if !use_dynamic {
             io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
         }
+        // Space::map preserves stock's wait-error handling. Require a confirmed
+        // invalidate and flush sequence for the saved measurement.
+        let initial_bar1_verified = mapped.is_some() && !io.wait_timed_out;
         // SAFETY: The runtime lease keeps `pci` live. The caller holds the RM API lock
         // and activation acquires the node lock in that order.
         let startup = unsafe {
@@ -1375,6 +1392,7 @@ pub(crate) fn run_runtime_hold(
                 main_ctx_size,
                 mapped.unwrap_or(0),
                 if mapped.is_some() { map_bytes } else { 0 },
+                initial_bar1_verified,
                 use_dynamic,
                 computed.usable,
                 nvlink_ready,
@@ -1388,6 +1406,13 @@ pub(crate) fn run_runtime_hold(
         } else {
             startup
         };
+        let startup = startup.map(|facts| {
+            if let Some(bytes) = facts.bar1_static_bytes {
+                // SAFETY: This worker owns the ticket and passes the verified length by value.
+                unsafe { nv_rs_runtime_bar1_sample_publish(sample_ticket, bytes) };
+            }
+            facts.thermal_limits
+        });
         let startup = startup.and_then(|mut limits| {
             // SAFETY: `pci` is a live `nv_rs_pci` token owned by `guard`, and `cfg` is a valid
             // 4-element `[u32; 4]` out-buffer for `nv_rs_runtime_hshub_get_args`.
@@ -1429,6 +1454,9 @@ pub(crate) fn run_runtime_hold(
     } else {
         (false, Err(-5))
     };
+    // SAFETY: This worker still owns the ticket. Retire it before releasing
+    // any of the runtime's BAR1 mappings.
+    unsafe { nv_rs_runtime_bar1_sample_retire(sample_ticket) };
     let mut io = Bar1Io { pages: None, ..io };
     let retirement = if started {
         // SAFETY: `pci` is a live `nv_rs_pci` token owned by `guard` and `activate_runtime`
@@ -1797,6 +1825,7 @@ mod runtime_hold_tests {
                 check_pri_reads: true,
                 default_us: 1,
                 deadline_ns: 0,
+                wait_timed_out: false,
                 pool: Bar1LevelPool { pages: [0; POOL], used: [false; POOL] },
                 placed: 0,
                 bar2_base: BAR2_BASE_RUNTIME,

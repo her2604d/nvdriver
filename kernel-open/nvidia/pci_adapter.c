@@ -249,7 +249,7 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
-    raw_spinlock_t aer_publish_lock;
+    spinlock_t aer_publish_lock;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t disp_irq;
@@ -1649,7 +1649,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     nv_rs_pci_configure_relaxed_ordering(p);
     mutex_init(&p->access);
-    raw_spin_lock_init(&p->aer_publish_lock);
+    spin_lock_init(&p->aer_publish_lock);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
     mutex_init(&p->pm_runtime_err_lock);
@@ -1836,9 +1836,9 @@ static void nv_rs_pci_publish_aer_recovering(struct nv_rs_pci *p, bool recoverin
 {
     unsigned long flags;
 
-    raw_spin_lock_irqsave(&p->aer_publish_lock, flags);
+    spin_lock_irqsave(&p->aer_publish_lock, flags);
     smp_store_release(&p->aer_recovering, recovering);
-    raw_spin_unlock_irqrestore(&p->aer_publish_lock, flags);
+    spin_unlock_irqrestore(&p->aer_publish_lock, flags);
 }
 void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering)
 {
@@ -2704,7 +2704,7 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
     if (!p || (offset & 3) || (first_offset && (*first_offset & 3))) return -EINVAL;
     mutex_lock(&p->access);
     if (boot)
-        raw_spin_lock_irqsave(&p->aer_publish_lock, flags);
+        spin_lock_irqsave(&p->aer_publish_lock, flags);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
     else if (p->suspend_dma_revoked)
@@ -2724,7 +2724,7 @@ static int nv_rs_pci_write32_checked(struct nv_rs_pci *p, u64 offset, u32 value,
         writel(value, p->bar0 + offset);
     }
     if (boot)
-        raw_spin_unlock_irqrestore(&p->aer_publish_lock, flags);
+        spin_unlock_irqrestore(&p->aer_publish_lock, flags);
     mutex_unlock(&p->access);
     return error;
 }
@@ -2757,7 +2757,7 @@ static int nv_rs_pci_call_if_live(struct nv_rs_pci *p, void (*fn)(void *),
         return -EINVAL;
     mutex_lock(&p->access);
     if (reject_aer)
-        raw_spin_lock_irqsave(&p->aer_publish_lock, flags);
+        spin_lock_irqsave(&p->aer_publish_lock, flags);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
     else if (p->suspend_dma_revoked || (reject_aer && nv_rs_pci_is_aer_recovering(p)))
@@ -2765,7 +2765,7 @@ static int nv_rs_pci_call_if_live(struct nv_rs_pci *p, void (*fn)(void *),
     else if (fn)
         fn(ctx);
     if (reject_aer)
-        raw_spin_unlock_irqrestore(&p->aer_publish_lock, flags);
+        spin_unlock_irqrestore(&p->aer_publish_lock, flags);
     mutex_unlock(&p->access);
     return error;
 }
@@ -2789,7 +2789,7 @@ static int nv_rs_pci_store_u32_release_if_dma_live(struct nv_rs_pci *p, u32 *dst
         return -EINVAL;
     mutex_lock(&p->access);
     if (reject_aer)
-        raw_spin_lock_irqsave(&p->aer_publish_lock, flags);
+        spin_lock_irqsave(&p->aer_publish_lock, flags);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
     else if (p->suspend_dma_revoked || (reject_aer && nv_rs_pci_is_aer_recovering(p)))
@@ -2803,7 +2803,7 @@ static int nv_rs_pci_store_u32_release_if_dma_live(struct nv_rs_pci *p, u32 *dst
         smp_store_release(dst, value);
 #endif
     if (reject_aer)
-        raw_spin_unlock_irqrestore(&p->aer_publish_lock, flags);
+        spin_unlock_irqrestore(&p->aer_publish_lock, flags);
     mutex_unlock(&p->access);
     return error;
 }

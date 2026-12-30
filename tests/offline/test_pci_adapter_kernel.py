@@ -239,6 +239,7 @@ MOCK_SPINLOCK_H = """\
 typedef struct { int locked; } spinlock_t;
 typedef struct { int locked; } raw_spinlock_t;
 #define DEFINE_SPINLOCK(n) spinlock_t n = { 0 }
+static inline void spin_lock_init(spinlock_t *l) { l->locked = 0; }
 static inline void raw_spin_lock_init(raw_spinlock_t *l) { l->locked = 0; }
 #define spin_lock_irqsave(l, flags) do { (flags) = 0; (l)->locked++; } while (0)
 #define spin_unlock_irqrestore(l, flags) do { (void)(flags); (l)->locked--; } while (0)

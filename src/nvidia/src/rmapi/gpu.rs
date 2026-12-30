@@ -3119,11 +3119,16 @@ pub struct GpuFacts {
     pub fb_geo: Option<FbGeometry>,
     /// L2 layout of each partition, read at activation (`0x20801328`).
     pub l2_layout: Option<super::l2_layout::L2Layout>,
-    /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
+    /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`),
+    /// as reported to RMAPI/NVML (the `disable_ecc=1` override clears this reported bit).
     pub ecc_enabled: bool,
     /// Whether `ecc_enabled` has received a valid non-PRI reading of `0x9a050c`
     /// (stock divergence SD-237).
     pub ecc_enabled_known: bool,
+    /// Unmodified hardware reading of `0x9a050c` bit 0 before any `disable_ecc=1` reporting
+    /// override; `None` while unknown. Only `Some(false)` lets the `0xc0e1` fault-address
+    /// controls skip live ECC count checks.
+    pub ecc_raw_enabled: Option<bool>,
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
     /// `None` when unknown, mixed or with `disable_ecc=1`. Only `ecc_units_enabled` uses it.
     pub gv100_ecc_units: Option<bool>,
@@ -3221,6 +3226,11 @@ pub struct GpuFacts {
     /// GM107: the maximum clocks (`nvml_ctrl::read_prom_max_clocks`), for the replies only. `None`
     /// elsewhere or when not read: the replies then keep the boost clock and a constant.
     pub vbios_max_clocks: Option<crate::rmapi::nvml_ctrl::MaxClocks>,
+    /// GM107: the clock tables of the VBIOS (`nvml_ctrl::read_prom_gm107_clocks`). With them all the
+    /// clock table controls answer in stock's form; `None` elsewhere or when a table was not read, and
+    /// all of them then keep the older form (stock divergence SD-157).
+    pub vbios_gm107_clocks:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::gm107_clocks::Gm107Clocks>>,
     /// GM107: the VBIOS names no virtual P-state for NVML's "Max Customer Boost"
     /// (`nvml_ctrl::read_prom_no_customer_boost`). `false` elsewhere or when not read.
     pub vbios_no_customer_boost: bool,
@@ -3642,6 +3652,7 @@ impl GpuFacts {
             l2_layout: None,
             ecc_enabled: false,
             ecc_enabled_known: false,
+            ecc_raw_enabled: None,
             gv100_ecc_units: None,
             ecc_modes: None,
             active_nvlink_mask: 0,
@@ -3680,6 +3691,7 @@ impl GpuFacts {
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
             vbios_max_clocks: None,
+            vbios_gm107_clocks: None,
             vbios_no_customer_boost: false,
             vbios_perf_points: None,
             vbios_has_vpstates: None,
@@ -4090,12 +4102,21 @@ impl GpuFacts {
             _ => None,
         }
     }
-    /// Updates `ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`, attach slot 22).
-    /// A PRI-fault word leaves the previously known state unchanged.
+    /// Updates the reported `ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`, attach slot
+    /// 22), which may carry the `disable_ecc=1` reporting override. A PRI-fault word leaves the
+    /// previously known state unchanged. The unmodified hardware reading is tracked separately
+    /// by [`Self::update_raw_ecc_enabled`].
     pub fn update_ecc_enabled(&mut self, ecc_ctl: u32) {
         if !crate::gpu::bar0_poll::is_pri_fault_word(ecc_ctl) {
             self.ecc_enabled = (ecc_ctl & 1) != 0;
             self.ecc_enabled_known = true;
+        }
+    }
+    /// Updates [`Self::ecc_raw_enabled`] from the unmodified hardware reading of `0x9a050c`.
+    /// A PRI-fault word leaves the previously known raw state unchanged.
+    pub fn update_raw_ecc_enabled(&mut self, raw_ecc_ctl: u32) {
+        if !crate::gpu::bar0_poll::is_pri_fault_word(raw_ecc_ctl) {
+            self.ecc_raw_enabled = Some((raw_ecc_ctl & 1) != 0);
         }
     }
     /// Returns `Some(ecc_enabled)` once `0x9a050c` has been read validly, or `None` while the
@@ -4129,12 +4150,15 @@ impl GpuFacts {
             // Channels in one group: `_nv040313rm`, `_nv040314rm`.
             2 if gv100 => channel::MAX_GROUP_CHANNELS as u32,
             2 => 32,
-            // Subcontexts in one group. GV100 (`_nv040326rm`) reads 0x404030 bits 11:0, 0x40 on
-            // the traced V100, because `_nv005792rm` sets KernelFifo+0x44d there; `_nv040325rm` is
-            // GM107 and GM108, `_nv040327rm` GM200 to GP108.
-            3 | 10 if gv100 => channel::MAX_SUBCONTEXTS,
-            3 | 10 if self.arch()[0] == 0x110 => 1,
-            3 | 10 => 2,
+            // Subcontexts in one group (`_nv040325rm` GM10x = 1, `_nv040327rm` GM200–GP108 = 2,
+            // `_nv040326rm` GV100 = 64 via KernelFifo+0x44d / 0x404030 bits 11:0).
+            3 | 10 => match self.maxwell_pascal_chip() {
+                Some(profile) => channel::max_subcontexts_for_chip(Some(profile.id)),
+                // Not Maxwell or Pascal (Kepler, Turing and later): the values this reported before.
+                None if gv100 => channel::MAX_SUBCONTEXTS,
+                None if self.arch()[0] == 0x110 => 1,
+                None => 2,
+            },
             // Default time slice in microseconds: `_nv040210rm`, `_nv040211rm`.
             5 => channel::DEFAULT_TIMESLICE_US as u32,
             _ => 0,
@@ -4321,6 +4345,7 @@ impl GpuFacts {
             ltc_ecc_enabled: is_gp100 && self.ecc_enabled,
             is_gp100,
             geometry_valid,
+            ecc_disabled_known: self.ecc_raw_enabled == Some(false),
         }
     }
     /// Active FBPA subpartition mask used to map logical `0xc0e1` partition indices onto
@@ -4686,17 +4711,64 @@ impl GpuFacts {
             || !matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140)
             || self.has_virtual_heads()
     }
-    /// R580 keeps GR0 unconditionally on AD10x (`gpuCheckEngineWithOrderList_KERNEL`).
-    /// Other engines need the live FIFO or capability masks before filtering the database.
-    fn ada_gr0_db(&self, engine: u32) -> Option<&'static [(u32, crate::gpu::class_list_gmc::Eng)]> {
+    /// R580 keeps GR0 and SW on AD10x. Indexed CE and media rows additionally
+    /// require the live FIFO and capability reports of the target GPU.
+    fn ada_engine_classes(
+        &self,
+        gpu: u32,
+        live: &mut dyn Engine,
+        engine: u32,
+    ) -> Option<impl Iterator<Item = (u32, u32)> + use<>> {
+        use crate::gpu::class_list_gmc::{ad10x_db_580, Eng};
         use crate::rmapi::abi::{self, Abi};
         let [0x190, implementation, _] = self.arch() else {
             return None;
         };
-        if engine != channel::ENGINE_GR0 || self.props.is_virtual || abi::current() != Abi::R580 {
+        if self.props.is_virtual || abi::current() != Abi::R580 {
             return None;
         }
-        crate::gpu::class_list_gmc::ad10x_db_580(implementation)
+        let db = ad10x_db_580(implementation)?;
+        let descriptor = kernel_ce::engine_descriptor(engine)?;
+        let selected = match engine {
+            channel::ENGINE_GR0 => Eng::Gr(channel::ENGINE_GR0),
+            0x22 => Eng::Sw,
+            _ => {
+                let &(_, row) = db
+                    .iter()
+                    .find(|(_, tag)| tag.r580_class_query_instance() == Some(engine))?;
+                live.r580_class_engine_kept(gpu, row).then_some(row)?
+            }
+        };
+        Some(
+            db.iter()
+                .filter_map(move |&(class, tag)| (tag == selected).then_some((class, descriptor))),
+        )
+    }
+
+    /// Limit the observed R580 class order to the captured Quadro RTX 6000 identity.
+    /// The live topology decides which indexed engines survived bring-up.
+    pub(super) fn tu102_class_engine(
+        &self,
+        engine: u32,
+        kept: impl FnOnce(crate::gpu::class_list_gmc::Eng) -> bool,
+    ) -> bool {
+        use crate::gpu::class_list_gmc::Eng;
+        use crate::rmapi::abi::{self, Abi};
+        if self.boot0 != 0x1620_00a1
+            || self.pci_device_id != 0x1e30_10de
+            || self.pci_subsystem_id != 0x12ba_10de
+            || self.props.is_virtual
+            || abi::current() != Abi::R580
+        {
+            return false;
+        }
+        match engine {
+            channel::ENGINE_GR0 | 0x22 => true,
+            channel::ENGINE_COPY0..=0x0d => kept(Eng::Ce(engine)),
+            channel::ENGINE_NVDEC0 => kept(Eng::Nvdec(engine)),
+            channel::ENGINE_NVENC0 => kept(Eng::Nvenc(engine)),
+            _ => false,
+        }
     }
 
     /// `gpuGetClassList` of this board: [`class_db::write_class_list`] without the classes that stock deletes for it.
@@ -4785,9 +4857,14 @@ impl GpuFacts {
     }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) derived from the
     /// idle P-state governor flag and live GPC clock (kHz). `boot0` selects the
-    /// NAFLL step whose NDIV-74 ceiling bounds P8.
+    /// NAFLL step whose NDIV-74 ceiling bounds P8; a chip with a zero ceiling
+    /// (`GP100`, P0-only) is always `P0`, even when the low-power flag is set.
     pub fn pstate_index_for(low_power: bool, live_gpc_khz: u32, boot0: u32) -> u32 {
-        if low_power || (live_gpc_khz > 0 && live_gpc_khz < Self::p8_ceiling_khz(boot0)) {
+        let ceiling_khz = Self::p8_ceiling_khz(boot0);
+        if ceiling_khz == 0 {
+            return 0;
+        }
+        if low_power || (live_gpc_khz > 0 && live_gpc_khz < ceiling_khz) {
             8
         } else {
             0
@@ -5098,6 +5175,12 @@ fn uses_2x_clock_domains(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() || gpu.tesla_clocks().is_some()
 }
 
+/// The boards whose public clocks are the doubled domains: those, and a GM107 whose clock tables
+/// were read. GM107 does not have the other words of GP100's replies.
+fn names_2x_clock_domains(gpu: &GpuFacts) -> bool {
+    uses_2x_clock_domains(gpu) || gpu.vbios_gm107_clocks.is_some()
+}
+
 /// `0x20809001` on a Tesla P40 as stock answers [O], and on a Tesla P4 (stock run offline).
 const fn tesla_clock_domains(dom_type: u32) -> u32 {
     match dom_type {
@@ -5124,6 +5207,29 @@ fn tesla_clock_table(gpu: &GpuFacts, cmd: u32, params: &mut [u8]) -> Option<NvSt
         CMD_PERF_GET_PSTATES20_BOOST => nvml::perf_pstates20_boost_tesla(params),
         _ => return None,
     })
+}
+
+/// The clock table controls of a GM107 board whose clock tables were read. `None`: the GPU went away.
+#[inline(never)]
+fn gm107_clock_table(
+    clocks: Option<&crate::rmapi::gm107_clocks::Gm107Clocks>,
+    cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    use crate::rmapi::gm107_clocks as gm107;
+    let Some(clocks) = clocks else {
+        return status::INVALID_STATE;
+    };
+    match cmd {
+        CMD_PERF_PSTATES_GET_INFO => gm107::pstates_info(clocks, params),
+        CMD_PERF_GET_PSTATES20_BOOST => gm107::pstates_summary(clocks, params),
+        CMD_PERF_GET_VIRTUAL_PSTATE_INFO => gm107::virtual_pstate_info(clocks, params),
+        CMD_PERF_GET_WORDS_1B98 => gm107::step_counts(clocks, params),
+        ctrl_ext4::CMD_PERF_A06B => gm107::pstate_clocks(clocks, params),
+        ctrl_ext4::CMD_PERF_A0BE => gm107::clock_steps(clocks, params),
+        ctrl_ext4::CMD_CLK_9029 => gm107::clock_offsets(params),
+        _ => status::NOT_SUPPORTED,
+    }
 }
 
 /// `0x20809064` on the recorded GP100 board: (clock domain, flags, percent) for a public
@@ -9663,7 +9769,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     semsurfs: Slab<SemSurfEntry, 0, A>,
     /// A GPU teardown dropped entries of surfaces: [`Self::reap_semsurfs`] has to look for those nothing names any more.
     pub(super) semsurfs_orphaned: bool,
-    semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
+    semsurf_waiters: Slab<SemSurfWaiter, MAX_SEMSURF_WAITERS, A>,
     pending_semsurf_thresholds: PendingSemSurfThresholds<A>,
     semsurf_rescan: Option<PendingSemSurfThreshold>,
     semsurf_rescan_revisit: Option<PendingSemSurfThreshold>,
@@ -10697,6 +10803,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     fn monitored_threshold_surface(&self, surface: &SemSurfEntry) -> Option<SemSurfEntry> {
         match self.memory.find(0, surface.sem_pin)?.backing {
+            Backing::System { pages: 0, .. } => surface.monitored_fence.then_some(*surface),
             Backing::System { pages, .. } => self.find_monitored_semsurf_for_pages(pages),
             _ => None,
         }
@@ -10975,16 +11082,25 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         index: u64,
         os: &mut dyn OsMemory,
     ) -> Result<(), NvStatus> {
+        self.update_semsurf_threshold_or_defer_status(rec, index, os)
+            .map(|_| ())
+    }
+    fn update_semsurf_threshold_or_defer_status(
+        &mut self,
+        rec: &SemSurfEntry,
+        index: u64,
+        os: &mut dyn OsMemory,
+    ) -> Result<bool, NvStatus> {
         let Some(target) = self.monitored_threshold_surface(rec) else {
-            return Ok(());
+            return Ok(false);
         };
         match self.update_semsurf_threshold_status(&target, index, os) {
             Err((st, _)) if is_transient_semsurf_status(st) => {
                 self.defer_semsurf_threshold(target.id, index, os);
-                Ok(())
+                Ok(true)
             }
             Err((st, _)) => Err(st),
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(false),
         }
     }
     #[inline(never)]
@@ -11006,9 +11122,31 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os.schedule_semsurf_work();
     }
 
-    fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Option<usize> {
+    pub fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Result<usize, NvStatus> {
+        let mut live = 0;
+        let mut client_waiters = 0;
+        for current in self.semsurf_waiters.iter().flatten() {
+            live += 1;
+            client_waiters += usize::from(current.client == waiter.client);
+        }
+        if client_waiters >= SEMSURF_WAITERS_PER_CLIENT {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        if waiter.callback_fn == 0 && live >= MAX_SEMSURF_WAITERS - SEMSURF_KERNEL_WAITER_RESERVE {
+            return Err(status::NO_MEMORY);
+        }
+        let has_threshold = self
+            .find_semsurf(waiter.semsurf_id)
+            .is_some_and(|surface| self.monitored_threshold_surface(&surface).is_some());
+        if has_threshold
+            && !self
+                .pending_semsurf_thresholds
+                .reserve_extra(live.saturating_add(1))
+        {
+            return Err(status::NO_MEMORY);
+        }
         waiter.order = next_semsurf_waiter_order();
-        self.semsurf_waiters.insert(waiter)
+        self.semsurf_waiters.insert(waiter).ok_or(status::NO_MEMORY)
     }
 
     pub fn register_semsurf_waiter(
@@ -11017,20 +11155,25 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         waiter: SemSurfWaiter,
         os: &mut dyn OsMemory,
     ) -> NvStatus {
-        let Some(slot) = self.add_semsurf_waiter(waiter) else {
-            return status::NO_MEMORY;
+        let slot = match self.add_semsurf_waiter(waiter) {
+            Ok(slot) => slot,
+            Err(st) => return st,
         };
-        let st = self.update_semsurf_threshold(rec, waiter.index, os);
-        if st == status::BUSY_RETRY {
-            self.semsurf_waiters[slot]
-                .as_mut()
-                .unwrap()
-                .threshold_pending = true;
-        } else if st != status::OK {
-            self.semsurf_waiters[slot] = None;
-            return st;
+        match self.update_semsurf_threshold_or_defer_status(rec, waiter.index, os) {
+            Ok(deferred) => {
+                if deferred {
+                    self.semsurf_waiters[slot]
+                        .as_mut()
+                        .unwrap()
+                        .threshold_pending = true;
+                }
+                status::OK
+            }
+            Err(st) => {
+                self.semsurf_waiters[slot] = None;
+                st
+            }
         }
-        status::OK
     }
 
     fn find_oldest_semsurf_waiter(
@@ -11069,6 +11212,55 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     ) -> Option<u64> {
         self.find_oldest_semsurf_waiter(client, semsurf_id, index, wait_val, notify_handle)
             .map(|(order, _)| order)
+    }
+
+    /// Removes the waiter at `idx` and refreshes (or defers) its monitored-fence threshold.
+    pub fn remove_semsurf_waiter_at(&mut self, idx: usize, os: &mut dyn OsMemory) {
+        let Some(waiter) = self.semsurf_waiters[idx].take() else {
+            return;
+        };
+        if let Some(rec) = self.find_semsurf(waiter.semsurf_id) {
+            self.refresh_semsurf_threshold_after_removal(&rec, waiter.index, os);
+        }
+    }
+
+    /// Removes the earliest waiter for the current event, or for a freed event with the same fd.
+    #[inline(never)]
+    pub fn remove_semsurf_waiter_for_event(
+        &mut self,
+        client: u32,
+        handle: u32,
+        index: u64,
+        wait_val: u64,
+        notification: (u64, Option<u64>),
+        os: &mut dyn OsMemory,
+    ) -> bool {
+        let (notify_handle, os_record) = notification;
+        let mut first = None;
+        for (idx, slot) in self.semsurf_waiters.iter().enumerate() {
+            let Some(w) = slot else { continue };
+            if (w.client, w.handle, w.index, w.wait_val, w.notify_handle)
+                != (client, handle, index, wait_val, notify_handle)
+            {
+                continue;
+            }
+            let stale = Some(w.os_record) != os_record;
+            if stale
+                && (os_record == Some(0)
+                    || w.os_record == 0
+                    || self.events.record_by_serial(client, w.os_record).is_some())
+            {
+                continue;
+            }
+            let candidate = (stale, w.order, idx);
+            if first.is_none_or(|old| candidate < old) {
+                first = Some(candidate);
+            }
+        }
+        if let Some((_, _, idx)) = first {
+            self.remove_semsurf_waiter_at(idx, os);
+        }
+        first.is_some()
     }
 
     /// Removes the waiter. Of several that match, the one registered first.
@@ -11124,8 +11316,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let mut at = 0;
         while let Some(first) = self.semsurf_waiters.get(at) {
             let slot = slot_of(self.semsurfs.as_slice(), &first);
-            // the surface with thresholds, the lowest value of its waiters that stay, and whether one was taken
-            let (mut monitored, mut lowest, mut taken) = (None, u64::MAX, false);
+            // the monitored threshold target for this slot (if any) and whether a waiter was taken
+            let (mut monitored, mut taken) = (None, false);
             let mut busy = false;
             while let Some(w) = self.semsurf_waiters.get(at) {
                 if slot_of(self.semsurfs.as_slice(), &w) != slot {
@@ -11144,19 +11336,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     // done: the normal poll must not do it again if the value is lowered
                     w.new_val = 0;
                 }
-                let thresholds = rec.filter(|rec| rec.monitored_fence);
-                monitored = monitored.or(thresholds);
+                let target = rec.and_then(|rec| self.monitored_threshold_surface(&rec));
+                monitored = monitored.or(target);
                 if ended && !busy && w.callback_fn != 0 && room() {
                     self.semsurf_waiters[at] = None;
                     taken = true;
                     queue(w.fired(0), reached == Ok(true));
-                } else if thresholds.is_some() {
-                    lowest = lowest.min(w.wait_val);
                 }
                 at += 1;
             }
             if let Some(rec) = monitored.filter(|_| taken) {
-                self.set_semsurf_threshold(&rec, first.index, lowest, os);
+                self.refresh_semsurf_threshold_after_removal(&rec, first.index, os);
             }
         }
     }
@@ -11211,34 +11401,38 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let mut dirty = [(0u32, 0u64); 16];
             let mut dirty_count = 0usize;
             let mut more = false;
-            // the surface of the last waiter, and whether it has thresholds
-            let mut surface = (0u32, false);
-            for wslot in self.semsurf_waiters.iter_mut() {
-                let Some(w) = wslot.filter(gone) else {
+            // the surface of the last waiter, and its monitored threshold target (if any)
+            let mut surface = (0u32, None);
+            for slot_idx in 0..self.semsurf_waiters.len() {
+                let Some(w) = self.semsurf_waiters[slot_idx].filter(gone) else {
                     continue;
                 };
                 if w.semsurf_id != surface.0 {
-                    let mut surfaces = self.semsurfs.iter().flatten();
-                    let monitored = surfaces.any(|s| s.id == w.semsurf_id && s.monitored_fence);
-                    surface = (w.semsurf_id, monitored);
+                    let target = self
+                        .find_semsurf(w.semsurf_id)
+                        .and_then(|s| self.monitored_threshold_surface(&s))
+                        .map(|t| t.id);
+                    surface = (w.semsurf_id, target);
                 }
-                let key = (w.semsurf_id, w.index);
-                if surface.1 && !dirty[..dirty_count].contains(&key) {
-                    if dirty_count == dirty.len() {
-                        more = true;
-                        continue;
+                if let Some(target_id) = surface.1 {
+                    let key = (target_id, w.index);
+                    if !dirty[..dirty_count].contains(&key) {
+                        if dirty_count == dirty.len() {
+                            more = true;
+                            continue;
+                        }
+                        dirty[dirty_count] = key;
+                        dirty_count += 1;
                     }
-                    dirty[dirty_count] = key;
-                    dirty_count += 1;
                 }
-                *wslot = None;
+                self.semsurf_waiters[slot_idx] = None;
                 if w.callback_fn != 0 && w.handle != 0 {
                     os.cancel_kernel_event(w.gpu, w.client, w.handle);
                 }
             }
             for &(id, index) in &dirty[..dirty_count] {
                 if let Some(rec) = self.find_semsurf(id) {
-                    self.update_semsurf_threshold(&rec, index, os);
+                    self.refresh_semsurf_threshold_after_removal(&rec, index, os);
                 }
             }
             if !more {
@@ -11249,6 +11443,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub fn has_semsurf_waiters(&self) -> bool {
         self.semsurf_waiters.iter().any(Option::is_some)
+    }
+
+    pub fn has_pending_semsurf_work(&self) -> bool {
+        self.has_semsurf_waiters() || self.has_pending_semsurf_thresholds()
     }
 
     pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
@@ -11976,6 +12174,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Self::read_semsurf_value_in(&self.memory, rec, index, os)
     }
 
+    #[inline]
+    fn map_semsurf_io_err(st: NvStatus) -> NvStatus {
+        if is_transient_semsurf_status(st) {
+            st
+        } else {
+            status::INVALID_STATE
+        }
+    }
+
     #[inline(never)]
     fn read_semsurf_value_in(
         memory: &memory::Table<A>,
@@ -11983,13 +12190,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         index: u64,
         os: &mut dyn OsMemory,
     ) -> Result<u64, NvStatus> {
-        let map_read_err = |st: NvStatus| {
-            if st == status::BUSY_RETRY {
-                status::BUSY_RETRY
-            } else {
-                status::INVALID_STATE
-            }
-        };
         let off = index
             .checked_mul(SEMSURF_STRIDE)
             .ok_or(status::INVALID_STATE)?;
@@ -12009,11 +12209,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if semsurf_uses_64bit_slot(rec.is_64bit, rec.same_as_sem, rec.max_pin != 0) {
             return os
                 .kernel_read_u64_status(sem_mem.gpu, sem_pages, off)
-                .map_err(map_read_err);
+                .map_err(Self::map_semsurf_io_err);
         }
         let sem32 = os
             .kernel_read_u32_status(sem_mem.gpu, sem_pages, off)
-            .map_err(map_read_err)?;
+            .map_err(Self::map_semsurf_io_err)?;
         let (max_gpu, max_pages) = if rec.same_as_sem {
             (sem_mem.gpu, sem_pages)
         } else {
@@ -12031,7 +12231,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         };
         let max_sub = os
             .kernel_read_u64_status(max_gpu, max_pages, off + SEMSURF_MAX_SUBMITTED_OFF)
-            .map_err(map_read_err)?;
+            .map_err(Self::map_semsurf_io_err)?;
         Ok(reconstruct_split_64(max_sub, sem32))
     }
 
@@ -12059,13 +12259,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         val: u64,
         os: &mut dyn OsMemory,
     ) -> Result<(), NvStatus> {
-        let map_err = |st: NvStatus| {
-            if st == status::BUSY_RETRY {
-                status::BUSY_RETRY
-            } else {
-                status::INVALID_STATE
-            }
-        };
         let off = index
             .checked_mul(SEMSURF_STRIDE)
             .ok_or(status::INVALID_STATE)?;
@@ -12087,7 +12280,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return if st == status::OK {
                 Ok(())
             } else {
-                Err(map_err(st))
+                Err(Self::map_semsurf_io_err(st))
             };
         }
         let (max_gpu, max_pages) = if rec.same_as_sem {
@@ -12107,7 +12300,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         };
         let max_sub = os
             .kernel_read_u64_status(max_gpu, max_pages, off + SEMSURF_MAX_SUBMITTED_OFF)
-            .map_err(map_err)?;
+            .map_err(Self::map_semsurf_io_err)?;
         let updated_max = val > max_sub;
         if updated_max {
             let st = os.kernel_write(
@@ -12117,7 +12310,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 &val.to_le_bytes(),
             );
             if st != status::OK {
-                return Err(map_err(st));
+                return Err(Self::map_semsurf_io_err(st));
             }
         }
         let st = os.kernel_write(sem_mem.gpu, sem_pages, off, &(val as u32).to_le_bytes());
@@ -12130,7 +12323,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     &max_sub.to_le_bytes(),
                 );
             }
-            return Err(map_err(st));
+            return Err(Self::map_semsurf_io_err(st));
         }
         Ok(())
     }
@@ -12203,7 +12396,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let Some(sem_mem) = self.memory.find(0, rec.sem_pin) else {
             return Ok(());
         };
-        let min_wait = self.min_wait_val_for_backing(gpu, sem_mem.backing, index);
+        let min_wait = if pages == 0 {
+            self.semsurf_waiters
+                .iter()
+                .flatten()
+                .filter(|w| w.semsurf_id == rec.id && w.index == index)
+                .map(|w| w.wait_val)
+                .min()
+                .unwrap_or(u64::MAX)
+        } else {
+            self.min_wait_val_for_backing(gpu, sem_mem.backing, index)
+        };
         let st = write_semsurf_threshold(os, gpu, pages, off, min_wait);
         if st == status::OK {
             Ok(())
@@ -12220,33 +12423,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         index: u64,
         os: &mut dyn OsMemory,
     ) -> NvStatus {
-        if !rec.monitored_fence {
+        let Some(target) = self.monitored_threshold_surface(rec) else {
             return status::OK;
-        }
-        let min_wait = self
-            .semsurf_waiters
-            .iter()
-            .flatten()
-            .filter(|w| w.semsurf_id == rec.id && w.index == index)
-            .map(|w| w.wait_val)
-            .min()
-            .unwrap_or(u64::MAX);
-        self.set_semsurf_threshold(rec, index, min_wait, os)
-    }
-
-    /// Writes the threshold of a slot of `rec`, which has thresholds.
-    fn set_semsurf_threshold(
-        &self,
-        rec: &SemSurfEntry,
-        index: u64,
-        min_wait: u64,
-        os: &mut dyn OsMemory,
-    ) -> NvStatus {
-        let Some((gpu, pages, off)) = Self::semsurf_threshold_backing(&self.memory, rec, index)
-        else {
-            return status::INVALID_STATE;
         };
-        os.kernel_write(gpu, pages, off, &min_wait.to_le_bytes())
+        match self.update_semsurf_threshold_status(&target, index, os) {
+            Ok(()) => status::OK,
+            Err((st, _)) => st,
+        }
     }
 
     /// Arms the non-stall interrupt for a monitored-fence wait on Ampere+.
@@ -12281,6 +12464,38 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
+    /// Resolves the monitored threshold target for `(rec, index)` if not already recorded in
+    /// `dirty_slots[..dirty_count]`. Returns `Err(())` when `dirty_slots` is full.
+    fn prepare_dirty_semsurf_threshold(
+        &self,
+        rec: &SemSurfEntry,
+        index: u64,
+        dirty_slots: &[(u32, u64)],
+        dirty_count: usize,
+    ) -> Result<Option<(u32, u64)>, ()> {
+        let dirty = self
+            .monitored_threshold_surface(rec)
+            .map(|target| (target.id, index))
+            .filter(|key| !dirty_slots[..dirty_count].contains(key));
+        if dirty.is_some() && dirty_count == dirty_slots.len() {
+            Err(())
+        } else {
+            Ok(dirty)
+        }
+    }
+
+    fn flush_dirty_semsurf_thresholds(
+        &mut self,
+        dirty_slots: &[(u32, u64)],
+        os: &mut dyn OsMemory,
+    ) {
+        for &(sid, idx) in dirty_slots {
+            if let Some(rec) = self.find_semsurf(sid) {
+                self.refresh_semsurf_threshold_after_removal(&rec, idx, os);
+            }
+        }
+    }
+
     /// Polls registered `NV_SEMAPHORE_SURFACE` waiters whose backing slot value has reached
     /// `wait_val`, matching 580.178.04 `_semsurfEventCallback` + `_semsurfNotifyCompleted`.
     /// For each satisfied waiter: removes the waiter, writes `new_val` when non-zero (`> cur`),
@@ -12305,11 +12520,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let mut dirty_overflow = false;
             let mut dirty_slots = [(0u32, 0u64); 16];
             let mut dirty_count = 0usize;
-            for slot in self.semsurf_waiters.iter_mut() {
+            for slot_idx in 0..self.semsurf_waiters.len() {
                 if emitted >= out.len() {
                     break;
                 }
-                let Some(w) = *slot else {
+                let Some(w) = self.semsurf_waiters[slot_idx] else {
                     continue;
                 };
                 if gpu_filter.is_some_and(|g| g != w.gpu) {
@@ -12322,7 +12537,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     .find(|s| s.id == w.semsurf_id)
                     .copied()
                 else {
-                    *slot = None;
+                    self.semsurf_waiters[slot_idx] = None;
                     continue;
                 };
                 let Ok(cur) = Self::read_semsurf_value_in(&self.memory, &rec, w.index, os) else {
@@ -12338,16 +12553,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                             os,
                         ) == status::OK
                     {
-                        slot.as_mut().unwrap().threshold_pending = false;
+                        self.semsurf_waiters[slot_idx]
+                            .as_mut()
+                            .unwrap()
+                            .threshold_pending = false;
                     }
                     continue;
                 }
-                let key = (rec.id, w.index);
-                let need_dirty = rec.monitored_fence && !dirty_slots[..dirty_count].contains(&key);
-                if need_dirty && dirty_count == dirty_slots.len() {
+                let Ok(dirty) =
+                    self.prepare_dirty_semsurf_threshold(&rec, w.index, &dirty_slots, dirty_count)
+                else {
                     dirty_overflow = true;
                     break;
-                }
+                };
                 if w.new_val != 0 && w.new_val > cur {
                     if Self::write_semsurf_value_in(&self.memory, &rec, w.index, w.new_val, os)
                         .is_err()
@@ -12357,8 +12575,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     wrote_new = true;
                     any_wrote_new = true;
                 }
-                *slot = None;
-                if need_dirty {
+                self.semsurf_waiters[slot_idx] = None;
+                if let Some(key) = dirty {
                     dirty_slots[dirty_count] = key;
                     dirty_count += 1;
                 }
@@ -12377,11 +12595,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     emitted += 1;
                 }
             }
-            for &(sid, idx) in &dirty_slots[..dirty_count] {
-                if let Some(rec) = self.find_semsurf(sid) {
-                    self.update_semsurf_threshold(&rec, idx, os);
-                }
-            }
+            self.flush_dirty_semsurf_thresholds(&dirty_slots[..dirty_count], os);
             if emitted >= out.len() {
                 break;
             }
@@ -12403,6 +12617,286 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         out: &mut [FiredSemWaiter],
     ) -> usize {
         self.poll_semsurf_waiters_with_writes(gpu_filter, os, out).0
+    }
+
+    fn semsurf_shares_backing(&self, a: &SemSurfEntry, b: &SemSurfEntry) -> bool {
+        a.id == b.id
+            || self
+                .memory
+                .find(0, a.sem_pin)
+                .zip(self.memory.find(0, b.sem_pin))
+                .is_some_and(|(ma, mb)| {
+                    memory::backing_shares_resource(ma.gpu, ma.backing, mb.gpu, mb.backing)
+                })
+    }
+
+    fn semsurf_shares_value_interpretation(&self, a: &SemSurfEntry, b: &SemSurfEntry) -> bool {
+        if !self.semsurf_shares_backing(a, b) {
+            return false;
+        }
+        let wide_a = semsurf_uses_64bit_slot(a.is_64bit, a.same_as_sem, a.max_pin != 0);
+        let wide_b = semsurf_uses_64bit_slot(b.is_64bit, b.same_as_sem, b.max_pin != 0);
+        if wide_a != wide_b {
+            return false;
+        }
+        if wide_a {
+            return true;
+        }
+        let pin_a = if a.same_as_sem { a.sem_pin } else { a.max_pin };
+        let pin_b = if b.same_as_sem { b.sem_pin } else { b.max_pin };
+        self.memory
+            .find(0, pin_a)
+            .zip(self.memory.find(0, pin_b))
+            .is_some_and(|(ma, mb)| {
+                memory::backing_shares_resource(ma.gpu, ma.backing, mb.gpu, mb.backing)
+            })
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn poll_semsurf_group_at_anchor<R>(
+        &mut self,
+        anchor_idx: usize,
+        gpu_filter: Option<u32>,
+        os: &mut dyn OsMemory,
+        capacity: usize,
+        emitted: &mut usize,
+        wrote_new: &mut bool,
+        dirty_overflow: &mut bool,
+        dirty_slots: &mut [(u32, u64); 16],
+        dirty_count: &mut usize,
+        visited_mask: &mut SemSurfWaiterMask,
+        reserve_callback: &mut impl FnMut(u32) -> Option<R>,
+        emit: &mut impl FnMut(usize, FiredSemWaiter, Option<R>),
+    ) {
+        let total = self.semsurf_waiters.len();
+        let Some((anchor_semsurf_id, anchor_index, anchor_gpu)) = self.semsurf_waiters[anchor_idx]
+            .as_ref()
+            .map(|w| (w.semsurf_id, w.index, w.gpu))
+        else {
+            return;
+        };
+        if gpu_filter.is_some_and(|gpu| gpu != anchor_gpu) {
+            return;
+        }
+        let Some(anchor_rec) = self.find_semsurf(anchor_semsurf_id) else {
+            self.semsurf_waiters[anchor_idx] = None;
+            return;
+        };
+        let mut group_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
+        waiter_mask_insert(&mut group_mask, anchor_idx);
+        for slot_idx in (anchor_idx + 1)..total {
+            if waiter_mask_contains(visited_mask, slot_idx) {
+                continue;
+            }
+            let Some((w_index, w_semsurf_id, w_gpu)) = self.semsurf_waiters[slot_idx]
+                .as_ref()
+                .map(|w| (w.index, w.semsurf_id, w.gpu))
+            else {
+                continue;
+            };
+            if w_index != anchor_index || gpu_filter.is_some_and(|gpu| gpu != w_gpu) {
+                continue;
+            }
+            let Some(rec) = self.find_semsurf(w_semsurf_id) else {
+                self.semsurf_waiters[slot_idx] = None;
+                waiter_mask_insert(visited_mask, slot_idx);
+                continue;
+            };
+            if !self.semsurf_shares_value_interpretation(&rec, &anchor_rec) {
+                continue;
+            }
+            waiter_mask_insert(visited_mask, slot_idx);
+            waiter_mask_insert(&mut group_mask, slot_idx);
+        }
+        // Try the anchor first; if its mapping returns an error (e.g. BUSY_RETRY on one GPU's
+        // alias while another GPU's alias of the same backing is readable), fall back to other
+        // eligible aliases in the group before giving up.
+        let mut cur = match Self::read_semsurf_value_in(&self.memory, &anchor_rec, anchor_index, os)
+        {
+            Ok(v) => v,
+            Err(_) => {
+                let mut found = None;
+                for slot_idx in (anchor_idx + 1)..total {
+                    if !waiter_mask_contains(&group_mask, slot_idx) {
+                        continue;
+                    }
+                    let Some(w) = self.semsurf_waiters[slot_idx] else {
+                        continue;
+                    };
+                    if w.semsurf_id == anchor_semsurf_id {
+                        continue;
+                    }
+                    if let Some(rec) = self.find_semsurf(w.semsurf_id)
+                        && let Ok(v) =
+                            Self::read_semsurf_value_in(&self.memory, &rec, anchor_index, os)
+                    {
+                        found = Some(v);
+                        break;
+                    }
+                }
+                let Some(v) = found else {
+                    return;
+                };
+                v
+            }
+        };
+        let mut ready_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
+        for slot_idx in anchor_idx..total {
+            if !waiter_mask_contains(&group_mask, slot_idx) {
+                continue;
+            }
+            let Some(w) = self.semsurf_waiters[slot_idx] else {
+                continue;
+            };
+            if cur >= w.wait_val {
+                waiter_mask_insert(&mut ready_mask, slot_idx);
+            } else if w.threshold_pending
+                && self
+                    .find_semsurf(w.semsurf_id)
+                    .and_then(|rec| self.monitored_threshold_surface(&rec))
+                    .is_some_and(|target| {
+                        Self::lower_semsurf_threshold_in(
+                            &self.memory,
+                            &target,
+                            w.index,
+                            w.wait_val,
+                            os,
+                        ) == status::OK
+                    })
+            {
+                self.semsurf_waiters[slot_idx]
+                    .as_mut()
+                    .unwrap()
+                    .threshold_pending = false;
+            }
+        }
+        let mut callback_blocked = false;
+        while let Some(slot_idx) =
+            pop_next_ready_semsurf_waiter(&self.semsurf_waiters, &mut ready_mask)
+        {
+            if *emitted >= capacity {
+                break;
+            }
+            let Some(w) = self.semsurf_waiters[slot_idx] else {
+                continue;
+            };
+            let Some(rec) = self.find_semsurf(w.semsurf_id) else {
+                self.semsurf_waiters[slot_idx] = None;
+                continue;
+            };
+            let Ok(dirty) =
+                self.prepare_dirty_semsurf_threshold(&rec, w.index, dirty_slots, *dirty_count)
+            else {
+                *dirty_overflow = true;
+                break;
+            };
+            let reservation = if w.callback_fn != 0 {
+                if callback_blocked {
+                    continue;
+                }
+                let Some(slot) = reserve_callback(w.gpu) else {
+                    callback_blocked = true;
+                    continue;
+                };
+                Some(slot)
+            } else {
+                if callback_blocked && w.new_val != 0 && w.new_val > cur {
+                    continue;
+                }
+                None
+            };
+            if w.new_val != 0 && w.new_val > cur {
+                if Self::write_semsurf_value_in(&self.memory, &rec, w.index, w.new_val, os).is_err()
+                {
+                    break;
+                }
+                cur = w.new_val;
+                *wrote_new = true;
+                for next_idx in anchor_idx..total {
+                    if waiter_mask_contains(&group_mask, next_idx)
+                        && next_idx != slot_idx
+                        && self.semsurf_waiters[next_idx].is_some_and(|nw| cur >= nw.wait_val)
+                    {
+                        waiter_mask_insert(&mut ready_mask, next_idx);
+                    }
+                }
+            }
+            self.semsurf_waiters[slot_idx] = None;
+            if let Some(key) = dirty {
+                dirty_slots[*dirty_count] = key;
+                *dirty_count += 1;
+            }
+            let os_file = self
+                .events
+                .record_by_serial(w.client, w.os_record)
+                .map_or(0, |o| o.file);
+            if w.callback_fn != 0 || os_file != 0 {
+                emit(*emitted, w.fired(os_file), reservation);
+                *emitted += 1;
+            }
+        }
+    }
+
+    /// Reserves delivery for a completing callback waiter before applying its update.
+    /// A reservation is retained through any terminal outcome and dropped on a transient failure.
+    #[inline(never)]
+    pub fn poll_ready_semsurf_waiters_with_callback_reservations<R>(
+        &mut self,
+        gpu_filter: Option<u32>,
+        os: &mut dyn OsMemory,
+        capacity: usize,
+        mut reserve_callback: impl FnMut(u32) -> Option<R>,
+        mut emit: impl FnMut(usize, FiredSemWaiter, Option<R>),
+    ) -> (usize, bool) {
+        self.flush_pending_semsurf_thresholds(os);
+        let mut emitted = 0usize;
+        let mut any_wrote_new = false;
+        let mut chain_passes = 0u32;
+        loop {
+            let mut wrote_new = false;
+            let mut dirty_overflow = false;
+            let mut dirty_slots = [(0u32, 0u64); 16];
+            let mut dirty_count = 0usize;
+            let mut visited_mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
+            let total = self.semsurf_waiters.len();
+            for anchor_idx in 0..total {
+                if emitted >= capacity || dirty_overflow {
+                    break;
+                }
+                if waiter_mask_contains(&visited_mask, anchor_idx) {
+                    continue;
+                }
+                waiter_mask_insert(&mut visited_mask, anchor_idx);
+                self.poll_semsurf_group_at_anchor(
+                    anchor_idx,
+                    gpu_filter,
+                    os,
+                    capacity,
+                    &mut emitted,
+                    &mut wrote_new,
+                    &mut dirty_overflow,
+                    &mut dirty_slots,
+                    &mut dirty_count,
+                    &mut visited_mask,
+                    &mut reserve_callback,
+                    &mut emit,
+                );
+            }
+            any_wrote_new |= wrote_new;
+            self.flush_dirty_semsurf_thresholds(&dirty_slots[..dirty_count], os);
+            if emitted >= capacity {
+                break;
+            }
+            if dirty_overflow {
+                continue;
+            }
+            chain_passes += 1;
+            if !wrote_new || chain_passes >= 4 {
+                break;
+            }
+        }
+        (emitted, any_wrote_new)
     }
     fn entry_slot(&self, client: u32, handle: u32) -> Option<usize> {
         if self.entry_index.is_active() {
@@ -12883,6 +13377,79 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn space_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
         self.find_space_entry(client, handle)
             .and_then(|entry| entry.directory)
+    }
+
+    /// True when `(client, handle)` selects the device-default VA space (`handle == 0`
+    /// or an index-3 `Constructed::DeviceDefault` alias).
+    pub fn is_device_default_space(&self, client: u32, handle: u32) -> bool {
+        handle == 0
+            || matches!(
+                self.find_space_entry(client, handle).map(|e| e.space),
+                Some(Constructed::DeviceDefault(_))
+            )
+    }
+
+    /// True when the target hardware page directory (`space_pdb == 0` for the shared
+    /// device-default directory or `DeviceDefault` aliases; `space_pdb != 0` for an
+    /// explicit SplitVAS directory) currently hosts a live RM-managed GR object or a
+    /// retained per-TSG GR context in `engine`.
+    /// Retries pending release of quarantined RM-managed TSG GR contexts when the
+    /// target page directory currently reports one, then returns whether the global
+    /// GR circular-buffer VA range remains active in that directory.
+    #[inline(never)]
+    pub fn retry_and_check_rm_gr_global_va(
+        &self,
+        engine: &mut dyn Engine,
+        client: u32,
+        va_space_handle: u32,
+        gpu: u32,
+        space_pdb: u64,
+    ) -> bool {
+        let target_is_default =
+            space_pdb == 0 && self.is_device_default_space(client, va_space_handle);
+        if (space_pdb != 0 || target_is_default)
+            && engine.has_retained_rm_gr_ctx_in_pdb(gpu, space_pdb)
+        {
+            engine.retry_retained_rm_gr_ctxs(gpu, &self.channels);
+        }
+        self.has_active_rm_gr_global_va(engine, client, va_space_handle, gpu, space_pdb)
+    }
+
+    #[inline(never)]
+    pub fn has_active_rm_gr_global_va(
+        &self,
+        engine: &dyn Engine,
+        client: u32,
+        va_space_handle: u32,
+        gpu: u32,
+        space_pdb: u64,
+    ) -> bool {
+        let target_is_default =
+            space_pdb == 0 && self.is_device_default_space(client, va_space_handle);
+        if (space_pdb != 0 || target_is_default)
+            && engine.has_retained_rm_gr_ctx_in_pdb(gpu, space_pdb)
+        {
+            return true;
+        }
+        self.channels
+            .has_rm_gr_object_matching(gpu, |obj_client, ch_space| {
+                if self
+                    .space(obj_client, ch_space)
+                    .is_some_and(|s| s.externally_owned)
+                {
+                    return false;
+                }
+                if obj_client == client && ch_space == va_space_handle {
+                    return true;
+                }
+                if target_is_default && self.is_device_default_space(obj_client, ch_space) {
+                    return true;
+                }
+                space_pdb != 0
+                    && self
+                        .space_directory(obj_client, ch_space)
+                        .is_some_and(|dir| !dir.sysmem && dir.address == space_pdb)
+            })
     }
     /// Resolves the SplitVAS/default page directory and owning GPU for `(client, va_space_handle)`,
     /// preserving `PageDir::sysmem` so callers never pass a sysmem root to VRAM walkers.
@@ -13469,6 +14036,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         loop {
             let cand_end = cand.saturating_add(len - 1);
             let mut next_cand: Option<u64> = None;
+            if cand <= 0x0000_00ff_ffff_ffff && cand_end >= 0x0000_00f0_0000_0000 {
+                let bumped = (0x0000_0100_0000_0000u64.saturating_add(align - 1)) & !(align - 1);
+                if bumped > cand {
+                    next_cand = Some(bumped);
+                }
+            }
             for rec in self.dma_maps.iter().flatten() {
                 if dma_record_matches_space(rec, gpu, space_pdb, space_id) && rec.size != 0 {
                     let r_end = rec.va.saturating_add(rec.size - 1);
@@ -15609,11 +16182,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             && req_offset == GUARD_PAGE_VA
             && req_size != 0
             && req_size <= GUARD_PAGE_MAX_SIZE;
-        let is_gsp_rm = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|f| f.uses_gsp_rm() || f.is_gsp_rm());
-        if is_gsp_rm
+        let (is_gsp_rm, reserves_kernel_ctx_va) =
+            self.gpus
+                .facts_mut(device.gpu_id)
+                .map_or((false, false), |f| {
+                    let gsp = f.uses_gsp_rm() || f.is_gsp_rm();
+                    (gsp, gsp || f.is_gv100() || f.arch()[0] >= 0x130)
+                });
+        if reserves_kernel_ctx_va
             && !space.externally_owned
             && !is_guard_page_reservation
             && space.start >= KERNEL_CTX_VA_START
@@ -15635,15 +16211,30 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .map_or((false, memory::PageGeometry::V2_DEFAULT), |f| {
                 (!f.is_gv100() && f.arch()[0] >= 0x160, f.page_geometry())
             });
+        let target_space_pdb =
+            self.classes
+                .resolve_space_pdb(object.client, handle, device.handle, 0);
         let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
                 base: 0x1_0000_0000,
                 last: 0x1_1fff_ffff,
             })
+        } else if reserves_kernel_ctx_va && !space.externally_owned {
+            let _ = self.classes.retry_and_check_rm_gr_global_va(
+                self.engine,
+                object.client,
+                handle,
+                device.gpu_id,
+                target_space_pdb,
+            );
+            Some(memory::Extent {
+                base: 0x1_0000_0000,
+                last: 0x1_01ff_ffff,
+            })
         } else {
             None
         };
-        let kernel_ctx_reserved = if is_gsp_rm && !space.externally_owned {
+        let kernel_ctx_reserved = if reserves_kernel_ctx_va && !space.externally_owned {
             Some(memory::Extent {
                 base: KERNEL_CTX_VA_START,
                 last: if is_guard_page_reservation {
@@ -15655,9 +16246,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             None
         };
-        let target_space_pdb =
-            self.classes
-                .resolve_space_pdb(object.client, handle, device.handle, 0);
         let (target_explicit_new, target_space_id) = if handle != 0 {
             self.classes
                 .find_space_entry(object.client, handle)
@@ -18903,7 +19491,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 } else {
                     // The domain and rate of 0x20809064.
-                    let (domain, scale) = if uses_2x_clock_domains(gpu) {
+                    let (domain, scale) = if names_2x_clock_domains(gpu) {
                         (GP100_GPC2CLK, 2)
                     } else {
                         (1, 1)
@@ -19073,6 +19661,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 tesla_clock_table(gpu, method.id, params).unwrap_or(status::NOT_SUPPORTED)
             }
+            CMD_PERF_GET_PSTATES20_BOOST
+            | CMD_PERF_PSTATES_GET_INFO
+            | CMD_PERF_GET_VIRTUAL_PSTATE_INFO
+            | CMD_PERF_GET_WORDS_1B98
+            | ctrl_ext4::CMD_CLK_9029
+            | ctrl_ext4::CMD_PERF_A06B
+            | ctrl_ext4::CMD_PERF_A0BE
+                if let Some(tables) = &gpu.vbios_gm107_clocks =>
+            {
+                tables.with_table(|clocks| gm107_clock_table(clocks, method.id, params))
+            }
             // `_nv057529rm` (`0x2080901b`, 1980 B): Pascal Boost 3.0 clock-domain group control.
             // Keep R620 2,108 B (`0x40`-stride) and virtual/non-Tesla GPUs on `ctrl_ext2` fallback.
             ctrl_ext2::CMD_CLK_901B
@@ -19093,8 +19692,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext4::CMD_CLK_9014 if matches!(gpu.arch(), [0x110, 7, _]) => {
                 crate::rmapi::maxwell_limits::clock_of_domain(params)
             }
-            ctrl_ext4::CMD_PERF_A079 if crate::rmapi::maxwell_limits::rated_khz(gpu).is_some() => {
-                let rated = crate::rmapi::maxwell_limits::rated_khz(gpu).unwrap_or_default();
+            ctrl_ext4::CMD_PERF_A079
+                if let Some(rated) = crate::rmapi::maxwell_limits::rated_clock(gpu) =>
+            {
                 crate::rmapi::maxwell_limits::limits_status(rated, params)
             }
             // GP100 (recorded board): NVIDIA's answer (`gp100_clock_domains::PSTATES_A060_WORDS`).
@@ -19187,6 +19787,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.nafll_read) =>
             {
                 crate::rmapi::nvml_ctrl::clk_nafll_devices_control_tesla(
+                    clocks,
+                    gpu.tesla_gpc_mask(),
+                    params,
+                )
+            }
+            ctrl_ext4::CMD_PERF_A0B3
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.vfe_vars_read) =>
+            {
+                crate::rmapi::nvml_ctrl::perf_vfe_vars_control_tesla(clocks, params)
+            }
+            ctrl_ext4::CMD_CLK_9027
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.freq_ctrl_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_freq_controllers_control_tesla(
                     clocks,
                     gpu.tesla_gpc_mask(),
                     params,
@@ -19798,7 +20412,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
                     let doubled =
-                        gp100_doubled_clock_khz(gpu, dom).filter(|_| uses_2x_clock_domains(gpu));
+                        gp100_doubled_clock_khz(gpu, dom).filter(|_| names_2x_clock_domains(gpu));
                     // Stock `_nv057542rm` (`0x188eb0..0x188ebb`) writes the domain frequency to
                     // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). Before
                     // Pascal, libnvidia-ml (`0x10fd93..0x10fde7`) computes
@@ -19862,7 +20476,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let base = 8 + i * 16;
                     let pub_dom = get(params, base);
                     let gp100 =
-                        gp100_public_clock_domain(pub_dom).filter(|_| uses_2x_clock_domains(gpu));
+                        gp100_public_clock_domain(pub_dom).filter(|_| names_2x_clock_domains(gpu));
                     let (clk_dom, flags, pct) = match pub_dom {
                         _ if gp100.is_some() => gp100.unwrap_or((0, 0, 0)),
                         0x1 => (0x0000_0001, 1, 100), // GRAPHICS -> GPCCLK
@@ -20284,12 +20898,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // map is stock's. Stock answers it with the GPU utilization, two more words per
                 // domain and its own tail [O].
                 let doubled = uses_2x_clock_domains(gpu);
+                let names_2x = names_2x_clock_domains(gpu);
                 for i in 0..num_domains {
                     let dom = get(params, 4 + 16 * i);
                     let pct = match dom {
                         0x1 => gpu.live_gpu_util_pct.min(100),
                         0x10 => gpu.live_mem_util_pct.min(100),
-                        0x1000 if doubled => gpu.live_gpu_util_pct.min(100),
+                        0x1000 if names_2x => gpu.live_gpu_util_pct.min(100),
                         0x20 | 0x1000 | 0x10_0000 => 0,
                         _ => return status::INVALID_ARGUMENT,
                     };
@@ -20305,7 +20920,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     put(params, 0x488, 167_000); // samplingPeriodUs
                     put(params, 0x48c, 0); // bValid
                 } else {
-                    put(params, 0x488, 166_667); // samplingPeriodUs
+                    // samplingPeriodUs. GM107: stock's word, offline and with the new domains only [E].
+                    put(params, 0x488, if names_2x { 167_000 } else { 166_667 });
                     put(params, 0x48c, 1); // bValid
                 }
                 status::OK
@@ -20756,12 +21372,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // R580 subdeviceCtrlCmdGpuGetEngineClasslist_IMPL calls gpuGetClassList for
             // one descriptor. Use the CPU-RM database and the already staged nested buffer.
-            ctrl_ext3::CMD_GPU_0124 if let Some(db) = gpu.ada_gr0_db(get(params, 0)) => {
-                use crate::gpu::class_list_gmc::Eng;
-                let records = db.iter().filter_map(|&(class, engine)| {
-                    (engine == Eng::Gr(channel::ENGINE_GR0))
-                        .then_some((class, channel::ENGDESC_GR0))
-                });
+            ctrl_ext3::CMD_GPU_0124
+                if let Some(records) =
+                    gpu.ada_engine_classes(entry.gpu_id, self.engine, get(params, 0)) =>
+            {
                 let list = (quad(params, 8) != 0).then_some(&mut *self.nested);
                 match class_db::write_class_list(records, get(params, 4), list) {
                     Ok(count) => {
@@ -20771,15 +21385,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     Err(status) => status,
                 }
             }
-            // `_nv057795rm` with the pre-Turing class database.
-            ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {
+            // TU102 uses the same descriptor walk with architecture-mapped class IDs.
+            ctrl_ext3::CMD_GPU_0124
+                if gpu.arch()[0] < 0x160
+                    || gpu.tu102_class_engine(get(params, 0), |row| {
+                        self.engine.r580_class_engine_kept(entry.gpu_id, row)
+                    }) =>
+            {
                 // A kernel caller can send a count without a list here: the reply is the count.
                 let (capacity, list) = (get(params, 4), quad(params, 8));
                 let Some(descriptor) = kernel_ce::engine_descriptor(get(params, 0)) else {
                     return status::INVALID_ARGUMENT;
                 };
-                // The stage of `CMD_ENGINES`, so both controls name the same engines.
-                let Some(stage) = gpu.engine_stage() else {
+                // The GSP engine filter above already checked the live instance.
+                let stage = if gpu.uses_gsp_rm() {
+                    Stage::Constructed
+                } else if let Some(stage) = gpu.engine_stage() {
+                    stage
+                } else {
                     return status::NOT_SUPPORTED;
                 };
                 let list = (list != 0).then_some(&mut *self.nested);
@@ -21791,6 +22414,27 @@ fn resource_lock_control(
 mod semsurf_poll_tests;
 
 #[cfg(test)]
+mod fifo_info_tests {
+    use super::*;
+
+    /// Indices 3 and 10 on a chip outside Maxwell and Pascal keep the values they reported before the
+    /// Maxwell/Pascal table: 64 on GV100, 2 on Kepler and Turing.
+    #[test]
+    fn subcontexts_outside_maxwell_and_pascal_are_unchanged() {
+        let cases = [
+            (0x1400_00a1, channel::MAX_SUBCONTEXTS), // GV100
+            (0x1640_00a1, 2),                        // TU102
+            (0x0f00_00a1, 2),                        // Kepler
+        ];
+        for (boot0, want) in cases {
+            let facts = GpuFacts::new(boot0, 0x1db1_10de, 0, boot0 as u8);
+            assert_eq!(facts.fifo_info_value(3, 0), want, "boot0 {boot0:#x}");
+            assert_eq!(facts.fifo_info_value(10, 0), want, "boot0 {boot0:#x}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod waiter_tests {
     use super::*;
 
@@ -21812,12 +22456,12 @@ mod waiter_tests {
             threshold_pending: false,
         };
         let mut classes: GpuClasses<0> = GpuClasses::new();
-        assert!(classes.add_semsurf_waiter(waiter(7, 8)).is_some());
-        assert!(classes.add_semsurf_waiter(waiter(10, 11)).is_some());
+        assert!(classes.add_semsurf_waiter(waiter(7, 8)).is_ok());
+        assert!(classes.add_semsurf_waiter(waiter(10, 11)).is_ok());
         assert!(classes.remove_semsurf_waiter(2, 1, 0, 7, 0));
-        assert!(classes.add_semsurf_waiter(waiter(20, 21)).is_some());
+        assert!(classes.add_semsurf_waiter(waiter(20, 21)).is_ok());
         // Takes the slot before the other one with the same key.
-        assert!(classes.add_semsurf_waiter(waiter(10, 12)).is_some());
+        assert!(classes.add_semsurf_waiter(waiter(10, 12)).is_ok());
         assert_eq!(classes.semsurf_waiters[0].map(|w| w.new_val), Some(12));
 
         assert!(classes.remove_semsurf_waiter(2, 1, 0, 10, 0));

@@ -194,14 +194,7 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         self.bit
     }
 
-    pub fn pointer(&mut self, token: &Token, slot: u32) -> Result<u32, VbiosError> {
-        if slot
-            .checked_add(4)
-            .is_none_or(|end| end > u32::from(token.size))
-        {
-            return Err(VbiosError::Absent);
-        }
-        let raw = self.u32(token.at.checked_add(slot).ok_or(VbiosError::Bounds)?)?;
+    pub fn relocate(&self, raw: u32) -> Result<u32, VbiosError> {
         if raw == 0 {
             return Err(VbiosError::Absent);
         }
@@ -216,6 +209,17 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         } else {
             Ok(at)
         }
+    }
+
+    pub fn pointer(&mut self, token: &Token, slot: u32) -> Result<u32, VbiosError> {
+        if slot
+            .checked_add(4)
+            .is_none_or(|end| end > u32::from(token.size))
+        {
+            return Err(VbiosError::Absent);
+        }
+        let raw = self.u32(token.at.checked_add(slot).ok_or(VbiosError::Bounds)?)?;
+        self.relocate(raw)
     }
 
     pub fn table(&mut self, at: u32, rule: &TableRule) -> Result<Table, VbiosError> {
@@ -523,6 +527,11 @@ mod tests {
         let mut image = opened(&r);
         let token = image.token(BitTokenId::Perf, 2..=2, 8).unwrap();
         assert_eq!(image.pointer(&token, 0), Ok(0x400));
+        assert_eq!(image.relocate(0), Err(VbiosError::Absent));
+        assert_eq!(image.relocate(0x180), Ok(0x180));
+        assert_eq!(image.relocate(0x200), Ok(0x400));
+        assert_eq!(image.relocate(0xfff00), Err(VbiosError::Bounds));
+        assert_eq!(image.relocate(u32::MAX), Err(VbiosError::Bounds));
         drop(image);
         r[0x300..0x304].copy_from_slice(&0x10_0000u32.to_le_bytes());
         let mut image = opened(&r);

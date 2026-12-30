@@ -159,6 +159,28 @@ int main(void)
     mock_devsta = PCI_EXP_DEVSTA_TRPND;
     assert(nvdriver_pci_drain_dma(&pdev) == -EIO);
     mock_devsta = 0;
+
+    /* 9. Post-FLR claim query & release: device isolation, DMA-config mismatch refusal, and release. */
+    struct pci_dev pdev2 = { .dev = { &ops_a, &dom_a, &rng_a, true }, .disconnected = false };
+    pdev.disconnected = false;
+    nvdriver_pci_release_claim(make_claim(&pdev, true));
+    nvdriver_pci_release_claim(make_claim(&pdev2, true));
+    assert(fixture_pci_claim_refs == 2 && nvdriver_pci_dma_reserved_count() == 2);
+    assert(nvdriver_pci_has_retained_claim(&pdev.dev) && nvdriver_pci_has_retained_claim(&pdev2.dev));
+    /* Mismatched DMA config refuses release, logs warning, and leaves claim + pin intact. */
+    warns_before = dev_warn_calls;
+    pdev.dev.dma_ops = &ops_b;
+    assert(nvdriver_pci_release_retained_after_flr(&pdev.dev) == 0);
+    assert(dev_warn_calls == warns_before + 1 && nvdriver_pci_has_retained_claim(&pdev.dev));
+    assert(fixture_pci_claim_refs == 2 && nvdriver_pci_dma_reserved_count() == 2);
+    /* Restored DMA config releases only pdev's claim and leaves pdev2 isolated & pinned. */
+    pdev.dev.dma_ops = &ops_a;
+    assert(nvdriver_pci_release_retained_after_flr(&pdev.dev) == 1);
+    assert(!nvdriver_pci_has_retained_claim(&pdev.dev) && nvdriver_pci_has_retained_claim(&pdev2.dev));
+    assert(fixture_pci_claim_refs == 1 && nvdriver_pci_dma_reserved_count() == 1);
+    assert(nvdriver_pci_release_retained_after_flr(&pdev2.dev) == 1);
+    assert(!nvdriver_pci_has_retained_claim(&pdev2.dev) && fixture_pci_claim_refs == 0 &&
+           nvdriver_pci_dma_reserved_count() == 0 && !retained_claims);
     return 0;
 }
 """

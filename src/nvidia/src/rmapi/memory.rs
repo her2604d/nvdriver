@@ -2001,6 +2001,16 @@ pub fn first_fit(
 
 /// The scan with `PMA_ALLOCATE_REVERSE_ALLOC` (request flag FORCE_REVERSE_ALLOC): the
 /// highest such address.
+fn fit_dma_va_excluding_kernel_ctx(gap_lo: u64, gap_hi: u64, align: u64, span: u64) -> Option<u64> {
+    let mut cand = gap_lo.checked_add(align - 1)? & !(align - 1);
+    let mut end = cand.checked_add(span - 1)?;
+    if cand <= 0x0000_00ff_ffff_ffff && end >= 0x0000_00f0_0000_0000 {
+        cand = 0x0000_0100_0000_0000u64.checked_add(align - 1)? & !(align - 1);
+        end = cand.checked_add(span - 1)?;
+    }
+    (end <= gap_hi).then_some(cand)
+}
+
 pub fn last_fit(
     first: u64,
     last: u64,
@@ -3035,6 +3045,18 @@ impl System {
     }
 }
 
+/// `memSetSysmemCacheAttrib`: the sysmem cache type is fixed at allocation from the
+/// coherency bits of `NV_MEMORY_ALLOCATION_PARAMS.attr[31:29]` (0 uncached, 1 cached,
+/// 2 write-combined). The NVOS33 mmap flags do not retroactively change it.
+/// `NV_MEMORY_CACHED` is 0, `UNCACHED` 1, `WRITECOMBINED` 2.
+pub fn sysmem_cache(coherency: u32) -> u32 {
+    match coherency {
+        0 => 1,
+        2 => 2,
+        _ => 0,
+    }
+}
+
 /// `sysmemConstruct` up to the page allocation. On success the block holds the reply.
 pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
     system_for_arch(block, false)
@@ -3073,12 +3095,7 @@ pub fn system_for_geom(
     params.set_physicality(if contiguous { 2 } else { 1 });
     params.offset = 0;
     params.limit = params.size - 1;
-    // memSetSysmemCacheAttrib: NV_MEMORY_CACHED is 0, UNCACHED 1, WRITECOMBINED 2.
-    let cache = match params.coherency() {
-        0 => 1,
-        2 => 2,
-        _ => 0,
-    };
+    let cache = sysmem_cache(params.coherency());
     let request = System {
         size: params.size,
         page,
@@ -8709,15 +8726,7 @@ impl<A: RmAlloc> Table<A> {
             DYN_VA_LIMIT,
             &self.scratch.as_slice()[..merged_len],
             false,
-            |gap_lo, gap_hi| {
-                let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
-                let end = cand.checked_add(span - 1)?;
-                if end <= gap_hi {
-                    Some(cand)
-                } else {
-                    None
-                }
-            },
+            |gap_lo, gap_hi| fit_dma_va_excluding_kernel_ctx(gap_lo, gap_hi, align, span),
         )?;
         let last = base + span - 1;
         let slot = self.insert_dma_mapping(DmaMapping {
@@ -8791,15 +8800,7 @@ impl<A: RmAlloc> Table<A> {
             DYN_VA_LIMIT,
             &self.scratch.as_slice()[..merged_len],
             false,
-            |gap_lo, gap_hi| {
-                let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
-                let end = cand.checked_add(span - 1)?;
-                if end <= gap_hi {
-                    Some(cand)
-                } else {
-                    None
-                }
-            },
+            |gap_lo, gap_hi| fit_dma_va_excluding_kernel_ctx(gap_lo, gap_hi, align, span),
         )?;
         let last = base + span - 1;
         let slot = self.insert_dma_mapping(DmaMapping {

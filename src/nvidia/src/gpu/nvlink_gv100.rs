@@ -15,6 +15,7 @@
 //! - AN0 discovery token write/read (`_nv038387rm`, `_nv038383rm`)
 //! - HSHUB peer routing (`_nv035877rm`, `0x1fbc00..0x1fbc08`)
 
+use super::bar0_poll::is_pri_fault_word;
 use super::registers::RegisterIo;
 
 /// Packed firmware descriptor for the GV100 MINION ucode image (bundle `0x1143968`, tag `0x23`).
@@ -1286,18 +1287,12 @@ pub const fn gv100_ce_pmc_enable_bit_for_runlist(runlist: u32) -> u32 {
     }
 }
 
-/// A register word that was actually read: not all ones (a failed read, see [`rd`]) and not
-/// a PRI error word (`0xbadxxxxx`).
-fn valid_word(raw: u32) -> bool {
-    raw != u32::MAX && (raw >> 20) != 0xbad
-}
-
 /// Returns `true` when `NV_CE_PCE2LCE_CONFIG(0..8)` and `NV_CE_GRCE_CONFIG(0..1)` already
 /// hold `entry` and none of the register reads return `u32::MAX` or a PRI error (`0xbadxxxxx`).
 pub fn gv100_pce2lce_matches<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTopoEntry) -> bool {
     let pce_ok = entry.pce2lce.iter().enumerate().all(|(pce, &lce)| {
         let raw = rd(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4);
-        valid_word(raw) && (raw & 0xf) == (lce & 0xf)
+        !is_pri_fault_word(raw) && (raw & 0xf) == (lce & 0xf)
     });
     if !pce_ok {
         return false;
@@ -1305,8 +1300,8 @@ pub fn gv100_pce2lce_matches<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTop
     let grce_mask = CE_GRCE_SHARED | 0xf;
     let g0 = rd(regs, CE_GRCE_CONFIG_0);
     let g1 = rd(regs, CE_GRCE_CONFIG_1);
-    valid_word(g0)
-        && valid_word(g1)
+    !is_pri_fault_word(g0)
+        && !is_pri_fault_word(g1)
         && (g0 & grce_mask) == (entry.grce_config[0] & grce_mask)
         && (g1 & grce_mask) == (entry.grce_config[1] & grce_mask)
 }
@@ -1495,11 +1490,12 @@ pub fn gv100_ce_teardown_pmc_enable<R: RegisterIo>(regs: &mut R, saved: u32) -> 
     if saved & PMC_ENABLE_ALL_CE == 0 {
         return saved;
     }
-    if matches!(regs.read32(0), Ok(boot0) if valid_word(boot0) && boot0 != PMC_BOOT_0_GV100) {
+    if matches!(regs.read32(0), Ok(boot0) if !is_pri_fault_word(boot0) && boot0 != PMC_BOOT_0_GV100)
+    {
         return saved;
     }
     let held = match regs.read32(PMC_ENABLE) {
-        Ok(now) if valid_word(now) => saved & PMC_ENABLE_ALL_CE & !now,
+        Ok(now) if !is_pri_fault_word(now) => saved & PMC_ENABLE_ALL_CE & !now,
         _ => saved & PMC_ENABLE_ALL_CE,
     };
     if held == 0 {

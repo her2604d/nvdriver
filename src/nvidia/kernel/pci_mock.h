@@ -70,13 +70,17 @@ static void mutex_unlock(struct mutex*m){(void)m;}
 static u64 mock_now_ns;
 static inline u64 ktime_get_ns(void){return mock_now_ns;}
 typedef struct { bool held; } raw_spinlock_t;
+typedef raw_spinlock_t spinlock_t;
 #define raw_spin_lock_init(lock) ((lock)->held = false)
+#define spin_lock_init raw_spin_lock_init
 #define raw_spin_lock_irqsave(lock, flags) do { \
     assert(!(lock)->held); (lock)->held = true; (flags) = 1; \
 } while (0)
+#define spin_lock_irqsave raw_spin_lock_irqsave
 #define raw_spin_unlock_irqrestore(lock, flags) do { \
     assert((lock)->held && (flags) == 1); (lock)->held = false; \
 } while (0)
+#define spin_unlock_irqrestore raw_spin_unlock_irqrestore
 struct kref {unsigned int count;};
 static void kref_init(struct kref*k){k->count=1;}
 static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
