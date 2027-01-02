@@ -4675,6 +4675,11 @@ fn wait_gen2_link_settled_io_between<R: nv_rs_core::gpu::registers::RegisterIo>(
     None
 }
 
+pub(crate) fn gen2_delay_us(us: u32) {
+    // SAFETY: the busy wait accepts a scalar microsecond count.
+    unsafe { nv_rs_os_busy_us(us) };
+}
+
 pub(crate) fn wait_gen2_link_status<R: nv_rs_core::gpu::registers::RegisterIo>(
     io: &mut R,
     want_speed: u32,
@@ -5909,7 +5914,7 @@ unsafe fn restore_gen2_snapshot_direct(
         // three results are reported separately so a completed port restore is not
         // handed off again as an outstanding bridge obligation.
         let bar0_ok =
-            nv_rs_core::gpu::pcie_bif::restore_gen2_unlock(&mut io, &retained.backup).is_ok();
+            nv_rs_core::gpu::pcie_bif::restore_gen2_unlock(&mut io, &retained.backup, &mut gen2_delay_us).is_ok();
         let tls_ok = nv_rs_pci_link_restore_target_and_retrain(
             pci,
             retained.gpu_tls,

@@ -2341,7 +2341,10 @@ pub struct PcieGen2Retained {
 /// Reads the pre-change BAR0 declaration snapshot without writing any register.
 /// Returns `Ok(None)` when the endpoint already declares 5.0 GT/s (or declares no 2.5 GT/s
 /// at all), i.e. there is nothing to latch.
-pub fn read_gen2_backup<R: RegisterIo>(io: &mut R) -> Result<Option<PcieGen2Backup>, NvStatus> {
+pub fn read_gen2_backup<R: RegisterIo>(
+    io: &mut R,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<Option<PcieGen2Backup>, NvStatus> {
     let cap2 = read_valid_bar0(io, NV_XVE_LINK_CAP_2_MIRROR)?;
     if (cap2 & LNK_CAP2_SLSV_2_5) == 0 || (cap2 & LNK_CAP2_SLSV_5_0) != 0 {
         return Ok(None);
@@ -2350,7 +2353,7 @@ pub fn read_gen2_backup<R: RegisterIo>(io: &mut R) -> Result<Option<PcieGen2Back
         priv_misc1: read_valid_bar0(io, NV_XVE_PRIV_MISC_1)?,
         vsec_hier: read_valid_bar0(io, NV_VSEC_HIER)?,
         ltssm: read_valid_bar0(io, NV_XP_LTSSM_CONTROL)?,
-        link_config0: poll_xp_link_config_idle(io, &mut |_| core::hint::spin_loop())?,
+        link_config0: poll_xp_link_config_idle(io, delay_us)?,
         xp3g_ovr0: read_valid_bar0(io, NV_XP3G_OVR0)?,
         xp3g_ovr3: read_valid_bar0(io, NV_XP3G_OVR3)?,
         xp3g_val0: read_valid_bar0(io, NV_XP3G_VAL0)?,
@@ -2365,6 +2368,7 @@ pub fn read_gen2_backup<R: RegisterIo>(io: &mut R) -> Result<Option<PcieGen2Back
 pub fn latch_gen2_declaration<R: RegisterIo>(
     io: &mut R,
     backup: &PcieGen2Backup,
+    delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
     let result = (|| {
         io.write32(NV_XP3G_OVR0, XP3G_OVR0_VALUE)?;
@@ -2386,7 +2390,7 @@ pub fn latch_gen2_declaration<R: RegisterIo>(
             LINK_CONFIG_SPEED_MASK,
             LINK_CONFIG_SPEED_5_0 | LINK_CONFIG_REQUEST,
             false,
-            &mut |_| core::hint::spin_loop(),
+            delay_us,
         )?;
         // The persistent speed field must read back as 5.0 GT/s; the request strobe in
         // bit 0 self-clears after sampling and is not required to stay set.
@@ -2397,7 +2401,7 @@ pub fn latch_gen2_declaration<R: RegisterIo>(
         Ok(())
     })();
     if let Err(err) = result {
-        let _ = restore_gen2_unlock(io, backup);
+        let _ = restore_gen2_unlock(io, backup, delay_us);
         return Err(err);
     }
     Ok(())
@@ -2410,11 +2414,14 @@ pub fn latch_gen2_declaration<R: RegisterIo>(
 /// and trigger the retrain; this function only changes the GPU's BAR0 XVE/XP registers.
 /// Register read/write errors propagate; a latch readback that does not keep bit 15 rolls
 /// the captured registers back and fails with `NV_ERR_NOT_SUPPORTED` (0x56).
-pub fn unlock_gen2_declaration<R: RegisterIo>(io: &mut R) -> Result<PcieGen2Unlock, NvStatus> {
-    let Some(backup) = read_gen2_backup(io)? else {
+pub fn unlock_gen2_declaration<R: RegisterIo>(
+    io: &mut R,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<PcieGen2Unlock, NvStatus> {
+    let Some(backup) = read_gen2_backup(io, delay_us)? else {
         return Ok(PcieGen2Unlock::AlreadyDeclared);
     };
-    latch_gen2_declaration(io, &backup)?;
+    latch_gen2_declaration(io, &backup, delay_us)?;
     Ok(PcieGen2Unlock::Unlocked(backup))
 }
 
@@ -2444,6 +2451,7 @@ fn restore_gen2_word<R: RegisterIo>(
 pub fn restore_gen2_unlock<R: RegisterIo>(
     io: &mut R,
     backup: &PcieGen2Backup,
+    delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
     let mut result = Ok(());
     let mut restore = |offset, value, mask| {
@@ -2462,7 +2470,7 @@ pub fn restore_gen2_unlock<R: RegisterIo>(
         u32::MAX,
         backup.link_config0 & !0x1f,
         false,
-        &mut |_| core::hint::spin_loop(),
+        delay_us,
     )
     .and_then(|_| read_valid_bar0(io, NV_XP_LINK_CONFIG_0))
     .and_then(|value| {
@@ -8196,22 +8204,30 @@ mod tests {
     #[test]
     fn gen2_rejects_faults_and_busy_directives() {
         let mut io = Gen2Mock::new(0, 0x2008_5802, 2);
-        assert_eq!(unlock_gen2_declaration(&mut io), Err(NvStatus(0x65)));
+        let mut elapsed = 0;
+        assert_eq!(
+            unlock_gen2_declaration(&mut io, &mut |us| {
+                assert_eq!(us, 250);
+                elapsed += us;
+            }),
+            Err(NvStatus(0x65))
+        );
+        assert_eq!(elapsed, 50_000);
         io.link_config0 &= !0x1f;
         io.xp3g_val3 = 0xbadf_0000;
-        assert_eq!(unlock_gen2_declaration(&mut io), Err(NvStatus(0x56)));
+        assert_eq!(unlock_gen2_declaration(&mut io, &mut |_| {}), Err(NvStatus(0x56)));
         assert_eq!(io.writes, 0);
         io.xp3g_val3 = 0;
-        let backup = read_gen2_backup(&mut io).unwrap().unwrap();
+        let backup = read_gen2_backup(&mut io, &mut |_| {}).unwrap().unwrap();
         io.link_config0 |= 2;
-        assert_eq!(restore_gen2_unlock(&mut io, &backup), Err(NvStatus(0x65)));
+        assert_eq!(restore_gen2_unlock(&mut io, &backup, &mut |_| {}), Err(NvStatus(0x65)));
         assert_eq!(io.link_config0, 0x2008_5802);
     }
 
     #[test]
     fn gen2_unlock_latches_declaration_and_requests_5_0_gts() {
         let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
-        let backup = match unlock_gen2_declaration(&mut io).unwrap() {
+        let backup = match unlock_gen2_declaration(&mut io, &mut |_| {}).unwrap() {
             PcieGen2Unlock::Unlocked(backup) => backup,
             PcieGen2Unlock::AlreadyDeclared => panic!("expected Unlocked"),
         };
@@ -8236,7 +8252,7 @@ mod tests {
         // DaZuiZZZZ P106-090 baseline value 0xc0b46500: bits 13/14 set, 11/12/15 clear.
         let mut io = Gen2Mock::new(0xc0b4_6500, 0x2008_5800, 0x02);
         assert!(matches!(
-            unlock_gen2_declaration(&mut io),
+            unlock_gen2_declaration(&mut io, &mut |_| {}),
             Ok(PcieGen2Unlock::Unlocked(_))
         ));
         assert_eq!(io.priv_misc1, 0xc0b4_ad00);
@@ -8246,14 +8262,14 @@ mod tests {
     fn gen2_unlock_skips_when_gen2_is_already_declared() {
         let mut io = Gen2Mock::new(0xc0b4_0500, 0x2004_5800, 0x06);
         assert_eq!(
-            unlock_gen2_declaration(&mut io),
+            unlock_gen2_declaration(&mut io, &mut |_| {}),
             Ok(PcieGen2Unlock::AlreadyDeclared)
         );
         assert_eq!(io.writes, 0);
         // A capability without the 2.5 GT/s bit (e.g. a Gen3 card) is left alone too.
         let mut gen3 = Gen2Mock::new(0, 0, 0x08);
         assert_eq!(
-            unlock_gen2_declaration(&mut gen3),
+            unlock_gen2_declaration(&mut gen3, &mut |_| {}),
             Ok(PcieGen2Unlock::AlreadyDeclared)
         );
         assert_eq!(gen3.writes, 0);
@@ -8263,7 +8279,7 @@ mod tests {
     fn gen2_unlock_rolls_back_when_the_latch_does_not_stick() {
         let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
         io.latch_sticks = false;
-        assert_eq!(unlock_gen2_declaration(&mut io), Err(NvStatus(0x56)));
+        assert_eq!(unlock_gen2_declaration(&mut io, &mut |_| {}), Err(NvStatus(0x56)));
         assert_eq!(io.priv_misc1, 0xc0b4_0500);
         assert_eq!(io.vsec_hier, 0);
         assert_eq!(io.ltssm, 0);
@@ -8280,7 +8296,7 @@ mod tests {
         // speed field must not be reported as Unlocked: roll back and fail 0x56.
         let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
         io.stuck_offset = Some(NV_XP_LINK_CONFIG_0);
-        assert_eq!(unlock_gen2_declaration(&mut io), Err(NvStatus(0x56)));
+        assert_eq!(unlock_gen2_declaration(&mut io, &mut |_| {}), Err(NvStatus(0x56)));
         assert_eq!(io.priv_misc1, 0xc0b4_0500);
         assert_eq!(io.vsec_hier, 0);
         assert_eq!(io.ltssm, 0);
@@ -8331,13 +8347,13 @@ mod tests {
     #[test]
     fn gen2_restore_refuses_an_acknowledged_write_that_did_not_stick() {
         let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
-        let backup = match unlock_gen2_declaration(&mut io).unwrap() {
+        let backup = match unlock_gen2_declaration(&mut io, &mut |_| {}).unwrap() {
             PcieGen2Unlock::Unlocked(backup) => backup,
             PcieGen2Unlock::AlreadyDeclared => panic!("expected Unlocked"),
         };
         assert_eq!(io.priv_misc1, 0xc0b4_ad00);
         io.stuck_offset = Some(NV_XP3G_OVR0);
-        assert_eq!(restore_gen2_unlock(&mut io, &backup), Err(NvStatus(0x56)));
+        assert_eq!(restore_gen2_unlock(&mut io, &backup, &mut |_| {}), Err(NvStatus(0x56)));
         assert_eq!(io.xp3g_ovr0, 1);
         assert_eq!(io.writes, 16);
         assert_eq!(io.priv_misc1, backup.priv_misc1);
@@ -8349,11 +8365,11 @@ mod tests {
     #[test]
     fn gen2_restore_writes_every_captured_register_back() {
         let mut io = Gen2Mock::new(0xc0b4_0500, 0x2008_5800, 0x02);
-        let backup = match unlock_gen2_declaration(&mut io).unwrap() {
+        let backup = match unlock_gen2_declaration(&mut io, &mut |_| {}).unwrap() {
             PcieGen2Unlock::Unlocked(backup) => backup,
             PcieGen2Unlock::AlreadyDeclared => panic!("expected Unlocked"),
         };
-        restore_gen2_unlock(&mut io, &backup).unwrap();
+        restore_gen2_unlock(&mut io, &backup, &mut |_| {}).unwrap();
         assert_eq!(io.priv_misc1, 0xc0b4_0500);
         assert_eq!(io.vsec_hier, 0);
         assert_eq!(io.ltssm, 0);

@@ -2538,7 +2538,7 @@ fn apply_opt_in_pcie_gen2_unlock(
         guard.cancel_pcie_gen2_recovery();
         return false;
     }
-    let backup = match read_gen2_backup(&mut *guard) {
+    let backup = match read_gen2_backup(&mut *guard, &mut crate::gpu::gen2_delay_us) {
         Ok(Some(backup)) => backup,
         Ok(None) => {
             guard.cancel_pcie_gen2_recovery();
@@ -2565,7 +2565,7 @@ fn apply_opt_in_pcie_gen2_unlock(
         guard.cancel_pcie_gen2_recovery();
         return false;
     }
-    if latch_gen2_declaration(&mut *guard, &backup).is_err() {
+    if latch_gen2_declaration(&mut *guard, &backup, &mut crate::gpu::gen2_delay_us).is_err() {
         // `latch_gen2_declaration` already attempted its own rollback; keep the
         // record pending so the caller refuses bring-up and a retry restores.
         // SAFETY: `pci` is the lease's live PCI token; the note helper only logs a dword.
@@ -2590,7 +2590,7 @@ fn apply_opt_in_pcie_gen2_unlock(
             return true;
         }
     }
-    let bar0_ok = restore_gen2_unlock(&mut *guard, &backup).is_ok();
+    let bar0_ok = restore_gen2_unlock(&mut *guard, &backup, &mut crate::gpu::gen2_delay_us).is_ok();
     // SAFETY: `pci` is the lease's live PCI token; the helper only writes the PCIe capability/TLS words it validates.
     let tls_ok =
         unsafe { nv_rs_pci_link_restore_target_and_retrain(pci, gpu_tls, upstream_tls) } == 0;
@@ -2640,7 +2640,7 @@ pub(crate) fn restore_gen2_record_with_io<R: nv_rs_core::gpu::registers::Registe
     // The saved link targets are restored even when the BAR0 readback failed: an
     // upstream port must not keep the opt-in target for a later occupant. Both steps
     // must be confirmed before the caller may clear the record.
-    let bar0_ok = nv_rs_core::gpu::pcie_bif::restore_gen2_unlock(io, &retained.backup).is_ok();
+    let bar0_ok = nv_rs_core::gpu::pcie_bif::restore_gen2_unlock(io, &retained.backup, &mut crate::gpu::gen2_delay_us).is_ok();
     // The captured pair is restored as it was captured (no new-request bridge cap clamp).
     // SAFETY: the lease keeps pci live and the helper validates both target fields.
     let tls_ok = unsafe {
