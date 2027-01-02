@@ -2859,6 +2859,18 @@ unsafe fn scrub_protected_video(
     lease: &GpuLease,
     chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
 ) -> Result<(), i32> {
+    // SAFETY: the caller holds the live lease in sleepable context without spinlocks.
+    unsafe { run_vpr_scrub(lease, chip_id) }
+        .inspect_err(|_| restore_retained_refusal_baselines_unlocked(lease, lease.pci_token()))
+}
+
+/// # Safety
+/// The caller holds a live lease in sleepable context without spinlocks.
+#[inline(never)]
+unsafe fn run_vpr_scrub(
+    lease: &GpuLease,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+) -> Result<(), i32> {
     use nv_rs_core::gpu::gp10x_vpr_scrub::{self as scrub, Error};
     let Some(path) = gp10x_vpr_scrubber_path(chip_id) else {
         return Ok(());
@@ -2969,6 +2981,7 @@ unsafe fn recheck_posted_vpr(
     unsafe { scrub_protected_video(lease, chip)? };
     // SAFETY: the lease still owns the live PCI probe.
     unsafe { lease.lock_register_io() }
+        .inspect_err(|_| restore_retained_refusal_baselines_unlocked(lease, lease.pci_token()))
 }
 
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
@@ -5594,7 +5607,6 @@ fn restore_pending_legacy_pcie_if_open_active(
 
 /// Best-effort restore of retained memory and PCIe baselines on an early open refusal
 /// before `run_legacy_pcie_gen_stage` runs. Any unresolved baseline stays retained.
-#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn restore_retained_refusal_baselines_unlocked(lease: &GpuLease, pci: *mut core::ffi::c_void) {
     // SAFETY: sleepable first-open refusal context, and no register lock is held.
@@ -9524,21 +9536,56 @@ mod pm_verify_tests {
     }
 
     #[test]
-    fn cold_post_lock_requires_firmware_before_vram_setup() {
-        // SAFETY: this test owns the PCI and firmware fixtures and retention table.
+    fn vpr_firmware_refusals_restore_timings_before_vram_setup() {
+        use nv_rs_core::gpu::gddr5x_timings::{Gddr5xTimingSnapshot, FBPA_CONFIG3, FBPA_CONFIG4};
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
+        let _clear_gddr5x = ClearRetainedGddr5xGuard;
+        // SAFETY: this test owns the PCI and firmware fixtures and retention tables.
         unsafe {
             gpu::fixture_reset_vpr_retention();
             fixture_firmware_file_set(0, core::ptr::null(), core::ptr::null(), 0);
             fixture_vpr_config(true, 1, false);
-            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1320_0000);
+            let fixture = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1340_0000, 0x1b81);
+            set_vpr_fuses(0x7790);
+            fixture.set_probe_identity(0x1a, false);
             let lease = fixture.lease();
-            assert_eq!(super::scrub_protected_video(&lease, ChipId::Gp102), Ok(()));
-            let guard = lease.lock_register_io().unwrap();
-            fixture_vpr_info(0x3a);
-            assert_eq!(
-                super::recheck_posted_vpr(&lease, ChipId::Gp102, guard, Some(1 << 30)).err(),
-                Some(-2)
-            );
+            let pci = lease.pci_token();
+            let snap = Gddr5xTimingSnapshot {
+                boot0: 0x1340_00a1,
+                fbio_broadcast: 0,
+                timing1_refresh: 0,
+                config0: 0,
+                config1: 0,
+                config2: 0,
+                config3: 0x4400,
+                config4: 0x40000,
+            };
+            let cfg3 = u64::from(FBPA_CONFIG3);
+            let cfg4 = u64::from(FBPA_CONFIG4);
+            for post in [false, true] {
+                super::retain_gddr5x_baseline(&lease, pci, snap);
+                fixture_mmio_set(cfg3, 0x2200);
+                fixture_mmio_set(cfg4, 0x20000);
+                let error = if post {
+                    fixture_vpr_info(0x2a);
+                    assert_eq!(super::scrub_protected_video(&lease, ChipId::Gp104), Ok(()));
+                    let guard = lease.lock_register_io().unwrap();
+                    fixture_vpr_info(0x3a);
+                    super::recheck_posted_vpr(&lease, ChipId::Gp104, guard, Some(1 << 30)).err()
+                } else {
+                    fixture_vpr_info(0x3a);
+                    super::scrub_protected_video(&lease, ChipId::Gp104).err()
+                };
+                assert_eq!(error, Some(-2));
+                assert_eq!(fixture_mmio_get(cfg3), snap.config3);
+                assert_eq!(fixture_mmio_get(cfg4), snap.config4);
+                assert_eq!(
+                    super::lookup_retained_gddr5x_baseline(&lease, pci),
+                    super::RetainedGddr5xLookup::None
+                );
+            }
             fixture_vpr_config(false, 0, false);
         }
     }

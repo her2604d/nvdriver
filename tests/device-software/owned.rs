@@ -106,6 +106,7 @@ unsafe extern "C" fn unlock(p: *mut c_void) {
     unsafe { fixture_operation_unlock((*p.cast::<Owner>()).operation) }
 }
 unsafe fn make() -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
+    // SAFETY: The caller owns the fixture and these values describe the test GV100.
     unsafe { make_custom(0x1a, 0x1db5, 0x140000a1, 0x14000000) }
 }
 unsafe fn make_custom(
@@ -114,6 +115,7 @@ unsafe fn make_custom(
     boot0: u32,
     boot42: u32,
 ) -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
+    // SAFETY: The caller serializes fixture access. Fresh PCI, GPU and owner storage stays live through teardown.
     unsafe {
         let pci = fixture_pci_create();
         let raw = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
@@ -162,12 +164,14 @@ unsafe fn make_vpr_at(
     bus: u32,
     seed: u32,
 ) -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
+    // SAFETY: The caller owns the fixture and sets the identity before probing the new GP104.
     unsafe {
         fixture_vpr_identity(seed);
         make_custom(bus, 0x1bb0, 0x1340_00a1, 0x1340_0000)
     }
 }
 unsafe fn vpr_fixture_reset() {
+    // SAFETY: The caller holds LOCK and no live owner needs the retained records.
     unsafe {
         fixture_vpr_config(false, 0, false);
         fixture_vpr_identity(0);
@@ -520,6 +524,8 @@ fn vpr_recovery_completes_while_pci_is_live_and_releases_reservation() {
 
     let _lock = LOCK.lock().unwrap();
     setup();
+    // SAFETY: LOCK serializes fixture access. Each lease pins its owner through removal,
+    // and register guards are dropped before retry or teardown.
     unsafe {
         vpr_fixture_reset();
         let engine = Engine {
@@ -558,6 +564,8 @@ fn unconfirmed_vpr_stop_survives_removal_by_identity_not_bdf() {
 
     let _lock = LOCK.lock().unwrap();
     setup();
+    // SAFETY: LOCK serializes fixture access. Each lease pins its owner through removal,
+    // and register guards are dropped before retry or teardown.
     unsafe {
         vpr_fixture_reset();
         let engine = Engine {
@@ -629,6 +637,8 @@ fn first_open_reservation_adopts_waiting_vpr_stop_when_uuid_reads_recover() {
 
     let _lock = LOCK.lock().unwrap();
     setup();
+    // SAFETY: LOCK serializes fixture access. Each lease pins its owner through removal,
+    // and register guards are dropped before retry or teardown.
     unsafe {
         vpr_fixture_reset();
         let seed = 0x0010_0000;
@@ -688,6 +698,8 @@ fn per_owner_vpr_reservations_are_identity_keyed_and_shared_table_has_capacity()
 
     let _lock = LOCK.lock().unwrap();
     setup();
+    // SAFETY: LOCK serializes fixture access. Each lease pins its owner through removal,
+    // and register guards are dropped before retry or teardown.
     unsafe {
         vpr_fixture_reset();
         let mut owners = Vec::new();
@@ -727,6 +739,8 @@ fn probe_claim_copies_readable_identity_into_dsn_only_slot() {
 
     let _lock = LOCK.lock().unwrap();
     setup();
+    // SAFETY: LOCK serializes fixture access. Each lease pins its owner through removal,
+    // and register guards are dropped before retry or teardown.
     unsafe {
         vpr_fixture_reset();
         let seed = 0x0040_0000;
@@ -798,6 +812,8 @@ fn live_adoption_copies_readable_uuid_into_dsn_only_slot() {
 
     let _lock = LOCK.lock().unwrap();
     setup();
+    // SAFETY: LOCK serializes the fixture and both overlapping probes stay pinned
+    // by their leases until their respective removals complete.
     unsafe {
         vpr_fixture_reset();
         let seed = 0x0050_0000;
