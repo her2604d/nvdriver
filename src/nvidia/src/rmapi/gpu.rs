@@ -6988,6 +6988,10 @@ where
         words[i] = v;
         i += 1;
     }
+    // The boot registers alone cannot distinguish two boards of the same model.
+    if words[..7].iter().all(|&word| word == 0) {
+        return None;
+    }
     Some(compute_gpu_uuid_from_fuses(
         words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[8],
     ))

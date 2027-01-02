@@ -62,6 +62,8 @@ unsafe extern "C" {
     fn fixture_vpr_pmc_value() -> u32;
     fn fixture_vpr_identity(seed: u32);
     fn fixture_vpr_dsn(dsn: u64);
+    fn fixture_mmio_enable();
+    fn fixture_mmio_disable();
 }
 struct Counts {
     destroyed: AtomicU32,
@@ -626,6 +628,47 @@ fn unconfirmed_vpr_stop_survives_removal_by_identity_not_bdf() {
         assert_eq!(fixture_module_pins(), 0);
         assert_eq!(counts_c.destroyed.load(Ordering::Acquire), 1);
         assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 0);
+        vpr_fixture_reset();
+    }
+    teardown();
+}
+
+#[test]
+fn zero_fuses_require_matching_dsn_for_vpr_recovery() {
+    use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
+
+    let _lock = LOCK.lock().unwrap();
+    setup();
+    // SAFETY: LOCK serializes the mock registers and each lease pins its owner.
+    unsafe {
+        vpr_fixture_reset();
+        fixture_mmio_enable();
+        // Unset fuses read as zero and the fixture supplies identical boot words.
+        let engine = Engine {
+            base: 0x84000,
+            reset: 1 << 15,
+        };
+        for (probe, dsn) in [42, 43, 42].into_iter().enumerate() {
+            fixture_vpr_dsn(dsn);
+            let (raw, pci, _) = make_vpr_at(0x1a, 0);
+            let lease = gpu::GpuLease::acquire_pinned(raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            let pending = guard.vpr_recovery().pending_engine();
+            if dsn == 43 {
+                assert_eq!(pending, None);
+                assert_eq!(guard.adopt_waiting_vpr_recovery_for_open(), Ok(false));
+            } else if probe == 0 {
+                guard.reserve_vpr_recovery().unwrap();
+                guard.store_vpr_recovery(Recovery::from_pending(Some(engine)));
+            } else {
+                assert_eq!(pending, Some(engine));
+            }
+            drop(guard);
+            remove(raw, pci);
+            drop(lease);
+            assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
+        }
+        fixture_mmio_disable();
         vpr_fixture_reset();
     }
     teardown();
