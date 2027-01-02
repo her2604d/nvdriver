@@ -1,4 +1,4 @@
-# nvidia-driver-rs: agent rules
+# nvdriver: agent rules
 
 These rules apply to every agent and subagent working in this directory. Put them in every subagent brief that could touch hardware, the original driver, or driver logic.
 

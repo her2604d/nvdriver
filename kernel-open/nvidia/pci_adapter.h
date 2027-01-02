@@ -21,6 +21,14 @@ bool nv_rs_pci_resizable_bar_enabled(void);
 u32 nv_rs_pci_relaxed_ordering_mode(void);
 /* Per-device authorization: true iff Relaxed Ordering is enabled and active on this PCI lease. */
 bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *pci);
+/* Per-device authorization: true iff pci_enable_atomic_ops_to_root(32|64) succeeded, the
+ * endpoint itself advertises 32/64-bit AtomicOp completer support in PCI_EXP_DEVCAP2,
+ * every intervening bridge supports AtomicOp routing without blocking egress, and the root
+ * port does not block AtomicOp egress. */
+bool nv_rs_pci_atomic_ops_enabled(struct nv_rs_pci *pci);
+/* True iff nv_rs_pci_atomic_ops_enabled(pci) is true and the root port also advertises
+ * PCI_EXP_DEVCAP2_ATOMIC_ROUTE for cross-root-port peer-to-peer AtomicOp routing. */
+bool nv_rs_pci_atomic_ops_root_route(struct nv_rs_pci *pci);
 /* Drain deferred Relaxed Ordering restore entries and drop their pci_dev references on module exit. */
 void nv_rs_pci_ro_exit(void);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);
@@ -28,6 +36,7 @@ void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_disconnected(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
  * mapped is this driver's kernel mapping, never a userspace-visible address.
@@ -40,6 +49,8 @@ int nv_rs_pci_check_bar0_write32(struct nv_rs_pci *pci, u64 offset);
  * (a bus-master drain alone does not prove GSP firmware has halted). */
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);
 void nv_rs_pci_close_access(struct nv_rs_pci *pci);
+void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked);
+bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *pci);
 void nv_rs_pci_finish_remove(struct nv_rs_pci *pci);
 int nv_rs_pci_power_get(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put(struct nv_rs_pci *pci);
@@ -57,6 +68,12 @@ struct nv_rs_pci_pm_hold {
 int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *pci, struct nv_rs_pci_pm_hold *hold);
 void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold);
 void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *pci);
+void nv_rs_pci_pm_lendable_add(struct nv_rs_pci *pci);
+void nv_rs_pci_pm_lendable_remove(struct nv_rs_pci *pci);
+bool nv_rs_pci_pm_any_open(struct nv_rs_pci *pci);
+bool nv_rs_pci_pm_only_lendable(struct nv_rs_pci *pci, unsigned int others);
+void nv_rs_pci_pm_lend(struct nv_rs_pci *pci);
+void nv_rs_pci_pm_unlend(struct nv_rs_pci *pci);
 #endif
 void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *pci);
 void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *pci);
@@ -79,6 +96,9 @@ void nv_rs_pci_retained_dma_unregister(void);
 /* Enable returns -EIO only after attempting to set PCI_COMMAND_MASTER. */
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
 int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *pci);
+int nv_rs_pci_aer_enable_mmu_flush(struct nv_rs_pci *pci);
+bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *pci, bool revoke_dma,
+                                 unsigned long deadline);
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *pci, u64 expected_gen);
 /* Revoke Bus Master enable authority and clear PCI_COMMAND_MASTER under p->access
  * on lost-device PM suspend so no concurrent boot worker can re-enable Bus Master. */
@@ -117,14 +137,18 @@ int nv_rs_pci_bar1_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_bar1_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 int nv_rs_pci_bar1_zero(struct nv_rs_pci *pci, u64 offset, u64 bytes);
-int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
+int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *pci, u64 start, u64 offset, u64 bytes);
+int nv_rs_pci_bar2_wc_map(struct nv_rs_pci *pci, u64 start, u64 bytes);
 void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *pci);
+void nv_rs_pci_bar2_wc_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *pci, u64 rel_off, u64 *value);
 int nv_rs_pci_bar1_wc_read_block(struct nv_rs_pci *pci, u64 rel_off, u64 *vals, u32 count);
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *pci, u64 rel_off, u64 value);
 int nv_rs_pci_bar1_wc_write64_batch(struct nv_rs_pci *pci, u64 rel_off,
                                     const u64 *vals, u32 count);
 int nv_rs_pci_bar1_wc_zero64_batch(struct nv_rs_pci *pci, u64 rel_off, u32 count);
+/* Copies len bytes (multiples of 4) of src to rel_off of the write-combined BAR1/BAR2 mapping. */
+int nv_rs_pci_bar1_wc_write_bytes(struct nv_rs_pci *pci, u64 rel_off, const u8 *src, u64 len);
 int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *pci, u64 rel_off, const u32 *words, u32 count);
 int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *pci, u64 rel_off, u32 value, u32 count);
 int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *pci, u64 rel_off, u64 phys_start,
@@ -133,6 +157,9 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, cons
                                         u64 flags, u32 count);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+/* Byte access, for the legacy VGA registers behind BAR0. */
+int nv_rs_pci_read8(struct nv_rs_pci *pci, u64 offset, u32 *value);
+int nv_rs_pci_write8(struct nv_rs_pci *pci, u64 offset, u32 value);
 /* Checked BAR0 write with a non-sleeping callback serialized against AER and suspend. */
 int nv_rs_pci_write32_boot(struct nv_rs_pci *pci, u64 offset, u32 value,
                            void (*before_write)(void *), void *ctx, u64 deadline_ns);
@@ -162,6 +189,9 @@ int nv_rs_pci_store_u32_release_for_gen(struct nv_rs_pci *pci, u32 *dst,
 int nv_rs_pci_bar0_read64(struct nv_rs_pci *pci, u64 offset, u64 *value);
 int nv_rs_pci_bar0_write64(struct nv_rs_pci *pci, u64 offset, u64 value);
 int nv_rs_pci_bar0_is_zero64(struct nv_rs_pci *pci, u64 offset, u32 count, bool *all_zero);
+void nv_rs_pci_pramin_lock(struct nv_rs_pci *p);
+void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p);
+int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u32 count);
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 count);
 int nv_rs_pci_bar0_write_vram_ptes(struct nv_rs_pci *pci, u64 offset, u64 phys_start,
                                    u64 step_bytes, u64 flags, u32 count);

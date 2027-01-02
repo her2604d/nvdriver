@@ -55,8 +55,8 @@ static unsigned int nv_rs_free_retained(struct device *d) {
 }
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0x100; }
 static bool table_full;
-static bool nv_rs_modeset_dma_note_gpu_quiescence(u32 id, bool q) {
-    assert(id == 0x100 && !freed); quiesced = q && !table_full; return !table_full;
+static bool nv_rs_modeset_dma_note_gpu_quiescence(u32 id, uint64_t sid, bool q) {
+    assert(id == 0x100 && sid == 0 && !freed); quiesced = q && !table_full; return !table_full;
 }
 static void nv_rs_modeset_clear_disp_instmem(u32 id) { assert(id == 0x100); }
 """

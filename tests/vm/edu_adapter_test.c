@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Guest-only exercise of production Linux adapters, not an NVIDIA HAL. */
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -835,10 +835,10 @@ static int rmapi_start(void)
  if(!e)e=rmapi_user_pages_memtype_check(1);
  if(!e)e=rmapi_user_pages_memtype_check(2);
  if(!e)e=rmapi_user_pages_split_check();
- if(e){nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e;}
+ if(e){nv_rs_rmapi_node_gpu_remove(rmapi_gpu,NULL);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e;}
  return 0;
 }
-static void rmapi_stop(void){if(!rmapi_gpu)return;nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();}
+static void rmapi_stop(void){if(!rmapi_gpu)return;nv_rs_rmapi_node_gpu_remove(rmapi_gpu,NULL);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();}
 static int __init start(void){int e=nv_rs_event_workqueue_init();if(e)return e;e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=vm_gp100?0:rmapi_start();if(e){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
 static void __exit stop(void){rmapi_stop();pci_unregister_driver(&driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
 module_init(start);module_exit(stop);MODULE_LICENSE("Dual MIT/GPL");MODULE_DESCRIPTION("Guest-only PCI/DMA/IRQ adapter validation on QEMU EDU");

@@ -615,6 +615,38 @@ fn a_bus_error_in_a_table_is_refused() {
     assert_eq!(with_error(0x30_0100), Some(good));
 }
 
+/// Every read of the GM107 clock readers is needed.
+#[test]
+fn each_failed_read_leaves_the_gm107_clocks_unknown() {
+    use crate::rmapi::nvml_ctrl::{
+        read_prom_max_clocks, read_prom_no_customer_boost, read_prom_perf_points,
+    };
+    let rom = rom(&gtx_750_ti());
+    let readers: [&dyn Fn(&mut dyn FnMut(u64) -> Option<u32>) -> bool; 4] = [
+        &|read| read_prom_gm107_clocks(GM107, read, &mut Gm107Clocks::EMPTY.clone()),
+        &|read| read_prom_max_clocks(GM107, read).is_some(),
+        &|read| read_prom_no_customer_boost(GM107, read).is_some(),
+        &|read| read_prom_perf_points(GM107, read).is_some(),
+    ];
+    for (which, reader) in readers.iter().enumerate() {
+        let known = |fail: usize| {
+            let mut reads = 0;
+            let known = reader(&mut |at| {
+                reads += 1;
+                let at = at as usize - 0x30_0000;
+                (reads != fail).then(|| rom.get(at..at + 4).map_or(0, |b| get(b, 0)))
+            });
+            (known, reads)
+        };
+        let (true, reads) = known(0) else {
+            panic!("reader {which}")
+        };
+        for fail in 1..=reads {
+            assert!(!known(fail).0, "reader {which}, read {fail} of {reads}");
+        }
+    }
+}
+
 /// A virtual P-state that the VBIOS does not name is not an error of the table.
 #[test]
 fn a_virtual_pstate_can_be_missing() {

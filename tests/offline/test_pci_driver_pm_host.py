@@ -177,6 +177,8 @@ MOCK_JIFFIES_H = """\
 #define _MOCK_LINUX_JIFFIES_H
 #define HZ 250UL
 #define jiffies 100UL
+#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define jiffies_to_msecs(j) ((unsigned int)(j))
 static inline unsigned long msecs_to_jiffies(const unsigned int m) { return m; }
 #endif
 """
@@ -482,6 +484,7 @@ HARNESS_C = r"""
 #include "uvm_node.h"
 
 extern void *mock_param_rtd3_enable(void);
+extern void *mock_param_rtd3_idle(void);
 extern void *mock_param_rtd3_delay_ms(void);
 extern void *mock_param_s2idle_keep_gpu(void);
 extern void *mock_param_sleep_save_vram(void);
@@ -517,6 +520,7 @@ struct mock_state {
     int pm_notifier_unreg_calls;
 
     struct pci_dev *iter_dev;
+    struct pci_dev *iter_dev2; /* visited after iter_dev */
     struct delayed_work *queued_dwork;
     struct delayed_work *last_dwork;
     unsigned long queued_delay;
@@ -635,10 +639,13 @@ struct mock_state {
     int sleep_save_ret;
     bool sleep_save_last_hibernate;
     int sleep_restore_calls;
+    int acpi_sync_calls;
+    int acpi_request_calls;
     int sleep_restore_ret;
     bool sleep_restore_last_powered;
     int sleep_discard_calls;
     bool ga10x_asleep;
+    u32 asleep_id; /* 0: every GPU */
     bool ga10x_saved_image;
     int fail_user_mappings_calls;
 
@@ -805,9 +812,9 @@ void put_device(struct device *dev) { (void)dev; }
 int driver_for_each_device(struct device_driver *drv, struct device *start, void *data,
                            int (*fn)(struct device *dev, void *data)) {
     (void)drv; (void)start;
-    if (!M.iter_dev)
-        return 0;
-    return fn(&M.iter_dev->dev, data);
+    int error = M.iter_dev ? fn(&M.iter_dev->dev, data) : 0;
+
+    return !error && M.iter_dev2 ? fn(&M.iter_dev2->dev, data) : error;
 }
 
 int pci_register_driver(struct pci_driver *drv)
@@ -887,6 +894,15 @@ bool nv_rs_pci_get(struct nv_rs_pci *pci) { pci->refcount++; return true; }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { pci->refcount--; }
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { (void)pci; }
 void nv_rs_pci_close_access(struct nv_rs_pci *pci) { (void)pci; }
+void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked) { (void)pci; (void)blocked; }
+bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *pci) { (void)pci; return false; }
+bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id, unsigned int timeout_ms)
+{ (void)pci; (void)gpu_id; (void)timeout_ms; return false; }
+bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *pci, bool revoke_dma, unsigned long deadline)
+{
+    (void)pci; (void)revoke_dma; (void)deadline;
+    return true;
+}
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { (void)pci; return false; }
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value) {
     assert(!mock_reading_status);
@@ -979,12 +995,17 @@ const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner) {
     (void)owner;
     return &M.worker_parked;
 }
+u64 nv_rs_gpu_owner_session_id(struct nv_rs_gpu_owner *owner) { return owner ? 1ULL : 0ULL; }
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner) {
     (void)owner;
     M.runtime_stop_calls++;
     if (M.runtime_stop_ret == 0)
         M.runtime_active = false;
     return M.runtime_stop_ret;
+}
+int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *owner, bool *out_stopped) {
+    if (out_stopped) *out_stopped = false;
+    return nv_rs_gpu_owner_runtime_stop(owner);
 }
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms) {
     (void)owner; (void)timeout_ms;
@@ -1039,13 +1060,14 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
     (void)pdev; (void)owner;
     return 0;
 }
-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev) { (void)pdev; }
+int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev, bool *out_stopped) { (void)pdev; if (out_stopped) *out_stopped = false; return 0; }
 void nv_rs_rmapi_node_release_power_slot(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled) {
     (void)gpu_id;
     M.rtd3_enabled_calls++;
     M.rtd3_enabled_last = enabled;
 }
+void nv_rs_rmapi_hwmon_registered(u32 gpu_id) { (void)gpu_id; }
 int nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost) {
     (void)gpu_id;
     M.revoke_userd_calls++;
@@ -1068,6 +1090,8 @@ bool nv_rs_rmapi_owns_nvidia_procfs(void) { return false; }
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}
 
+void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id) { (void)pdev; (void)gpu_id; }
+void nv_rs_gsp_log_unregister(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_hwmon_register(struct pci_dev *pdev) {
     (void)pdev;
     M.hwmon_register_calls++;
@@ -1083,9 +1107,13 @@ int nv_rs_acpi_power_init(void) { return 0; }
 void nv_rs_acpi_power_exit(void) {}
 int nv_rs_acpi_power_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
+void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci) { assert(pci && !M.ga10x_asleep); M.acpi_sync_calls++; }
+void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci) { assert(pci && !M.ga10x_asleep); M.acpi_request_calls++; }
 int nv_rs_platform_driver_register(void) { return 0; }
 void nv_rs_platform_driver_unregister(void) {}
-bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced) { (void)gpu_id; (void)quiesced; return true; }
+void nv_rs_modeset_dma_note_gpu_probe(struct pci_dev *pdev, u32 gpu_id, u64 s) { (void)pdev; (void)gpu_id; (void)s; }
+void nv_rs_modeset_dma_note_gpu_remove(u32 gpu_id, u64 s) { (void)gpu_id; (void)s; }
+bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, u64 s, bool quiesced) { (void)gpu_id; (void)s; (void)quiesced; return true; }
 void nv_rs_modeset_clear_disp_instmem(u32 gpu_id) { (void)gpu_id; }
 bool nv_rs_modeset_unregister_gpu(u32 gpu_id) { (void)gpu_id; return true; }
 void nv_rs_modeset_notify_suspend(u32 gpu_id) { (void)gpu_id; M.modeset_suspend_calls++; }
@@ -1116,7 +1144,7 @@ void nv_rs_rmapi_commit_pm_bar1_suspend(u32 gpu_id) { (void)gpu_id; }
 int nv_rs_rmapi_commit_pm_bar1_suspend_bounded(u32 gpu_id, unsigned long dl) { (void)gpu_id; (void)dl; return 0; }
 void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long dl, bool restore_runtime, u64 expected_pm_gen, u64 expected_runtime_seq) { (void)gpu_id; (void)dl; (void)restore_runtime; (void)expected_pm_gen; (void)expected_runtime_seq; }
 void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id) { (void)gpu_id; }
-bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id) { (void)gpu_id; return false; }
+bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id, bool allow_defer) { (void)gpu_id; (void)allow_defer; return false; }
 int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned long dl) {
     (void)gpu_id;
     (void)dl;
@@ -1199,8 +1227,19 @@ int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing) {
     return 0;
 }
 void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id) { (void)gpu_id; M.teardown_skipped_calls++; }
+bool nv_rs_gpu_owner_aer_quarantine_diagnostic(struct nv_rs_gpu_owner *o, unsigned long deadline)
+{
+    (void)o; (void)deadline;
+    return true;
+}
 void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id) { (void)gpu_id; M.forget_heap_zero_calls++; }
 u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return M.quarantine_state; }
+u32 nv_rs_gpu_pm_quarantine_state_for_pci(u32 gpu_id, struct nv_rs_pci *lease, bool nonblocking)
+{
+    (void)lease;
+    (void)nonblocking;
+    return nv_rs_gpu_pm_quarantine_state(gpu_id);
+}
 int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) { (void)gpu_id; M.retry_retained_calls++; return 0; }
 
 /* GA10x sleep_save_vram / s2idle exports */
@@ -1215,6 +1254,26 @@ bool nv_rs_ga10x_sleep_supported(u32 gpu_id) { (void)gpu_id; return M.sleep_supp
 bool nv_rs_ga10x_sleep_outgrown(u32 gpu_id) { (void)gpu_id; return M.sleep_outgrown; }
 int param_get_int(char *buffer, const struct kernel_param *kp) { (void)buffer; (void)kp; return 0; }
 bool nv_rs_ga10x_sleep_end(u32 gpu_id) { (void)gpu_id; return M.sleep_end_ok; }
+/* idle_power.c, which tests/offline/test_idle_power.py tests */
+static struct { int restarted, entered, armed, disarmed, resumed, sleep_begin, sleep_end, locks, unlocks; unsigned int failed; bool sleeping, restarting, taken, back; struct pci_dev *sleep_dev; } I;
+void nv_rs_pm_restart_soon(void);
+int nv_rs_idle_arm(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id) {
+    (void)pdev; (void)owner; (void)gpu_id;
+    I.armed++;
+    return 0;
+}
+void nv_rs_idle_disarm(struct pci_dev *pdev) { (void)pdev; I.disarmed++; }
+bool nv_rs_idle_is_sleep(struct pci_dev *pdev) { return I.sleeping && (!I.sleep_dev || pdev == I.sleep_dev); }
+void nv_rs_idle_restart_lock(void) { I.locks++; }
+void nv_rs_idle_restart_unlock(void) { I.unlocks++; }
+void nv_rs_idle_resumed(struct pci_dev *pdev, bool back) { (void)pdev; I.resumed++; I.back = back; I.sleeping = false; I.failed = 0; }
+void nv_rs_idle_entered(struct pci_dev *pdev) { (void)pdev; I.entered++; }
+bool nv_rs_idle_was_taken(struct pci_dev *pdev) { (void)pdev; return I.taken; }
+void nv_rs_idle_restarted(struct pci_dev *pdev, bool back) { (void)pdev; I.restarted++; I.back = back; I.restarting = false; }
+bool nv_rs_idle_restart_wanted(struct pci_dev *pdev) { return !nv_rs_idle_is_sleep(pdev) || I.restarting; }
+void nv_rs_idle_restart_due(struct pci_dev *pdev) { (void)pdev; I.restarting = true; }
+unsigned int nv_rs_idle_wake_failed(struct pci_dev *pdev) { (void)pdev; return ++I.failed; }
+void nv_rs_idle_system_sleep(bool begin) { if (begin) I.sleep_begin++; else I.sleep_end++; }
 void nv_rs_ga10x_sleep_reserve(u32 gpu_id, bool reserve) {
     (void)gpu_id;
     M.sleep_reserve_calls++;
@@ -1245,7 +1304,7 @@ void nv_rs_ga10x_sleep_discard(u32 gpu_id) {
     M.sleep_discard_calls++;
     M.ga10x_saved_image = false;
 }
-bool nv_rs_ga10x_asleep(u32 gpu_id) { (void)gpu_id; return M.ga10x_asleep; }
+bool nv_rs_ga10x_asleep(u32 gpu_id) { return M.ga10x_asleep && (!M.asleep_id || gpu_id == M.asleep_id); }
 
 /* ---- Test cases ---- */
 
@@ -1303,15 +1362,15 @@ static void test_rtd3_probe_and_remove(void)
     struct pci_dev pdev;
     struct pci_bus bus;
 
-    /* Valid rtd3_enable=1, rtd3_delay_ms=750 arms autosuspend and tears it down on remove. */
+    /* INT_MAX is the largest valid delay: arm autosuspend and tear it down on remove. */
     reset_mock();
     init_test_pdev(&pdev, &bus);
     *(bool *)mock_param_rtd3_enable() = true;
-    *(unsigned int *)mock_param_rtd3_delay_ms() = 750;
+    *(unsigned int *)mock_param_rtd3_delay_ms() = (unsigned int)INT_MAX;
     assert(M.registered_drv->probe(&pdev, NULL) == 0);
     assert(pdev.dev.pm_driver_flags == DPM_FLAG_SMART_PREPARE);
     assert(M.rtd3_enabled_calls == 1 && M.rtd3_enabled_last == true);
-    assert(M.pm_rt_autosuspend_delay == 750);
+    assert(M.pm_rt_autosuspend_delay == INT_MAX);
     assert(M.pm_rt_use_autosuspend_calls == 1);
     assert(M.pm_rt_mark_last_busy_calls == 1);
     assert(M.pm_rt_allow_calls == 1);
@@ -1341,6 +1400,175 @@ static void test_rtd3_probe_and_remove(void)
     assert(M.pm_rt_forbid_calls == 0);
     assert(M.pm_rt_barrier_calls == 1);
     assert(M.pci_pm_err_stop_calls == 1);
+}
+
+static void test_idle_sleep(void)
+{
+    struct pci_dev pdev;
+    struct pci_bus bus;
+    const struct dev_pm_ops *pm = M.registered_drv->driver.pm;
+
+    /* rtd3_idle alone arms nothing. */
+    memset(&I, 0, sizeof(I));
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    *(bool *)mock_param_rtd3_idle() = true;
+    assert(M.registered_drv->probe(&pdev, NULL) == 0 && !I.armed);
+    M.registered_drv->remove(&pdev);
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    *(bool *)mock_param_rtd3_enable() = true;
+    *(bool *)mock_param_rtd3_idle() = true;
+    assert(M.registered_drv->probe(&pdev, NULL) == 0 && I.armed == 1);
+    M.registered_drv->remove(&pdev);
+    assert(I.disarmed == 1);
+    *(bool *)mock_param_rtd3_idle() = false;
+
+    /* It saves the GPU, leaves the power state to the PCI core and keeps the runtime worker. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    M.sleep_end_ok = true;
+    I.sleeping = true;
+    I.taken = true; /* a call that may have left a blocker: nothing is saved */
+    assert(pm->runtime_suspend(&pdev.dev) == -EBUSY && M.sleep_save_calls == 0);
+    I.taken = false;
+    assert(pm->runtime_suspend(&pdev.dev) == 0);
+    assert(I.entered == 1 && M.sleep_save_calls == 1 && !M.sleep_save_last_hibernate && M.ga10x_asleep && !pdev.state_saved);
+    /* The PM core calls it again only after a resume; a second save would be refused. */
+    assert(pm->runtime_suspend(&pdev.dev) == -EBUSY && M.sleep_save_calls == 1);
+    assert(pm->runtime_resume(&pdev.dev) == 0);
+    assert(M.sleep_restore_calls == 1 && M.sleep_restore_last_powered && I.resumed == 1 && I.back && !M.ga10x_asleep);
+    /* powered on, but the programs' channels do not come back */
+    I.sleeping = true;
+    assert(pm->runtime_suspend(&pdev.dev) == 0);
+    M.sleep_end_ok = false;
+    assert(pm->runtime_resume(&pdev.dev) == 0 && I.resumed == 2 && !I.back);
+    M.sleep_end_ok = true;
+
+    /* Not saved: the GPU stays on, and the PM core may try again. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    I.sleeping = true;
+    M.sleep_save_ret = -ENOMEM;
+    I.entered = 0;
+    assert(pm->runtime_suspend(&pdev.dev) == -EBUSY && !M.ga10x_asleep && pci_is_enabled(&pdev) && !I.entered);
+
+    /* It does not power on: the second failure gives the programs up, the third does not do so again. */
+    M.sleep_save_ret = 0;
+    assert(pm->runtime_suspend(&pdev.dev) == 0);
+    I.resumed = 0;
+    M.verify_alive_ret = -EIO;
+    assert(pm->runtime_resume(&pdev.dev) == -EIO && M.ga10x_saved_image && M.fail_user_mappings_calls == 0);
+    assert(pm->runtime_resume(&pdev.dev) == -EIO && M.fail_user_mappings_calls == 1);
+    assert(pm->runtime_resume(&pdev.dev) == -EIO && M.fail_user_mappings_calls == 1);
+    assert(M.ga10x_asleep && !I.resumed && !M.sleep_restore_calls);
+    I.sleeping = false;
+
+    /* The restart worker visits every GPU. An idle sleep that lost nothing is left asleep, and one whose state is lost
+     * is restarted. The worker runs the recorded callback, as a restart queued for later does. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    M.iter_dev = &pdev;
+    M.ga10x_asleep = true;
+    I.sleeping = true;
+    I.restarting = false;
+    I.restarted = 0;
+    I.locks = I.unlocks = 0;
+    nv_rs_pm_restart_soon();
+    assert(M.queued_dwork != NULL);
+    struct delayed_work *worker = M.queued_dwork;
+    M.queued_dwork = NULL;
+    worker->work.func(&worker->work);
+    assert(I.restarted == 0 && M.ga10x_asleep && M.sleep_restore_calls == 0);
+    assert(I.locks == 1 && I.unlocks == 1);
+    nv_rs_idle_restart_due(&pdev);
+    assert(nv_rs_idle_restart_wanted(&pdev) && I.restarting);
+    M.iter_dev = NULL;
+    M.ga10x_asleep = false;
+    I.sleeping = false;
+    I.restarting = false;
+
+    /* With a second GPU, which no program has armed and which is not in a sleep: the worker visits both, and leaves
+     * the GPU that is in an idle sleep alone. */
+    struct pci_dev other;
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    init_test_pdev(&other, &bus);
+    pci_set_drvdata(&other, NULL);
+    M.iter_dev = &other;
+    M.iter_dev2 = &pdev;
+    M.ga10x_asleep = true;
+    I.sleeping = true;
+    I.sleep_dev = &pdev;
+    I.restarting = false;
+    I.restarted = 0;
+    I.locks = I.unlocks = 0;
+    nv_rs_pm_restart_soon();
+    assert(M.queued_dwork != NULL);
+    worker = M.queued_dwork;
+    M.queued_dwork = NULL;
+    worker->work.func(&worker->work);
+    assert(I.restarted == 0 && M.ga10x_asleep && M.sleep_restore_calls == 0 && I.sleeping);
+    assert(I.locks == 2 && I.unlocks == 2); /* one look for each GPU */
+    M.iter_dev = M.iter_dev2 = NULL;
+    M.ga10x_asleep = false;
+    I.sleeping = false;
+    I.sleep_dev = NULL;
+}
+
+/* A system sleep with a GPU that did not wake from its idle sleep, so that the sleep's start left it out, and a second one
+ * that is awake. */
+static void test_system_sleep_with_omitted_gpu(void)
+{
+    struct pci_dev off, held;
+    struct pci_bus off_bus, held_bus;
+    struct nv_rs_gpu_owner held_owner;
+    const struct dev_pm_ops *pm = M.registered_drv->driver.pm;
+    struct notifier_block *nb = M.registered_pm_nb;
+
+    memset(&I, 0, sizeof(I));
+    reset_mock();
+    M.registered_pm_nb = nb;
+    init_test_pdev(&off, &off_bus);
+    init_test_pdev(&held, &held_bus);
+    held_bus.number = 0x02;
+    held_owner = M.owner_obj;
+    pci_set_drvdata(&off, &M.owner_obj);
+    pci_set_drvdata(&held, &held_owner);
+    M.iter_dev = &off;
+    M.iter_dev2 = &held;
+    M.sleep_end_ok = true;
+
+    /* the idle sleep, and the wake-up that fails */
+    I.sleeping = true;
+    I.sleep_dev = &off;
+    M.asleep_id = 0x100;
+    assert(pm->runtime_suspend(&off.dev) == 0 && M.ga10x_asleep);
+    M.verify_alive_ret = -EIO;
+    assert(pm->runtime_resume(&off.dev) == -EIO && M.ga10x_asleep && M.ga10x_saved_image);
+    M.verify_alive_ret = 0;
+
+    assert(!(nb->notifier_call(nb, PM_SUSPEND_PREPARE, NULL) & 0x8000) && I.sleep_begin == 1 && !I.sleep_end);
+    /* the one that is off is not saved or stopped again; the other one is suspended */
+    int saves = M.sleep_save_calls;
+    M.suspend_begin_decision = 1;
+    M.is_suspended = false;
+    assert(pm->suspend(&off.dev) == 0 && M.sleep_save_calls == saves && !M.is_suspended && M.ga10x_asleep);
+    assert(pm->suspend(&held.dev) == 0 && M.is_suspended && M.sleep_save_calls == saves);
+    /* each comes back in its own way: the programs' state returns to the first only */
+    assert(M.sleep_restore_calls == 0);
+    assert(pm->resume(&held.dev) == 0 && M.sleep_restore_calls == 0 && M.ga10x_asleep);
+    assert(pm->resume(&off.dev) == 0 && M.sleep_restore_calls == 1 && !M.ga10x_asleep && !M.sleep_discard_calls);
+    nb->notifier_call(nb, PM_POST_SUSPEND, NULL);
+    assert(I.sleep_end == 1);
+
+    memset(&I, 0, sizeof(I));
+    M.iter_dev = M.iter_dev2 = NULL;
+    M.asleep_id = 0;
 }
 
 static void test_pmops_prepare(void)
@@ -1665,6 +1893,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     /* PM_POST_HIBERNATION wakes the saved GPU, restores VRAM, and opens gate. */
     assert(M.registered_pm_nb->notifier_call(M.registered_pm_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
     assert(M.sleep_restore_calls == 1 && M.sleep_restore_last_powered == true);
+    assert(M.acpi_sync_calls == 1 && M.acpi_request_calls == 1);
     assert(M.ga10x_asleep == false);
     assert(M.modeset_resume_calls == 1);
     assert(M.gate_open_calls >= 1);
@@ -1702,6 +1931,12 @@ static void test_sleep_save_vram_and_hibernate(void)
     assert(M.runtime_start_calls == 1);
     assert(M.resume_finish_calls == 1);
     assert(M.modeset_resume_calls == 1);
+    assert(I.restarted && I.back); /* and tells the idle sleep that it runs */
+    M.has_resume_failed = true; /* a start that failed is not taken for that */
+    I.restarted = 0;
+    dw->work.func(&dw->work);
+    assert(I.restarted == 1 && !I.back);
+    M.has_resume_failed = false;
     assert(M.queued_dwork == NULL);
 
     /* Failed sleep_restore falls back to nv_rs_pm_do_suspend + nv_rs_pm_do_resume. */
@@ -1714,6 +1949,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     assert(pm->suspend(&pdev.dev) == 0);
     M.sleep_restore_ret = -EIO;
     assert(pm->restore(&pdev.dev) == 0);
+    assert(M.acpi_sync_calls == 0 && M.acpi_request_calls == 0); /* left to the new start */
     assert(M.runtime_stop_calls == 1);
     assert(M.runtime_start_calls == 1);
     assert(M.resume_finish_calls == 1);
@@ -1769,17 +2005,26 @@ static void test_runtime_pm_suspend_resume(void)
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.verify_alive_ret = -EIO;
+    M.is_runtime_suspended = true;
+    M.runtime_resume_flags = 1u << 1; /* NV_RS_PM_RESUME_RESTART_RUNTIME */
     assert(pm->runtime_resume(&pdev.dev) == -EIO);
+    assert(M.is_runtime_suspended && M.runtime_resume_finish_calls == 0);
+    assert(pdev.current_state == PCI_D3hot && M.clear_master_calls > 0 && M.pci_bus_master_calls == 0);
     assert(M.pci_pm_err_schedule_calls == 1);
     assert(M.pci_pm_err_can_retry != NULL);
     assert_binding_attr(&pdev, M.registered_drv, "system_resume_failed", "0\n");
     assert_binding_attr(&pdev, M.registered_drv, "resume_count", "0\n");
-    M.is_runtime_suspended = true;
     assert(M.pci_pm_err_can_retry(&pdev) == true);
     M.quarantine_state = 2u;
     assert(M.pci_pm_err_can_retry(&pdev) == false);
     M.quarantine_state = 0u;
-    M.is_runtime_suspended = false;
+
+    /* Once verification works again, retry on the same suspended device. */
+    M.verify_alive_ret = 0;
+    assert(pm->runtime_resume(&pdev.dev) == 0);
+    assert(!M.is_runtime_suspended && M.runtime_resume_finish_calls == 1);
+    assert(pdev.current_state == PCI_D0 && M.pci_bus_master_calls == 1 && M.pci_bus_master_last);
+    assert(M.runtime_start_calls == 1 && M.pci_pm_err_schedule_calls == 1);
     assert(M.pci_pm_err_can_retry(&pdev) == false);
 
     /* Runtime resume with RESUME_FROM_SYSTEM | RESTART_RUNTIME restores USERD, runtime, and modeset. */
@@ -1808,6 +2053,8 @@ int main(void)
 
     test_probe_hwmon_ready_before_rm_open();
     test_rtd3_probe_and_remove();
+    test_idle_sleep();
+    test_system_sleep_with_omitted_gpu();
     test_pmops_prepare();
     test_system_suspend_resume_and_errors();
     test_s2idle_keep_gpu();

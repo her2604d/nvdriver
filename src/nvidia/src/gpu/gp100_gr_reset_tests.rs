@@ -1,3 +1,4 @@
+use super::super::gr_golden::{MAX_POLLS, TIMEOUT};
 use super::*;
 extern crate std;
 use std::collections::BTreeMap;
@@ -331,7 +332,8 @@ fn scrub_timeout_is_bounded_and_leaves_post_init_untouched() {
         );
         assert_eq!(fake.read_count(FECS_DMACTL), MAX_POLLS as usize);
         assert_eq!(fake.read_count(GPCCS_DMACTL), MAX_POLLS as usize);
-        assert_eq!(fake.delays(), MAX_POLLS as usize + 2);
+        // Two settle delays, and one between each two reads.
+        assert_eq!(fake.delays(), MAX_POLLS as usize + 1);
     }
 }
 
@@ -543,5 +545,6 @@ fn fb_flush_timeout_is_bounded() {
     assert_eq!(run(&mut fake, GR_BIT, &list, true), Err(TIMEOUT));
     assert_eq!(fake.write_count(FB_FLUSH), 1);
     assert_eq!(fake.read_count(FB_FLUSH), MAX_POLLS as usize);
-    assert_eq!(fake.delays(), MAX_POLLS as usize + 2);
+    // Two settle delays, and one between each two reads.
+    assert_eq!(fake.delays(), MAX_POLLS as usize + 1);
 }

@@ -582,7 +582,10 @@ mod tests {
         });
         let mut recovery = Recovery::from_pending(engine);
         device.fault_at = Some(device.accesses + 6);
-        assert_eq!(recovery.recover(&mut device), Err(Error::Register(NvStatus(0x40))));
+        assert_eq!(
+            recovery.recover(&mut device),
+            Err(Error::Register(NvStatus(0x40)))
+        );
         assert_eq!(recovery.pending_engine(), engine);
     }
 

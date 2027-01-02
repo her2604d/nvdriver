@@ -7,7 +7,7 @@
 //! - OBJFB (`_nv005936rm`): `0x6d0` `_nv045584rm` (unicast `0x900000 + fbp*0x4000`,
 //!   broadcast `0x9a0000`), `0x790` `_nv045532rm` (per-active-FBP `0x50` rank `[12:8]`).
 
-use super::bar0_poll::{is_pri_fault_word, poll_until_checked};
+use super::bar0_poll::{poll_register, read32_checked};
 use super::gp106_mclk::{
     latch_rmw, substate_timing_value, CLOCK_LATCH_RMW, CLOCK_RESTORE_RMW, LATCH_SUBSTATE_88A10,
     LATCH_SUBSTATE_88A20, SUBSTATE_TIMING_FIELDS, SUBSTATE_TIMING_P8_FIELDS,
@@ -115,14 +115,6 @@ pub const fn fbpa_rank_value(pstate_level: u32) -> u32 {
 /// Applies the rank field `[12:8]` while preserving all other FBPA `0x50` bits.
 pub const fn apply_fbpa_rank(old: u32, rank_bits: u32) -> u32 {
     latch_rmw(old, FBPA_RANK_FIELD_MASK, rank_bits & FBPA_RANK_FIELD_MASK)
-}
-
-fn read32_checked<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatus> {
-    let val = io.read32(offset)?;
-    if is_pri_fault_word(val) {
-        return Err(INVALID_STATE);
-    }
-    Ok(val)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,12 +302,13 @@ fn substate_step<R: RegisterIo, D: FnMut(u32)>(
         0,
         SUBSTATE_TRIGGER_BIT,
     )?;
-    poll_until_checked(
+    poll_register(
+        io,
+        LATCH_SUBSTATE_88A20,
         cfg.poll_max_iters,
         cfg.poll_delay_us,
-        || read32_checked(io, LATCH_SUBSTATE_88A20),
-        |w| (w & SUBSTATE_TRIGGER_BIT) == 0,
         delay,
+        |w| (w & SUBSTATE_TRIGGER_BIT) == 0,
     )
 }
 

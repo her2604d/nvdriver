@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Linux IRQ lifetime adapter. Actual GPU interrupt semantics are HAL callbacks. */
 #ifdef NV_RS_IRQ_HOST_FIXTURE
 #include "irq_mock.h"
@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/version.h>
 #include "gpu_owner.h"
+#include "nv_rs_nongpl.h"
 #endif
 #include "pci_adapter.h"
 #include "irq_adapter.h"
@@ -370,7 +371,11 @@ static void irq_disarm_and_sync(struct nv_rs_irq *owner)
 static void irq_inhibit_intx_and_disarm(struct nv_rs_irq *owner)
 {
     if (owner->mode == NV_RS_IRQ_INTX && !owner->intx_inhibited) {
+#ifdef NV_RS_IRQ_HOST_FIXTURE
         pci_intx(owner->pdev, 0);
+#else
+        nv_rs_pci_intx(owner->pdev, 0);
+#endif
         owner->intx_inhibited = true;
     }
     irq_disarm_and_sync(owner);
@@ -378,7 +383,11 @@ static void irq_inhibit_intx_and_disarm(struct nv_rs_irq *owner)
 static void irq_restore_intx_if_inhibited(struct nv_rs_irq *owner)
 {
     if (owner->intx_inhibited && !nv_rs_pci_is_removed(owner->pci)) {
+#ifdef NV_RS_IRQ_HOST_FIXTURE
         pci_intx(owner->pdev, 1);
+#else
+        nv_rs_pci_intx(owner->pdev, 1);
+#endif
         owner->intx_inhibited = false;
     }
 }
@@ -494,6 +503,15 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live, bool for_clo
     if (!owner) return -EINVAL;
     mutex_lock(&owner->transition);
     if (owner->closing) { error = -ENODEV; goto done; }
+    /* LiveEngine can retain its IRQ binding across a frozen-link reset.
+     * Report host quiescence separately from verified device masking. */
+    if (hardware_live && !nv_rs_pci_is_removed(owner->pci) &&
+        nv_rs_pci_is_aer_mmio_blocked(owner->pci)) {
+        irq_inhibit_intx_and_disarm(owner);
+        owner->mask_required = true;
+        error = -EAGAIN;
+        goto done;
+    }
     was_armed = owner->armed;
     need_mask = was_armed || owner->mask_required;
     was_lines_enabled = owner->lines_enabled;

@@ -1279,7 +1279,11 @@ class TestNodeLockOrder(unittest.TestCase):
         self.assertIsNotNone(unlock)
         self.assertIsNotNone(commit)
         self.assertLess(commit.start(), unlock.start())
-        self.assertEqual(len(re.findall(raw, self.rmapi)), 1)
+        # A caller that is held out gives the lock back at once: it has changed nothing.
+        held_out = r"if \(!nv_rs_rmapi_is_held_out\(\)\)\s*return[ 0]*;\s*" + raw
+        for name in ("nv_rs_rmapi_lock_acquire", "nv_rs_rmapi_lock_acquire_interruptible"):
+            self.assertEqual(len(re.findall(held_out, c_body(self.rmapi, name))), 1, name)
+        self.assertEqual(len(re.findall(raw, self.rmapi)), 3)
 
     def test_procfs_client_vram_uses_only_the_snapshot_read_path(self):
         show = c_body(self.rmapi, "nv_rs_proc_gpu_client_vram_show")
@@ -2192,6 +2196,10 @@ static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file);
 static int g_gate_depth;
 static void nv_rs_gate_enter_release(void) { assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock); g_gate_depth++; }
 static void nv_rs_gate_exit(void) { assert(g_gate_depth > 0); g_gate_depth--; }
+/* may wait for the GPU, whose wake-up takes these locks */
+static u32 nv_rs_idle_get_all(void) { assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock); return 1; }
+static void nv_rs_idle_put_all(u32 taken) { assert(taken == 1); }
+static int nv_rs_idle_enter(u32 *taken) { *taken = nv_rs_idle_get_all(); return 0; }
 static void mmdrop(struct mm_struct *mm) {
     assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && mm->mm_count > 0);
     mm->mm_count--;
@@ -2614,6 +2622,7 @@ static void wake_up(wait_queue_head_t *q) { (void)q; }
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define pr_err_ratelimited(...) do { } while (0)
+#define pr_info_ratelimited(...) do { } while (0)
 #define pr_debug(...) do { } while (0)
 static void *kvzalloc(unsigned long size, int gfp) { (void)gfp; return calloc(1, size); }
 static void mmap_read_lock(struct mm_struct *mm) { (void)mm; }
@@ -2651,6 +2660,12 @@ static int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *start, u64 *
 }
 static int nv_rs_rmapi_node_trylock(void) { if (g_rmapi_lock) return 0; g_rmapi_lock = 1; return 1; }
 bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot, u32 gpu_id) { (void)slot; (void)gpu_id; return false; }
+void nv_rs_uvm_hmm_unmapped(u32 gpu_id, u64 va_space, u64 address, u64 size) {
+    (void)gpu_id; (void)va_space; (void)address; (void)size;
+}
+void nv_rs_uvm_hmm_mapping_gone(u32 gpu_id, u64 va_space, u64 start, u64 end) {
+    (void)gpu_id; (void)va_space; (void)start; (void)end;
+}
 bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id) { (void)gpu_id; return false; }
 bool nv_rs_uvm_hmm_gpu_ending(u32 gpu_id) { (void)gpu_id; return false; }
 bool nv_rs_uvm_hmm_gpu_flushable(u32 gpu_id) { (void)gpu_id; return false; }
@@ -2674,10 +2689,18 @@ bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, 
     (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; (void)migrations; return false;
 }
 u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma, bool video,
-                           bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot) {
+                           bool writable, bool requeue, bool page_ok, struct nv_rs_hmm_pte_slot *slot) {
     (void)gpu_id; (void)va_space; (void)address; (void)write; (void)dma; (void)video;
-    (void)writable; (void)requeue; (void)slot; return 0;
+    (void)writable; (void)requeue; (void)page_ok; (void)slot; return 0;
 }
+bool nv_rs_uvm_hmm_next_denied(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write,
+                               bool *pageable) {
+    (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; (void)pageable; return false;
+}
+bool nv_rs_uvm_hmm_recheck(u32 gpu_id, u64 va_space, u64 address, bool page_ok) {
+    (void)gpu_id; (void)va_space; (void)address; (void)page_ok; return false;
+}
+void nv_rs_uvm_hmm_cancel_denied(u32 gpu_id) { (void)gpu_id; }
 /* HMM H4 (migration to video memory): off in the harness (uvm_hmm_migration defaults to false), so no device memory
  * is ever set up; the stubs only let the slice compile */
 #define DEFINE_MUTEX(name) struct mutex name
@@ -3571,6 +3594,9 @@ int main(void) {
 #include <stdlib.h>
 #include <string.h>
 
+/* Opt-in: the mm reference counts this harness checks exist only with the GPL mm helpers. */
+#define NV_RS_GPL_MM_REF
+
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef int32_t s32;
@@ -4200,6 +4226,30 @@ int main(void) {{
 }}
 """
         run_c_harness("ioctl_fi", fi_harness)
+        # The default build (KBUILD_MODNAME, no NV_RS_GPL_MM_REF) takes and drops no mm reference and publishes none.
+        default_mm_check = """static void default_mm_references(void) {
+    for (int escalate = 0; escalate < 2; escalate++) {
+        open_files(escalate);
+        initialize_va_space();
+        assert(rm_lock_calls == escalate);
+        assert(!handle_of(&mock_target_file)->mm && !handle_of(&mock_target_file)->mm_alive);
+        assert(mock_mm.grabs == 1 && mm_gets == 0);
+        bind_mm_file();
+        assert(!handle_of(&mock_target_file)->mm_alive && mm_gets == 0);
+        close_file(&mm_file);
+        close_file(&second_mm_file);
+        close_file(&mock_target_file);
+        assert(mm_gets == 0 && mock_mm.grabs == 1);
+    }
+}
+
+"""
+        default_harness = (
+            fi_harness.replace("#define NV_RS_GPL_MM_REF\n", '#define KBUILD_MODNAME "nvidia_rs"\n', 1)
+            .replace("static void mm_references(void) {", default_mm_check + "static void mm_references(void) {", 1)
+            .replace("int main(void) {\n", "int main(void) {\n    default_mm_references();\n    return 0;\n", 1)
+        )
+        run_c_harness("ioctl_fi_default", default_harness, extra_cflags=("-Wno-unused-function",))
 
     def test_uvm_cmd_needs_rm_lock_guards_rm_and_two_phase_opcodes(self):
         uvm_c_raw = (ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8")

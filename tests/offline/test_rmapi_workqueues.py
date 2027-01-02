@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def function(file, name):
     source = (ROOT / "kernel-open/nvidia" / file).read_text()
-    return re.search(rf"(?m)^(?:static )?void {name}\([^;\n]*\)\n\{{[\s\S]*?\n\}}", source).group()
+    return re.search(rf"(?m)^(?:static )?(?:void|int) {name}\([^;]*?\)\n\{{[\s\S]*?\n\}}", source).group()
 
 
 FIXTURE = r"""
@@ -51,7 +51,7 @@ static struct nv_rs_pci pci;
 static unsigned callback_delay, pending_owners;
 static void *cleanup_queue = (void *)1;
 
-static void destroy_workqueue(void *queue) { assert(queue && !timer_pending); }
+static void flush_workqueue(void *queue) { assert(queue); }
 static u32 nv_rs_pci_gpu_id(struct nv_rs_pci *lease) { assert(lease == &pci); return 7; }
 static void mutex_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void mutex_unlock(bool *lock) { assert(*lock); *lock = false; }
@@ -132,27 +132,100 @@ int main(void)
 """
 
 
-if __name__ == "__main__":
-    rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
-    reclaim = re.search(r"static DECLARE_DELAYED_WORK\(nv_rs_uvm_backing_reclaim_work,.*?\n#endif", rmapi, re.S)
+# The table from which the hard interrupt posts the events of the engines, while some call changes it.
+NONSTALL_FIXTURE = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+typedef unsigned int u32;
+typedef unsigned long long u64;
+#define NV_RS_RMAPI_MAX_GPUS 2
+#define DEFINE_SPINLOCK(name) int name
+#define spin_lock_irqsave(lock, flags) ((void)(flags = 0), assert(!*(lock)), *(lock) = 1)
+#define spin_unlock_irqrestore(lock, flags) ((void)flags, assert(*(lock)), *(lock) = 0)
+#define rcu_read_lock() ((void)0)
+#define rcu_read_unlock() ((void)0)
+#define unlikely(x) (x)
+static unsigned posts[8];
+static void nv_rs_rmapi_file_post(u64 owner) { posts[owner]++; }
+"""
+
+NONSTALL_CHECKS = r"""
+enum { GPU = 7, GR = 1, CE = 2, A = 1, B = 2, C = 3 };
+
+static void sync(u32 n, bool has_async, bool overflow)
+{
+    static const struct nv_rs_fast_nonstall_entry entries[] = {{GPU, GR, A}, {GPU, GR | CE, B}, {GPU, GR, C}};
+
+    nv_rs_rmapi_nonstall_fast_sync(entries, n, NULL, 0, has_async, overflow);
+}
+
+int main(void)
+{
+    /* before the first table nothing can be posted: the thread has to */
+    assert(nv_rs_rmapi_fast_post_nonstall(GPU, GR) == GR && !posts[A]);
+    assert(nv_rs_rmapi_nonstall_fast_take_unposted(GPU, GR) == GR);
+    sync(2, false, false);
+    assert(nv_rs_rmapi_fast_post_nonstall(GPU, GR) == 0 && posts[A] == 1 && posts[B] == 1);
+
+    /* another program allocates: the files are posted as before, nothing is owed, and the thread runs as well */
+    nv_rs_rmapi_nonstall_fast_invalidate(false);
+    assert(nv_rs_rmapi_fast_post_nonstall(GPU, GR) == GR && posts[A] == 2 && posts[B] == 2);
+    assert(nv_rs_rmapi_nonstall_fast_take_unposted(GPU, GR | CE) == 0);
+    /* a file closes meanwhile: it is out before it is freed, the other one stays */
+    nv_rs_rmapi_fast_nonstall_purge_owner(A);
+    assert(nv_rs_rmapi_fast_post_nonstall(GPU, GR) == GR && posts[A] == 2 && posts[B] == 3);
+    /* the call ends: its new event is in, and the thread is needed only if a waiter is there */
+    sync(3, false, false);
+    assert(nv_rs_rmapi_fast_post_nonstall(GPU, GR) == 0 && posts[C] == 1);
+    sync(3, true, false);
+    assert(nv_rs_rmapi_fast_post_nonstall(GPU, GR) == GR && posts[C] == 2);
+
+    /* too many files: the thread posts, also for what came during a change */
+    sync(0, false, true);
+    nv_rs_rmapi_nonstall_fast_invalidate(false);
+    assert(nv_rs_rmapi_fast_post_nonstall(GPU, CE) == CE && posts[B] == 5);
+    sync(3, false, false);
+    assert(nv_rs_rmapi_nonstall_fast_take_unposted(GPU, GR | CE) == CE);
+
+    /* the node goes: off, and it stays off */
+    nv_rs_rmapi_nonstall_fast_invalidate(true);
+    nv_rs_rmapi_nonstall_fast_invalidate(false);
+    assert(nv_rs_rmapi_fast_post_nonstall(GPU, GR) == GR && posts[C] == 2);
+    nv_rs_rmapi_fast_nonstall_reset();
+    assert(nv_rs_rmapi_nonstall_fast_take_unposted(GPU, GR) == 0);
+}
+"""
+
+
+def run_c(name, text):
     out = ROOT / "target/pci-bridge"
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=out) as work:
-        src = Path(tmp) / "rmapi-workqueues.c"
-        binary = Path(work) / "rmapi-workqueues"
-        src.write_text("\n".join((
-            FIXTURE,
-            function("uvm_node.c", "nv_rs_uvm_retire_pci_dma"),
-            function("rmapi_node.c", "nv_rs_rmapi_retire_pci_dma"),
-            function("pci_adapter.c", "nv_rs_pci_retire_gsp_dma"),
-            function("gpu_owner.c", "nv_rs_gpu_owner_queue_destroy"),
-            reclaim.group().removesuffix("\n#endif"),
-            function("rmapi_node.c", "nv_rs_rmapi_stop_backing_reclaim"),
-            CHECKS,
-        )))
+        src = Path(tmp) / f"{name}.c"
+        binary = Path(work) / name
+        src.write_text(text)
         subprocess.run(
-            [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", src, "-o", binary],
+            [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", src, "-o", binary],
             check=True,
         )
         subprocess.run([binary], check=True, timeout=5)
-        print("DMA recovery, unconfirmed final drain, and reclaim shutdown passed")
+
+
+if __name__ == "__main__":
+    rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
+    reclaim = re.search(r"static DECLARE_DELAYED_WORK\(nv_rs_uvm_backing_reclaim_work,.*?\n#endif", rmapi, re.S)
+    run_c("rmapi-workqueues", "\n".join((
+        FIXTURE,
+        function("uvm_node.c", "nv_rs_uvm_retire_pci_dma"),
+        function("rmapi_node.c", "nv_rs_rmapi_retire_pci_dma"),
+        function("pci_adapter.c", "nv_rs_pci_retire_gsp_dma"),
+        function("gpu_owner.c", "nv_rs_gpu_owner_queue_destroy"),
+        reclaim.group().removesuffix("\n#endif"),
+        function("rmapi_node.c", "nv_rs_rmapi_stop_backing_reclaim"),
+        CHECKS,
+    )))
+    nonstall = re.search(r"#define NV_RS_FAST_NONSTALL_MAX .*?\nu32 nv_rs_rmapi_nonstall_fast_take_unposted\(u32 gpu_id, u32 mask\)\n\{.*?\n\}", rmapi, re.S)
+    run_c("rmapi-fast-nonstall", "\n".join((NONSTALL_FIXTURE, nonstall.group(), NONSTALL_CHECKS)))
+    print("DMA recovery, unconfirmed final drain, reclaim shutdown and the events posted by the hard interrupt passed")

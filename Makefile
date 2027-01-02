@@ -116,6 +116,7 @@ check:
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
 	cd $(ROOT) && python3 tools/driver_profile.py generate --check
 	cd $(ROOT) && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
+	cd $(ROOT) && CARGO="$(CARGO)" python3 tools/verify_generation_readiness.py
 	cd $(ROOT) && python3 tools/gen_uvm_nr_queue_vectors.py --check
 	cd $(ROOT) && python3 tools/gsp_rpc_profile.py --base --check
 	cd $(ROOT) && python3 tools/gen_uvm_push_vectors.py --check
@@ -328,6 +329,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_supplied_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_cached_source_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_prom_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_gsp_vbios_extract_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_vbios_voltage_map_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_inforom_locate_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_pf_rom_linux_leaves_binary.py

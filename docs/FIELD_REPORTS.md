@@ -39,6 +39,36 @@ python3 tools/collect_field_report.py
 python3 tools/collect_field_report.py --include-dmesg --json
 ```
 
+Use `--telemetry BDF` to include negotiated PCIe link speed and width from
+Linux PCI sysfs. On supported PCIe GV100 devices, this also includes one client
+VRAM snapshot and one HBM2 sample. Use the full PCI address from
+`python3 tools/nvdriver_status.py --discover`. Repeat the option for additional
+devices. By default the report collects no telemetry samples.
+
+```sh
+python3 tools/collect_field_report.py --telemetry 0000:04:00.0 --json
+```
+
+JSON includes a `telemetry` list with the full BDF and typed samples for each
+requested device. Markdown shows the value, unit and state. A cold, unsupported
+or interrupted read appears as a gap. A measured zero remains visible.
+
+The report accepts explicitly specified BDFs even when discovery is incomplete.
+Discovery returns verified peers alongside permission errors. For an explicit
+telemetry read that is denied, the report keeps the `denied` state, a null
+value and the symbolic errno in JSON.
+
+For a standalone link reading, use `nvdriver_status.py --pcie-link BDF`.
+On an active Quadro GV100 (`0x1dba`) or Tesla V100 PCIe 16 GiB (`0x1db4`)
+bound to nvdriver, `nvdriver_status.py --pcie-counters BDF` opens GPU device
+nodes through NVML in a worker with a five-second timeout. It samples TX and
+RX throughput, the replay counter, and volatile counts of corrected and
+uncorrected device-memory ECC errors. Each reading includes its status.
+A successful zero is numeric and an unavailable reading is null. A binding
+change or resume during sampling invalidates the readings. Throughput
+readings use separate NVML sampling windows and describe endpoint traffic.
+The field report collects PCIe link state through sysfs only.
+
 ### Benchmark results
 
 Use the [driver benchmark guide](DRIVER_BENCHMARK.md) to record a benchmark
@@ -81,12 +111,42 @@ difference. For that comparison, repeat both runs with the same model hash and w
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+## GeForce GTX 1080 Ti (GP102) in a Debian 13 VFIO guest — [#789 retest](https://github.com/nvdriver/nvdriver/issues/789#issuecomment-7532870437)
+
+On a separate bench, the `gp102-1080ti` branch (`c05126d7`) reported 11264 MiB,
+passed CUDA copy and kernel round trips, and did not freeze the host during
+the reported tests. On that bench, `v0.2.0` exposed neither usable CUDA nor
+`nvidia-smi` telemetry, so the original 16 GB reading and host freeze were
+not reproduced. This does not establish a fix on the original Proxmox host.
+
+## Quadro K4200 (GK104GL, `10de:11b4`, 4 GiB), bare-metal Ubuntu 26.04.1 LTS kernel `7.0.0-48-generic` (`feat/kepler-gk104`, R470 / CUDA 11.4) — [full report](FIELD-REPORT-quadro-k4200-gk104.md)
+
+Single-card (`N=1`) bare-metal validation notes on development branch `feat/kepler-gk104` (`418b3167`, not yet active on `master`): unmodified R470 `nvidia-smi`, CUDA 11.4 `deviceQuery`/`bandwidthTest`, UVM, and standalone `nvidia_rs_kepler_drm.ko` DP/DVI KMS with hotplug and vblank page flips (all results labeled `[R]`, no VFIO run).
+
 ## GeForce RTX 4070 Ti SUPER (AD102, `10de:2689`, 16 GiB), Fedora 43 — [full report](FIELD-REPORT-rtx-4070-ti-super-ad102-fedora.md)
 
 Trial install next to RPM Fusion's 580.178.04 on kernel 7.2.11, with the two Fedora-specific steps it needed.
 NVIDIA Container Toolkit 1.20.1 on `nvidia_rs`: Docker with `--gpus`, the `nvidia` runtime and CDI devices, and
 rootless Podman, each with CUDA in the container. In a VFIO guest both drivers pass the CUDA smoke suite and
 `ga10x_core_parity.py`; the report lists the `nvidia-smi` differences and an idle, load and fan time series.
+
+## GeForce RTX 4090 (AD102, `10de:2684`, 24 GiB), Linux Mint 27, Cinnamon Wayland, `620.85.02` — [full report](FIELD-REPORT-rtx-4090-ad102-620-mint-wayland.md)
+
+On `748c4defeab7`, Stage 1 drove one DisplayPort monitor at 3840×2160 160 Hz. Stage 2 reached
+the Cinnamon session target with a black screen. HBR2 ×4 training failed at 3840×2160 60 Hz
+with `st=0xffff err=0x80000000` on the initial request and fallback.
+
+## 2× GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB, ReBAR), VFIO guest, Linux `7.3.8` (`620.85.02` Stage 2) — [full report](FIELD-REPORT-2x-rtx-5070-ti-gb203-vfio-620.md)
+
+Bare `v0.5.0` (`be3dcf1c`) single- and dual-GPU Stage 2 (`nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`,
+zero stock modules) on `620.85.02` GSP-RM and userspace. Passes `0xca7d`/`0xca7e` display init, Vulkan 1.4 3D depth
+drawing (`fnv1a=0x49850bc5`, bit-identical to stock), GLES 3.2 FBOs + `eglDupNativeFenceFDANDROID`, bidirectional
+cross-GPU `dma-buf` (`card0 ↔ card1`, passing where stock `620.85.02` fails `0x3003`), single-GPU headless `Hyprland`
++ `mpv` (Vulkan & GL) + Xwayland GL 4.6, dual-GPU headless `Hyprland`, NVENC/NVDEC, single-GPU `fbdev=1`, 10/10
+single-GPU `nvidia_rs_modeset`/`nvidia_rs_drm` reload endurance cycles (zero VRAM leak; `nvidia_rs.ko` stayed loaded
+between cycles), and paired dual-GPU `llama.cpp` CUDA P2P (`smollm2-135m` and `qwen2.5-7b` bit-exact greedy SHA-256 at
+parity with stock `620.85.02`, with direct PCIe P2P allreduce/store unlocked). Physical-monitor scanout and hotplug
+remain untested in VFIO.
 
 ## GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB), Nobara — [full report](FIELD-REPORT-gb203-5070ti.md)
 
@@ -211,6 +271,13 @@ corruption during several days of serving with that card at its 555 MHz
 boot floor. This was an observation on the tested board and setup, not a
 qualification of boosted clocks or a result for other V100 boards.
 
+## Tesla V100-PCIE-16GB, VFIO guest, kernel 6.12.121 — [full report](FIELD-REPORT-v100-pcie.md)
+
+PCIe form factor, not SXM2, on bare `master` `665d159fc`, single session. Seven SIGKILL stress runs of managed and device
+memory give 0 faults (no Xid, 0 wrong words). Two-card BAR assignment fails at a 39-bit guest physical width and passes at
+40 bits with exact peer-to-peer copies, one run each. On plain `master` without the fault-handling change, the
+`uvm_replayable_fault_test` suite fails with Xid 31 `mapped=0`.
+
 ## Tesla V100-SXM2-32GB, stock driver baseline (575.57.08), kernel 6.12.113 — [full report](FIELD-REPORT-v100-sxm2-stock-baseline.md)
 
 Stock driver only, for comparison with nvdriver. At idle with GPC 1290 MHz, stock runs XBAR / SYS / NVD at 1237 / 1207 / 1170 MHz with
@@ -218,6 +285,30 @@ Stock driver only, for comparison with nvdriver. At idle with GPC 1290 MHz, stoc
 four clocks together. Stock also preempts a compute kernel in the middle: 59 of 59 small kernels of a second process ran
 while all 640 blocks of a 3 s kernel were paused, with a median latency of 0.62 ms. The rail is the commanded value, not a
 sensor reading. One card, one session.
+
+## GeForce GTX 1080 Ti (GP102, `10de:1b06`), bare-metal openSUSE Tumbleweed, kernel 7.3.6-2-default ([full report](FIELD-REPORT-gtx-1080-ti-gp102-qwen4.md))
+
+One headless 11 GiB card ran Qwen4-35B-A3B with partial CPU offload on the
+`gp102-1080ti` development branch (`c2054d72`) and stock `580.178.04`.
+The report separates prompt processing from generation at two context settings
+and records the different memory clocks. It covers neither display nor current `master`.
+
+## Two GeForce GTX 1080 Ti cards (GP102, `10de:1b06`), bare-metal P8 memory clock ([full report](FIELD-REPORT-gtx-1080-ti-gp102-p8.md))
+
+On both cards, hwmon and `nvidia-smi` reported 1251 MHz on the base of #1820
+and 405 MHz on its head. Both builds reported P8. CUDA failed on both builds,
+so the test covers idle readback only.
+
+## Tesla P40 (GP102GL, `10de:1b38`), bare-metal openSUSE, kernel 7.3.6-2-default ([full report](FIELD-REPORT-tesla-p40-gp102-v368.md))
+
+One headless 24 GiB Tesla P40 ran Qwen4-35B-A3B (6/6 decode identical `token_ids_sha`, 3/3 prefill passphrase matches,
+69.90–81.53 tok/s decode and 880.27–917.48 tok/s prefill, within 0–1.6% of
+stock `580.178.04`) and NemoChonk-95B (37.71 vs. 37.40 tok/s) on the `v3.6.8`
+development test build. Empty-card idle settled at 15.77 W (vs. 10.7 W average
+on stock while a companion GPU kept the driver open; ~44 W when polled alone,
+with polling waking the unused card as the likely cause, not tested separately).
+Historical development-branch measurements;
+does not cover display or current `master`.
 
 ## GeForce GTX 1050 Mobile (GP107M, `10de:1c8d`) — [#1960](https://github.com/nvdriver/nvdriver/issues/1960)
 
@@ -412,6 +503,7 @@ Suite passes **`37/37`** with current CUDA 12 libraries; all digests equal a pai
 580.178.04 run on the same card (`total_mem` and `pageable_memory_access` differ). With Ubuntu's CUDA `12.0.1` libraries a second context failed every
 time after two `RM_MAP_MEMORY` `0x1f` maps outside the static 256 MiB BAR1 window (#1577).
 One later run on `master` `27e8a7b7` did not reproduce it, and `total_mem` was then 256 KiB below stock's.
+A 2026-12-29 bare-metal addendum observes `P8` in 49/49 samples over 12 minutes of KDE Plasma Wayland desktop idle on stock `620.85.02` (SM 375–540 MHz, 19.85–20.90 W); it is not an nvdriver run.
 
 ## RTX 500 Ada Generation Laptop GPU (AD107GLM, 4 GiB), VFIO guest on a laptop host, Ubuntu 24.04 kernel 6.8 (`580.196.07` GSP-RM) — [full report](FIELD-REPORT-rtx-500-ada-laptop-ad107-vfio.md)
 

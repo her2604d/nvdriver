@@ -6,8 +6,9 @@
 //! the passed `Io`. The caller holds runlist scheduling and owns the FECS/GPCCS re-bootstrap after
 //! this returns. Clock overrides, PMU firmware, voltage, golden context and PFIFO scheduling
 //! (`0x2630`) are untouched.
-use super::gp100_gr_init::{self, Topology};
-use super::gr_golden::{is_pri_error, Io, GENERIC, GR_CUR_CTX, MAX_POLLS, PMC_ENABLE, TIMEOUT};
+use super::bar0_poll::checked;
+use super::gp100_gr_init::{self, read, wait, Topology};
+use super::gr_golden::{Io, GENERIC, GR_CUR_CTX, PMC_ENABLE};
 use super::legacy_hal::fifo::{NV_PFIFO_PREEMPT_RUNLIST_BASE, NV_PFIFO_SCHED_DISABLE};
 use super::legacy_hal::pre_gsp_boot::{
     FALCON_DMACTL, FALCON_DMACTL_SCRUBBING, FECS_FALCON_BASE, GPCCS_FALCON_BASE,
@@ -33,7 +34,6 @@ const FB_FLUSH: u32 = 0x7_0000;
 const FB_FLUSH_BUSY: u32 = 0x3;
 /// Same 2 us settle as `gp100_secure_boot::graphics::cycle`.
 const PMC_SETTLE_US: u32 = 2;
-const POLL_DELAY_US: u32 = 1;
 /// Only runlist 0 is cleared here; `ResetInputs` has no runlist field.
 const RUNLIST: u32 = 0;
 
@@ -56,14 +56,6 @@ fn valid_gr_pmc_bit(bit: u32) -> bool {
     bit != 0 && bit.count_ones() == 1 && bit & (PFIFO_PMC_BIT | NV_PMC_ENABLE_PMU_BIT) == 0
 }
 
-fn read<I: Io>(io: &mut I, register: u32) -> Result<u32, NvStatus> {
-    let value = io.read32(register);
-    if is_pri_error(value) {
-        return Err(TIMEOUT);
-    }
-    Ok(value)
-}
-
 /// Cycles only `gr_pmc_bit` in `NV_PMC_ENABLE`: clear, confirm clear, settle, set, settle, then
 /// poll the bit back on.
 fn cycle_gr<I: Io>(io: &mut I, gr_pmc_bit: u32) -> Result<(), NvStatus> {
@@ -77,26 +69,20 @@ fn cycle_gr<I: Io>(io: &mut I, gr_pmc_bit: u32) -> Result<(), NvStatus> {
     io.write32(PMC_ENABLE, pmc | gr_pmc_bit);
     let _ = read(io, PMC_ENABLE)?;
     io.delay_us(PMC_SETTLE_US);
-    for _ in 0..MAX_POLLS {
-        if read(io, PMC_ENABLE)? & gr_pmc_bit != 0 {
-            return Ok(());
-        }
-        io.delay_us(POLL_DELAY_US);
-    }
-    Err(TIMEOUT)
+    wait(
+        io,
+        |io| checked(io.read32(PMC_ENABLE)),
+        |pmc| pmc & gr_pmc_bit != 0,
+    )
 }
 
 /// Waits for FECS and GPCCS IMEM/DMEM scrubbing (`DMACTL` bits 2:1) to finish.
 fn wait_scrub<I: Io>(io: &mut I) -> Result<(), NvStatus> {
-    for _ in 0..MAX_POLLS {
-        let fecs = read(io, FECS_DMACTL)?;
-        let gpccs = read(io, GPCCS_DMACTL)?;
-        if (fecs | gpccs) & FALCON_DMACTL_SCRUBBING == 0 {
-            return Ok(());
-        }
-        io.delay_us(POLL_DELAY_US);
-    }
-    Err(TIMEOUT)
+    wait(
+        io,
+        |io| Ok(checked(io.read32(FECS_DMACTL))? | checked(io.read32(GPCCS_DMACTL))?),
+        |either| either & FALCON_DMACTL_SCRUBBING == 0,
+    )
 }
 
 /// Post-init GR state cleanup: drop the stale `FECS_CURRENT_CTX` valid bit, acknowledge pending
@@ -123,13 +109,11 @@ fn clear_reset_state<I: Io>(io: &mut I, clear_engine_faults: bool) -> Result<(),
     }
 
     io.write32(FB_FLUSH, 1);
-    for _ in 0..MAX_POLLS {
-        if read(io, FB_FLUSH)? & FB_FLUSH_BUSY == 0 {
-            return Ok(());
-        }
-        io.delay_us(POLL_DELAY_US);
-    }
-    Err(TIMEOUT)
+    wait(
+        io,
+        |io| checked(io.read32(FB_FLUSH)),
+        |flush| flush & FB_FLUSH_BUSY == 0,
+    )
 }
 
 /// Resets GR, waits for the falcons to scrub, runs [`gp100_gr_init::init`] and clears the

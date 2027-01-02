@@ -138,10 +138,14 @@ static int validate(u32 abi, u32 dpy, bool format, bool bpc)
     }
     memcpy(buf + layout[abi].mode, &pclk, sizeof(pclk));
     memcpy(buf + layout[abi].mode + 12, timings, sizeof(timings));
+    memset(buf + layout[abi].reply, 0xa5, layout[abi].size - layout[abi].reply);
     file.abi = abi;
     asked = links = 0;
     rc = nv_rs_modeset_validate_mode(&file, &p);
     assert(!allocated && !kms.refs && !file.lock && !nv_rs_kms_lock);
+    if (rc == -EPERM)
+        for (u32 i = layout[abi].reply; i < layout[abi].size; i++)
+            assert(buf[i] == 0);
     return rc ? (int)rc : buf[layout[abi].reply];
 }
 
@@ -187,6 +191,18 @@ static void check_indexed_mode(u32 abi)
 int main(void)
 {
     struct nv_rs_kms_connector_info *ci = &file.dev.conns[1];
+
+    /* R580 VALIDATE_MODE requires 640 bytes; a 636-byte request publishes no reply. */
+    u8 short_580[640] = {0};
+    const u32 handles_580[] = {1, 1, 4};
+    const u32 reply_580 = layout[NV_RS_KMS_CLIENT_580].reply;
+    struct nv_rs_kms_ioctl_params short_params = {(uintptr_t)short_580, 636};
+    file.abi = NV_RS_KMS_CLIENT_580;
+    memcpy(short_580, handles_580, sizeof(handles_580));
+    memset(short_580 + reply_580, 0xa5, sizeof(short_580) - reply_580);
+    assert(nv_rs_modeset_validate_mode(&file, &short_params) == -EINVAL);
+    for (u32 i = reply_580; i < sizeof(short_580); i++)
+        assert(short_580[i] == 0xa5);
 
     ci->dpy_id = 4; ci->type = NV_RS_KMS_CONN_DP; ci->sor_index = 2;
     for (u32 abi = NV_RS_KMS_CLIENT_580; abi <= NV_RS_KMS_CLIENT_620; abi++) {

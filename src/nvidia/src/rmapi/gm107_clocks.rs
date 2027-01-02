@@ -1,6 +1,6 @@
 //! The clock table replies of a GM107 board in stock's form (version `0x20` of `0x2080a0a7`), made
 //! from the VBIOS tables. NVML takes another path for this version, so the controls here and the
-//! doubled domains of `0x20809064` change together (stock divergence SD-157).
+//! doubled domains of `0x20809064` and `0x20809001` change together (stock divergence SD-157).
 //!
 //! All words are those of stock 580.178.04 run offline [E]; those of `0x2080a0a7`, `0x20809064` and
 //! `0x2080a060` were also recorded on a Tesla M10 [O].
@@ -60,6 +60,22 @@ pub struct Gm107Clocks {
     pub step_count: u8,
     pub ranges: [StepRange; MAX_RANGES],
     pub steps: [ClockStep; MAX_STEPS],
+}
+
+/// The clock domains that a client can set: MCLK, GPC2CLK, XBAR2CLK, SYS2CLK, HUB2CLK and PWRCLK.
+const DOMAINS_PROGRAMMABLE: u32 = 0x9_d010;
+
+/// `0x20809001` (`_nv057541rm`): all clock domains for type 0, those that a client can set for type 1.
+/// The words are those of a Tesla M10 and a GTX 850M [O]; a board with a display has more bits.
+///
+/// libcuda looks here for the domains that `0x20809064` names. Without GPC2CLK in the mask it gives
+/// `CUDA_ERROR_NOT_FOUND` for the clock rate, and the CUDA runtime does not start.
+pub const fn clock_domains(kind: u32) -> u32 {
+    match kind {
+        0 => 0xd_d030,
+        1 => DOMAINS_PROGRAMMABLE,
+        _ => 0,
+    }
 }
 
 /// The bits of P8, P5 and P0 in stock's masks, and their slots in `0x2080a0a7`.
@@ -162,7 +178,7 @@ pub fn pstates_summary(clocks: &Gm107Clocks, params: &mut [u8]) -> NvStatus {
         .fold(0, |mask, i| mask | 0x200 << i);
     put(params, 4, pstates);
     put(params, 8, virtual_pstates);
-    put(params, 0x10, 0x9_d010);
+    put(params, 0x10, DOMAINS_PROGRAMMABLE);
     put(params, 0x18, 0x1010);
     st
 }

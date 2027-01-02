@@ -138,13 +138,14 @@ def guest_console_text(serial: str) -> str:
 def validate_desktop_serial(serial: str) -> list[str]:
     errors = []
     guest_text = guest_console_text(serial)
+    guest_lines = set(guest_text.splitlines())
     for marker in (
         "NV_RS_DESKTOP_VM_START",
         "NV_RS_DESKTOP_MODULES_LOADED",
         "NV_RS_DESKTOP_SMOKE_OK",
         "NV_RS_DESKTOP_CLEAN_UNLOAD",
     ):
-        if marker not in serial and marker not in guest_text:
+        if marker not in guest_lines:
             errors.append(f"missing marker: {marker}")
     for bad in (
         "BUG:", "Oops:", "WARNING: CPU:", "Kernel panic", "checksum is invalid",
@@ -349,8 +350,11 @@ shutdown_guest
         errors.append(f"guest timed out after {exc.timeout}s")
 
     log_path = ROOT / "reports" / "vm-desktop-drm-serial.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(out, encoding="utf-8")
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(out, encoding="utf-8")
+    except OSError as exc:
+        errors.append(f"cannot write serial log {log_path}: {exc}")
     errors.extend(validate_desktop_serial(out))
 
     smoke_json = read_smoke_result(out, errors, expected_heads=virtual_heads)
@@ -425,6 +429,11 @@ def read_smoke_result(
     if not isinstance(result, dict) or type(result.get("passed")) is not bool:
         errors.append("desktop smoke result must contain a boolean passed field")
         return None
+    checks = result.get("checks")
+    if result["passed"] and (
+        not isinstance(checks, dict) or checks.get("atomic_modeset_vblank") is not True
+    ):
+        errors.append("passing desktop smoke result requires checks.atomic_modeset_vblank=true")
     if expected_heads is not None:
         counts = result.get("counts")
         for resource in ("crtcs", "encoders", "connectors"):
