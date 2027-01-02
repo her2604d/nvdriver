@@ -61,12 +61,16 @@ def _make_fake_lib(root: Path) -> Path:
 def _init_git_repo(repo: Path) -> None:
     repo.mkdir(parents=True)
     env = collector._isolated_git_env(repo_root=repo)
-    subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=env, check=True)
-    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, env=env, check=True)
+
+    def run_git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, env=env, check=True, timeout=30)
+
+    run_git("init", "-q")
+    run_git("config", "user.name", "Test")
+    run_git("config", "user.email", "t@example.com")
     (repo / "README.md").write_text("ok\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=repo, env=env, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, env=env, check=True)
+    run_git("add", "README.md")
+    run_git("commit", "-q", "-m", "base")
 
 
 class FieldReportCollectorTests(unittest.TestCase):
@@ -99,6 +103,7 @@ class FieldReportCollectorTests(unittest.TestCase):
                     sys_root=sys_root,
                     firmware_root=fw_root,
                     etc_root=etc_root,
+                    usr_src_root=root / "absent",
                     policy_roots=[("etc", etc_root)],
                     lib_dirs=(lib_dir,),
                     which=lambda _name: None,
@@ -123,6 +128,42 @@ class FieldReportCollectorTests(unittest.TestCase):
             self.assertIn("CONFIG_MODVERSIONS=y", md)
             self.assertIn("580.178.04", md)
             self.assertIn("dirty", md)
+
+    def test_incomplete_preflight_keeps_report_and_marks_pci_unverified(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_root = _make_fake_sys(root)
+            (sys_root / "bus/pci/devices/0000:01:00.0/vendor").write_bytes(b"\xff")
+            (root / ".config").write_bytes(b"\xff")
+            with (
+                mock.patch.object(collector.preflight, "rust_fallback_available", return_value=False),
+                mock.patch.object(collector.preflight, "cargo_command_available", return_value=False),
+                mock.patch.object(collector, "collect_git_info", return_value={"status": "skipped"}),
+                mock.patch.object(collector, "collect_dkms_status", return_value={}),
+            ):
+                report = collector.collect_report(
+                    kernel_release="synthetic",
+                    kernel_output=root,
+                    sys_root=sys_root,
+                    etc_root=_make_fake_etc(root),
+                    firmware_root=root / "firmware",
+                    usr_src_root=root / "usr-src",
+                    lib_dirs=(),
+                    which=lambda _: None,
+                    hostname="synthetic-host",
+                )
+
+        decoded = json.loads(json.dumps(report))
+        pf = decoded["preflight"]
+        self.assertEqual(pf["kernel_build"]["config_states"][".config"], "invalid_encoding")
+        self.assertFalse(pf["pci"]["identification_complete"])
+        md = collector.format_markdown(decoded)
+        self.assertIn("Kernel configuration .config: invalid_encoding; unverified", md)
+        self.assertIn("nvidia_rs", md)
+        self.assertIn("PCI identification incomplete", md)
+        self.assertNotIn("- None detected", md)
+        pf["pci"]["identification_complete"] = True
+        self.assertIn("- None detected", collector.format_markdown(decoded))
 
     def test_redaction_preserves_pci_ids_and_bdfs_and_honors_opt_out(self) -> None:
         sample = (
@@ -162,9 +203,11 @@ class FieldReportCollectorTests(unittest.TestCase):
                 sys_root=sys_root,
                 firmware_root=root / "missing",
                 etc_root=etc_root,
+                usr_src_root=root / "absent",
                 policy_roots=[("etc", etc_root)],
                 lib_dirs=(),
                 hostname="mybox.lan",
+                which=lambda _name: None,
                 redact=True,
             )
             r_raw = collector.collect_report(
@@ -174,9 +217,11 @@ class FieldReportCollectorTests(unittest.TestCase):
                 sys_root=sys_root,
                 firmware_root=root / "missing",
                 etc_root=etc_root,
+                usr_src_root=root / "absent",
                 policy_roots=[("etc", etc_root)],
                 lib_dirs=(),
                 hostname="mybox.lan",
+                which=lambda _name: None,
                 redact=False,
             )
             self.assertEqual(r_red["loaded_modules"]["modules"]["nvidia_rs"]["parameters"]["note"], "host=<HOST>")
@@ -225,6 +270,17 @@ class FieldReportCollectorTests(unittest.TestCase):
             {"status": "permission_denied", "lines": []},
         )
 
+    def test_dmesg_timeout_discards_partial_bytes_from_json(self) -> None:
+        timeout = subprocess.TimeoutExpired(
+            ["dmesg"], 5.0, output=b"nvidia_rs: partial line \xff", stderr=b"partial error"
+        )
+        runner = mock.Mock(side_effect=timeout)
+
+        excerpt = collector.collect_dmesg_excerpt(run_cmd=runner)
+
+        self.assertEqual(json.loads(json.dumps(excerpt)), {"status": "timeout", "lines": []})
+        runner.assert_called_once()
+
     def test_never_opens_dev_nvidia(self) -> None:
         real_open = builtins.open
         real_path_open = Path.open
@@ -270,8 +326,10 @@ class FieldReportCollectorTests(unittest.TestCase):
                     sys_root=_make_fake_sys(root),
                     firmware_root=root / "missing",
                     etc_root=etc_root,
+                    usr_src_root=root / "absent",
                     policy_roots=[("etc", etc_root)],
                     lib_dirs=(_make_fake_lib(root),),
+                    which=lambda _name: None,
                 )
         self.assertFalse(any(p.startswith("/dev/nvidia") for p in opened))
         self.assertTrue(any(p.endswith("nvidia-rs.conf") for p in opened))
@@ -289,6 +347,7 @@ class FieldReportCollectorTests(unittest.TestCase):
             def isolated_collect_report(**kwargs):
                 kwargs.setdefault("sys_root", sys_root)
                 kwargs.setdefault("etc_root", etc_root)
+                kwargs.setdefault("usr_src_root", root / "absent")
                 kwargs.setdefault("firmware_root", fw_root)
                 kwargs.setdefault("policy_roots", [("etc", etc_root)])
                 kwargs.setdefault("lib_dirs", (lib_dir,))
@@ -518,9 +577,11 @@ class FieldReportCollectorTests(unittest.TestCase):
                 sys_root=sys_root,
                 firmware_root=root / "missing",
                 etc_root=etc_root,
+                usr_src_root=root / "absent",
                 policy_roots=[("etc", etc_root)],
                 lib_dirs=(home_lib,),
                 hostname="fedora",
+                which=lambda _name: None,
             )
         self.assertEqual(report["os"]["id"], "fedora")
         self.assertEqual(report["preflight"]["target_kernel"], "6.12.0.1-custom")
@@ -595,8 +656,10 @@ class FieldReportCollectorTests(unittest.TestCase):
                 sys_root=_make_fake_sys(root),
                 firmware_root=root / "missing",
                 etc_root=etc_root,
+                usr_src_root=root / "absent",
                 policy_roots=[("etc", etc_root)],
                 lib_dirs=(),
+                which=lambda _name: None,
                 include_dmesg=True,
                 run_cmd=fake_dmesg,
             )
@@ -614,6 +677,641 @@ class FieldReportCollectorTests(unittest.TestCase):
 
         report["loaded_modules"] = {"visibility": "visible", "modules": {}}
         self.assertIn("`nvidia_rs` not loaded", collector.format_markdown(report))
+
+    def test_report_distinguishes_missing_dmesg_from_permission_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            etc_root = _make_fake_etc(root)
+            sys_root = _make_fake_sys(root)
+            for error, status in (
+                (FileNotFoundError("missing"), "dmesg_missing"),
+                (PermissionError("denied"), "permission_denied"),
+            ):
+                with self.subTest(status=status):
+                    runner = mock.Mock(side_effect=[
+                        subprocess.CompletedProcess(["git"], 128, stdout="", stderr=""),
+                        error,
+                    ])
+                    report = collector.collect_report(
+                        repo_root=root / "absent",
+                        kernel_release="6.99.0-target",
+                        kernel_output=root / "absent",
+                        sys_root=sys_root,
+                        firmware_root=root / "absent",
+                        etc_root=etc_root,
+                        usr_src_root=root / "absent",
+                        policy_roots=[("etc", etc_root)],
+                        lib_dirs=(),
+                        which=lambda _name: None,
+                        hostname="synthetic",
+                        include_dmesg=True,
+                        run_cmd=runner,
+                    )
+
+                    self.assertEqual(report["dmesg"], {"status": status, "lines": []})
+                    self.assertEqual(report["preflight"]["target_kernel"], "6.99.0-target")
+                    self.assertEqual(report["dkms"]["status"], "not_installed")
+                    markdown = collector.format_markdown(report)
+                    self.assertIn(f"No matching lines (status: `{status}`)", markdown)
+                    self.assertIn("target `6.99.0-target`", markdown)
+                    self.assertEqual(
+                        [invocation.args[0][0] for invocation in runner.call_args_list],
+                        ["git", "dmesg"],
+                    )
+
+    def test_collect_dkms_status_and_source_trees(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            usr_src = root / "usr_src"
+            usr_src.mkdir()
+            (usr_src / "nvdriver-0.4.1").mkdir()
+            (usr_src / "nvdriver-0.4.0").mkdir()
+            (usr_src / "nvdriver-link").symlink_to(usr_src / "nvdriver-0.4.0")
+            (usr_src / "nvdriver-file").write_text("not-a-dir\n", encoding="utf-8")
+            (usr_src / "linux-headers-6.12").mkdir()
+            etc_root = root / "etc"
+            etc_root.mkdir()
+
+            # Missing dkms binary, but /usr/src/nvdriver-* dirs are still reported.
+            missing = collector.collect_dkms_status(
+                usr_src_root=usr_src,
+                etc_root=etc_root,
+                which=lambda _name: None,
+            )
+            self.assertEqual(missing["status"], "not_installed")
+            self.assertEqual(missing["entries"], [])
+            self.assertEqual(missing["source_trees"], ["nvdriver-0.4.0", "nvdriver-0.4.1"])
+            self.assertEqual(missing["usr_src_visibility"], "visible")
+            self.assertIsNone(missing["mixed_install_warning"])
+
+            # Empty dkms output.
+            empty = collector.collect_dkms_status(
+                usr_src_root=root / "absent",
+                etc_root=etc_root,
+                which=lambda _name: "/usr/sbin/dkms",
+                run_cmd=lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0, stdout="\n  \n", stderr=""),
+            )
+            self.assertEqual(empty["status"], "empty")
+            self.assertEqual(empty["usr_src_visibility"], "missing")
+            self.assertEqual(empty["source_trees"], [])
+
+            # Active entries with truncation and mixed install.sh systemd unit detection.
+            units_dir = etc_root / "systemd/system"
+            units_dir.mkdir(parents=True)
+            (units_dir / "nvdriver-devnodes.service").write_text("[Unit]\n", encoding="utf-8")
+            seen_kwargs: dict[str, Any] = {}
+
+            def fake_dkms(cmd, **kwargs):
+                seen_kwargs["cmd"] = cmd
+                seen_kwargs.update(kwargs)
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="nvdriver/0.4.0, 6.12.0-myhost, x86_64: installed\n"
+                           "nvdriver/0.4.1, 6.12.0-bob, x86_64: built\n",
+                    stderr="",
+                )
+
+            active = collector.collect_dkms_status(
+                usr_src_root=usr_src,
+                etc_root=etc_root,
+                which=lambda _name: "/usr/sbin/dkms",
+                run_cmd=fake_dkms,
+                max_entries=1,
+            )
+            self.assertEqual(seen_kwargs["cmd"], ["/usr/sbin/dkms", "status", "-m", "nvdriver"])
+            self.assertEqual(seen_kwargs["env"]["LC_ALL"], "C")
+            self.assertEqual(seen_kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(seen_kwargs["errors"], "replace")
+            self.assertEqual(seen_kwargs["timeout"], 5.0)
+            self.assertEqual(active["status"], "ok")
+            self.assertEqual(len(active["entries"]), 1)
+            self.assertTrue(active["truncated"])
+            self.assertEqual(active["install_sh_units"], ["nvdriver-devnodes.service"])
+            self.assertIsNotNone(active["mixed_install_warning"])
+
+            # Non-zero, timeout, and OSError paths fail closed with clear statuses.
+            for side_effect, expected_status in (
+                (subprocess.CompletedProcess(["dkms"], 1, stdout="", stderr="boom"), "error"),
+                (subprocess.TimeoutExpired(["dkms"], 5.0), "timeout"),
+                (PermissionError("denied"), "permission_denied"),
+                (FileNotFoundError("gone"), "not_installed"),
+                (OSError("io"), "unavailable"),
+            ):
+                with self.subTest(expected=expected_status):
+                    if isinstance(side_effect, Exception):
+                        def runner(_cmd, _err=side_effect, **_k):
+                            raise _err
+                    else:
+                        def runner(_cmd, _res=side_effect, **_k):
+                            return _res
+                    res = collector.collect_dkms_status(
+                        usr_src_root=root / "absent",
+                        etc_root=etc_root,
+                        which=lambda _name: "/usr/sbin/dkms",
+                        run_cmd=runner,
+                    )
+                    self.assertEqual(res["status"], expected_status)
+                    self.assertEqual(res["entries"], [])
+
+            # Unreadable /usr/src reports inaccessible.
+            with mock.patch.object(
+                collector.preflight, "directory_entries", return_value=([], "inaccessible")
+            ):
+                inacc = collector.collect_dkms_status(
+                    usr_src_root=usr_src,
+                    etc_root=etc_root,
+                    which=lambda _name: None,
+                )
+            self.assertEqual(inacc["usr_src_visibility"], "inaccessible")
+            self.assertEqual(inacc["source_trees"], [])
+
+            # Per-entry lstat failures on /usr/src must degrade usr_src_visibility instead of
+            # reporting "visible" (e.g., directory readable without +x search permission).
+            class _FakeEntry:
+                def __init__(self, name: str, result: Any) -> None:
+                    self.name = name
+                    self._result = result
+
+                def lstat(self) -> os.stat_result:
+                    if isinstance(self._result, BaseException):
+                        raise self._result
+                    return self._result
+
+            dir_stat = (usr_src / "nvdriver-0.4.0").lstat()
+            for label, fake_entries, expected_trees, expected_vis in (
+                (
+                    "all_perm_denied",
+                    [_FakeEntry("nvdriver-0.4.0", PermissionError("denied"))],
+                    [],
+                    "inaccessible",
+                ),
+                (
+                    "partial_perm_denied",
+                    [
+                        _FakeEntry("nvdriver-0.4.0", dir_stat),
+                        _FakeEntry("nvdriver-0.4.1", PermissionError("denied")),
+                    ],
+                    ["nvdriver-0.4.0"],
+                    "inaccessible",
+                ),
+                (
+                    "io_error",
+                    [_FakeEntry("nvdriver-0.4.0", OSError("io"))],
+                    [],
+                    "unavailable",
+                ),
+                (
+                    "missing_race",
+                    [_FakeEntry("nvdriver-0.4.0", FileNotFoundError("gone"))],
+                    [],
+                    "visible",
+                ),
+            ):
+                with self.subTest(usr_src_case=label), mock.patch.object(
+                    collector.preflight, "directory_entries", return_value=(fake_entries, "visible")
+                ):
+                    res = collector.collect_dkms_status(
+                        usr_src_root=usr_src,
+                        etc_root=etc_root,
+                        which=lambda _name: None,
+                    )
+                    self.assertEqual(res["source_trees"], expected_trees)
+                    self.assertEqual(res["usr_src_visibility"], expected_vis)
+
+            # Non-unit entries (directory, FIFO, empty mask file, symlinks incl. /dev/null)
+            # must NOT trigger install_sh_units detection or mixed_install_warning.
+            real_target = root / "real_unit.service"
+            real_target.write_text("[Unit]\n", encoding="utf-8")
+            for kind in ("dir", "fifo", "empty", "dangling", "dev_null", "symlink_to_file"):
+                with self.subTest(unit_kind=kind), tempfile.TemporaryDirectory() as utd:
+                    u_etc = Path(utd) / "etc"
+                    u_dir = u_etc / "systemd/system"
+                    u_dir.mkdir(parents=True)
+                    marker = u_dir / "nvdriver-devnodes.service"
+                    if kind == "dir":
+                        marker.mkdir()
+                    elif kind == "fifo":
+                        os.mkfifo(marker)
+                    elif kind == "empty":
+                        marker.write_text("", encoding="utf-8")
+                    elif kind == "dangling":
+                        marker.symlink_to(Path(utd) / "missing")
+                    elif kind == "dev_null":
+                        marker.symlink_to("/dev/null")
+                    elif kind == "symlink_to_file":
+                        marker.symlink_to(real_target)
+                    non_unit_res = collector.collect_dkms_status(
+                        usr_src_root=root / "absent",
+                        etc_root=u_etc,
+                        which=lambda _name: "/usr/sbin/dkms",
+                        run_cmd=fake_dkms,
+                    )
+                    self.assertEqual(non_unit_res["install_sh_units"], [])
+                    self.assertEqual(non_unit_res["install_sh_units_visibility"], "missing")
+                    self.assertIsNone(non_unit_res["mixed_install_warning"])
+
+            # PermissionError on systemd/system lstat must NOT emit false-positive units or warning,
+            # and records install_sh_units_visibility == "inaccessible".
+            with mock.patch.object(Path, "lstat", side_effect=PermissionError("denied")):
+                unsearchable = collector.collect_dkms_status(
+                    usr_src_root=root / "absent",
+                    etc_root=etc_root,
+                    which=lambda _name: "/usr/sbin/dkms",
+                    run_cmd=fake_dkms,
+                )
+            self.assertEqual(unsearchable["install_sh_units"], [])
+            self.assertEqual(unsearchable["install_sh_units_visibility"], "inaccessible")
+            self.assertIsNone(unsearchable["mixed_install_warning"])
+
+            # Standard sbin fallback finds executable dkms when PATH lookup returns None.
+            fake_sbin = root / "sbin/dkms"
+            fake_sbin.parent.mkdir()
+            fake_sbin.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_sbin.chmod(0o755)
+            sbin_res = collector.collect_dkms_status(
+                usr_src_root=root / "absent",
+                etc_root=etc_root,
+                which=lambda _name: None,
+                dkms_sbin_candidates=(fake_sbin,),
+                run_cmd=fake_dkms,
+            )
+            self.assertEqual(sbin_res["status"], "ok")
+            self.assertEqual(seen_kwargs["cmd"], [str(fake_sbin), "status", "-m", "nvdriver"])
+
+            # PermissionError on first sbin candidate falls through cleanly to next candidate.
+            denied_sbin = root / "denied/dkms"
+            missing_sbin = root / "missing/dkms"
+            not_dir_sbin = root / "not_dir/dkms"
+            io_err_sbin = root / "io_err/dkms"
+            real_stat = Path.stat
+
+            def flaky_stat(self_path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+                if self_path == denied_sbin:
+                    raise PermissionError("denied")
+                if self_path == missing_sbin:
+                    raise FileNotFoundError("missing")
+                if self_path == not_dir_sbin:
+                    raise NotADirectoryError("not a directory")
+                if self_path == io_err_sbin:
+                    raise OSError("io")
+                return real_stat(self_path, *args, **kwargs)
+
+            with mock.patch.object(Path, "stat", flaky_stat):
+                sbin_fallback = collector.collect_dkms_status(
+                    usr_src_root=root / "absent",
+                    etc_root=etc_root,
+                    which=lambda _name: None,
+                    dkms_sbin_candidates=(denied_sbin, fake_sbin),
+                    run_cmd=fake_dkms,
+                )
+            self.assertEqual(sbin_fallback["status"], "ok")
+            self.assertEqual(seen_kwargs["cmd"], [str(fake_sbin), "status", "-m", "nvdriver"])
+
+            # All fallback candidates raising PermissionError reports permission_denied.
+            with mock.patch.object(Path, "stat", flaky_stat):
+                all_denied = collector.collect_dkms_status(
+                    usr_src_root=root / "absent",
+                    etc_root=etc_root,
+                    which=lambda _name: None,
+                    dkms_sbin_candidates=(denied_sbin,),
+                    run_cmd=fake_dkms,
+                )
+            self.assertEqual(all_denied["status"], "permission_denied")
+
+            # Missing/NotADirectoryError fallback candidates remain not_installed.
+            with mock.patch.object(Path, "stat", flaky_stat):
+                absent_res = collector.collect_dkms_status(
+                    usr_src_root=root / "absent",
+                    etc_root=etc_root,
+                    which=lambda _name: None,
+                    dkms_sbin_candidates=(missing_sbin, not_dir_sbin),
+                    run_cmd=fake_dkms,
+                )
+            self.assertEqual(absent_res["status"], "not_installed")
+
+            # Existing non-executable fallback candidate with no executable match reports permission_denied.
+            non_exec_sbin = root / "non_exec/dkms"
+            non_exec_sbin.parent.mkdir()
+            non_exec_sbin.write_text("#!/bin/sh\n", encoding="utf-8")
+            non_exec_sbin.chmod(0o644)
+            non_exec_res = collector.collect_dkms_status(
+                usr_src_root=root / "absent",
+                etc_root=etc_root,
+                which=lambda _name: None,
+                dkms_sbin_candidates=(non_exec_sbin,),
+                run_cmd=fake_dkms,
+            )
+            self.assertEqual(non_exec_res["status"], "permission_denied")
+
+            # Non-permission OSError on fallback candidate reports unavailable.
+            with mock.patch.object(Path, "stat", flaky_stat):
+                io_err_res = collector.collect_dkms_status(
+                    usr_src_root=root / "absent",
+                    etc_root=etc_root,
+                    which=lambda _name: None,
+                    dkms_sbin_candidates=(io_err_sbin,),
+                    run_cmd=fake_dkms,
+                )
+            self.assertEqual(io_err_res["status"], "unavailable")
+
+            # Directory matching a fallback candidate path is skipped.
+            dir_sbin = root / "dir_sbin/dkms"
+            dir_sbin.mkdir(parents=True)
+            dir_res = collector.collect_dkms_status(
+                usr_src_root=root / "absent",
+                etc_root=etc_root,
+                which=lambda _name: None,
+                dkms_sbin_candidates=(dir_sbin,),
+                run_cmd=fake_dkms,
+            )
+            self.assertEqual(dir_res["status"], "not_installed")
+
+            # max_entries=0 still flags mixed_install_warning and truncation notices for both lists.
+            zero_cap = collector.collect_dkms_status(
+                usr_src_root=usr_src,
+                etc_root=etc_root,
+                which=lambda _name: "/usr/sbin/dkms",
+                run_cmd=fake_dkms,
+                max_entries=0,
+            )
+            self.assertEqual(zero_cap["status"], "ok")
+            self.assertEqual(zero_cap["entries"], [])
+            self.assertTrue(zero_cap["truncated"])
+            self.assertEqual(zero_cap["source_trees"], [])
+            self.assertTrue(zero_cap["source_trees_truncated"])
+            self.assertIsNotNone(zero_cap["mixed_install_warning"])
+
+            # source_trees-only (dkms missing) still flags mixed_install_warning.
+            src_only = collector.collect_dkms_status(
+                usr_src_root=usr_src,
+                etc_root=etc_root,
+                which=lambda _name: None,
+            )
+            self.assertEqual(src_only["status"], "not_installed")
+            self.assertEqual(src_only["install_sh_units_visibility"], "visible")
+            self.assertIsNotNone(src_only["mixed_install_warning"])
+
+            # source_trees-only with max_entries=0 still flags mixed_install_warning and truncation.
+            src_only_zero = collector.collect_dkms_status(
+                usr_src_root=usr_src,
+                etc_root=etc_root,
+                which=lambda _name: None,
+                max_entries=0,
+            )
+            self.assertEqual(src_only_zero["status"], "not_installed")
+            self.assertEqual(src_only_zero["source_trees"], [])
+            self.assertTrue(src_only_zero["source_trees_truncated"])
+            self.assertEqual(src_only_zero["install_sh_units"], ["nvdriver-devnodes.service"])
+            self.assertIsNotNone(src_only_zero["mixed_install_warning"])
+
+            # Diagnostic-only exit-0 stdout must NOT set status="ok" or trigger mixed_install_warning.
+            diag_only = collector.collect_dkms_status(
+                usr_src_root=root / "absent",
+                etc_root=etc_root,
+                which=lambda _name: "/usr/sbin/dkms",
+                run_cmd=lambda cmd, **_k: subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "Warning: deprecated config\n"
+                        "nvdriver: not found\n"
+                        "nvdriver, something went wrong: permission denied\n"
+                        "nvdriver-other/0.1.0: installed\n"
+                    ),
+                    stderr="",
+                ),
+            )
+            self.assertEqual(diag_only["status"], "empty")
+            self.assertEqual(diag_only["entries"], [])
+            self.assertFalse(diag_only["truncated"])
+            self.assertIsNone(diag_only["mixed_install_warning"])
+
+            # Valid DKMS 2.x and 3.x added-only records are retained while warning lines are ignored.
+            for label, stdout, expected_entry in (
+                (
+                    "dkms_2x",
+                    "Warning: note\nnvdriver, 0.4.0, 6.12.0, x86_64: installed\n",
+                    "nvdriver, 0.4.0, 6.12.0, x86_64: installed",
+                ),
+                (
+                    "dkms_3x_added",
+                    "nvdriver/0.4.0: added\n",
+                    "nvdriver/0.4.0: added",
+                ),
+            ):
+                with self.subTest(dkms_format=label):
+                    parsed = collector.collect_dkms_status(
+                        usr_src_root=root / "absent",
+                        etc_root=etc_root,
+                        which=lambda _name: "/usr/sbin/dkms",
+                        run_cmd=lambda cmd, _out=stdout, **_k: subprocess.CompletedProcess(
+                            cmd, 0, stdout=_out, stderr=""
+                        ),
+                    )
+                    self.assertEqual(parsed["status"], "ok")
+                    self.assertEqual(parsed["entries"], [expected_entry])
+                    self.assertIsNotNone(parsed["mixed_install_warning"])
+
+    def test_collect_report_preserves_other_results_after_dkms_timeout(self) -> None:
+        dkms_cmd = ["/synthetic/dkms", "status", "-m", "nvdriver"]
+        log_line = "nvidia_rs: synthetic probe complete"
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "git":
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="")
+            if cmd == dkms_cmd:
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            self.assertEqual(cmd, ["dmesg", "--notime"])
+            return subprocess.CompletedProcess(cmd, 0, stdout=log_line + "\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            missing = root / "missing"
+            etc_root = _make_fake_etc(root)
+            report = collector.collect_report(
+                repo_root=missing,
+                kernel_release="6.12.0-test",
+                kernel_output=missing,
+                sys_root=_make_fake_sys(root),
+                firmware_root=missing,
+                etc_root=etc_root,
+                usr_src_root=missing,
+                policy_roots=[("etc", etc_root)],
+                lib_dirs=(),
+                which=lambda name: dkms_cmd[0] if name == "dkms" else None,
+                include_dmesg=True,
+                redact=False,
+                hostname="synthetic-host",
+                run_cmd=fake_run,
+            )
+
+        self.assertEqual(report["dkms"]["status"], "timeout")
+        self.assertEqual(report["os"]["id"], "fedora")
+        self.assertEqual(report["dmesg"], {"status": "ok", "lines": [log_line]})
+        markdown = collector.format_markdown(report)
+        self.assertIn("`dkms`: status `timeout`", markdown)
+        self.assertIn(log_line, markdown)
+
+    def test_dkms_redaction_and_markdown_rendering(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            usr_src = root / "usr_src"
+            usr_src.mkdir()
+            (usr_src / "nvdriver-0.4.0-visible").mkdir()
+            etc_root = _make_fake_etc(root)
+            units_dir = etc_root / "systemd/system"
+            units_dir.mkdir(parents=True)
+            (units_dir / "nvdriver-tune.service").write_text("[Unit]\n", encoding="utf-8")
+
+            report = collector.collect_report(
+                repo_root=root / "missing",
+                kernel_release="6.12.0-test",
+                kernel_output=root / "missing",
+                sys_root=_make_fake_sys(root),
+                firmware_root=root / "missing",
+                etc_root=etc_root,
+                usr_src_root=usr_src,
+                policy_roots=[("etc", etc_root)],
+                lib_dirs=(),
+                which=lambda name: "/usr/sbin/dkms" if name == "dkms" else None,
+                hostname="visible",
+                run_cmd=lambda cmd, **_k: subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="nvdriver/0.4.0, 6.12.0-visible-alice, x86_64: ```installed``` 10.0.0.5\n",
+                    stderr="",
+                ),
+            )
+
+        dkms = report["dkms"]
+        self.assertEqual(dkms["usr_src_visibility"], "visible")
+        self.assertEqual(dkms["status"], "ok")
+        self.assertNotIn("10.0.0.5", dkms["entries"][0])
+        self.assertIn("<IP>", dkms["entries"][0])
+        self.assertIn("<HOST>", dkms["entries"][0])
+
+        md = collector.format_markdown(report)
+        self.assertIn("### DKMS status", md)
+        self.assertIn("````text\nnvdriver/0.4.0,", md)
+        self.assertEqual(dkms["source_trees"], ["nvdriver-0.4.0-<HOST>"])
+        self.assertIn("`/usr/src`: `nvdriver-0.4.0-<HOST>`", md)
+        self.assertIn("**Warning:** DKMS artifacts and install.sh systemd units are both present", md)
+        self.assertNotIn("`install.sh` units: visibility", md)
+
+        # Colliding short hostnames must not corrupt static DKMS structured fields.
+        for colliding in ("dkms", "nvdriver", "tune", "ok"):
+            with self.subTest(hostname=colliding):
+                red = collector._redact_obj({"dkms": {
+                    "status": "ok",
+                    "entries": [],
+                    "truncated": True,
+                    "source_trees": [],
+                    "usr_src_visibility": "visible",
+                    "source_trees_truncated": True,
+                    "install_sh_units": ["nvdriver-tune.service"],
+                    "install_sh_units_visibility": "visible",
+                    "mixed_install_warning": (
+                        "DKMS artifacts and install.sh systemd units are both present; "
+                        "check for a mixed DKMS and install.sh install."
+                    ),
+                }}, hostname=colliding, users=())
+                self.assertEqual(red["dkms"]["status"], "ok")
+                self.assertEqual(red["dkms"]["install_sh_units"], ["nvdriver-tune.service"])
+                self.assertEqual(red["dkms"]["install_sh_units_visibility"], "visible")
+                self.assertEqual(
+                    red["dkms"]["mixed_install_warning"],
+                    "DKMS artifacts and install.sh systemd units are both present; "
+                    "check for a mixed DKMS and install.sh install.",
+                )
+
+        # Remaining Markdown branches: empty, truncated with empty entries, backticked/newline source_trees.
+        report["dkms"] = {
+            "status": "empty",
+            "entries": [],
+            "truncated": False,
+            "source_trees": ["nvdriver-0.4.0`weird\n## injected"],
+            "source_trees_truncated": True,
+            "usr_src_visibility": "visible",
+            "install_sh_units": [],
+            "install_sh_units_visibility": "missing",
+            "mixed_install_warning": None,
+        }
+        md_empty = collector.format_markdown(report)
+        self.assertIn("`dkms`: no `nvdriver` entries registered", md_empty)
+        self.assertIn("``nvdriver-0.4.0`weird ## injected`` _(truncated)_", md_empty)
+        self.assertNotIn("`install.sh` units: visibility", md_empty)
+
+        report["dkms"] = {
+            "status": "permission_denied",
+            "entries": [],
+            "truncated": False,
+            "source_trees": [],
+            "source_trees_truncated": False,
+            "usr_src_visibility": "visible",
+            "install_sh_units": [],
+            "install_sh_units_visibility": "inaccessible",
+            "mixed_install_warning": None,
+        }
+        md_perm = collector.format_markdown(report)
+        self.assertIn("- `dkms`: status `permission_denied`", md_perm)
+        self.assertIn("- `install.sh` units: visibility `inaccessible`", md_perm)
+
+        report["dkms"] = {
+            "status": "ok",
+            "entries": [],
+            "truncated": True,
+            "source_trees": [],
+            "source_trees_truncated": True,
+            "usr_src_visibility": "visible",
+            "install_sh_units": [],
+            "install_sh_units_visibility": "missing",
+            "mixed_install_warning": None,
+        }
+        md_trunc = collector.format_markdown(report)
+        self.assertIn("- _(output truncated)_", md_trunc)
+        self.assertIn("- `/usr/src`: _(truncated)_", md_trunc)
+
+        report["dkms"] = {
+            "status": "not_installed",
+            "entries": [],
+            "truncated": False,
+            "source_trees": [],
+            "usr_src_visibility": "inaccessible",
+            "install_sh_units": [],
+            "mixed_install_warning": None,
+        }
+        md_none = collector.format_markdown(report)
+        self.assertIn("`dkms`: not installed", md_none)
+        self.assertIn("`/usr/src`: visibility `inaccessible`", md_none)
+
+        report["dkms"] = {
+            "status": "not_installed",
+            "entries": [],
+            "truncated": False,
+            "source_trees": ["nvdriver-0.4.0"],
+            "source_trees_truncated": False,
+            "usr_src_visibility": "inaccessible",
+            "install_sh_units": [],
+            "install_sh_units_visibility": "missing",
+            "mixed_install_warning": None,
+        }
+        md_partial = collector.format_markdown(report)
+        self.assertIn("- `/usr/src`: `nvdriver-0.4.0` _(visibility `inaccessible`)_", md_partial)
+
+        report["dkms"] = {
+            "status": "not_installed",
+            "entries": [],
+            "truncated": False,
+            "source_trees": [],
+            "source_trees_truncated": True,
+            "usr_src_visibility": "unavailable",
+            "install_sh_units": [],
+            "install_sh_units_visibility": "missing",
+            "mixed_install_warning": None,
+        }
+        md_trunc_vis = collector.format_markdown(report)
+        self.assertIn("- `/usr/src`: _(truncated)_ _(visibility `unavailable`)_", md_trunc_vis)
 
 
 if __name__ == "__main__":

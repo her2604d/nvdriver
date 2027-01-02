@@ -102,13 +102,21 @@ def product_names(matrix_path: Path = PRODUCT_MATRIX) -> dict[int, str]:
 def parse_smi_csv(text: str) -> dict[str, dict[str, str]]:
     """Parse `nvidia-smi --query-gpu=... --format=csv,noheader --nounits` output by BDF."""
     by_bdf: dict[str, dict[str, str]] = {}
+    uuid_bdfs: dict[str, str] = {}
     reader = csv.reader(io.StringIO(text))
     for row in reader:
         if len(row) != len(SMI_QUERY_FIELDS):
             continue
-        rec = {k: v.strip() for k, v in zip(SMI_QUERY_FIELDS, row)}
+        rec = {k: v.strip() for k, v in zip(SMI_QUERY_FIELDS, row, strict=True)}
         bdf = normalize_bdf(rec["pci.bus_id"])
         if bdf is not None:
+            if bdf in by_bdf:
+                raise ValueError(f"duplicate PCI BDF {bdf}")
+            uuid = rec["uuid"].lower()
+            if uuid.startswith("gpu-"):
+                if uuid in uuid_bdfs:
+                    raise ValueError(f"duplicate GPU UUID {rec['uuid']} at {uuid_bdfs[uuid]} and {bdf}")
+                uuid_bdfs[uuid] = bdf
             by_bdf[bdf] = rec
     return by_bdf
 
@@ -231,7 +239,7 @@ def gpu_entry(bdf: str, sys_root: Path, proc_root: Path,
     if lspci:
         try:
             result = subprocess.run(
-                ["lspci", "-vvnnD", "-s", bdf], capture_output=True, text=True, timeout=15
+                ["lspci", "-vvnnD", "-s", bdf], capture_output=True, text=True, check=False, timeout=15
             )
             if result.returncode == 0:
                 entry["lspci"] = result.stdout
@@ -279,11 +287,13 @@ def collect(sys_root: Path = Path("/sys"), proc_root: Path = Path("/proc"),
                     "--format=csv,noheader,nounits"]
         smi["command"] = " ".join(command)
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+            result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=15)
             smi["returncode"] = result.returncode
             smi["stderr"] = result.stderr.strip()[:2000] or None
             if result.returncode == 0:
                 smi["by_bdf"] = parse_smi_csv(result.stdout)
+        except ValueError as exc:
+            smi["parse_error"] = str(exc)
         except (OSError, subprocess.SubprocessError) as exc:
             smi["stderr"] = f"{type(exc).__name__}: {exc}"
         report["smi"] = smi
@@ -298,6 +308,8 @@ def smi_failure(report: dict) -> str | None:
     smi = report.get("smi")
     if not smi:
         return None
+    if smi.get("parse_error"):
+        return f"nvidia-smi inventory is ambiguous: {smi['parse_error']}"[:2000]
     rc = smi.get("returncode")
     err = smi.get("stderr")
     if rc == 0:

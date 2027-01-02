@@ -211,11 +211,10 @@ pub fn class_kind(class: u32) -> Option<ClassKind> {
     Some(match class {
         0x906f | 0xa06f | 0xa16f | 0xb06f | 0xc06f | 0xc36f | 0xc46f | 0xc56f | 0xc86f | 0xc96f
         | 0xca6f => ClassKind::Host,
-        0xb0b5 | 0xc0b5 | 0xc1b5 | 0xc3b5 | 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5 => {
-            ClassKind::CopyEngine
-        }
-        0xb0c0 | 0xb1c0 | 0xc0c0 | 0xc1c0 | 0xc3c0 | 0xc4c0 | 0xc5c0 | 0xc6c0 | 0xc7c0 | 0xc9c0
-        | 0xcbc0 | 0xcdc0 | 0xcec0 => ClassKind::Compute,
+        0xa0b5 | 0xb0b5 | 0xc0b5 | 0xc1b5 | 0xc3b5 | 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5
+        | 0xcab5 => ClassKind::CopyEngine,
+        0xa0c0 | 0xb0c0 | 0xb1c0 | 0xc0c0 | 0xc1c0 | 0xc3c0 | 0xc4c0 | 0xc5c0 | 0xc6c0 | 0xc7c0
+        | 0xc9c0 | 0xcbc0 | 0xcdc0 | 0xcec0 => ClassKind::Compute,
         0xb069 | 0xc369 => ClassKind::FaultBuffer,
         0xc365 => ClassKind::AccessCounterBuffer,
         0x95a1 | 0xcba2 => ClassKind::Sec2,
@@ -395,13 +394,13 @@ impl GpuInfo {
         self.0[offset] = value;
     }
     fn put32(&mut self, offset: usize, value: u32) {
-        self.0[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        crate::le::idx::put_u32(&mut self.0, offset, value);
     }
     fn put64(&mut self, offset: usize, value: u64) {
-        self.0[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        crate::le::idx::put_u64(&mut self.0, offset, value);
     }
     pub fn get32(&self, offset: usize) -> u32 {
-        u32::from_le_bytes(self.0[offset..offset + 4].try_into().unwrap())
+        crate::le::idx::u32(&self.0, offset)
     }
 }
 
@@ -430,7 +429,7 @@ impl Default for Scratch {
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(bytes, offset)
 }
 
 /// UVM link types (`UVM_LINK_TYPE_*`).
@@ -490,8 +489,7 @@ struct Link {
 /// +0 or in the 64-bit word at +0x10, convertLinkMasksToBitVector `_nv021659rm`),
 /// connected (+0x38) and not looped back (+0x39).
 fn usable_links(status: &[u8; NVLINK_STATUS_SIZE]) -> impl Iterator<Item = Link> + '_ {
-    let enabled =
-        u64::from(word(status, 0)) | u64::from_le_bytes(status[0x10..0x18].try_into().unwrap());
+    let enabled = u64::from(word(status, 0)) | crate::le::idx::u64(status, 0x10);
     (0..64usize).filter_map(move |index| {
         let entry = &status[0x20 + 0xd0 * index..0x20 + 0xd0 * (index + 1)];
         if enabled >> index & 1 == 0 || entry[0x38] == 0 || entry[0x39] != 0 {
@@ -500,7 +498,7 @@ fn usable_links(status: &[u8; NVLINK_STATUS_SIZE]) -> impl Iterator<Item = Link>
         Some(Link {
             version: u32::from(entry[0xf]),
             rate: word(entry, 0x24),
-            remote: u64::from_le_bytes(entry[0x78..0x80].try_into().unwrap()),
+            remote: crate::le::idx::u64(entry, 0x78),
         })
     })
 }
@@ -543,10 +541,10 @@ fn nvlink_status(
     subdevice: u32,
     buffer: &mut [u8; NVLINK_STATUS_SIZE],
 ) -> Result<NvStatus, Unavailable> {
-    buffer.fill(0);
+    crate::le::idx::zero(buffer);
     let result = api.control(client, subdevice, 0x2080_3002, buffer)?;
     if result == status::NOT_SUPPORTED {
-        buffer.fill(0);
+        crate::le::idx::zero(buffer);
         return Ok(status::OK);
     }
     Ok(result)
@@ -563,9 +561,9 @@ fn info_entry(
     block: &mut [u8],
     index: u32,
 ) -> Result<(NvStatus, u32), Unavailable> {
-    block.fill(0);
-    block[0..4].copy_from_slice(&1u32.to_le_bytes());
-    block[4..8].copy_from_slice(&index.to_le_bytes());
+    crate::le::idx::zero(block);
+    crate::le::idx::put_u32(block, 0, 1);
+    crate::le::idx::put_u32(block, 4, index);
     let result = api.control(client, subdevice, command, block)?;
     Ok((result, word(block, 8)))
 }
@@ -601,13 +599,13 @@ pub fn get_gpu_info(
     // NV0000_CTRL_CMD_GPU_GET_UUID_INFO: binary format (2) at +0x100, device instance at
     // +0x108, subdevice instance at +0x10c.
     let mut uuid_info = [0u8; 0x110];
-    uuid_info[..16].copy_from_slice(uuid);
+    crate::le::idx::copy(&mut uuid_info[..16], uuid);
     uuid_info[0x100] = 2;
     let mut result = api.control(client, client, 0x274, &mut uuid_info)?;
     if result == status::OK {
         let mut device = DEVICE;
         let mut device_params = [0u8; 0x38];
-        device_params[..4].copy_from_slice(&uuid_info[0x108..0x10c]);
+        crate::le::idx::copy(&mut device_params[..4], &uuid_info[0x108..0x10c]);
         result = api.alloc(
             client,
             client,
@@ -618,7 +616,7 @@ pub fn get_gpu_info(
         if result == status::OK {
             let mut subdevice = SUBDEVICE;
             let mut subdevice_params = [0u8; 4];
-            subdevice_params.copy_from_slice(&uuid_info[0x10c..0x110]);
+            crate::le::idx::copy(&mut subdevice_params, &uuid_info[0x10c..0x110]);
             result = api.alloc(
                 client,
                 DEVICE,
@@ -656,14 +654,14 @@ fn gpu_info_body(
     out: &mut GpuInfo,
     scratch: &mut Scratch,
 ) -> Result<NvStatus, Unavailable> {
-    out.0[info::UUID..info::UUID + 16].copy_from_slice(uuid);
+    crate::le::idx::copy(&mut out.0[info::UUID..info::UUID + 16], uuid);
     // NV2080_CTRL_CMD_MC_GET_ARCH_INFO: architecture and implementation.
     let mut arch = [0u8; 0x10];
     let result = api.control(client, SUBDEVICE, 0x2080_1701, &mut arch)?;
     if result != status::OK {
         return Ok(result);
     }
-    out.0[info::GPU_ARCH..info::GPU_ARCH + 8].copy_from_slice(&arch[..8]);
+    crate::le::idx::copy(&mut out.0[info::GPU_ARCH..info::GPU_ARCH + 8], &arch[..8]);
     // NV2080_CTRL_CMD_GPU_GET_NAME_STRING, ASCII (flags 0); portStringCopy of 0x40 bytes.
     let mut name = [0u8; 0x84];
     let result = api.control(client, SUBDEVICE, 0x2080_0110, &mut name)?;
@@ -676,7 +674,7 @@ fn gpu_info_body(
         .position(|&byte| byte == 0)
         .unwrap_or(info::NAME_LENGTH - 1);
     let length = length.min(info::NAME_LENGTH - 1);
-    out.0[info::NAME..info::NAME + length].copy_from_slice(&text[..length]);
+    crate::le::idx::copy(&mut out.0[info::NAME..info::NAME + length], &text[..length]);
     out.put8(info::NAME + length, 0);
     // queryVirtMode.
     out.put32(info::VIRT_MODE, 0);
@@ -763,7 +761,8 @@ fn gpu_info_body(
     out.put8(info::CONF_COMPUTING_ENABLED, 0);
     out.put8(info::KEY_ROTATION_ENABLED, 0);
     let mut conf_compute = 0;
-    let mut owner = client.to_le_bytes();
+    let mut owner = [0u8; 4];
+    crate::le::idx::put_u32(&mut owner, 0, client);
     let result = api.alloc(
         client,
         client,
@@ -785,7 +784,7 @@ fn gpu_info_body(
         } else if feature == 2 || multi_gpu_mode == 1 {
             out.put8(info::CONF_COMPUTING_ENABLED, 1);
             let mut rotation = [0u8; 8];
-            rotation[..4].copy_from_slice(&SUBDEVICE.to_le_bytes());
+            crate::le::idx::put_u32(&mut rotation, 0, SUBDEVICE);
             result = api.control(client, conf_compute, 0xcb33_010c, &mut rotation)?;
             // KERN_ENABLED (1) or BOTH_ENABLED (3).
             if result == status::OK && word(&rotation, 4) & !2 == 1 {

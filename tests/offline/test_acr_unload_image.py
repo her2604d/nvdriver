@@ -12,13 +12,14 @@ else:
 TRAITS = ("RegisterIo", "clock_gating::Services", "flcn::Io", "acr_wpr_region::Services",
           "acr_load::Services", "inputs::FlushServices", "acr_unload::Services")
 FUNCTIONS = ("error_code", "unsupported_code", "status_code", "log_regions", "run_unload",
-             "unload_step", "hand_back_fan", "preos_up", "cleanup", "setup_flush_page")
+             "unload_step", "hand_back_fan", "preos_up", "cleanup", "setup_flush_page",
+             "stop_running_sec2", "run_inputs")
 BLOCKS = ("pub(crate) struct AcrIo<'a> {", "impl AcrIo<'_> {", "unsafe fn slice<'a>(",
           "unsafe fn unload_buffers<'a>(",
           "#[derive(Clone, Copy, PartialEq, Eq)]\n#[cfg_attr(nv_rs_edu_guest, allow(dead_code))]\nenum Preos {",
           *(f"impl {name} for AcrIo<'_> {{" for name in TRAITS),
           *(f"fn {name}(" for name in FUNCTIONS))
-CONSTANTS = r"^(?:pub\(crate\) )?const (?:NOTE_|SERVICE_|PMU_|PCI_|PAGE|GRANTS|PREOS_|SCRATCH)\w*: [^;]*;"
+CONSTANTS = r"^(?:pub\(crate\) )?const (?:NOTE_|SERVICE_|PMU_|PCI_|PAGE|GRANTS|PREOS_|SCRATCH|SEC2_CPUCTL|PMC_ENABLE|MAX_IMEM_WORDS)\w*: [^;]*;"
 
 
 class AcrUnloadImageTests(unittest.TestCase):
@@ -39,7 +40,10 @@ class AcrUnloadImageTests(unittest.TestCase):
             self.assertEqual(source.count("\n" + marker), 1, marker)
             start = source.index("\n" + marker)
             parts.append(source[start:source.index("\n}", start) + 2])
-        # The unload never touches BAR2.
+        pmu = BRINGUP_RS.read_text(encoding="utf-8")
+        start = pmu.index("\nfn capture_pmu_vbios_if_stopped(")
+        parts.append(pmu[start:pmu.index("\n}", start) + 2])
+        # These paths never touch BAR2.
         code = re.sub(r"crate::bar2_io::\w+\(.*\)\n", "unreachable!()\n", "\n".join(parts))
         fixture = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(fixture.replace("/* PRODUCTION */", code), "acr_unload_image")

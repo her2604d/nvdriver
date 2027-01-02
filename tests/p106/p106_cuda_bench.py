@@ -4,7 +4,8 @@
 Runs the same three measurements as the P106-090 parity report (VRAM D2D copy,
 VRAM memset, FP32 FMA) against the active libcuda.so.1 through ctypes — no
 torch, no CUDA runtime, no nvcc. PTX is sm_61 so it works on P106-090/P106-100
-(compute capability 6.1) as well as newer GPUs through JIT.
+(compute capability 6.1) as well as newer GPUs through JIT. On an older GPU, such
+as the Tesla P100 (6.0), the target is lowered to that GPU's own.
 
 Prints progress lines, then one final JSON line with `passed` and the medians.
 Use it on the stock arm for a baseline and inside tools/rmapi_namespace_launcher.py
@@ -24,7 +25,9 @@ from __future__ import annotations
 import argparse
 import ctypes as C
 import json
+import math
 import os
+import re
 import statistics
 import sys
 import time
@@ -61,6 +64,13 @@ LOOP:
 
 STAGE = "start"
 T0 = 0.0
+
+
+def ptx_for(cc: tuple[int, int]) -> bytes:
+    """The FMA kernel for this compute capability: CUDA refuses PTX with a newer target than the GPU."""
+    if cc >= (6, 1):
+        return PTX_FMA_SM61
+    return PTX_FMA_SM61.replace(b".target sm_61\n", b".target sm_%d%d\n" % cc)
 
 
 def advisory(message: str, stream=None) -> None:
@@ -146,7 +156,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--self-test", action="store_true", help="validate the embedded PTX targets sm_61 and exit")
     args = ap.parse_args(argv)
     if args.self_test:
-        ok = b".target sm_61\n" in PTX_FMA_SM61 and b".entry fma_bench" in PTX_FMA_SM61
+        # Keep this PTX check local so this command works without p106_hw_suite.py.
+        directives = re.sub(rb"//[^\n]*|/\*[\s\S]*?\*/", b" ", PTX_FMA_SM61)
+        targets = re.findall(rb"^[ \t]*\.target[ \t]+([^,\s]+)", directives, re.M)
+        ok = targets == [b"sm_61"] and bool(re.search(
+            rb"^[ \t]*(?:\.visible[ \t]+)?\.entry[ \t]+fma_bench\s*\([^()]*\)\s*\{",
+            directives, re.M,
+        ))
         ok = ok and PTX_FMA_SM61.count(b"fma.rn.f32") == 8
 
         class BrokenStream:
@@ -364,7 +380,8 @@ def main(argv: list[str] | None = None) -> int:
         stage("fma", out)
         mod = C.c_void_p()
         fn = C.c_void_p()
-        ck(mod_load(C.byref(mod), PTX_FMA_SM61), "cuModuleLoadData fma_bench")
+        ptx = ptx_for((result.get("cc_major", 6), result.get("cc_minor", 1)))
+        ck(mod_load(C.byref(mod), ptx), "cuModuleLoadData fma_bench")
         ck(get_fn(C.byref(fn), mod, b"fma_bench"), "cuModuleGetFunction fma_bench")
         aref = C.c_uint64(a.value)
         iref = C.c_uint32(args.iters)
@@ -386,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
         def fma_verify():
             ck(d2h(host_out, a, C.sizeof(host_out)), "d2h fma output")
             nonzero = all(v != 0.0 for v in host_out)
-            finite = all(v == v and abs(v) != float("inf") for v in host_out)
+            finite = all(math.isfinite(v) for v in host_out)
             result["fma_nonzero"], result["fma_finite"] = nonzero, finite
             return nonzero and finite
 

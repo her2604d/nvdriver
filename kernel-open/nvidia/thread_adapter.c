@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 #include <linux/errno.h>
 #include <linux/interrupt.h>
 #include <linux/sched.h>
@@ -23,4 +23,9 @@ int nv_rs_thread_current(struct nv_rs_thread_context *out)
 u32 nv_rs_thread_cpu_id_limit(void)
 {
     return nr_cpu_ids;
+}
+
+u64 nv_rs_current_thread_token(void)
+{
+    return (u64)(uintptr_t)current;
 }

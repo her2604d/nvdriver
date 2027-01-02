@@ -78,6 +78,7 @@ static int nv_rs_rmapi_gpu_dev_lock;
 static int nv_rs_rmapi_lock;
 static void *nv_rs_rmapi_state = (void *)1;
 static void nv_rs_rmapi_lock_acquire(void) {}
+static void nv_rs_rmapi_node_unlock(void) { mutex_unlock(&nv_rs_rmapi_lock); }
 
 static bool mock_have_uuid;
 static u8 mock_uuid[16] = {
@@ -215,6 +216,7 @@ class ProcfsGpuInfoTests(unittest.TestCase):
             subprocess.run(
                 [*cc_cmd(), "-Wall", "-Wextra", "-Werror", "-Wno-trigraphs", str(c_path), "-o", str(exe_path)],
                 check=True,
+                timeout=60,
             )
             out = run_probe(exe_path, "rmapi_procfs_gpu_info", capture_output=True, text=True).stdout
 

@@ -48,7 +48,7 @@ and not acceptable as a normal feature).
   non-zero offsets (NVML rc 999) and `nvmlDeviceSetClockOffsets` returns rc 3
   (Not Supported) on stock 580 and on `nvdriver`.
 - `[A]` Read-only voltage telemetry already present in this tree:
-  - VBIOS parsers, all pure functions over an in-memory VBIOS image (the hwmon path below
+  - VBIOS parsers, all pure functions over VBIOS image bytes (the hwmon path below
     does not use them):
     - `src/nvidia/src/gpu/rom_bit.rs` locates the BIT structure and its tokens.
     - `src/nvidia/src/gpu/vbios_voltage_map.rs` parses the version `0x20` voltage map table
@@ -59,7 +59,9 @@ and not acceptable as a normal feature).
       frequency, min/max/base and boot microvolts, and offset scale. Its scope is GV100.
   - `src/nvidia/src/gpu/hwmon_telemetry.rs` picks the primary rail from
     `0x2080_b201` (`NV2080_CTRL_CMD_VOLT_RAILS_GET_INFO`): the first rail reported in the
-    logic domain or, if none is, the lowest-numbered rail. It mirrors
+    logic domain or, if none is, the lowest-numbered rail. Once a GPU reports
+    a logic rail, hwmon keeps that selection and its polling mask until another
+    reply identifies a logic rail or the GPU runtime ends. It mirrors
     `0x2080_b202` (`VOLT_RAILS_GET_STATUS`) into the hwmon sample; the Linux adapter
     (`kernel-open/nvidia/hwmon_adapter.c`) publishes `in0_input` in millivolts. The
     attribute exists whenever the hwmon device is registered, valid reading or not: a read

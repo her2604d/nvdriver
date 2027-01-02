@@ -365,6 +365,7 @@ pub const CMD_SUBDEV_1238: u32 = 0x2080_1238;
 /// `_nv057653rm` (24 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_130C: u32 = 0x2080_130c;
 /// `_nv057649rm` (4024 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
+/// `NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE`; Maxwell, Pascal and Volta: [`flush_gpu_cache_evicts_sysmem`].
 pub const CMD_SUBDEV_130E: u32 = 0x2080_130e;
 /// `_nv057652rm` (16 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_1310: u32 = 0x2080_1310;
@@ -511,9 +512,7 @@ fn root_0104(params: &mut [u8]) -> NvStatus {
     zero_slice(&mut params[16..20]);
     let unk = b"Unknown\0";
     for base in [20usize, 52, 84, 116] {
-        for (i, &c) in unk.iter().enumerate() {
-            params[base + i] = core::hint::black_box(c);
-        }
+        crate::le::idx::copy(&mut params[base..base + unk.len()], unk);
     }
     zero_slice(&mut params[148..152]);
     status::OK
@@ -857,7 +856,7 @@ fn subdev_0806(params: &mut [u8]) -> NvStatus {
     if params.len() < 40 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let id = u16::from_le_bytes([params[0], params[1]]);
+    let id = crate::le::idx::u16(params, 0);
     if id == 0xffff {
         put_u16(params, 32, 0xfffb);
         put_u16(params, 34, 0xffff);
@@ -869,8 +868,8 @@ fn subdev_0806(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x2080110b` (`_nv057702rm`): `count = u32@0 == 0 || count > 0x40` -> `INVALID_PARAM_STRUCT`,
-/// else `OBJECT_NOT_FOUND`.
+/// FIFO_DISABLE_CHANNELS fallback returns INVALID_PARAM_STRUCT for a short block or word 0
+/// outside 1..=64, else OBJECT_NOT_FOUND. The GA10x route (`gsp_route`) reads the count at +4.
 #[inline(never)]
 fn subdev_110b(params: &mut [u8]) -> NvStatus {
     if params.len() < 536 {
@@ -1272,7 +1271,7 @@ fn root_0d06(params: &mut [u8]) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let op = u16::from_le_bytes([params[12], params[13]]);
+    let op = crate::le::idx::u16(params, 12);
     if op >= 8 {
         status::INVALID_ARGUMENT
     } else {
@@ -1394,6 +1393,34 @@ fn subdev_130c(params: &mut [u8]) -> NvStatus {
     put_u32(params, 4, 0);
     put_u32(params, 8, 0);
     status::OK
+}
+
+/// Whether a request of `NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE` (`0x2080130e`) needs the eviction of the GPU's L2
+/// lines that cache system memory. Layout and flags are those of `NV2080_CTRL_FB_FLUSH_GPU_CACHE_PARAMS`
+/// (`ctrl2080fb.h`, open-gpu-kernel-modules): `addressArray[500]`, its length at 4000, the flags at 4016 with
+/// APERTURE 1:0, WRITE_BACK 2:2, INVALIDATE 3:3, FLUSH_MODE 4:4 (1: the full cache) and FB_FLUSH 5:5.
+///
+/// The one eviction there is does more than some requests ask for, and never less (stock divergence SD-247): it
+/// takes the whole cache for a list of addresses, it also invalidates for a write-back alone, and it starts with
+/// the flush of FB_FLUSH.
+pub fn flush_gpu_cache_evicts_sysmem(params: &[u8]) -> Result<bool, NvStatus> {
+    const ADDRESSES: usize = 500;
+    const SYSTEM_MEMORY: u32 = 1;
+    const UNDEFINED_APERTURE: u32 = 3;
+    if params.len() != 4024 {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    let flags = get_u32(params, 4016);
+    let aperture = flags & 3;
+    let full_cache = flags & (1 << 4) != 0;
+    if aperture == UNDEFINED_APERTURE
+        || (!full_cache && get_u32(params, 8 * ADDRESSES) > ADDRESSES as u32)
+    {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let write_back_or_invalidate = flags & (3 << 2) != 0;
+    let fb_flush = flags & (1 << 5) != 0;
+    Ok(fb_flush || (aperture == SYSTEM_MEMORY && write_back_or_invalidate))
 }
 
 /// `0x2080240c` (`_nv058263rm`): zeroes `params[88]` and `params[168]`, returns `OK`.
@@ -1548,3 +1575,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     };
     Some(st)
 }
+
+#[cfg(test)]
+#[path = "ctrl_ext7_tests.rs"]
+mod tests;

@@ -68,13 +68,32 @@ pub const CMD_CIPHER_SESSION_KEY: u32 = 0x2080_0902;
 pub const CMD_CIPHER_SESSION_KEY_STATUS: u32 = 0x2080_0905;
 
 // INTERNAL (`0x20800axx`)
-/// `_nv057596rm` (36 B): `disp (gpu+0x1f70) == 0` on headless GV100 -> `NOT_SUPPORTED`.
+/// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO, `_nv057596rm` (36 B): `disp (gpu+0x1f70) == 0` on headless GV100
+/// -> `NOT_SUPPORTED`; with a display object it tail-calls the display's static-info HAL (`disp+0x16a8`).
+///
+/// This and the other display INTERNAL controls here (0x20800a4b, 0x20800af0) carry ROUTE_TO_PHYSICAL | INTERNAL
+/// (0xc0): stock refuses them to every caller outside RM (`serverControl_ValidateCookie`, `_nv056312rm` +0x65:
+/// NOT_SUPPORTED), and so does nvdriver for user callers (`ControlMethod::caller_check`, `gsp_route::validate`). Only
+/// nvdriver's in-kernel callers get here, with the headless answer on every pre-GSP chip (stock divergence SD-245).
 pub const CMD_INTERNAL_DISP_0A01: u32 = 0x2080_0a01;
 /// `_nv058065rm` (1 B): reads `nvlink+0x306d0` (`0` on GV100), returns `OK`.
 pub const CMD_INTERNAL_NVLINK_GET_306D0: u32 = 0x2080_0a29;
-/// `_nv058104rm` (0 B): `perf+0x1ff8 == 0` on GV100 -> `INVALID_STATE` (`0x40`).
+/// NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK, `_nv058104rm` (0 B).
+///
+/// The whole handler: `INVALID_STATE` without the Perf object (`gpu+0x2068`), the Pmgr object (`gpu+0x22e8`), Perf's
+/// Virtual P-state container (`perf+0x1ff8`) or Pmgr's child object (`pmgr+0x2d8`); `NOT_SUPPORTED` when the container
+/// is empty (byte 0 clear or u16 `+0x1a == 0xffff`); else `OK`. Stock builds both objects on every pre-GSP chip, so a
+/// working GPU answers `OK` or `NOT_SUPPORTED`: `GpuFacts::vbios_has_vpstates` decides on Pascal and GV100, and this
+/// module's `INVALID_STATE` is left for a GPU without that fact (stock divergence SD-246).
+///
+/// Its flags are ROUTE_TO_PHYSICAL | INTERNAL (0xc0): stock refuses it to every caller outside RM
+/// (`serverControl_ValidateCookie`, `_nv056312rm` +0x65: `NOT_SUPPORTED`; its one caller is RM's own platform
+/// request handler), and so does nvdriver for user callers (`ControlMethod::caller_check`, `gsp_route::validate`). Only
+/// nvdriver's in-kernel callers get here.
 pub const CMD_INTERNAL_PERF_CHECK_1FF8: u32 = 0x2080_0a45;
-/// `_nv057595rm` (4 B): `disp (gpu+0x1f70) == 0` on headless GV100 -> `NOT_SUPPORTED`.
+/// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_IP_VERSION, `_nv057595rm` (4 B): `disp (gpu+0x1f70) == 0` on headless GV100
+/// -> `NOT_SUPPORTED`; with a display object `ipVersion` is the GPU HAL's (`gpu+0x6e0`: display register `0x610018`,
+/// 0xffffffff if the display is fused off, 0 on GM108) and `OK` (INTERNAL: see [`CMD_INTERNAL_DISP_0A01`]).
 pub const CMD_INTERNAL_DISP_0A4B: u32 = 0x2080_0a4b;
 /// `_nv058146rm` (6 B): exact u16 ID lookup table -> writes `0x0301` or `0x0201` at `[4..6]`, returns `OK`.
 pub const CMD_INTERNAL_LOOKUP_DEVID_0A55: u32 = 0x2080_0a55;
@@ -100,7 +119,9 @@ pub const CMD_INTERNAL_GSP_GET_LOG_0ADA: u32 = 0x2080_0ada;
 pub const CMD_INTERNAL_NOOP_0AE4: u32 = 0x2080_0ae4;
 /// `_nv058024rm` (8 B): unconditionally returns `OK`.
 pub const CMD_INTERNAL_NOOP_0AE9: u32 = 0x2080_0ae9;
-/// `_nv057993rm` (0 B): `disp (gpu+0x1f70) == 0` on headless GV100 -> `NOT_SUPPORTED`.
+/// NV2080_CTRL_CMD_INTERNAL_DISPLAY_ACPI_SUBSYSTEM_ACTIVATED, `_nv057993rm` (0 B): `disp (gpu+0x1f70) == 0` on
+/// headless GV100 -> `NOT_SUPPORTED`; with a display object it runs the display's ACPI pass (`_nv024892rm`), drops its
+/// status and returns `OK` (INTERNAL: see [`CMD_INTERNAL_DISP_0A01`]).
 pub const CMD_INTERNAL_DISP_0AF0: u32 = 0x2080_0af0;
 /// `_nv058056rm` (96 B): unconditionally returns `NOT_SUPPORTED`.
 pub const CMD_INTERNAL_UNSUP_0AFA: u32 = 0x2080_0afa;
@@ -645,12 +666,14 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_CIPHER_SESSION_KEY_STATUS => zero_and_return(params, 4, status::OK),
 
         // ---- Subdevice: INTERNAL (`0x20800axx`) ----
+        // The display ones answer as a GPU without a display object (stock divergence SD-245).
         CMD_INTERNAL_DISP_0A01
         | CMD_INTERNAL_DISP_0A4B
         | CMD_INTERNAL_2360_0A57
         | CMD_INTERNAL_DISP_0AF0
         | CMD_INTERNAL_UNSUP_0AFA => status::NOT_SUPPORTED,
         CMD_INTERNAL_NVLINK_GET_306D0 => zero_and_return(params, 1, status::OK),
+        // 0x20800a45: `GpuFacts::vbios_has_vpstates` is not known for this GPU (stock divergence SD-246).
         CMD_INTERNAL_PERF_CHECK_1FF8 | CMD_INTERNAL_GSP_GET_LOG_0ADA => status::INVALID_STATE,
         CMD_INTERNAL_LOOKUP_DEVID_0A55 => internal_lookup_devid_0a55(params),
         CMD_INTERNAL_ZERO_UNSUP_0A5C => zero_and_return(params, 2112, status::NOT_SUPPORTED),

@@ -542,8 +542,12 @@ def choose_device(backend, device, listing, weights):
     if override:
         candidates = [row for row in candidates if row[0] == override]
     else:
-        name = device["device_name"].casefold().removeprefix("nvidia ")
-        candidates = [row for row in candidates if name in row[1].casefold()]
+        def model(name):
+            return name.casefold().removeprefix("nvidia ")
+
+        name = model(device["device_name"])
+        exact = [row for row in candidates if model(row[1]) == name]
+        candidates = exact or [row for row in candidates if name in row[1].casefold()]
     if len(candidates) != 1:
         raise Skip("no unique Vulkan device matches the selected GPU. Check the driver's Vulkan ICD "
                    "or set LLAMA_VULKAN_DEVICE from llama-completion --list-devices")
@@ -632,12 +636,24 @@ def measure(runtime, backend, device, model, weights, options, command, emit):
                                "--temp", "0", "--seed", "42", *mode, "--no-display-prompt",
                                "--simple-io", "--verbosity", "4", "--perf", "--fit", "off"],
                               env=env, gpu=True)
-        if output_file.is_file():
-            output = output_file.read_text(encoding="utf-8").removeprefix("Assistant:\n")
+        if "--output-file" in mode:
+            if not output_file.is_file():
+                raise RuntimeError("llama-cli did not write its output file")
+            transcript = output_file.read_text(encoding="utf-8")
+            # llama-cli records the input turn before the assistant's response.
+            response = transcript.removeprefix(f"User:\n{PROMPT}\n\n")
+            if not response.startswith("Assistant:\n"):
+                raise RuntimeError("llama-cli output file has no assistant turn")
+            output = response.removeprefix("Assistant:\n")
+        else:
+            # The stdout marker is followed by two final newlines.
+            output = output.removesuffix(" [end of text]\n\n\n")
     if backend == "vulkan":
         verify_vulkan_device(log, selected, device)
-    if not output.strip() or not _has_model_offload(log, re.escape(selected)):
-        raise RuntimeError(f"llama.cpp produced no greedy output or offloaded weights on {selected}")
+    if output.strip() in ("", "[end of text]"):
+        raise RuntimeError(f"{runtime.completion.name} produced no greedy output")
+    if not _has_model_offload(log, re.escape(selected)):
+        raise RuntimeError(f"{runtime.completion.name} produced no model offload evidence for {selected}")
     emit({"output_sha256": greedy_output_digest(output)})
     if load := LOAD_MS.search(log) or LOAD_MS.search(bench_log):
         if float(load[1]) > 0:

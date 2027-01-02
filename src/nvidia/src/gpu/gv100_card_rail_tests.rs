@@ -1,6 +1,8 @@
 extern crate std;
 use super::*;
+use crate::gpu::gv100_pmu_tables as tables;
 use crate::gpu::pmu_clk_groups::tests as clocks;
+use crate::gpu::pmu_volt::target_volt_uv_for_ndiv;
 use std::vec::Vec;
 
 // Made-up tables in the shape of a GV100 VBIOS: a guard, clock limits, and a sum of quadratics over the speed
@@ -77,19 +79,19 @@ fn rom() -> Vec<u8> {
     rom
 }
 
-fn card_of(rom: &[u8], speed: Option<u32>, version: Option<u32>) -> Option<CardRail> {
+/// The curve with `speed` as the PMU's value of the fuse, which is variable 0.
+fn card_of(rom: &[u8], speed: Option<u32>) -> Option<CardRail> {
     let vb = Vbios::new(rom, 0, rom.len() as u32, 0).unwrap();
     let mut card = CardRail::BLANK;
-    card.read(&vb, |register| match register {
-        0x214a8 => speed,
-        0x214a0 => version,
-        other => panic!("unexpected register {other:#x}"),
+    card.read(&vb, |index| {
+        assert_eq!(index, 0, "not the fuse variable");
+        speed
     })?;
     Some(card)
 }
 
 fn card(speed: u32) -> CardRail {
-    card_of(&rom(), Some(speed), Some(1)).unwrap()
+    card_of(&rom(), Some(speed)).unwrap()
 }
 
 /// From the Python evaluator of vbios-lab 0.9.5 with the same tables: the highest first step in uV over each
@@ -113,31 +115,37 @@ fn curve_follows_the_speed_fuse_and_the_worst_temperature() {
 #[test]
 fn a_fuse_that_can_not_be_used_counts_as_the_slowest_die() {
     let slow = card(1700);
-    for (speed, version) in [
-        (None, Some(1)),
-        (Some(0), Some(1)),
-        (Some(0xffff_ffff), Some(1)),
-        (Some(0x0fff), Some(1)),
-        (Some(0xbadf_1100), Some(1)),
-        (Some(2100), None),
-        (Some(2100), Some(0)),
-        (Some(2100), Some(0xbadf_1100)),
-        // The two registers swapped.
-        (Some(1), Some(2100)),
-        // Below the range of the VBIOS.
-        (Some(1500), Some(1)),
-    ] {
-        assert_eq!(
-            card_of(&rom(), speed, version),
-            Some(slow),
-            "{speed:x?} {version:x?}"
-        );
+    // No answer, no value, and one below the range of the VBIOS.
+    for speed in [None, Some(0), Some(1500)] {
+        assert_eq!(card_of(&rom(), speed), Some(slow), "{speed:x?}");
     }
-    // The fuse field is 12 bits wide: 2100 needs the highest one.
+    // Above the range: its upper end.
     assert_eq!(
-        card_of(&rom(), Some(0xabcd_e000 | 2100), Some(0xf9)),
-        Some(card(2100))
+        card_of(&rom(), Some(u32::MAX)),
+        card_of(&rom(), Some(0xffff))
     );
+}
+
+/// The PMU reads the value for a card without the fuse as 32 bits (`0x1b918`), so the table it gets must
+/// hold all of them.
+#[test]
+fn the_value_without_a_fuse_is_sent_whole() {
+    let mut rom = rom();
+    let at = VFE + 7 + 13;
+    rom[at..at + 4].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let variables = tables::GROUPS.iter().position(|g| g.class == 0x19).unwrap();
+    let mut sent = [0u8; 4];
+    tables::emit(&vb, variables, &mut |at, byte| {
+        if let Some(slot) = (at as usize)
+            .checked_sub(0x30 + 0x148)
+            .and_then(|i| sent.get_mut(i))
+        {
+            *slot = byte;
+        }
+    })
+    .unwrap();
+    assert_eq!(sent, [4, 3, 2, 1]);
 }
 
 #[test]
@@ -146,7 +154,7 @@ fn swapped_or_unknown_tables_are_noticed() {
         let mut rom = rom();
         assert_ne!(rom[at], value);
         rom[at] = value;
-        card_of(&rom, Some(1949), Some(1))
+        card_of(&rom, Some(1949))
     };
     let equation = |index: usize| EQUATIONS + index * 24;
     let variable = |index: usize| VFE + 7 + index * 25;
@@ -160,8 +168,6 @@ fn swapped_or_unknown_tables_are_noticed() {
         let other = changed(at, value);
         assert!(other.is_some() && other != good, "{at:#x}");
     }
-    // A fuse that is not known is one that can't be read.
-    assert_eq!(changed(variable(0) + 9, 0x55), Some(card(1700)));
     for (at, value) in [
         (equation(17) + 2, 9),         // the chain never ends
         (equation(9) + 2, 18),         // an equation after the last one
@@ -179,7 +185,7 @@ fn swapped_or_unknown_tables_are_noticed() {
     }
 }
 
-/// Limits above the largest number of the calculation have the same value there. Their order still counts.
+/// Also limits far above every clock and voltage count, and their order.
 #[test]
 fn an_upside_down_range_of_large_or_equal_limits_is_noticed() {
     // The ranges of the temperature x voltage variable and of the equation of the guard.
@@ -190,14 +196,14 @@ fn an_upside_down_range_of_large_or_equal_limits_is_noticed() {
             ([3e10, 2e10], false),
             ([-2e10, -3e10], false),
             ([f32::MAX, f32::MIN], false),
-            ([3e10, 3e10], true),
+            ([1e9, 1e9], true),
             ([0.0, -0.0], true),
             ([-0.0, 0.0], true),
             ([1e-9, 0.0], false),
         ] {
             let mut rom = rom();
             put(&mut rom, at, &range);
-            let card = card_of(&rom, Some(1949), Some(1));
+            let card = card_of(&rom, Some(1949));
             assert_eq!(card.is_some(), good, "{at:#x} {range:?}");
         }
     }
@@ -216,7 +222,7 @@ fn the_curve_is_the_one_of_the_gpc_domain() {
         rom[row + 1] += 1;
         rom[row + 2] += 1;
     }
-    assert_eq!(card_of(&rom, Some(1949), Some(1)), Some(good));
+    assert_eq!(card_of(&rom, Some(1949)), Some(good));
 }
 
 /// A curve that is low at one temperature only, 40 C.
@@ -228,10 +234,10 @@ fn each_degree_counts() {
     rom[at..at + 2].copy_from_slice(&[3, 5]);
     put(&mut rom, at + 11, &[40.0]);
     rom[at + 15..at + 18].copy_from_slice(&[4, 2, 0]);
-    let low = card_of(&rom, Some(1949), Some(1)).unwrap();
+    let low = card_of(&rom, Some(1949)).unwrap();
     assert_eq!((low.curve_uv(54), low.curve_uv(120)), (Some(650_000), None));
     put(&mut rom, at + 11, &[82.0]);
-    assert_eq!(card_of(&rom, Some(1949), Some(1)), Some(card(1949)));
+    assert_eq!(card_of(&rom, Some(1949)), Some(card(1949)));
 }
 
 /// Each equation asks for the next one two times.
@@ -248,10 +254,132 @@ fn tables_with_too_much_work_are_refused() {
     }
     for (first, used) in [(17, true), (12, true), (11, false)] {
         rom[clocks::PROG + 8 + 25] = first;
-        assert_eq!(
-            card_of(&rom, Some(1949), Some(1)).is_some(),
-            used,
-            "{first}"
-        );
+        assert_eq!(card_of(&rom, Some(1949)).is_some(), used, "{first}");
+    }
+}
+
+/// Both `ClkTables::parse` and `parse_clk_prog_master_ratio` must select the same last valid BIT 'C' v2 token.
+#[test]
+fn card_rail_uses_last_valid_bit_c_v2_token() {
+    use clocks::{DOMAIN, PROG};
+    const C2: usize = 0xa00;
+    const DOMAIN2: usize = 0xa40;
+    const PROG2: usize = 0xac0;
+    let good = card(1949);
+    let mut rom = rom();
+    // Build a second complete BIT 'C' v2 table set whose GPC program is index 1 (equation 3),
+    // while row 0 in both tables carries the wrong equation (4 = flat 405 MHz).
+    rom.copy_within(0x20..0x3c, C2);
+    rom[C2 + 8..C2 + 12].copy_from_slice(&(DOMAIN2 as u32).to_le_bytes());
+    rom[C2 + 12..C2 + 16].copy_from_slice(&(PROG2 as u32).to_le_bytes());
+    rom.copy_within(DOMAIN..DOMAIN + 7 + 9 * 10, DOMAIN2);
+    for domain in [0, 2, 7] {
+        let row = DOMAIN2 + 7 + 9 * domain;
+        rom[row + 1] += 1;
+        rom[row + 2] += 1;
+    }
+    rom.copy_within(PROG..PROG + 8 + 5 * 27, PROG2);
+    rom.copy_within(PROG2 + 8..PROG2 + 8 + 5 * 27, PROG2 + 8 + 27);
+    rom[PROG2 + 8 + 25] = 4;
+    rom[PROG + 8 + 25] = 4;
+    let c1_tok = [b'C', 2, 0x1c, 0, 0x20, 0];
+    let c2_tok = [b'C', 2, 0x1c, 0, C2 as u8, (C2 >> 8) as u8];
+    let p_tok = [b'P', 2, 0x74, 0, 0x60, 6];
+    let set_dir = |rom: &mut [u8], t0: [u8; 6], t1: [u8; 6]| {
+        rom[10] = 3;
+        rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+        rom[12..18].copy_from_slice(&t0);
+        rom[18..24].copy_from_slice(&t1);
+        rom[24..30].copy_from_slice(&p_tok);
+    };
+    // Two complete BIT 'C' v2 tokens: first has GPC program 0, last has GPC program 1.
+    set_dir(&mut rom, c1_tok, c2_tok);
+    assert_eq!(card_of(&rom, Some(1949)), Some(good));
+    // A BIT 'C' v1 token before the valid v2 token must not drop the curve.
+    set_dir(&mut rom, [b'C', 1, 0x10, 0, 0x20, 0], c2_tok);
+    assert_eq!(card_of(&rom, Some(1949)), Some(good));
+    // Trailing v1 or short v2 (< 0x18 bytes) tokens after the valid v2 token are ignored.
+    for trailing in [[b'C', 1, 0x10, 0, 0x20, 0], [b'C', 2, 0x17, 0, 0x20, 0]] {
+        set_dir(&mut rom, c2_tok, trailing);
+        assert_eq!(card_of(&rom, Some(1949)), Some(good));
+    }
+}
+
+/// The clocks and rails in mV of the table that was made from VBIOS images of real cards: 1290, 1380, 1425, 1485
+/// and 1530 MHz. Where the table's rail is above the fixed line, the curve is that rail less the margin. At
+/// 1290 MHz every card has the fixed line.
+#[test]
+fn the_rail_of_a_request_is_the_higher_of_the_line_and_the_curve() {
+    const NDIV: [u16; 5] = [172, 184, 190, 198, 204];
+    // Name, the curve in uV at those clocks, and the rail of the table. 0: above 1,050 mV.
+    for (name, curve, rail) in [
+        (
+            "Quadro GV100, 1935",
+            [731_250, 762_500, 793_750, 831_250, 856_250],
+            [750_000, 806_250, 837_500, 875_000, 900_000],
+        ),
+        (
+            "Quadro GV100, 1885",
+            [750_000, 781_250, 793_750, 831_250, 856_250],
+            [750_000, 825_000, 837_500, 875_000, 900_000],
+        ),
+        (
+            "V100 PCIe, 1959",
+            [750_000, 781_250, 800_000, 837_500, 862_500],
+            [750_000, 825_000, 843_750, 881_250, 906_250],
+        ),
+        (
+            "slowest die",
+            [850_000, 906_250, 937_500, 1_000_000, 1_012_500],
+            [750_000, 950_000, 981_250, 1_043_750, 0],
+        ),
+    ] {
+        let mut card = CardRail::BLANK;
+        // Each clock from the first voltage step that the list names for it.
+        card.set_reach(|uv| {
+            let reached = NDIV.iter().zip(curve).filter(|&(_, at)| uv >= at);
+            reached.map(|(&ndiv, _)| ndiv as u8).max().unwrap_or(0)
+        });
+        for (ndiv, expected) in NDIV.into_iter().zip(rail) {
+            let line = target_volt_uv_for_ndiv(ndiv);
+            let got = line.max(CardRail::floor_uv(Some(&card), ndiv));
+            assert_eq!(
+                if got > MAX_SAFE_VOLT_UV { 0 } else { got },
+                expected,
+                "{name} {ndiv}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_a_clock_above_1290_mhz_needs_the_curve() {
+    let card = card(1949);
+    let floors = |card| [74, 172, 190, 204].map(|ndiv| CardRail::floor_uv(card, ndiv));
+    assert_eq!(floors(Some(&card)), [0, 0, 912_500, u32::MAX]);
+    assert_eq!(floors(None), [0; 4]);
+    let cap = |ndiv, uv| CardRail::cap(Some(&card), ndiv, uv);
+    assert_eq!(cap(190, 912_500), 190);
+    assert!(cap(190, 912_499) < 190);
+    assert_eq!((cap(204, 0), cap(172, 0), cap(100, 0)), (172, 172, 100));
+}
+
+#[test]
+fn only_the_value_of_the_pmu_in_the_vbios_range_counts() {
+    let real = |speed| {
+        let rom = rom();
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        let mut card = CardRail::BLANK;
+        card.read(&vb, |_| speed)
+    };
+    for (speed, expected) in [
+        (None, false),
+        (Some(0), false),
+        (Some(1699), false),
+        (Some(1700), true),
+        (Some(2200), true),
+        (Some(2201), false),
+    ] {
+        assert_eq!(real(speed), Some(expected), "{speed:?}");
     }
 }

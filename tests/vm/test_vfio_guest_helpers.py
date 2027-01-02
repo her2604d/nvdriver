@@ -44,7 +44,7 @@ def render_init(testcase: unittest.TestCase, driver: str, guest_cmd: str = "true
     td = tempfile.mkdtemp()
     testcase.addCleanup(shutil.rmtree, td, True)
     out = Path(td)
-    stock = {"source": "default", "dir": "d", "modules": {"nvidia.ko": "x"}, "uvm_loaded": True, "version": "580.1"}
+    stock = {"source": "default", "dir": "d", "modules": {"nvidia.ko": "x"}, "uvm_staged": True, "uvm_loaded": None, "version": "580.1"}
     with mock.patch.object(vfio, "sh"), mock.patch.object(vfio, "stage_busybox"), \
             mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
             mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
@@ -124,6 +124,27 @@ class TestVfioGuestHelpers(unittest.TestCase):
             )
         )
         self.assertFalse(vfio.check_clean_unload(gsp_ok + "Oops: 0000 [#1]\n", "rust"))
+
+    def test_quarantine_overrides_module_removal(self) -> None:
+        # AD102 can report these before the final 120 lines of dmesg.
+        init = render_init(self, "rust")
+        capture = next(line for line in init.splitlines() if line.startswith("dmesg | grep ") and "4752001a" in line)
+        for message in (
+            "ga10x: booter-unload: failed (mbox0, mbox1, WPR2 lo, hi) 88 ff 5f28000 5ff2e00",
+            "ga10x: booter-unload: transport failed (errno, WPR2 lo, hi)",
+            "ga10x: booter-unload: WPR2 still up after unload (lo, hi)",
+            "nvidia_rs: quarantined DMA context retaining 13 allocations",
+            "ga10x: GSP-RM slot quarantined after unconfirmed stop",
+            "ga10x: GSP-RM slot quarantined after skipped or failed teardown",
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(vfio.check_clean_unload(message + "\nNV_RS_VFIO_RMMOD_OK\n", "rust"))
+                # Replay only the generated grep against the fixture, never host dmesg.
+                command = shlex.split(capture.split("|", 1)[1].split(" ||", 1)[0])
+                self.assertEqual(command[0], "grep")
+                result = subprocess.run(command, input=message + "\n", capture_output=True, text=True,
+                                        check=False, timeout=10)
+                self.assertEqual(result.stdout, message + "\n")
 
     def test_check_no_active_gpu_clients_blocks_held_node_and_allows_free_node(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -214,6 +235,39 @@ class TestVfioGuestHelpers(unittest.TestCase):
                     vfio.check_no_active_gpu_clients(
                         "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
                     )
+
+    def test_unresolved_device_minor_checks_every_nvidia_node(self) -> None:
+        """Without the target's minor number, a client on any /dev/nvidia* node must refuse the unbind."""
+        bdf = "0000:01:00.0"
+        for info in (None, "Model: GPU0\n"):
+            for gpus in ([bdf], [bdf, "0000:02:00.0"]):
+                for drm in (False, True):
+                    with self.subTest(info=info, gpus=len(gpus), drm=drm), tempfile.TemporaryDirectory() as td:
+                        root = Path(td)
+                        dev, proc, sysfs = root / "dev", root / "proc", root / "sys"
+                        (dev / "dri").mkdir(parents=True)
+                        for name in ("nvidia0", "nvidia1", "nvidiactl", "dri/card0"):
+                            (dev / name).write_bytes(b"")
+                        for gpu in gpus:
+                            (proc / "driver/nvidia/gpus" / gpu).mkdir(parents=True)
+                        if info is not None:
+                            (proc / "driver/nvidia/gpus" / bdf / "information").write_text(info)
+                        if drm:
+                            (sysfs / "bus/pci/devices" / bdf / "drm/card0").mkdir(parents=True)
+                        held = {str((dev / "nvidia0").resolve())}
+
+                        def fake_fuser(cmd, held=held, **_kwargs):
+                            busy = [n for n in shlex.split(cmd)[2:] if n in held]
+                            return subprocess.CompletedProcess(cmd, 0 if busy else 1, "", " ".join(busy))
+
+                        with mock.patch.object(vfio, "sh", side_effect=fake_fuser):
+                            with self.assertRaisesRegex(RuntimeError, "refusing to unbind"):
+                                vfio.check_no_active_gpu_clients(
+                                    bdf, dev_root=dev, proc_root=proc, sys_root=sysfs)
+                            # Nobody holds a node: the unbind may go on.
+                            held.clear()
+                            vfio.check_no_active_gpu_clients(
+                                bdf, dev_root=dev, proc_root=proc, sys_root=sysfs)
 
     def test_non_utf8_process_name_in_fuser_output_still_refuses_with_the_detail(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -710,6 +764,104 @@ class BuildQemuCmdTests(unittest.TestCase):
             r = subprocess.run(["sh", "-n", str(p / "init")], capture_output=True, text=True, timeout=30)
             self.assertEqual((r.returncode, r.stderr), (0, ""), driver)
 
+    @staticmethod
+    def _fake_bzimage(release: str) -> bytes:
+        buf = bytearray(0x300)
+        buf[0x202:0x206] = b"HdrS"
+        ver_off = 0x240  # >= 0x210, encoded as offset from 0x200
+        buf[0x20E:0x210] = (ver_off - 0x200).to_bytes(2, "little")
+        raw = f"{release} (test@host) #1 SMP".encode("ascii") + b"\x00"
+        buf[ver_off:ver_off + len(raw)] = raw
+        return bytes(buf)
+
+    def test_stage_guest_kernel_prefers_host_images_over_the_staged_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kver = "6.12.0-test"
+            staged = root / "target/vm/vmlinuz"
+            staged.parent.mkdir(parents=True)
+            boot_dir, usr_mod, lib_mod = root / "boot", root / "usr/lib/modules", root / "lib/modules"
+            dst = root / "out-vmlinuz"
+
+            def stage() -> Path:
+                return vfio.stage_guest_kernel(kver, dst, staged=staged, boot_dir=boot_dir,
+                                               usr_modules=usr_mod, lib_modules=lib_mod)
+
+            # No host image: a missing, stale, non-bzImage or FIFO staged file is rejected without blocking.
+            for content in (None, self._fake_bzimage("6.11.0-old"), b"not-a-bzimage"):
+                if content is not None:
+                    staged.write_bytes(content)
+                with self.assertRaises(FileNotFoundError):
+                    stage()
+            staged.unlink()
+            os.mkfifo(staged)
+            with self.assertRaises(FileNotFoundError):
+                stage()
+            staged.unlink()
+
+            # No host image: the matching staged image is copied whole (including bytes past 64 KiB).
+            matching = self._fake_bzimage(kver) + (b"K" * 70000)
+            staged.write_bytes(matching)
+            self.assertEqual(stage(), staged)
+            self.assertEqual(dst.read_bytes(), matching)
+
+            # Each host path beats the matching staged image; /boot beats /usr/lib beats /lib.
+            for host, content in ((lib_mod / kver / "vmlinuz", b"libmod"), (usr_mod / kver / "vmlinuz", b"usrmod"),
+                                  (boot_dir / f"vmlinuz-{kver}", b"boot")):
+                host.parent.mkdir(parents=True, exist_ok=True)
+                host.write_bytes(content)
+                self.assertEqual(stage(), host)
+                self.assertEqual(dst.read_bytes(), content)
+
+    def test_build_initramfs_stages_the_kernel_through_stage_guest_kernel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            staged = root / "target/vm/vmlinuz"
+            staged.parent.mkdir(parents=True)
+            expected_kernel = self._fake_bzimage(os.uname().release) + (b"K" * 70000)
+            staged.write_bytes(expected_kernel)
+            work = root / "work"
+            work.mkdir()
+            ko = root / "nvidia_rs.ko"
+            ko.write_bytes(b"KO")
+            ko.with_name(vfio.RUST_HELPER_KO).write_bytes(b"HELPER")
+            with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "sh"), \
+                    mock.patch.object(vfio, "_host_guest_kernel", return_value=None), \
+                    mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio.shutil, "copy2"), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
+                    mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
+                vfio.build_initramfs("true", "", "rust", work, work / "i.gz", work / "vmlinuz", rust_ko=ko)
+            self.assertEqual((work / "vmlinuz").read_bytes(), expected_kernel)
+            self.assertEqual((work / "root/kmods/nvidia_rs.ko").read_bytes(), b"KO")
+            self.assertEqual((work / "root/kmods" / vfio.RUST_HELPER_KO).read_bytes(), b"HELPER")
+
+    def test_stage_guest_kernel_copies_same_descriptor_across_atomic_replace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kver = "6.12.0-test"
+            staged = root / "target/vm/vmlinuz"
+            staged.parent.mkdir(parents=True)
+            original = self._fake_bzimage(kver) + (b"A" * 70000)
+            replacement = self._fake_bzimage("6.11.0-other") + (b"B" * 70000)
+            staged.write_bytes(original)
+            dst = root / "out-vmlinuz"
+
+            real_parse = vfio._vmlinuz_release_from_header
+
+            def replace_after_check(hdr: bytes):
+                res = real_parse(hdr)
+                tmp = staged.with_suffix(".new")
+                tmp.write_bytes(replacement)
+                os.replace(tmp, staged)
+                return res
+
+            with mock.patch.object(vfio, "_vmlinuz_release_from_header", side_effect=replace_after_check):
+                picked = vfio.stage_guest_kernel(kver, dst, staged=staged, boot_dir=root / "boot",
+                                                 usr_modules=root / "u", lib_modules=root / "l")
+            self.assertEqual(picked, staged)
+            self.assertEqual(dst.read_bytes(), original)
+
     def test_explicit_cpu_wins(self) -> None:
         cmd = self._cmd(["0000:01:00.0"], cpu="host,host-phys-bits=on")
         self.assertEqual(cmd[cmd.index("-cpu") + 1], "host,host-phys-bits=on")
@@ -808,7 +960,8 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                 rec = vfio.stage_stock_modules(src_dir, "x", dst_dir)
             self.assertEqual((dst_dir / "nvidia.ko").read_bytes(), b"NVKO")
             self.assertEqual((dst_dir / "nvidia-uvm.ko").read_bytes(), b"UVMKO")
-            self.assertEqual(rec, {"source": "override", "dir": str(src_dir), "version": "580.1", "uvm_loaded": True,
+            self.assertEqual(rec, {"source": "override", "dir": str(src_dir), "version": "580.1",
+                                   "uvm_staged": True, "uvm_loaded": None,
                                    "modules": {"nvidia.ko": hashlib.sha256(b"NVKO").hexdigest(),
                                                "nvidia-uvm.ko": hashlib.sha256(b"UVMKO").hexdigest()}})
     def test_unreadable_staged_stock_module_is_refused(self) -> None:
@@ -1061,6 +1214,18 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             self.assertIn("--extra-blk", run(extra_blk=[str(p / "gone.img") + ":/mnt"]))
             self.assertIn("--stock-kmods-dir", run(stock_kmods_dir=str(p)))
             self.assertIn("no such PCI device", run(bdf=["0000:09:00.0"]))
+            fake_root = p / "default-repo"
+            fake_root.mkdir()
+            with mock.patch.object(vfio, "ROOT", fake_root):
+                self.assertIn("cuda-parity-suite", run(cmd=vfio.DEFAULT_GUEST_CMD))
+                (fake_root / "target/hardware-hello").mkdir(parents=True)
+                (fake_root / "target/hardware-hello/cuda-parity-suite").write_bytes(b"ELF")
+                self.assertIn("native_hello.sm70.cubin", run(cmd=vfio.DEFAULT_GUEST_CMD))
+                (fake_root / "target/hardware-hello/native_hello.sm70.cubin").write_bytes(b"CUBIN")
+                self.assertIsNone(run(cmd=vfio.DEFAULT_GUEST_CMD))
+                # A custom --cmd does not require the default suite or cubin.
+                (fake_root / "target/hardware-hello/native_hello.sm70.cubin").unlink()
+                self.assertIsNone(run(cmd="true"))
     def test_stock_module_version_comes_from_the_staged_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
@@ -1076,7 +1241,7 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             try:
                 self.assertEqual(vfio.stage_stock_modules(src, "x", p / "d")["version"], "580.178.04")
                 (p / "bin/modinfo").write_text("#!/bin/sh\nexit 1\n")
-                self.assertIsNone(vfio.stage_stock_modules(src, "x", p / "d2")["version"])  # an error only with --expect-stock-version
+                self.assertIsNone(vfio.stage_stock_modules(src, "x", p / "d2")["version"])  # the runner enforces the version policy
             finally:
                 os.environ["PATH"] = old
     def test_streaming_log_refuses_a_symlink(self) -> None:
@@ -1156,6 +1321,27 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     vfio.publish_json(out, {"val": bad})
             self.assertEqual(list(p.iterdir()), [])
+
+    def test_publish_json_dir_fsync_failure_reports_already_published(self) -> None:
+        import errno
+        import stat
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            out = p / "report.json"
+            real_fsync = os.fsync
+
+            def fail_dir_fsync(fd: int) -> None:
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError(errno.EIO, "disk sync failed")
+                real_fsync(fd)
+
+            with mock.patch.object(vfio.os, "fsync", fail_dir_fsync):
+                with self.assertRaises(OSError) as cm:
+                    vfio.publish_json(out, {"state": "passed", "passed": True})
+            self.assertEqual(cm.exception.errno, errno.EIO)
+            self.assertIn("already renamed into place", str(cm.exception))
+            self.assertIn("disk sync failed", str(cm.exception))
+            self.assertEqual(json.loads(out.read_text())["state"], "passed")
 
 
 # ---- decoding and executing the emitted AML -----------------------------------------------------
@@ -2141,6 +2327,54 @@ class StockLoadBlockTests(unittest.TestCase):
         # A hard `insmod ... &&` chain aborts the arm where CONFIG_DRM is built in (PVE).
         self.assertNotIn("&&", line)
 
+    def test_staged_drm_preload_uses_kmods_and_is_best_effort(self) -> None:
+        line = vfio.stock_drm_preload_line("7.2.15+kali-amd64", staged=True)
+        self.assertEqual(line, "insmod /kmods/drm.ko 2>/dev/null || true")
+        self.assertNotIn("&&", line)
+
+    def test_build_initramfs_stages_compressed_drm_for_stock_only(self) -> None:
+        import lzma
+
+        payload = b"\x7fELFfake-drm-module-payload"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            drm_xz = root / "drm.ko.xz"
+            drm_xz.write_bytes(lzma.compress(payload))
+            stock = {"source": "default", "dir": "d", "modules": {"nvidia.ko": "x"}, "uvm_loaded": True, "version": "620.70.06"}
+
+            def fake_resolve(kbase: Path, rel: str, builtin_lines=None):
+                if rel == "kernel/drivers/gpu/drm/drm.ko":
+                    return ("xz", drm_xz)
+                return ("builtin", None)
+
+            out_stock = root / "stock_run"
+            with mock.patch.object(vfio, "sh"), mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
+                    mock.patch.object(vfio, "stage_stock_modules", lambda *a, **k: stock), \
+                    mock.patch.object(vfio, "stage_guest_kernel"), \
+                    mock.patch.object(vfio, "resolve_host_kmod_kind", side_effect=fake_resolve):
+                vfio.build_initramfs("true", "", "stock", out_stock, out_stock / "i.gz", out_stock / "vmlinuz")
+
+            staged_drm = out_stock / "root/kmods/drm.ko"
+            self.assertTrue(staged_drm.is_file())
+            self.assertEqual(staged_drm.read_bytes(), payload)
+            init_text = (out_stock / "root/init").read_text()
+            self.assertIn("insmod /kmods/drm.ko 2>/dev/null || true", init_text)
+            self.assertNotIn("\ninsmod /kmods/drm.ko\n", init_text)
+
+            # Rust arm must not stage stock drm.ko.
+            out_rust = root / "rust_run"
+            ko = root / "nvidia_rs.ko"
+            ko.write_bytes(b"KO")
+            with mock.patch.object(vfio, "sh"), mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
+                    mock.patch.object(vfio, "stage_guest_kernel"), \
+                    mock.patch.object(vfio, "resolve_host_kmod_kind", side_effect=fake_resolve):
+                vfio.build_initramfs("true", "", "rust", out_rust, out_rust / "i.gz", out_rust / "vmlinuz", rust_ko=ko)
+            self.assertFalse((out_rust / "root/kmods/drm.ko").exists())
+
 
 class StageBusyboxTests(unittest.TestCase):
     """A dynamically linked busybox must bring its interpreter and libraries.
@@ -2350,6 +2584,40 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                         audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
                     )
                 mock_sh.assert_not_called()
+
+    def test_separately_grouped_audio_acquired_after_preflight_refuses_without_unbind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            gpu_dir = self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            aud_dir = self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1"],
+            )
+            vfio_dir = sysfs / "bus/pci/drivers/vfio-pci"
+            vfio_dir.mkdir(parents=True)
+            (vfio_dir / "bind").write_text("")
+            snd_dir = sysfs / "bus/pci/drivers/snd_hda_intel"
+            snd_dir.mkdir(parents=True)
+            calls: list[str] = []
+
+            def fake_sh(cmd: str, *a, **k):
+                calls.append(cmd)
+                if "vfio-pci/bind" in cmd and "0000:2b:00.0" in cmd:
+                    (gpu_dir / "driver").symlink_to(vfio_dir)
+                    # Host driver claims the separately grouped audio function after preflight.
+                    (aud_dir / "driver").symlink_to(snd_dir)
+
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                with self.assertRaisesRegex(RuntimeError, "acquired after preflight"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
+            self.assertFalse(any("0000:2b:00.1" in c for c in calls), calls)
 
     def test_separately_grouped_audio_sharing_group_with_usb_sibling_refuses(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2677,11 +2945,11 @@ class MainEndToEndTests(unittest.TestCase):
     STUB_OK = STUB_HEAD + "print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')"
 
     def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS, stub: str = "", timeout: str = "30",
-             signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False,
-             ram_mb: str = "", cpu: str = "host",
+             signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False, stock_version="580.1",
+             stock_uvm_staged: bool = True, ram_mb: str = "", cpu: str = "host",
              taint: str = "0", taint_after_build: str = "", userspace=None,
-             taint_on_bind: str = "", with_audio: bool = False, taint_after_qemu: str = "",
-             through_main: bool = False, real_devices: bool = False):
+             taint_on_bind: str = "", with_audio: bool = False, audio_in_group: bool = False, taint_after_qemu: str = "",
+             through_main: bool = False, real_devices: bool = False, with_default_suite: bool = True):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -2693,14 +2961,25 @@ class MainEndToEndTests(unittest.TestCase):
             (d / "vendor").write_text("0x10de\n")
             (d / "class").write_text("0x030200\n")
             (d / "driver").symlink_to(sysfs / "bus/pci/drivers/nouveau")
-            if with_audio:  # the card's HDA function sits in its own IOMMU group and has no host driver
+            if with_audio:  # the card's HDA function sits in its own IOMMU group unless audio_in_group is set
                 a = sysfs / "bus/pci/devices" / (b[:-1] + "1")
-                (a / "iommu_group/devices").mkdir(parents=True)
-                (a / "iommu_group/devices" / a.name).write_text("")
+                if audio_in_group:
+                    (d / "iommu_group/devices" / a.name).write_text("")
+                    a.mkdir(parents=True)
+                    (a / "iommu_group").symlink_to(d / "iommu_group")
+                else:
+                    (a / "iommu_group/devices").mkdir(parents=True)
+                    (a / "iommu_group/devices" / a.name).write_text("")
                 (a / "vendor").write_text("0x10de\n")
                 (a / "class").write_text("0x040300\n")
         (repo / "kernel-open").mkdir(parents=True)
-        (repo / "kernel-open/nvidia_rs.ko").write_bytes(b"KO")
+        (repo / vfio.LIVE_RUST_MODULE).write_bytes(b"KO")
+        (repo / vfio.LIVE_RUST_HELPER).write_bytes(b"HELPER")
+        if with_default_suite:
+            for rel in vfio.DEFAULT_GUEST_ARTIFACTS:
+                p_art = repo / rel
+                p_art.parent.mkdir(parents=True, exist_ok=True)
+                p_art.write_bytes(b"ART")
         (td / "taint").write_text(taint + "\n")
         flag = vfio.SignalFlag()
         steps: list = []
@@ -2741,7 +3020,9 @@ class MainEndToEndTests(unittest.TestCase):
                 (td / "taint").write_text(taint_after_build + "\n")
             if driver == "rust" and not (rust_ko is not None and rust_ko.read_bytes() == b"KO"):
                 raise AssertionError("the Rust driver must be staged from the copied module")  # not `assert`: survives -O
-            return {"source": "default", "dir": "d", "modules": {}, "uvm_loaded": True, "version": "580.1"} if driver == "stock" else None
+            return ({"source": "default", "dir": "d", "modules": {}, "uvm_staged": stock_uvm_staged,
+                     "uvm_loaded": False if not stock_uvm_staged else None, "version": stock_version}
+                    if driver == "stock" else None)
 
         stub = stub or self.STUB_OK
         if taint_after_qemu:  # the guest's run is over and the host has oopsed meanwhile
@@ -2861,13 +3142,14 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(cfg["tree"]["head"], "h")
 
     def test_a_host_oops_while_the_guest_ran_is_not_a_pass(self) -> None:
-        for value in ("128\n", "junk"):  # an oops, or a taint that can no longer be read
+        for value, needle in (("128\n", "oops taint bit set (128)"), ("junk", "cannot read the host taint")):
             rc, report, _, qemu_ran, _ = self._run(taint_after_qemu=value)
             self.assertTrue(qemu_ran)
             self.assertNotEqual(rc, 0, value)
             self.assertEqual((report["state"], report["passed"], report["host_oops_or_unknown_taint"]), ("failed", False, True), value)
+            self.assertIn(needle, report["host_oops_error"])
         rc, report, *_ = self._run(taint_after_qemu="0\n")
-        self.assertEqual((rc, report["passed"], report["host_oops_or_unknown_taint"]), (0, True, False))
+        self.assertEqual((rc, report["passed"], report["host_oops_or_unknown_taint"], report["host_oops_error"]), (0, True, False, None))
 
     def test_an_unknown_identity_refusal_names_the_unreadable_path(self) -> None:
         err = io.StringIO()
@@ -2889,18 +3171,83 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual((qemu_ran, steps), (False, []))
         self.assertEqual(drivers, {b: "nouveau" for b in bdfs})
 
+    def test_missing_default_suite_or_cubin_is_refused_before_any_lock_or_unbind(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc, report, drivers, qemu_ran, steps = self._run(
+                with_default_suite=False, extra_argv=("--cmd", vfio.DEFAULT_GUEST_CMD),
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("cuda-parity-suite", err.getvalue())
+        self.assertEqual((report, qemu_ran, steps), (None, False, []))
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
+
+    def test_lock_all_failure_publishes_hardware_refused_report(self) -> None:
+        err = io.StringIO()
+        with mock.patch.object(vfio, "lock_all", side_effect=ValueError("GPU 0000:01:00.0 is locked by another run")), \
+                contextlib.redirect_stderr(err):
+            rc, report, drivers, qemu_ran, steps = self._run()
+        self.assertEqual(rc, 2)
+        self.assertIsNotNone(report)
+        self.assertEqual((report["phase"], report["state"], report["passed"], report["live_children"]),
+                         ("hardware", "refused", False, []))
+        self.assertIn("locked by another run", report["error"])
+        self.assertEqual((qemu_ran, steps), (False, []))
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
+
+    def test_main_installs_signal_flag_before_running(self) -> None:
+        events: list[str] = []
+        real_install = vfio.SignalFlag.install
+        real_restore = vfio.SignalFlag.restore
+
+        def spy_install(flag_self):
+            events.append("install")
+            return real_install(flag_self)
+
+        def spy_restore(flag_self):
+            events.append("restore")
+            return real_restore(flag_self)
+
+        with mock.patch.object(vfio.SignalFlag, "install", spy_install), \
+                mock.patch.object(vfio.SignalFlag, "restore", spy_restore), \
+                mock.patch.object(vfio, "lock_all", side_effect=lambda *_a, **_kw: (events.append("lock_all"), [])[1]):
+            rc, report, *_ = self._run(through_main=True)
+        self.assertEqual((rc, report["passed"]), (0, True))
+        # First "restore" is main()'s finally block; second is _run()'s own test cleanup.
+        self.assertEqual(events, ["install", "lock_all", "restore", "restore"])
+
+    def test_host_firmware_digests_hashes_present_dirs_and_marks_missing_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            fw = root / "fw_present"
+            fw.mkdir()
+            (fw / "gsp.bin").write_bytes(b"GSPFW")
+            present_rel = str(fw).lstrip("/")
+            missing_rel = str(root / "fw_absent").lstrip("/")
+            with mock.patch.object(vfio, "HOST_FIRMWARE_DIRS", (present_rel, missing_rel)):
+                got = vfio.host_firmware_digests()
+            self.assertEqual(got["/" + missing_rel], "absent")
+            self.assertRegex(str(got["/" + present_rel]), r"^[0-9a-f]{64}$")
+            (fw / "gsp.bin").write_bytes(b"CHANGED")
+            with mock.patch.object(vfio, "HOST_FIRMWARE_DIRS", (present_rel, missing_rel)):
+                got2 = vfio.host_firmware_digests()
+            self.assertNotEqual(got["/" + present_rel], got2["/" + present_rel])
+
     def test_a_rust_module_rebuilt_after_staging_is_refused_before_any_lock_or_unbind(self) -> None:
         empty = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, empty, True)
-        live = {**vfio.ignored_inputs(empty), vfio.LIVE_RUST_MODULE: "0" * 64}  # not the staged b"KO"
-        err = io.StringIO()
-        with mock.patch.object(vfio, "ignored_inputs", lambda *a: live), contextlib.redirect_stderr(err):
-            rc, report, drivers, qemu_ran, steps = self._run()
-        self.assertNotEqual(rc, 0)
-        self.assertIn("is not the live", err.getvalue())
-        self.assertEqual((qemu_ran, steps), (False, []))
-        live[vfio.LIVE_RUST_MODULE] = hashlib.sha256(b"KO").hexdigest()  # the same module: the run goes on
-        with mock.patch.object(vfio, "ignored_inputs", lambda *a: live):
+        staged = {**vfio.ignored_inputs(empty), vfio.LIVE_RUST_MODULE: hashlib.sha256(b"KO").hexdigest(),
+                  vfio.LIVE_RUST_HELPER: hashlib.sha256(b"HELPER").hexdigest()}
+        for rebuilt in (vfio.LIVE_RUST_MODULE, vfio.LIVE_RUST_HELPER):
+            live = {**staged, rebuilt: "0" * 64}
+            err = io.StringIO()
+            with self.subTest(rebuilt=rebuilt), mock.patch.object(vfio, "ignored_inputs", lambda *a, live=live: live), \
+                    contextlib.redirect_stderr(err):
+                rc, report, drivers, qemu_ran, steps = self._run()
+                self.assertNotEqual(rc, 0)
+                self.assertIn(f"is not the live {rebuilt}", err.getvalue())
+                self.assertEqual((qemu_ran, steps), (False, []))
+        with mock.patch.object(vfio, "ignored_inputs", lambda *a: staged):  # the same modules: the run goes on
             rc, report, *_ = self._run()
         self.assertEqual((rc, report["passed"]), (0, True))
 
@@ -2934,6 +3281,26 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual([b["bdf"] for b in report["bindings"]], [gpu])
         self.assertFalse(qemu_ran)
         self.assertFalse(any(aud in c for c in steps))
+
+    def test_pass_audio_records_effective_attachment_not_raw_flag(self) -> None:
+        gpu = "0000:01:00.0"
+        # --pass-audio on a GPU with no .1 HDA sibling passes no audio device -> config.pass_audio is False.
+        rc, report, _, _, _ = self._run(bdfs=(gpu,), extra_argv=["--pass-audio"], with_audio=False)
+        self.assertEqual(rc, 0, report)
+        self.assertIs(report["config"]["pass_audio"], False)
+        self.assertEqual(self.calls["qemu_build"][1]["companions"], {})
+
+        # --with-companions when .1 sits in a separate IOMMU group does not attach .1 -> config.pass_audio is False.
+        rc, report, _, _, _ = self._run(bdfs=(gpu,), extra_argv=["--with-companions"], with_audio=True, audio_in_group=False)
+        self.assertEqual(rc, 0, report)
+        self.assertIs(report["config"]["pass_audio"], False)
+        self.assertEqual(self.calls["qemu_build"][1]["companions"], {gpu: []})
+
+        # --with-companions on a GPU with an in-group .1 HDA sibling attaches it -> config.pass_audio is True.
+        rc, report, _, _, _ = self._run(bdfs=(gpu,), extra_argv=["--with-companions"], with_audio=True, audio_in_group=True)
+        self.assertEqual(rc, 0, report)
+        self.assertIs(report["config"]["pass_audio"], True)
+        self.assertEqual(self.calls["qemu_build"][1]["companions"], {gpu: ["0000:01:00.1"]})
 
     def test_an_oops_taint_during_the_switches_stops_before_the_next_device_and_before_qemu(self) -> None:
         first, last = self.BDFS
@@ -3041,6 +3408,7 @@ class MainEndToEndTests(unittest.TestCase):
         for tail in ("print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK'); sys.exit(3)",
                      "print('NV_RS_VFIO_RUN_END rc=1'); print('NV_RS_VFIO_RMMOD_OK')",
                      "print('NV_RS_VFIO_RUN_END rc=0')",  # no rmmod
+                     "print('NV_RS_VFIO_INSMOD_FAIL x'); print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')",
                      "print('NV_RS_VFIO_RMMOD_OK')"):  # the guest never reported its run's end
             rc, report, _, _, _ = self._run(stub=self.STUB_HEAD + tail)
             self.assertEqual((report["state"], report["passed"]), ("failed", False), tail)
@@ -3161,11 +3529,24 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
         lock.assert_not_called()
 
-    def test_a_wrong_expected_stock_version_refuses_before_any_lock_or_unbind(self) -> None:
-        rc, report, drivers, qemu_ran, steps = self._run(stock_module=True, extra_argv=("--driver", "stock", "--expect-stock-version", "999.0"))
+    def test_unknown_stock_version_refused_when_parity_allows_other_versions(self) -> None:
+        rc, report, drivers, ran, steps = self._run(through_main=True, stock_module=True, stock_version=None,
+            extra_argv=("--driver", "stock", "--require-stock-version"))
         self.assertNotEqual(rc, 0)
-        self.assertEqual((report["phase"], report["live_children"]), ("prepare", []), report)  # main() turns this into `refused`
-        self.assertNotIn(report["state"], ("passed", "failed"))
+        self.assertEqual(report["phase"], "prepare")
+        self.assertIn("cannot determine stock", report["error"])
+        self.assertEqual((ran, steps, self.calls["host_fds"]), (False, [], []))
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
+
+    def test_a_wrong_expected_stock_version_refuses_before_any_lock_or_unbind(self) -> None:
+        rc, report, drivers, qemu_ran, steps = self._run(
+            stock_module=True,
+            extra_argv=("--driver", "stock", "--expect-stock-version", "999.0"),
+            through_main=True,
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual((report["phase"], report["state"], report["live_children"]), ("prepare", "refused", []), report)
+        self.assertIn("expected 999.0", report["error"])
         self.assertFalse(qemu_ran)
         self.assertEqual(steps, [])                                        # nothing was unbound or bound
         self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
@@ -3185,7 +3566,8 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertFalse(qemu_ran)
         self.assertEqual((steps, drivers), ([], {b: "nouveau" for b in self.BDFS}))  # nothing locked, unbound or started
         d = {"head": "h", "diff_sha256": "d", "untracked_sha256": "u"}
-        ko = {vfio.LIVE_RUST_MODULE: hashlib.sha256(b"KO").hexdigest()}  # the staged module is the live one
+        ko = {vfio.LIVE_RUST_MODULE: hashlib.sha256(b"KO").hexdigest(),  # the staged modules are the live ones
+              vfio.LIVE_RUST_HELPER: hashlib.sha256(b"HELPER").hexdigest()}
         seq = iter([{"x": "a", **ko}, {"x": "b", **ko}])  # recorded for the config, then read again after the guest exited
         with mock.patch.object(vfio, "ignored_inputs", lambda *a: next(seq)):
             rc, report, _, _, _ = self._run(trees=iter([d, d]))
@@ -3608,6 +3990,8 @@ class SignalPolicyTests(unittest.TestCase):
     def test_handler_only_records_the_first_signal_and_never_raises(self) -> None:
         import signal as sg
         flag = vfio.SignalFlag()
+        # not the ignored SIGHUP of a test run under nohup, which install() keeps
+        self.addCleanup(sg.signal, sg.SIGHUP, sg.signal(sg.SIGHUP, sg.SIG_DFL))
         old = {s_: sg.getsignal(s_) for s_ in flag.SIGNALS}
         flag.install()
         try:
@@ -3620,6 +4004,23 @@ class SignalPolicyTests(unittest.TestCase):
         finally:
             flag.restore()
         self.assertEqual({s_: sg.getsignal(s_) for s_ in flag.SIGNALS}, old)
+
+    def test_an_inherited_ignore_of_sighup_is_kept(self) -> None:
+        # nohup starts the runner with SIGHUP ignored: a closed terminal must not stop the run
+        flag = vfio.SignalFlag()
+        old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            flag.install()
+            try:
+                os.kill(os.getpid(), signal.SIGHUP)
+                self.assertIsNone(flag.signum)
+                os.kill(os.getpid(), signal.SIGTERM)  # the other signals are still recorded
+                self.assertEqual(flag.signum, signal.SIGTERM)
+            finally:
+                flag.restore()
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGHUP, old)
 
     def test_flag_set_before_popen_starts_no_child(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3665,16 +4066,30 @@ class SignalPolicyTests(unittest.TestCase):
                 self.assertEqual(flag.signum, 15)
                 self.assertFalse(self._alive(int(pidf.read_text())))
 
+    def _track_popen(self):
+        procs: list[subprocess.Popen] = []
+        real_popen = vfio.subprocess.Popen
+        real_kill = real_popen.kill
+
+        def track(*a, **k):
+            proc = real_popen(*a, **k)
+            procs.append(proc)
+            return proc
+
+        self.addCleanup(lambda: [self._reap_proc(proc, real_kill) for proc in procs])
+        return real_popen, track
+
     def test_unreapable_child_is_reported_not_swallowed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             cmd, _pidf = self._stub(p, ignore_term=True)
             flag = vfio.SignalFlag()
             started = []
-            self.addCleanup(lambda: [self._reap(x) for x in started])  # also when an assertion fails or the runner raises
+            real_popen, track_popen = self._track_popen()
             with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.2), mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.2), \
-                    mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
-                    mock.patch.object(vfio.subprocess.Popen, "terminate", lambda self_: None):
+                    mock.patch.object(vfio.subprocess, "Popen", track_popen), \
+                    mock.patch.object(real_popen, "kill", lambda self_: None), \
+                    mock.patch.object(real_popen, "terminate", lambda self_: None):
                 with self.assertRaises(vfio.QemuStillRunning) as cm:  # replaces the Interrupted in flight
                     vfio.run_qemu_streaming(cmd, p / "l.log", 60, flag=flag,
                                             on_start=lambda _pid: (started.append(_pid), setattr(flag, "signum", 2)))
@@ -3725,11 +4140,12 @@ class SignalPolicyTests(unittest.TestCase):
             cmd, _pidf = self._stub(p, ignore_term=True)
             terms = []
             started = []
-            self.addCleanup(lambda: [self._reap(x) for x in started])  # also when an assertion fails or the runner raises
-            real_term = vfio.subprocess.Popen.terminate
+            real_popen, track_popen = self._track_popen()
+            real_term = real_popen.terminate
             with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.2), mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.2), \
-                    mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
-                    mock.patch.object(vfio.subprocess.Popen, "terminate", lambda self_: terms.append(real_term(self_))):
+                    mock.patch.object(vfio.subprocess, "Popen", track_popen), \
+                    mock.patch.object(real_popen, "kill", lambda self_: None), \
+                    mock.patch.object(real_popen, "terminate", lambda self_: terms.append(real_term(self_))):
                 def ready(_pid):  # the deadline is already past when this returns: TERM is sent to a child that ignores it
                     started.append(_pid)
                     for _ in range(200):
@@ -3741,6 +4157,121 @@ class SignalPolicyTests(unittest.TestCase):
                     vfio.run_qemu_streaming(cmd, p / "l.log", 0.3, on_start=ready)
             self.assertEqual(len(terms), 1)  # the timeout path's stop is the only one
             self.assertEqual(cm.exception.pid, started[0])
+
+    def _wait_ready(self, ready: Path, pids: list | None = None):
+        """on_start callback: record the child's PID, then wait until the child has created `ready`."""
+        def wait(pid):
+            if pids is not None:
+                pids.append(pid)
+            for _ in range(200):
+                if ready.exists():
+                    return
+                time.sleep(0.02)
+            self.fail("child never installed SIGTERM handler")
+        return wait
+
+    class _LogFileProxy:
+        def __init__(self, f):
+            self._f = f
+
+        def fileno(self):
+            return self._f.fileno()
+
+        def __enter__(self):
+            self._f.__enter__()
+            return self
+
+        def __exit__(self, *a):
+            return self._f.__exit__(*a)
+
+    def test_late_log_write_failure_keeps_returned_output_matching_log_file(self) -> None:
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            log_path = p / "serial.log"
+            ready = p / "ready"
+            script = (
+                "import pathlib, signal, sys, time\n"
+                "def on_term(_s, _f):\n"
+                "    print('NV_RS_VFIO_RUN_END rc=0', flush=True)\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, on_term)\n"
+                "print('NV_RS_VFIO_BOOT_OK', flush=True)\n"
+                f"pathlib.Path({str(ready)!r}).write_text('ok')\n"
+                "time.sleep(60)\n"
+            )
+            real_fdopen = vfio.os.fdopen
+            real_monotonic = vfio.time.monotonic
+            clock_bump = [0.0]
+
+            class EnospcOnLate(self._LogFileProxy):
+                def __init__(self, f):
+                    super().__init__(f)
+                    self._writes = 0
+
+                def write(self, data):
+                    self._writes += 1
+                    if self._writes >= 2:
+                        raise OSError(28, "No space left on device")
+                    written = self._f.write(data)
+                    clock_bump[0] = 20.0  # expire the timeout only after the first write is persisted
+                    return written
+
+            digest = hashlib.sha256()
+            with mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: EnospcOnLate(real_fdopen(fd, *a, **k))), \
+                 mock.patch.object(vfio.time, "monotonic", lambda: real_monotonic() + clock_bump[0]):
+                out, _rc, timed_out = vfio.run_qemu_streaming(
+                    [sys.executable, "-c", script], log_path, 10.0, digest=digest, on_start=self._wait_ready(ready),
+                )
+            self.assertTrue(timed_out)
+            persisted = log_path.read_bytes()
+            self.assertIn(b"NV_RS_VFIO_BOOT_OK", persisted)
+            self.assertNotIn(b"NV_RS_VFIO_RUN_END", persisted)
+            self.assertEqual(out, persisted.decode(errors="replace"))
+            self.assertEqual(digest.hexdigest(), hashlib.sha256(persisted).hexdigest())
+
+    def test_surviving_qemu_skips_blocking_late_log_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            ready = p / "ready"
+            script = (
+                "import pathlib, signal, time\n"
+                "def on_term(_s, _f):\n"
+                "    print('LATE_AFTER_TERM', flush=True)\n"
+                "signal.signal(signal.SIGTERM, on_term)\n"
+                f"pathlib.Path({str(ready)!r}).write_text('ok')\n"
+                "time.sleep(60)\n"
+            )
+            started = []
+            real_popen, track_popen = self._track_popen()
+            real_fdopen = vfio.os.fdopen
+            late_writes = []
+
+            class SpyFile(self._LogFileProxy):
+                def write(self, data):
+                    late_writes.append(bytes(data))
+                    return self._f.write(data)
+
+            with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.25), \
+                    mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.1), \
+                    mock.patch.object(vfio.subprocess, "Popen", track_popen), \
+                    mock.patch.object(real_popen, "kill", lambda self_: None), \
+                    mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: SpyFile(real_fdopen(fd, *a, **k))):
+                with self.assertRaises(vfio.QemuStillRunning):
+                    vfio.run_qemu_streaming(
+                        [sys.executable, "-c", script], p / "l.log", 0.2,
+                        on_start=self._wait_ready(ready, started),
+                    )
+            self.assertEqual(late_writes, [])
+
+    @staticmethod
+    def _reap_proc(proc: subprocess.Popen, real_kill) -> None:
+        try:
+            if proc.poll() is None:
+                real_kill(proc)
+            proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     @staticmethod
     def _reap(pid) -> None:
@@ -3884,6 +4415,8 @@ class SignalPolicyTests(unittest.TestCase):
                 self.assertGreaterEqual(len(kids), 2)
                 self.assertTrue(all(k["role"] == "host_step" and k["holds_lock"] for k in kids), kids)
                 self.assertTrue(Path(f"/proc/{made[0].pid}/fd/{lockish}").exists())  # the step holds the lock fd
+                self.assertTrue(made[0].stdout.closed)
+                self.assertTrue(made[0].stderr.closed)
             finally:
                 for pr in made:  # the test owns this process group: kill all of it, then reap
                     try:
@@ -3906,6 +4439,40 @@ class SignalPolicyTests(unittest.TestCase):
                     else:
                         os.kill(child, 9)
                         self.fail(f"the test's sleep {child} outlived the process group kill")
+
+    def test_failed_host_step_includes_bounded_stderr_in_report_error(self) -> None:
+        with self.assertRaises(subprocess.CalledProcessError) as cm_txt:
+            vfio.sh("echo 'modprobe: FATAL: Module vfio-pci not found' >&2; exit 1")
+        self.assertIsInstance(cm_txt.exception, vfio.HostStepError)
+        self.assertTrue(
+            str(cm_txt.exception).endswith("(stderr: modprobe: FATAL: Module vfio-pci not found)"),
+            str(cm_txt.exception),
+        )
+
+        with self.assertRaises(subprocess.CalledProcessError) as cm_bin:
+            vfio.sh("printf '\\377bad-utf8\\n' >&2; exit 2", binary=True)
+        self.assertTrue(
+            str(cm_bin.exception).endswith("(stderr: \ufffdbad-utf8)"),
+            str(cm_bin.exception),
+        )
+
+        with self.assertRaises(subprocess.CalledProcessError) as cm_empty:
+            vfio.sh("exit 3")
+        self.assertNotIn("(stderr:", str(cm_empty.exception))
+
+        long_err = "E" * (vfio.HOST_STEP_STDERR_MAX + 50)
+        exc_long = vfio.HostStepError(1, "cmd", stderr=long_err)
+        self.assertTrue(
+            str(exc_long).endswith(f"(stderr: {'E' * vfio.HOST_STEP_STDERR_MAX}...)"),
+            str(exc_long),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            rep, exc, _ = self._life(Path(td), lambda: vfio.sh("echo 'device busy' >&2; exit 1"))
+            self.assertIsInstance(exc, vfio.HostStepError)
+            self.assertEqual(rep["state"], "refused")
+            self.assertTrue(str(exc).endswith("(stderr: device busy)"), str(exc))
+            self.assertTrue(rep["error"].endswith("(stderr: device busy)"), rep["error"])
 
     def _life(self, td: Path, do_run, ph=None, flag=None):
         import json
@@ -3971,6 +4538,55 @@ class SignalPolicyTests(unittest.TestCase):
             self.assertEqual(self._life(p, lambda: {"passed": True}, ph={"guest": True})[0]["state"], "passed")
             for st in ("errored", "timed_out", "interrupted", "refused"):
                 self.assertNotIn(st, vfio.FINAL_STATES)
+
+    def test_signal_preserves_concurrent_error_and_host_oops_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            # Concurrent bind/runtime error plus recorded SIGTERM keeps both in report["error"].
+            flag1 = vfio.SignalFlag()
+
+            def bind_failed_after_sigterm():
+                flag1.signum = 15
+                raise RuntimeError("failed to bind 0000:01:00.0 to vfio-pci")
+
+            rep, exc, _ = self._life(p, bind_failed_after_sigterm, flag=flag1)
+            self.assertEqual((rep["state"], exc.code), ("interrupted", 128 + 15))
+            self.assertIn("signal 15", rep["error"])
+            self.assertIn("failed to bind 0000:01:00.0 to vfio-pci", rep["error"])
+
+            # Concurrent host oops taint refusal plus recorded SIGTERM preserves host_oops_or_unknown_taint and detail.
+            flag2 = vfio.SignalFlag()
+            taint = p / "tainted"
+            taint.write_text("128\n")
+
+            def oops_after_sigterm():
+                flag2.signum = 15
+                vfio.check_oops_taint(taint, "binding 0000:01:00.0")
+
+            rep, exc, _ = self._life(p, oops_after_sigterm, flag=flag2)
+            self.assertEqual((rep["state"], exc.code), ("interrupted", 128 + 15))
+            self.assertTrue(rep["host_oops_or_unknown_taint"])
+            self.assertIn("oops taint bit set (128)", rep["host_oops_error"])
+            self.assertIn("signal 15", rep["error"])
+            self.assertIn("oops taint bit set (128)", rep["error"])
+
+            # Post-QEMU host oops plus late signal after do_run returned keeps both in report["error"].
+            flag3 = vfio.SignalFlag()
+
+            def late_signal_with_post_qemu_oops():
+                flag3.signum = 15
+                return {
+                    "passed": False,
+                    "booted": True,
+                    "host_oops_or_unknown_taint": True,
+                    "host_oops_error": "host kernel has oops taint bit set (128) before publishing the verdict",
+                }
+
+            rep, exc, _ = self._life(p, late_signal_with_post_qemu_oops, flag=flag3)
+            self.assertEqual((rep["state"], exc.code), ("interrupted", 128 + 15))
+            self.assertTrue(rep["host_oops_or_unknown_taint"])
+            self.assertIn("signal 15", rep["error"])
+            self.assertIn("oops taint bit set (128)", rep["error"])
 
 class RunDirectoryDesignTests(unittest.TestCase):
     def _two_gpus(self, sysfs: Path) -> None:
@@ -4063,15 +4679,19 @@ class RunDirectoryDesignTests(unittest.TestCase):
             for b in ("0000:01:00.0", "0000:02:00.0"):
                 (root / "bus/pci/devices" / b).mkdir(parents=True)
             held = vfio.lock_pci("0000:02:00.0", root)  # another run holds the second device
-            before = len(os.listdir("/proc/self/fd"))
-            with self.assertRaises(ValueError):
-                vfio.lock_all(["0000:02:00.0", "0000:01:00.0", "0000:01:00.0"], root)
-            self.assertEqual(len(os.listdir("/proc/self/fd")), before)  # the first lock was closed again
-            os.close(held)
+            try:
+                before = len(os.listdir("/proc/self/fd"))
+                with self.assertRaises(ValueError):
+                    vfio.lock_all(["0000:02:00.0", "0000:01:00.0", "0000:01:00.0"], root)
+                self.assertEqual(len(os.listdir("/proc/self/fd")), before)  # the first lock was closed again
+            finally:
+                os.close(held)
             fds = vfio.lock_all(["0000:02:00.0", "0000:01:00.0", "0000:01:00.0"], root)
-            self.assertEqual(len(fds), 2)
-            for fd in fds:
-                os.close(fd)
+            try:
+                self.assertEqual(len(fds), 2)
+            finally:
+                for fd in fds:
+                    os.close(fd)
 
     def test_the_deadline_still_applies_after_the_serial_stream_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4081,6 +4701,33 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 out, rc, timed_out = vfio.run_qemu_streaming([sys.executable, "-c", code], Path(td) / "l.log", 0.5)
             self.assertTrue(timed_out)
             self.assertLess(time.monotonic() - t0, 10)
+
+    def test_a_guest_that_finished_before_a_late_deadline_check_is_not_a_timeout(self) -> None:
+        for closes_first in (False, True):
+            with self.subTest(closes_first=closes_first), tempfile.TemporaryDirectory() as td:
+                code = "import os; os.write(1, b'done\\n'); " + ("os.close(1); os.close(2); " if closes_first else "") + "os._exit(3)"
+
+                def late(pid: int) -> None:  # the runner is scheduled again only after the exit and the deadline
+                    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                    time.sleep(max(0.0, deadline - time.monotonic()))
+                deadline = time.monotonic() + 0.3
+                out, rc, timed_out = vfio.run_qemu_streaming([sys.executable, "-c", code], Path(td) / "l.log", 0.2, on_start=late)
+                self.assertEqual((out, rc, timed_out), ("done\n", 3, False))
+
+    def test_a_directory_link_that_cannot_be_read_is_not_left_out_of_the_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td)
+            (top / "real").mkdir()
+            (top / "link").symlink_to("real")
+            self.assertEqual(vfio._walk_names(top), ["link"])
+            real_lstat = os.lstat
+
+            def lstat(path, *a, **k):
+                if os.fspath(path) == str(top / "link"):
+                    raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+                return real_lstat(path, *a, **k)
+            with mock.patch.object(os, "lstat", lstat), self.assertRaisesRegex(ValueError, "link"):
+                vfio._walk_names(top)
 
     def test_stock_modules_come_from_the_default_directories_when_there_is_no_override(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4109,6 +4756,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "nvidia-uvm.ko"):  # explicit source, suite needs UVM
                     vfio.stage_stock_modules(ov, "k", root / "dst2", require_uvm=True)
                 rec = vfio.stage_stock_modules(ov, "k", root / "dst3")  # explicit source, custom command
+            self.assertIs(rec["uvm_staged"], False)
             self.assertIs(rec["uvm_loaded"], False)
             self.assertEqual(list(rec["modules"]), ["nvidia.ko"])
 
@@ -4254,10 +4902,25 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "guest can read"):  # a home mount covering the parent
                     vfio.make_out_dir(str(p / "data/run"), "t", [str(p / "data")])
                 self.assertEqual(list(models.iterdir()), [])
+                default_base = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
                 with self.assertRaisesRegex(ValueError, "guest can read"):  # --home-mount covers the default place
-                    vfio.make_out_dir(None, "t", ["/var/tmp" if Path("/var/tmp").is_dir() else tempfile.gettempdir()])
+                    vfio.make_out_dir(None, "t", [str(default_base)])
                 with self.assertRaisesRegex(ValueError, "guest can read"):
                     vfio.make_out_dir(None, "t", ["/"])
+                # A sibling directory under the default base (even one named "run") does not overlap a fresh mkdtemp.
+                # Isolate the default base inside td so host /var/tmp symlinks cannot affect the test.
+                fake_base = p / "default_base"
+                (fake_base / "run").mkdir(parents=True)
+                real_is_dir = Path.is_dir
+
+                def fake_is_dir(path_self: Path) -> bool:
+                    return False if str(path_self) == "/var/tmp" else real_is_dir(path_self)
+
+                with mock.patch.object(Path, "is_dir", fake_is_dir), \
+                        mock.patch.object(vfio.tempfile, "gettempdir", return_value=str(fake_base)):
+                    d_default = vfio.make_out_dir(None, "t", [str(fake_base / "run")])
+                    self.assertTrue(d_default.is_dir())
+                    self.assertEqual(d_default.parent, fake_base)
                 with self.assertRaisesRegex(ValueError, "guest can read"):
                     vfio.make_out_dir(str(p / "sib/run"), "t", ["/"])
                 d = vfio.make_out_dir(str(p / "sib/run"), "t", [str(models)])  # allowed sibling
@@ -4356,7 +5019,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self.assertEqual(vfio.ignored_inputs(root), {vfio.USERSPACE_DIR: "absent", "target/hardware-hello": "absent",
-                                                         vfio.LIVE_RUST_MODULE: "absent"})
+                                                         vfio.LIVE_RUST_MODULE: "absent", vfio.LIVE_RUST_HELPER: "absent"})
             d = root / vfio.USERSPACE_DIR
             d.mkdir(parents=True)
             (d / "libx.so.1").write_bytes(b"1")
@@ -4379,11 +5042,13 @@ class RunDirectoryDesignTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "kernel-open").mkdir()
-            (root / vfio.LIVE_RUST_MODULE).write_bytes(b"KO1")
-            a = vfio.ignored_inputs(root)[vfio.LIVE_RUST_MODULE]
-            self.assertEqual(a, hashlib.sha256(b"KO1").hexdigest())
-            (root / vfio.LIVE_RUST_MODULE).write_bytes(b"KO2")  # rebuilt while the guest runs
-            self.assertNotEqual(vfio.ignored_inputs(root)[vfio.LIVE_RUST_MODULE], a)
+            for rel in (vfio.LIVE_RUST_MODULE, vfio.LIVE_RUST_HELPER):
+                with self.subTest(rel=rel):
+                    (root / rel).write_bytes(b"KO1")
+                    a = vfio.ignored_inputs(root)[rel]
+                    self.assertEqual(a, hashlib.sha256(b"KO1").hexdigest())
+                    (root / rel).write_bytes(b"KO2")  # rebuilt while the guest runs
+                    self.assertNotEqual(vfio.ignored_inputs(root)[rel], a)
 
     def test_unknown_identities_are_never_equal(self) -> None:
         d = {"head": "h"}
@@ -4403,6 +5068,23 @@ class RunDirectoryDesignTests(unittest.TestCase):
             real.write_bytes(b"M")
             self.assertNotEqual(vfio.host_userspace_digests([td + "/libnvidia-*.so*"]), got)
 
+    def test_host_userspace_digests_cover_the_multiarch_directory_and_lib64(self) -> None:
+        """A Fedora host keeps the libraries the guest loads in /usr/lib64, a Debian host in the multiarch directory."""
+        for home, other in (("/usr/lib64", "/usr/lib/x86_64-linux-gnu"), ("/usr/lib/x86_64-linux-gnu", "/usr/lib64")):
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as td:
+                libs = Path(td + home)
+                libs.mkdir(parents=True)
+                (libs / "libnvidia-ml.so.1").write_bytes(b"M")
+                (libs / "libcuda.so.1").write_bytes(b"C")
+                rooted = [td + g for g in vfio.HOST_USERSPACE_GLOBS]  # the default list, under a root of its own
+                got = vfio.host_userspace_digests(rooted)
+                self.assertEqual(got[f"{td}{home}/libnvidia-ml.so.1"], hashlib.sha256(b"M").hexdigest())
+                self.assertEqual(got[f"{td}{home}/libcuda.so.1"], hashlib.sha256(b"C").hexdigest())
+                self.assertEqual({got[f"{td}{other}/libnvidia-*.so*"], got[f"{td}{other}/libcuda*.so*"]}, {"absent"})
+                self.assertEqual(got[td + "/usr/bin/nvidia-smi"], "absent")
+                (libs / "libcuda.so.1").write_bytes(b"D")  # a library swapped between two runs is a different experiment
+                self.assertFalse(vfio.all_known_and_equal(got, vfio.host_userspace_digests(rooted)))
+
     def test_path_stat_records_size_and_mtime(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "f"
@@ -4419,16 +5101,49 @@ class RunDirectoryDesignTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "nvidia_rs.ko"):
                 vfio.stage_rust_module(dst, src)
             (src / "nvidia_rs.ko").write_bytes(b"KO")
+            with self.assertRaisesRegex(ValueError, vfio.RUST_HELPER_KO):
+                vfio.stage_rust_module(dst, src)
+            (src / vfio.RUST_HELPER_KO).write_bytes(b"HELPER")
             rec = vfio.stage_rust_module(dst, src)
             self.assertEqual(rec["sha256"], hashlib.sha256(b"KO").hexdigest())
+            self.assertEqual(rec["helper_sha256"], hashlib.sha256(b"HELPER").hexdigest())
+            self.assertEqual((dst / vfio.RUST_HELPER_KO).read_bytes(), b"HELPER")
             self.assertEqual((dst / "nvidia_rs.ko").read_bytes(), b"KO")
             (src / "nvidia_rs.ko").unlink()
             (src / "nvidia_rs.ko").symlink_to("/etc/passwd")
             with self.assertRaisesRegex(ValueError, "without following links"):
                 vfio.stage_rust_module(dst, src)
         init = render_init(self, "rust")
-        self.assertRegex(init, r"(?m)^if insmod /kmods/nvidia_rs\.ko pci_target=")
+        self.assertRegex(init, r"(?m)^if insmod /kmods/nvidia_rs_dma_retention\.ko && insmod /kmods/nvidia_rs\.ko pci_target=")
         self.assertNotIn("insmod /repo/kernel-open", init)
+
+    def _run_init_block(self, command: str, fails: str = "") -> list[str]:
+        """What the `if <command> ...` block of the rust init runs when `command` fails for the module `fails`."""
+        block = re.search(rf"(?ms)^if {command} .*?^fi$", render_init(self, "rust"))
+        self.assertIsNotNone(block)
+        stubs = (f'{command}() {{ echo "{command} $(basename "$1" .ko)"; [ "$(basename "$1" .ko)" != "{fails}" ]; }}\n'
+                 'mark() { echo "$1"; }\ndmesg() { :; }\npoweroff() { echo poweroff; }\nGPU_BDFS=gpu\n')
+        # poweroff returns here: only a block that ends the script itself keeps "workload" from running.
+        r = subprocess.run(["sh", "-c", f"{stubs}{block[0]}\necho workload"], capture_output=True, text=True,
+                           timeout=30, check=False)
+        self.assertEqual(r.stderr, "")
+        return r.stdout.splitlines()
+
+    def test_a_failed_module_load_ends_the_guest_before_the_workload(self) -> None:
+        core, helper = "nvidia_rs", Path(vfio.RUST_HELPER_KO).stem
+        both = [f"insmod {helper}", f"insmod {core}"]
+        self.assertEqual(self._run_init_block("insmod"), [*both, "NV_RS_VFIO_INSMOD_OK gpu", "workload"])
+        for fails, tried in ((helper, both[:1]), (core, both)):
+            with self.subTest(fails=fails):
+                self.assertEqual(self._run_init_block("insmod", fails), [*tried, "NV_RS_VFIO_INSMOD_FAIL gpu", "poweroff"])
+
+    def test_unload_is_ok_only_when_the_core_and_then_the_helper_are_gone(self) -> None:
+        core, helper = "nvidia_rs", Path(vfio.RUST_HELPER_KO).stem
+        both = [f"rmmod {core}", f"rmmod {helper}"]
+        self.assertEqual(self._run_init_block("rmmod"), [*both, "NV_RS_VFIO_RMMOD_OK", "workload"])
+        for fails, tried in ((core, both[:1]), (helper, both)):
+            with self.subTest(fails=fails):
+                self.assertEqual(self._run_init_block("rmmod", fails), [*tried, "NV_RS_VFIO_RMMOD_FAIL", "workload"])
 
     def test_relative_out_dir_is_resolved_against_the_callers_directory(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4804,6 +5519,37 @@ class LastRoundMainTests(unittest.TestCase):
             self._run(stock_module=True, extra_argv=argv)
             self.assertIs(self.calls["initramfs"]["require_uvm"], want, argv)
 
+    def test_stock_uvm_loaded_requires_guest_marker_and_staged_module(self) -> None:
+        init = render_init(self, "stock")
+        self.assertIn('insmod "$STOCK_DIR/nvidia-uvm.ko" && mark "NV_RS_VFIO_UVM_LOADED"', init)
+        self.assertIn('mark "NV_RS_VFIO_UVM_ABSENT"', init)
+
+        with_marker = self.STUB_HEAD + "print('NV_RS_VFIO_UVM_LOADED'); print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')"
+        rc, rep, *_ = self._run(extra_argv=("--driver", "stock"), stub=with_marker, stock_uvm_staged=True)
+        self.assertEqual(rc, 0)
+        self.assertIs(rep["stock"]["uvm_staged"], True)
+        self.assertIs(rep["stock"]["uvm_loaded"], True)
+
+        # Staged on host, but guest never emitted NV_RS_VFIO_UVM_LOADED -> uvm_loaded must be False
+        rc, rep, *_ = self._run(extra_argv=("--driver", "stock"), stub=self.STUB_OK, stock_uvm_staged=True)
+        self.assertEqual(rc, 0)
+        self.assertIs(rep["stock"]["uvm_staged"], True)
+        self.assertIs(rep["stock"]["uvm_loaded"], False)
+
+        # A printk-timestamped marker counts; an embedded one or one printed by the workload does not
+        self.assertTrue(vfio.guest_loaded_uvm("[    3.210000] NV_RS_VFIO_UVM_LOADED\r\n[    3.3] NV_RS_VFIO_RUN_START"))
+        # The start token inside a mkdir diagnostic is not the start line
+        self.assertTrue(vfio.guest_loaded_uvm("mkdir: /proc/NV_RS_VFIO_RUN_START: No such file\nNV_RS_VFIO_UVM_LOADED"))
+        for log in ("NV_RS_VFIO_UVM_LOADED_FAILED", "echo NV_RS_VFIO_UVM_LOADED",
+                    "NV_RS_VFIO_RUN_START\nNV_RS_VFIO_UVM_LOADED"):
+            self.assertFalse(vfio.guest_loaded_uvm(log), log)
+
+        # Not staged on host -> uvm_loaded stays False even if a workload prints the marker string
+        rc, rep, *_ = self._run(extra_argv=("--driver", "stock"), stub=with_marker, stock_uvm_staged=False)
+        self.assertEqual(rc, 0)
+        self.assertIs(rep["stock"]["uvm_staged"], False)
+        self.assertIs(rep["stock"]["uvm_loaded"], False)
+
     def test_the_home_mount_is_resolved_once_and_that_path_is_exported(self) -> None:
         base = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, base, True)
@@ -5076,6 +5822,267 @@ class LastRoundHelperTests(unittest.TestCase):
             with self.assertRaises(OSError) as cm:
                 vfio.bound_driver("0000:01:00.0")
             self.assertEqual(cm.exception.errno, errno.EIO)
+
+
+class GuestVmlinuzTests(unittest.TestCase):
+    def test_host_kernel_image_candidates_and_lookup_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertEqual(
+                vfio.host_kernel_image_candidates("6.1.0-1", root=root),
+                (root / "lib/modules/6.1.0-1/vmlinuz", root / "boot/vmlinuz-6.1.0-1"),
+            )
+            with self.assertRaises(FileNotFoundError):
+                vfio.host_kernel_image("6.1.0-1", root=root, exists=Path.exists)
+            (root / "boot").mkdir()
+            (root / "boot/vmlinuz-6.1.0-1").write_bytes(b"boot")
+            self.assertEqual(
+                vfio.host_kernel_image("6.1.0-1", root=root, exists=Path.exists),
+                root / "boot/vmlinuz-6.1.0-1",
+            )
+            (root / "lib/modules/6.1.0-1").mkdir(parents=True)
+            (root / "lib/modules/6.1.0-1/vmlinuz").write_bytes(b"mod")
+            self.assertEqual(
+                vfio.host_kernel_image("6.1.0-1", root=root, exists=Path.exists),
+                root / "lib/modules/6.1.0-1/vmlinuz",
+            )
+
+    def test_overlapping_stagings_each_publish_the_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            calls = []
+
+            def fake_sh(cmd: str):
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"kernel")
+                calls.append(cmd)
+                if len(calls) == 1:
+                    vfio.guest_vmlinuz("6.0-test")
+
+            with mock.patch.object(vfio, "ROOT", Path(td)), \
+                    mock.patch.object(vfio, "host_kernel_image", return_value=Path("/boot/vmlinuz")), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                staged = vfio.guest_vmlinuz("6.0-test")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(staged.read_bytes(), b"kernel")
+            self.assertEqual(sorted(p.name for p in staged.parent.iterdir()), [staged.name])
+
+    def test_empty_staged_cache_and_empty_copy_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            staged_path = Path(td) / "target/vm/vmlinuz-6.0-empty"
+            staged_path.parent.mkdir(parents=True, exist_ok=True)
+            staged_path.write_bytes(b"")
+
+            def fake_sh_empty(cmd: str):
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"")
+
+            with mock.patch.object(vfio, "ROOT", Path(td)), \
+                    mock.patch.object(vfio, "host_kernel_image", return_value=Path("/boot/vmlinuz")), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh_empty):
+                with self.assertRaises(RuntimeError):
+                    vfio.guest_vmlinuz("6.0-empty", root=Path(td), exists=lambda _: False)
+            self.assertEqual(staged_path.read_bytes(), b"")
+
+            def fake_sh_valid(cmd: str):
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"kernel")
+
+            with mock.patch.object(vfio, "ROOT", Path(td)), \
+                    mock.patch.object(vfio, "host_kernel_image", return_value=Path("/boot/vmlinuz")), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh_valid):
+                staged = vfio.guest_vmlinuz("6.0-empty")
+            self.assertEqual(staged.read_bytes(), b"kernel")
+
+    def test_falls_back_to_boot_when_module_tree_copy_fails(self) -> None:
+        for err in (
+            subprocess.CalledProcessError(1, "cat", stderr="permission denied"),
+            subprocess.TimeoutExpired("cat", 30),
+        ):
+            with self.subTest(err=type(err).__name__), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                mod_img = root / "lib/modules/6.0-fallback/vmlinuz"
+                boot_img = root / "boot/vmlinuz-6.0-fallback"
+                mod_img.parent.mkdir(parents=True)
+                boot_img.parent.mkdir(parents=True)
+                mod_img.write_bytes(b"unreadable")
+                boot_img.write_bytes(b"boot-kernel")
+                calls = []
+
+                def fake_sh(cmd: str, _err=err):
+                    calls.append(cmd)
+                    if str(mod_img) in cmd:
+                        raise _err
+                    Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"boot-kernel")
+
+                with mock.patch.object(vfio, "ROOT", root), \
+                        mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                    staged = vfio.guest_vmlinuz(
+                        "6.0-fallback",
+                        root=root,
+                        exists=lambda p: p.is_file() and p.stat().st_size > 0,
+                    )
+                self.assertEqual(len(calls), 2)
+                self.assertIn(str(mod_img), calls[0])
+                self.assertIn(str(boot_img), calls[1])
+                self.assertEqual(staged.read_bytes(), b"boot-kernel")
+
+    def test_same_release_host_kernel_update_refreshes_cached_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_img = root / "lib/modules/6.0-refresh/vmlinuz"
+            mod_img.parent.mkdir(parents=True)
+            mod_img.write_bytes(b"kernel-v1")
+            calls = []
+
+            def fake_sh(cmd: str):
+                calls.append(cmd)
+                parts = vfio.shlex.split(cmd)
+                src = Path(parts[parts.index("cat") + 1])
+                dst = Path(parts[-1])
+                dst.write_bytes(src.read_bytes())
+
+            exists = lambda p: p.is_file() and p.stat().st_size > 0
+            with mock.patch.object(vfio, "ROOT", root), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                staged = vfio.guest_vmlinuz("6.0-refresh", root=root, exists=exists)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(staged.read_bytes(), b"kernel-v1")
+
+                staged_cached = vfio.guest_vmlinuz("6.0-refresh", root=root, exists=exists)
+                self.assertEqual(staged_cached, staged)
+                self.assertEqual(len(calls), 1)
+
+                mod_img.write_bytes(b"kernel-v2")
+                staged_refreshed = vfio.guest_vmlinuz("6.0-refresh", root=root, exists=exists)
+                self.assertEqual(staged_refreshed, staged)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(staged_refreshed.read_bytes(), b"kernel-v2")
+                self.assertEqual(sorted(p.name for p in staged.parent.iterdir()), [staged.name])
+
+    def test_host_step_stuck_is_not_swallowed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_img = root / "lib/modules/6.0-stuck/vmlinuz"
+            mod_img.parent.mkdir(parents=True)
+            mod_img.write_bytes(b"kernel")
+            with mock.patch.object(vfio, "ROOT", root), \
+                    mock.patch.object(vfio, "sh", side_effect=vfio.HostStepStuck(42, "cat")):
+                with self.assertRaises(vfio.HostStepStuck):
+                    vfio.guest_vmlinuz("6.0-stuck", root=root, exists=Path.exists)
+
+
+class VgpuDriverAndMachineUuidTests(unittest.TestCase):
+    def test_validate_vfio_driver_accepts_valid_and_rejects_unsafe(self) -> None:
+        for ok in vfio.ALLOWED_VFIO_DRIVERS:
+            self.assertEqual(vfio.validate_vfio_driver(ok), ok)
+        for bad in (
+            "", " ", "../vfio-pci", "vfio-pci;id", "vfio pci", "-bad", "_bad", "a/b",
+            "nvidia", "nouveau", "nvidia_rs", "v1_drv-0",
+        ):
+            with self.assertRaises(ValueError):
+                vfio.validate_vfio_driver(bad)
+
+    def test_validate_machine_uuid_normalizes_and_rejects_invalid(self) -> None:
+        raw = "12345678-9ABC-DEF0-1234-56789ABCDEF0"
+        self.assertEqual(vfio.validate_machine_uuid(raw), raw.lower())
+        for bad in ("", "not-a-uuid", f" {raw}", f"{raw}\n", "1234"):
+            with self.assertRaises(ValueError):
+                vfio.validate_machine_uuid(bad)
+
+    def test_build_vfio_device_arg_pci_ids_and_validation(self) -> None:
+        arg = vfio.build_vfio_device_arg(
+            "0000:01:00.4", "rp0", pci_ids={"device-id": 0x2236, "sub-device-id": 0x145B}
+        )
+        self.assertEqual(arg, "vfio-pci,host=0000:01:00.4,bus=rp0,x-pci-device-id=0x2236,x-pci-sub-device-id=0x145b")
+        with self.assertRaises(ValueError):
+            vfio.build_vfio_device_arg("0000:01:00.4", "rp0", pci_ids={"vendor-id": 0x10DE})
+        with self.assertRaises(ValueError):
+            vfio.build_vfio_device_arg("0000:01:00.4", "rp0", pci_ids={"device-id": 0x10000})
+        with self.assertRaises(ValueError):
+            vfio.build_vfio_device_arg("0000:01:00.4", "rp0", pci_ids={"device-id": True})
+
+    def test_build_qemu_cmd_machine_uuid_and_pci_ids(self) -> None:
+        base_kwargs = dict(
+            ram_mb=4096, hole64_gb=32, root=Path("/repo"), extra_args=[],
+            vmlinuz=Path("/k"), initramfs=Path("/i"),
+        )
+        cmd_default = vfio.build_qemu_cmd(["0000:01:00.0"], **base_kwargs)
+        self.assertNotIn("-uuid", cmd_default)
+
+        u = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+        cmd_vgpu = vfio.build_qemu_cmd(
+            ["0000:01:00.4"],
+            machine_uuid=u,
+            pci_ids={"device-id": 0x2236},
+            **base_kwargs,
+        )
+        idx = cmd_vgpu.index("-uuid")
+        self.assertEqual(cmd_vgpu[idx + 1], u.lower())
+        self.assertIn("vfio-pci,host=0000:01:00.4,bus=rp0,x-pci-device-id=0x2236", cmd_vgpu)
+
+    def test_ensure_all_vfio_bound_uses_custom_vfio_driver(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            bdf = "0000:01:00.4"
+            dev = sysfs / "bus/pci/devices" / bdf
+            (dev / "iommu_group/devices").mkdir(parents=True)
+            (dev / "vendor").write_text("0x10de\n")
+            (dev / "class").write_text("0x030200\n")
+            (dev / "iommu_group/devices" / bdf).symlink_to(dev)
+            drv_dir = sysfs / "bus/pci/drivers/nvidia_rs_vfio_pci"
+            drv_dir.mkdir(parents=True)
+            (drv_dir / "bind").write_text("")
+            cmds: list[str] = []
+
+            def fake_sh(cmd: str):
+                cmds.append(cmd)
+                if cmd.endswith("/nvidia_rs_vfio_pci/bind"):
+                    (dev / "driver").symlink_to(drv_dir)
+
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia_rs_vfio_pci")
+            self.assertEqual(
+                cmds,
+                [
+                    f"echo nvidia_rs_vfio_pci > /sys/bus/pci/devices/{bdf}/driver_override",
+                    f"echo {bdf} > /sys/bus/pci/drivers/nvidia_rs_vfio_pci/bind",
+                ],
+            )
+            # Second call is a no-op because the VF is already bound to nvidia_rs_vfio_pci.
+            cmds.clear()
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia_rs_vfio_pci")
+            self.assertEqual(cmds, [])
+            # Non-empty reset_method on nvidia_rs_vfio_pci refuses passthrough; empty is allowed.
+            (dev / "reset_method").write_text("flr\n")
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                with self.assertRaisesRegex(RuntimeError, "reset_method='flr'"):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia_rs_vfio_pci")
+            (dev / "reset_method").write_text("\n")
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia_rs_vfio_pci")
+
+            # Non-VFIO host drivers are rejected before any sysfs mutation.
+            cmds.clear()
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                with self.assertRaises(ValueError):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, vfio_driver="nvidia")
+            self.assertEqual(cmds, [])
+
+    def test_cli_rejects_invalid_vfio_driver_and_machine_uuid(self) -> None:
+        for argv, expected in (
+            (["run_vfio_guest.py", "--vfio-driver", "../bad"], "invalid VFIO driver name"),
+            (["run_vfio_guest.py", "--vfio-driver", "nvidia"], "invalid VFIO driver name"),
+            (["run_vfio_guest.py", "--vfio-driver", ""], "--vfio-driver must not be empty"),
+            (["run_vfio_guest.py", "--machine-uuid", "not-a-uuid"], "invalid machine UUID"),
+            (["run_vfio_guest.py", "--machine-uuid", ""], "--machine-uuid must not be empty"),
+        ):
+            with mock.patch.object(vfio.sys, "argv", argv), \
+                    mock.patch.object(
+                        vfio, "root_refusal", side_effect=AssertionError("must not reach root_refusal")
+                    ), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit) as cm:
+                    vfio._main(vfio.SignalFlag())
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn(expected, err.getvalue())
 
 
 if __name__ == "__main__":

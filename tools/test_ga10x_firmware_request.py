@@ -70,6 +70,10 @@ def extract_item(source: str, pattern: str) -> str:
     raise ValueError("unclosed declaration")
 
 
+def extract_le_get(source: str) -> str:
+    return extract_item(source, r"^pub(?:\(crate\))? mod get\b")
+
+
 FIXTURE = r'''
 #![allow(dead_code)]
 use core::{ffi::c_void, ptr};
@@ -84,6 +88,8 @@ const GSP_PAGE: u64 = 0x1000;
 
 mod fw {
     use super::Family as GspFirmwareChipFamily;
+    #[derive(Debug, Default, PartialEq, Eq)]
+    @PARKED@
     @IS_TURING@
     @USES_TU_FALCONS@
     pub type Result<T> = core::result::Result<T, Error>;
@@ -118,7 +124,7 @@ mod nv_rs_core {
         pub struct DriverProfile;
         pub fn current() -> DriverProfile { DriverProfile }
         impl DriverProfile {
-            // every `BootId` here is a GA100, which no GMCAPI profile boots
+            // The GMCAPI refusal test uses the default GA100.
             pub fn boots(&self, _: &super::gpu::chip_arch::BootId) -> bool { false }
         }
     }
@@ -135,12 +141,19 @@ mod nv_rs_core {
     }
     pub mod gpu {
         pub mod chip_arch {
-            pub struct BootId;
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub struct BootId(pub u32, pub u32);
             impl BootId {
+                // Same BOOT_0 / BOOT_42 pairs as the multi-generation gsp_boot tests.
+                pub const TU102: Self = Self(0x1620_00a1, 0x1620_0000);
+                pub const GA100: Self = Self(0x1700_00a1, 0x1700_0000);
+                pub const AD102: Self = Self(0x1920_00a1, 0x1920_0000);
                 pub fn from_pmc_boot(boot0: u32, boot42: u32) -> Self {
-                    assert_eq!((boot0, boot42), (0x1700_00a1, 0x1700_0000));
-                    Self
+                    Self(boot0, boot42)
                 }
+            }
+            impl Default for BootId {
+                fn default() -> Self { Self::GA100 }
             }
         }
         pub mod gsp_rpc {
@@ -158,7 +171,15 @@ mod nv_rs_core {
                 Gh100, Gb10x, Gb20x, Gb10y, Gb20y,
             }
             impl GspFirmwareChipFamily {
-                pub fn from_boot_id(_: &super::chip_arch::BootId) -> Self { Self::Ga100 }
+                pub fn from_boot_id(boot: &super::chip_arch::BootId) -> Self {
+                    use super::chip_arch::BootId;
+                    match *boot {
+                        BootId::TU102 => Self::Tu10x,
+                        BootId::GA100 => Self::Ga100,
+                        BootId::AD102 => Self::Ad10x,
+                        _ => panic!("unexpected boot registers {boot:?}"),
+                    }
+                }
             }
         }
         pub mod gsp_image {
@@ -237,6 +258,7 @@ struct State {
     replies: VecDeque<Reply>,
     live_handles: HashSet<usize>,
     events: Vec<Event>,
+    last_error: Option<&'static [u8]>,
     copy_result: Result<(), i32>,
     observations: Vec<usize>,
     booter_failure: Option<(u8, i32)>,
@@ -256,7 +278,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             auto: true, version_locked: false, replies: VecDeque::new(),
-            live_handles: HashSet::new(), events: Vec::new(),
+            live_handles: HashSet::new(), events: Vec::new(), last_error: None,
             copy_result: Ok(()), observations: Vec::new(), booter_failure: None,
             map_failure: None, write_failure: None, heap_failure: false,
             missing_booters: false, bad_booter: None,
@@ -373,15 +395,25 @@ impl LinuxDma {
 }
 struct Heap<T>(Box<T>);
 impl<T> Heap<T> {
-    unsafe fn zeroed() -> Option<Self> {
+    fn allocate() -> *mut T {
         let available = STATE.with(|cell| {
             let mut state = cell.borrow_mut();
             if state.heap_failure { return false; }
             state.live_heaps += 1;
             true
         });
-        if !available { return None; }
-        Some(Self(Box::new(unsafe { core::mem::zeroed() })))
+        if !available { return ptr::null_mut(); }
+        Box::into_raw(Box::<T>::new_zeroed()).cast()
+    }
+    unsafe fn from_raw(p: *mut T) -> Option<Self> {
+        if p.is_null() { return None; }
+        // SAFETY: allocate returned this uniquely owned Box allocation with
+        // T's layout, and the caller has initialized all fields of T.
+        Some(Self(unsafe { Box::from_raw(p) }))
+    }
+    unsafe fn zeroed() -> Option<Self> {
+        // SAFETY: the staging caller guarantees that all-zero is valid for T.
+        unsafe { Self::from_raw(Self::allocate()) }
     }
     fn get(&mut self) -> &mut T { &mut self.0 }
     fn into_raw(self) -> *mut T { panic!("unexpected DMA leak") }
@@ -481,6 +513,7 @@ struct Ga10xGsp {
     fwsec_sb: Hs,
     frts: Hs,
     vbios: *mut u8,
+    vbios_len: usize,
     gmc: bool,
 }
 
@@ -490,11 +523,13 @@ impl Ga10xGsp {
             pci: 7usize as *mut c_void, release, fw_family: family, dma: LinuxDma,
             booter_load: old_hs(release, 0), booter_unload: old_hs(release, 1),
             fwsec_sb: unsafe { core::mem::zeroed() }, frts: unsafe { core::mem::zeroed() },
-            vbios: ptr::null_mut(), gmc: false,
+            vbios: ptr::null_mut(), vbios_len: 0, gmc: false,
         }
     }
 
-    fn error(&self, _what: &[u8], _a: u64, _b: u64, _c: u64, _d: u64) {}
+    fn error(&self, what: &'static [u8], _a: u64, _b: u64, _c: u64, _d: u64) {
+        STATE.with(|cell| cell.borrow_mut().last_error = Some(what));
+    }
     // The GMCAPI (615.71.09) loader is outside this fixture; `gmc` stays false here.
     fn gsprm_load_gmc(&mut self) -> Result<(), i32> {
         panic!("GMC GSP-RM load is outside this firmware-request fixture")
@@ -536,7 +571,7 @@ impl Ga10xGsp {
     @LOAD_METHOD@
 }
 
-fn rom_slice(_: *mut u8) -> &'static [u8] { panic!("VBIOS signature is not a booter") }
+fn rom_slice(_: *mut u8, _: usize) -> &'static [u8] { panic!("VBIOS signature is not a booter") }
 
 fn reset(auto: bool, replies: Vec<Reply>) {
     STATE.with(|cell| {
@@ -567,20 +602,26 @@ const P196: &str = "nvidia/580.196.07/gsp_ga10x.bin";
 
 mod attach {
     use super::nv_rs_core::gpu::chip_arch::BootId;
-    use core::cell::Cell;
+    use core::{cell::Cell, ptr};
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
                 EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
 
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
     const ENOMEM: i32 = -12;
+    const ETIMEDOUT: i32 = -110;
 
     thread_local! { static GMC: Cell<bool> = const { Cell::new(false) }; }
     fn gmc_active() -> bool { GMC.with(Cell::get) }
 
     #[derive(Default)]
     struct Device {
+        boot: BootId,
         wpr2_hi: u32,
+        /// The GPU's own boot is not over, and WPR2 does not read as 0 yet.
+        booting: bool,
+        gfw_error: i32,
+        dma_widens: u32,
         dma_opens: u32,
         bus_master: Vec<bool>,
         bus_master_status: i32,
@@ -591,11 +632,13 @@ mod attach {
     struct Regs(*mut c_void);
     impl Regs {
         fn rd(&self, reg: u32) -> u32 {
+            // SAFETY: attach passes the live fixture Device as its PCI handle.
+            let dev = unsafe { &*self.0.cast::<Device>() };
             match reg {
-                0 => 0x1700_00a1,
-                0xa00 => 0x1700_0000,
+                0 => dev.boot.0,
+                0xa00 => dev.boot.1,
                 0x1f_a824 => 0,
-                0x1f_a828 => unsafe { (*self.0.cast::<Device>()).wpr2_hi },
+                0x1f_a828 => dev.wpr2_hi,
                 _ => panic!("unexpected register {reg:#x}"),
             }
         }
@@ -611,7 +654,11 @@ mod attach {
     @PCI_STATUS@
     struct BootBusMaster(bool);
     @BOOT_BUS_MASTER_IMPL@
-    unsafe fn nv_rs_pci_widen_dma(_: *mut c_void, _: u32) -> i32 { 0 }
+    unsafe fn nv_rs_pci_widen_dma(pci: *mut c_void, _: u32) -> i32 {
+        // SAFETY: the fixture owns the Device exclusively for this attach.
+        unsafe { (*pci.cast::<Device>()).dma_widens += 1 };
+        0
+    }
     struct LinuxDma(*mut Device);
     impl LinuxDma {
         unsafe fn from_owned_pci(pci: *mut c_void, _: u32) -> Result<Self, DmaError> {
@@ -643,6 +690,13 @@ mod attach {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
         gmc: bool, launch_reached: bool, suspend_gen: u64,
+        parked: fw::Parked, park_buf: Option<Box<[u8]>>, owed_ctrl: OwedReply,
+        answered: Option<u32>,
+    }
+    @OWED_REPLY@
+    fn alloc_zeroed(bytes: usize) -> *mut u8 {
+        assert_eq!(bytes, core::mem::size_of::<Ga10xGsp>());
+        Heap::<Ga10xGsp>::allocate().cast()
     }
     impl Ga10xGsp {
         fn begin_provenance(&mut self) {}
@@ -657,15 +711,48 @@ mod attach {
         fn turing(&self) -> bool { fw::is_turing(self.fw_family) }
         fn note(&self, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
         fn error(&self, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
-        fn init(&mut self) -> Result<(), i32> { self.fw_family = GspFirmwareChipFamily::Ga100; Ok(()) }
-        fn boot(&mut self) -> Result<(), i32> { self.setup_sysmem_flush() }
+        fn wait_gfw_boot(&self) -> Result<Option<[u64; 3]>, i32> {
+            let family = GspFirmwareChipFamily::from_boot_id(&BootId::from_pmc_boot(self.rd(0), self.rd(0xa00)));
+            assert_eq!(self.fw_family, family, "the wait goes by the family");
+            // SAFETY: attach passes the live fixture Device as its PCI handle.
+            let dev = unsafe { &mut *self.pci.cast::<Device>() };
+            if dev.gfw_error != 0 { return Err(dev.gfw_error); }
+            if core::mem::take(&mut dev.booting) { dev.wpr2_hi = 0; }
+            Ok(None)
+        }
+        fn init(&mut self) -> Result<(), i32> {
+            self.fw_family = GspFirmwareChipFamily::from_boot_id(&BootId::from_pmc_boot(self.rd(0), self.rd(0xa00)));
+            Ok(())
+        }
+        fn boot(&mut self) -> Result<(), i32> {
+            self.setup_sysmem_flush()?;
+            // Mark the launch boundary without running firmware in the host fixture.
+            self.launch_reached = true;
+            Ok(())
+        }
         fn fini(&mut self) -> FiniStatus { FiniStatus { dma_closed: true, pending_hbm_baseline: 0 } }
         fn abandon_dma_pci(&mut self) -> bool { panic!("unexpected DMA quarantine") }
     }
     struct FiniStatus { dma_closed: bool, pending_hbm_baseline: u32 }
     @ALLOC_STATE@
+    #[test]
+    fn attach_allocates_a_free_transport_and_handles_exhaustion() {
+        super::STATE.with(|cell| cell.borrow_mut().heap_failure = true);
+        assert!(alloc_state().is_none());
+        super::STATE.with(|cell| {
+            assert_eq!(cell.borrow().live_heaps, 0);
+            cell.borrow_mut().heap_failure = false;
+        });
+        let mut allocation = alloc_state().unwrap();
+        assert_eq!(allocation.get().parked, fw::Parked::Free);
+        assert!(allocation.get().park_buf.is_none());
+        assert!(matches!(allocation.get().owed_ctrl, OwedReply::None));
+        drop(allocation);
+        super::STATE.with(|cell| assert_eq!(cell.borrow().live_heaps, 0));
+    }
     @BOOT_FAILURE@
     @GMC_FAMILY_CHECK@
+    @GSP_ABI_OVERRIDE_NOTE@
     @BOOT_ENTRY@
 
     #[test]
@@ -681,22 +768,60 @@ mod attach {
         assert!(!failure.dma_leaked && !failure.launch_reached && failure.retained.is_none());
     }
 
-    #[test]
-    fn ga100_inherited_wpr2_refuses_attach_before_shared_dma() {
-        let mut dev = Device { wpr2_hi: 0x10, ..Device::default() };
-        let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).err().unwrap();
+    fn check_inherited_wpr2(boot_id: BootId, flush_addr: u64, expected_writes: &[(u32, u32)]) {
+        let mut dev = Device { boot: boot_id, wpr2_hi: 0x10, flush_addr, ..Device::default() };
+        let result = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0);
+        assert_eq!(dev.dma_widens, 0, "attempted DMA mask change with inherited WPR2");
         assert_eq!(dev.dma_opens, 0);
         assert!(dev.bus_master.is_empty());
         assert!(dev.flush_writes.is_empty());
+        let failure = result.err().expect("attach must refuse an inherited WPR2");
         assert_eq!(failure.error, EBUSY);
         assert!(!failure.dma_leaked && !failure.launch_reached && failure.retained.is_none());
         assert_eq!(failure.pending_hbm, 0);
 
+        // Only bits 31:4 are the WPR2 address. Flag bits alone must allow attach.
         dev.wpr2_hi = 0xf;
-        assert!(boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).is_ok());
+        let mut state = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).ok().unwrap();
+        assert!(state.get().launch_reached);
+        assert_eq!(dev.dma_widens, 1);
         assert_eq!(dev.dma_opens, 1);
         assert_eq!(dev.bus_master, [true]);
-        assert_eq!(dev.flush_writes, [(0x10_0c40, 0x12), (0x10_0c10, 0x3456_7890)]);
+        assert_eq!(dev.flush_writes, expected_writes);
+    }
+
+    #[test]
+    fn tu102_inherited_wpr2_refuses_attach_before_shared_dma() {
+        check_inherited_wpr2(BootId::TU102, 0x34_5678_9000, &[(0x10_0c10, 0x3456_7890)]);
+    }
+
+    #[test]
+    fn ga100_inherited_wpr2_refuses_attach_before_shared_dma() {
+        check_inherited_wpr2(BootId::GA100, 0x1234_5678_9000, &[(0x10_0c40, 0x12), (0x10_0c10, 0x3456_7890)]);
+    }
+
+    #[test]
+    fn ad102_inherited_wpr2_refuses_attach_before_shared_dma() {
+        check_inherited_wpr2(BootId::AD102, 0x1234_5678_9000, &[(0x10_0c40, 0x12), (0x10_0c10, 0x3456_7890)]);
+    }
+
+    /// Out of D3cold WPR2 reads 0xe00 until the GPU's own boot is over: that is no inherited WPR2.
+    #[test]
+    fn attach_waits_for_the_gpu_boot_before_it_judges_wpr2() {
+        for boot_id in [BootId::TU102, BootId::GA100, BootId::AD102] {
+            let waking = || Device {
+                boot: boot_id, wpr2_hi: 0xe00, booting: true, flush_addr: 0x34_5678_9000, ..Device::default()
+            };
+            let mut dev = waking();
+            assert!(boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).is_ok());
+            assert_eq!(dev.dma_opens, 1);
+
+            let mut dev = Device { gfw_error: ETIMEDOUT, ..waking() };
+            let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).err().unwrap();
+            assert_eq!(failure.error, ETIMEDOUT);
+            assert_eq!((dev.dma_widens, dev.dma_opens), (0, 0));
+            assert!(!failure.dma_leaked && !failure.launch_reached && failure.retained.is_none());
+        }
     }
 
     #[test]
@@ -766,7 +891,11 @@ fn auto_missing_firmware_selects_other_r580_with_matching_booters() {
         let mut gpu = Ga10xGsp::new(first, Family::Ga10x);
         assert_eq!(gpu.gsprm_load(), Ok(()));
         assert_eq!(gpu.release, other);
-        STATE.with(|cell| assert_eq!(cell.borrow().observations, [2]));
+        STATE.with(|cell| {
+            let state = cell.borrow();
+            assert_eq!(state.observations, [2]);
+            assert_eq!(state.last_error, None);
+        });
         assert_eq!(events(), vec![
             Event::Request(first_path.into()), Event::Release(1),
             Event::Request(other_path.into()),
@@ -810,6 +939,12 @@ fn second_request_error_is_preserved_and_both_handles_are_released() {
         assert_eq!(gpu.gsprm_load(), Err(error));
         assert_eq!(events(), vec![Event::Request(P178.into()), Event::Release(1), Event::Request(P196.into()), Event::Release(2)]);
         assert_eq!(gpu.release, Release::V580_178_04);
+        let expected: &[u8] = if error == -2 {
+            b"gsp firmware: matching release image missing; install under nvdriver/<release>/\0"
+        } else {
+            b"gsp firmware: request_firmware\0"
+        };
+        STATE.with(|cell| assert_eq!(cell.borrow().last_error, Some(expected)));
     }
 }
 
@@ -1020,15 +1155,20 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
     methods += [name for name in ("booter_build_image", "booter_rebuild_for_release")
                 if re.search(rf"fn {name}\(", source)]
     replacements = {
+        "@PARKED@": extract_item(core, r"^pub enum Parked\b"),
+        "@OWED_REPLY@": extract_item(source, r"^enum OwedReply\b"),
         "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
         "@BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) struct BootFailure\b"),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),
         "@GMC_FAMILY_CHECK@": extract_item(source, r"^fn gmc_family_check\("),
+        "@GSP_ABI_OVERRIDE_NOTE@": extract_item(source, r"^fn gsp_abi_override_note\("),
         "@PCI_STATUS@": extract_item(pci, r"^fn status\("),
         "@BOOT_BUS_MASTER_IMPL@": extract_item(pci, r"^impl BootBusMaster\b"),
         "@NEW_INTO@": extract_item(source, r"^[ \t]*fn new_into\("),
         "@READ_REG@": extract_item(source, r"^[ \t]*fn rd\(&self, a:"),
-        "@SETUP_SYSMEM_FLUSH@": extract_item(source, r"^[ \t]*fn setup_sysmem_flush\("),
+        "@SETUP_SYSMEM_FLUSH@": "\n".join(
+            extract_item(source, rf"^[ \t]*fn {name}\(") for name in ("program_sysmem_flush", "setup_sysmem_flush")
+        ),
         "@IS_TURING@": extract_item(core, r"^pub const fn is_turing\("),
         "@USES_TU_FALCONS@": extract_item(core, r"^pub const fn uses_tu_falcons\("),
         "@RELEASE_ENUM@": release, "@PATH_FUNCTION@": path, "@LOAD_METHOD@": method,
@@ -1042,7 +1182,7 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@FW_SPAN@": extract_item(core, r"^pub fn span\("),
         "@ALIGN_UP@": extract_item(core, r"^pub const fn align_up\("),
         "@FW_ERRNO@": extract_item(source, r"^fn fw_errno\("),
-        "@LE_GET@": extract_item(le, r"^pub\(crate\) mod get\b"),
+        "@LE_GET@": extract_le_get(le),
         "@REQUESTED@": extract_item(firmware, r"^pub\(crate\) struct Requested\b"),
         "@REQUEST_ALIAS@": alias.group().replace("use nv_rs_core::", "use crate::nv_rs_core::", 1),
         "@CONTAINER_DECLARATIONS@": "\n".join(containers),

@@ -160,7 +160,7 @@ def scan_configs(src):
         if config not in configs:
             configs.append(config)
 
-    polarities = [dict(zip(macros, bits)) for bits in itertools.product((False, True), repeat=len(macros))]
+    polarities = [dict(zip(macros, bits, strict=True)) for bits in itertools.product((False, True), repeat=len(macros))]
     for by_depth in itertools.product(*(range(widest[d]) for d in range(max(widest, default=-1) + 1))):
         for pol in polarities:
             add({k: by_depth[g["depth"]] for k, g in branched.items()}, pol)
@@ -179,7 +179,7 @@ def scan_configs(src):
         arms[name(k)] = max(arms.get(name(k), 2), g["branches"])
     if math.prod(arms.values()) <= FULL_PRODUCT:
         for picks in itertools.product(*(range(n) for n in arms.values())):
-            side = dict(zip(arms, picks))
+            side = dict(zip(arms, picks, strict=True))
             add({k: side[name(k)] ^ negated(g) for k, g in branched.items()}, {m: not side[m] for m in macros})
         return configs
     number = {n: i for i, n in enumerate(arms)}
@@ -229,7 +229,7 @@ def strip_c(src, pick, polarity=None):
             continue
         keep[k] = all(i == want for i, want in stack)
         k += 1
-    return "\n".join(line if kept else " " * len(line) for line, kept in zip(lines, keep))
+    return "\n".join(line if kept else " " * len(line) for line, kept in zip(lines, keep, strict=True))
 
 
 def _strip_c_lexical(src, comments=None):
@@ -598,18 +598,11 @@ def _scan_c(f):
     findings = []  # (line, rule, message)
 
     timeout_sites = []
-    for m in re.finditer(r"-\s*ETIMEDOUT\b", code):
-        before = code[max(0, m.start() - 64):m.start()].rstrip()
-        while before.endswith("("):
-            before = before[:-1].rstrip()
-        if re.search(r"\breturn$", before):
-            what = "returns -ETIMEDOUT"
-        elif before.endswith("=") and not re.search(r"[=!<>]=$", before):
-            what = "assigns -ETIMEDOUT"
-        else:
-            continue
-        if not REPORT_RE.search(f.region(m.start())):
-            timeout_sites.append((m.start(), (f.line(m.start()), "R1", f"{what} without a report in its block")))
+    for m in re.finditer(r"(?:(?P<return>\breturn\b)|(?<![=!<>])=)(?:\s*\()*\s*(?=-\s*ETIMEDOUT\b)", code):
+        pos = m.end()
+        what = "returns -ETIMEDOUT" if m.group("return") else "assigns -ETIMEDOUT"
+        if not REPORT_RE.search(f.region(pos)):
+            timeout_sites.append((pos, (f.line(pos), "R1", f"{what} without a report in its block")))
     branches = []  # (start, end) of reported expiry branches; a -ETIMEDOUT inside is the same site
 
     for m in WAIT_RE.finditer(code):

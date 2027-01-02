@@ -20,6 +20,7 @@ done
 modinfo() {
     case "$*" in
         *"-F nv_rs_profiles"*) echo 615.71.09 620.85.02 621.73.03 ;;
+        *"-F nv_rs_profile_chips"*) echo 615.71.09:ad10x,tu10x ;;
         *"-F version"*) echo 615.71.09 ;;
         *"-F depends"*) echo ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
@@ -70,7 +71,7 @@ class ReloadSnapshotTests(unittest.TestCase):
                  "--setenv", "CP_VANISH", "1" if vanish else "0",
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/reload_stage1.sh"],
-                capture_output=True, text=True, timeout=15,
+                check=False, capture_output=True, text=True, timeout=15,
             )
             ops = (work / "ops").read_text().splitlines() if (work / "ops").exists() else []
             return result, ops, (work / "stock/nvidia-drm.ko").exists()

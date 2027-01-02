@@ -14,6 +14,7 @@ failed attempt behind `nv_rs_rmapi_dma_map_unmap_pending_unlock`) against minima
 
 The lifecycle harness replaces `nv_rs_dma_addr_needs_sync` by a probe that counts its calls. A second harness compiles
 the production predicate and the sync checks over a model of the kernel's DMA layer.
+The width test compares the default DMA check used by UVM with a separate width lookup and negotiation.
 """
 
 from __future__ import annotations
@@ -297,6 +298,7 @@ struct nv_rs_rmapi_dma_map {
     struct sg_table sgt;
     struct page *sg_pad_page;
     u64 sg_pad_charge;
+    bool unlocked;
     bool sg_mapped;
     u64 map_bytes;
     bool coherent;
@@ -1882,11 +1884,93 @@ int main(void)
 """
 
 
+WIDTH_KERNEL = r"""
+#define NV_RS_RMAPI_MAX_GPUS 2
+#define DMA_BIT_MASK(n) (UINT64_MAX >> (64 - (n)))
+static struct mutex nv_rs_rmapi_gpu_dev_lock;
+static unsigned int lookups, widened;
+#define spin_lock_irqsave(l, f) do { mutex_lock(l); (f) = ++lookups; } while (0)
+#define spin_unlock_irqrestore(l, f) do { assert((f) == lookups); mutex_unlock(l); } while (0)
+static struct device gpu;
+static u64 mask;
+static struct nv_rs_pci { int refs; } pci;
+static struct {
+    bool live;
+    u32 gpu_id, dma_bits;
+    struct device *dev;
+    struct nv_rs_pci *owner;
+} nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS] = {
+    {true, 1, 32, NULL, NULL}, {true, 2, 0, &gpu, &pci}
+};
+static u64 dma_get_mask(struct device *dev)
+{
+    assert(dev == &gpu && nv_rs_rmapi_gpu_dev_lock.locked);
+    return mask;
+}
+static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_pci *p)
+{
+    assert(p == &pci && nv_rs_rmapi_gpu_dev_lock.locked);
+    p->refs++;
+    return p;
+}
+static int nv_rs_pci_widen_dma(struct nv_rs_pci *p, unsigned int bits)
+{
+    assert(p == &pci && p->refs == 1 && !nv_rs_rmapi_gpu_dev_lock.locked);
+    widened = bits;
+    return 0;
+}
+static void nv_rs_pci_put(struct nv_rs_pci *p) { assert(p == &pci && p->refs == 1); p->refs--; }
+"""
+
+WIDTH_MAIN = r"""
+int main(void)
+{
+    const struct { unsigned int bits, widen_from_32; } widths[] = {
+        {0, 47}, {32, 0}, {40, 40}, {47, 47}, {64, 64}
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(widths); i++) {
+        nv_rs_rmapi_gpu_nodes[1].dma_bits = widths[i].bits;
+        for (int ready = 0; ready < 2; ready++) {
+            unsigned int expected = ready ? 0 : widths[i].widen_from_32;
+            mask = ready ? UINT64_MAX : DMA_BIT_MASK(32);
+            lookups = widened = 0;
+            nv_rs_rmapi_gpu_negotiate_dma(2, nv_rs_rmapi_gpu_dma_bits(2));
+            assert(lookups == 2 && widened == expected && !pci.refs);
+            lookups = widened = 0;
+            nv_rs_rmapi_gpu_ensure_default_dma(2);
+            assert(lookups == 1 && widened == expected && !pci.refs);
+        }
+    }
+    /* The node was removed after the caller acquired its device reference. */
+    nv_rs_rmapi_gpu_nodes[1].live = false;
+    mask = lookups = widened = 0;
+    nv_rs_rmapi_gpu_ensure_default_dma(2);
+    assert(lookups == 1 && !widened && !pci.refs && !nv_rs_rmapi_gpu_dev_lock.locked);
+    return 0;
+}
+"""
+
+
 class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
+    def test_default_dma_width(self) -> None:
+        source = RMAPI_NODE_C.read_text(encoding="utf-8")
+        extracted = "\n\n".join(
+            extract_c_function(source, fn, static_only=False)
+            for fn in (
+                "nv_rs_rmapi_gpu_dma_bits",
+                "nv_rs_rmapi_gpu_negotiate_dma_width",
+                "nv_rs_rmapi_gpu_negotiate_dma",
+                "nv_rs_rmapi_gpu_ensure_default_dma",
+            )
+        )
+        self._compile_and_run("\n".join((HARNESS_TYPES, WIDTH_KERNEL, extracted, WIDTH_MAIN)),
+                              ["-Wno-unused-function"])
+
     def _run_lifecycle_harness(self, extra_cflags: list[str]) -> None:
         source = RMAPI_NODE_C.read_text(encoding="utf-8")
         cleanup_fns = (
             "nv_rs_rmapi_dma_free_sg_pad",
+            "nv_rs_rmapi_dma_sg_uncharge",
             "nv_rs_rmapi_dma_drop_sgt_locked",
             "nv_rs_rmapi_return_map_charge",
             "nv_rs_rmapi_dma_map_free_locked",
@@ -1906,6 +1990,7 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             "nv_rs_rmapi_dma_map_whole",
             "nv_rs_rmapi_dma_single_sg_base",
             "nv_rs_dev_dma_skip_sync_safe",
+            "nv_rs_dma_mapped_addr_needs_sync",
             "nv_rs_dma_check_needs_sync",
             "nv_rs_dma_check_whole_sg_sync",
             "nv_rs_rmapi_dma_copy_encoded",
@@ -1930,25 +2015,139 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
         walk = extract_c_struct(source, "nv_rs_dma_sg_walk")
         self._compile_and_run("\n".join((HARNESS_TYPES, HARNESS_MOCKS, walk, extracted, HARNESS_MAIN)), extra_cflags)
 
-    def _run_predicate_harness(self, extra_cflags: list[str]) -> None:
+    def _run_predicate_source(self, kernel_stubs: str, main_src: str, extra_cflags: list[str]) -> None:
         source = RMAPI_NODE_C.read_text(encoding="utf-8")
         extracted = "\n\n".join(
             extract_c_function(source, fn)
             for fn in (
+                "nv_rs_dev_dma_skip_sync_safe",
                 "nv_rs_dma_addr_needs_sync",
+                "nv_rs_dma_mapped_addr_needs_sync",
                 "nv_rs_rmapi_dma_sg_lead_bytes",
                 "nv_rs_dma_sg_walk_start",
                 "nv_rs_dma_sg_walk_next",
                 "nv_rs_rmapi_dma_single_sg_base",
-                "nv_rs_dev_dma_skip_sync_safe",
                 "nv_rs_dma_check_needs_sync",
                 "nv_rs_dma_check_whole_sg_sync",
             )
         )
         # HARNESS_TYPES also holds helpers only the lifecycle harness calls.
         walk = extract_c_struct(source, "nv_rs_dma_sg_walk")
-        self._compile_and_run("\n".join((HARNESS_TYPES, PREDICATE_KERNEL, walk, extracted, PREDICATE_MAIN)),
+        self._compile_and_run("\n".join((HARNESS_TYPES, kernel_stubs, walk, extracted, main_src)),
                               ["-Wno-unused-function", *extra_cflags])
+
+    def _run_predicate_harness(self, extra_cflags: list[str]) -> None:
+        self._run_predicate_source(PREDICATE_KERNEL, PREDICATE_MAIN, extra_cflags)
+
+    def _run_non_gpl_iommu_harness(self, extra_cflags: list[str]) -> None:
+        non_gpl_main = r"""
+static bool check_range(struct nv_rs_rmapi_dma_map *dm, struct nv_rs_rmapi_alloc *alloc,
+                        u64 offset, u64 length)
+{
+    struct nv_rs_dma_check_ctx ctx = { .alloc = alloc, .offset = offset, .length = length };
+
+    nv_rs_dma_check_needs_sync(dm, &ctx);
+    return ctx.needs_sync;
+}
+
+int main(void)
+{
+    struct pci_dev pdev = { .dev = { .is_pci = true, .coherent = true, .dma_need_sync = false } };
+    struct device *dev = &pdev.dev;
+    struct page backing[PAGES], *pages[PAGES];
+    struct scatterlist sgl[1];
+    struct nv_rs_rmapi_alloc alloc = { .count = PAGES, .pages = pages };
+
+    for (u64 i = 0; i < PAGES; i++) {
+        backing[i].pfn = RAM_PFN + i;
+        pages[i] = &backing[i];
+    }
+
+    /* 1. Translating IOVA (IOVA != page_to_phys(page)) with coherent, trusted,
+     *    !force_bounce, !dma_dev_need_sync. */
+#ifdef NV_RS_HAVE_DMA_DEV_NEED_SYNC
+    assert(!nv_rs_dma_addr_needs_sync(dev, IOVA, &backing[0], 0));
+    assert(!nv_rs_dma_addr_needs_sync(dev, IOVA + 0x234, &backing[0], 0x234));
+#else
+    assert(nv_rs_dma_addr_needs_sync(dev, IOVA, &backing[0], 0));
+    assert(nv_rs_dma_addr_needs_sync(dev, IOVA + 0x234, &backing[0], 0x234));
+#endif
+
+    /* 2. Fail closed on NULL, offset mismatch, non-coherent, force_bounce, untrusted,
+     *    or dma_dev_need_sync == true. */
+    assert(nv_rs_dma_addr_needs_sync(NULL, IOVA, &backing[0], 0));
+    assert(nv_rs_dma_addr_needs_sync(dev, IOVA, NULL, 0));
+    assert(nv_rs_dma_addr_needs_sync(dev, IOVA + 0x100, &backing[0], 0));
+    dev->coherent = false;
+    assert(nv_rs_dma_addr_needs_sync(dev, IOVA, &backing[0], 0));
+    dev->coherent = true;
+    dev->swiotlb_force_bounce = true;
+    assert(nv_rs_dma_addr_needs_sync(dev, IOVA, &backing[0], 0));
+    dev->swiotlb_force_bounce = false;
+    pdev.untrusted = true;
+    assert(nv_rs_dma_addr_needs_sync(dev, IOVA, &backing[0], 0));
+    pdev.untrusted = false;
+    dev->dma_need_sync = true;
+    assert(nv_rs_dma_addr_needs_sync(dev, IOVA, &backing[0], 0));
+    dev->dma_need_sync = false;
+
+    /* 3. Whole-SG verification caches sg_sync_verified=true on clean translating IOVA
+     *    when NV_RS_HAVE_DMA_DEV_NEED_SYNC is available, and fails closed otherwise. */
+    sgl[0].dma_address = IOVA;
+    sgl[0].dma_length = (unsigned int)P(PAGES);
+    struct nv_rs_rmapi_dma_map *dm_sg = calloc(1, sizeof(*dm_sg) + PAGES * sizeof(dm_sg->encoded[0]));
+    assert(dm_sg != NULL);
+    dm_sg->dev = dev;
+    dm_sg->count = PAGES;
+    dm_sg->sg_mapped = true;
+    dm_sg->sgt.sgl = sgl;
+    dm_sg->sgt.nents = dm_sg->sgt.orig_nents = 1;
+#ifdef NV_RS_HAVE_DMA_DEV_NEED_SYNC
+    assert(!nv_rs_dma_check_whole_sg_sync(&alloc, dm_sg));
+    assert(dm_sg->sg_sync_verified == true);
+#else
+    assert(nv_rs_dma_check_whole_sg_sync(&alloc, dm_sg));
+    assert(dm_sg->sg_sync_verified == false);
+#endif
+
+    /* 4. Already-flagged dm->needs_sync=true mappings must fail closed on overlapping
+     *    ranges even if dma_set_mask() later clears dma_need_sync, while unmapped
+     *    non-overlapping pages remain false. */
+    dm_sg->sg_sync_verified = false;
+    dm_sg->needs_sync = true;
+    dev->dma_need_sync = false;
+    assert(check_range(dm_sg, &alloc, P(2), 8) == true);
+    free(dm_sg);
+
+    struct nv_rs_rmapi_dma_map *dm_contig = calloc(1, sizeof(*dm_contig) + PAGES * sizeof(dm_contig->encoded[0]));
+    assert(dm_contig != NULL);
+    dm_contig->dev = dev;
+    dm_contig->count = 2;
+    dm_contig->contiguous = true;
+    dm_contig->needs_sync = true;
+    dm_contig->encoded[0] = IOVA + 1;
+    assert(check_range(dm_contig, &alloc, 0, 8) == true);
+    assert(check_range(dm_contig, &alloc, P(3), 8) == false);
+    free(dm_contig);
+
+    struct nv_rs_rmapi_dma_map *dm_pp = calloc(1, sizeof(*dm_pp) + PAGES * sizeof(dm_pp->encoded[0]));
+    assert(dm_pp != NULL);
+    dm_pp->dev = dev;
+    dm_pp->count = PAGES;
+    dm_pp->needs_sync = true;
+    dm_pp->encoded[2] = IOVA + P(2) + 1;
+    assert(check_range(dm_pp, &alloc, P(2), 8) == true);
+    assert(check_range(dm_pp, &alloc, P(3), 8) == false);
+    free(dm_pp);
+
+    return 0;
+}
+"""
+        self._run_predicate_source(
+            PREDICATE_KERNEL,
+            non_gpl_main,
+            ["-D__KERNEL__", "-UNV_RS_GPL_IOMMU", "-DCONFIG_IOMMU_API=1", *extra_cflags],
+        )
 
     def _compile_and_run(self, full_src: str, extra_cflags: list[str]) -> None:
         out_dir = ROOT / "target/pci-bridge"
@@ -1960,11 +2159,11 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             cc = os.environ.get("CC", "cc")
             compile_proc = subprocess.run(
                 [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src_path), "-o", str(bin_path)],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(compile_proc.returncode, 0, compile_proc.stderr)
-            run_proc = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=10)
+            run_proc = subprocess.run([str(bin_path)], check=False, capture_output=True, text=True, timeout=10)
             self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
 
     def test_with_dma_dev_need_sync(self) -> None:
@@ -1978,6 +2177,10 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
 
     def test_production_predicate_without_dma_dev_need_sync(self) -> None:
         self._run_predicate_harness([])
+
+    def test_non_gpl_translating_iommu_skip_sync(self) -> None:
+        self._run_non_gpl_iommu_harness(["-DNV_RS_HAVE_DMA_DEV_NEED_SYNC=1"])
+        self._run_non_gpl_iommu_harness([])
 
 
 if __name__ == "__main__":

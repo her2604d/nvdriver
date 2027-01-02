@@ -182,10 +182,14 @@ fn main() {
     for p in PROFILES {
         for a in 0..64u32 {
             for i in 0..16u32 {
-                let old = if a == 0x19 {
-                    p.class_db.iter().find(|r| r.chip_id == 0x190 | i).map(|r| r.classes)
+                // Keep the baseline independent of LOCAL_CLASS_CHIPS. Only the
+                // five reviewed Turing chips join the Ada and Blackwell routes.
+                let chip = (a << 4) | i;
+                let turing = matches!(chip, 0x162 | 0x164 | 0x166 | 0x167 | 0x168);
+                let expected = if turing || matches!(a, 0x19 | 0x1b) {
+                    p.class_db.iter().find(|r| r.chip_id == chip).map(|r| r.classes)
                 } else { None };
-                assert_eq!(local_class_db(p, a << 4, i), old);
+                assert_eq!(local_class_db(p, a << 4, i), expected, "profile {}, chip {chip:#x}", p.version);
                 baseline_cases += 1;
             }
         }
@@ -199,8 +203,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="emit measured synthetic integration evidence")
     args = parser.parse_args()
+    try:
+        verify(args)
+    except subprocess.TimeoutExpired as exc:
+        parser.error(str(exc))
+
+
+def verify(args):
     root = ROOT
-    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    base = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=60
+    ).strip()
     plan = generation.create(root, base, "17:2", "3f:1")
     target = Path(os.environ.get("CARGO_TARGET_DIR", str(root / "target"))).resolve()
     target.mkdir(parents=True, exist_ok=True)
@@ -238,9 +251,12 @@ def main():
             '[package]\nname = "nvdriver-generation-readiness"\nversion = "0.0.0"\nedition = "2024"\n'
             '[dependencies]\nnv-rs-core = { path = ' + json.dumps(str(root / "src/nvidia")) + ' }\n'
             'nv-rs-abi = { path = ' + json.dumps(str(root / "src/common/abi")) + ' }\n[workspace]\n')
-        result = subprocess.run([os.environ.get("CARGO", "cargo"), "run", "--quiet", "--offline",
-            "--manifest-path", str(p / "Cargo.toml")], cwd=root, env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
-            stdout=subprocess.PIPE, check=True, text=True)  # cargo's errors stay on stderr
+        result = generation.run_cargo(
+            [os.environ.get("CARGO", "cargo"), "run", "--quiet", "--offline",
+             "--manifest-path", str(p / "Cargo.toml")],
+            cwd=root,
+            env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
+        )  # cargo's errors stay on stderr
         output = result.stdout.strip()
         observed = re.fullmatch(
             r"generated contracts=(\d+), reused subsystem selectors=(\d+), simulated lifecycle callbacks=(\d+), unchanged historical route selections=(\d+)",

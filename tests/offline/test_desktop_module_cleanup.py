@@ -19,8 +19,8 @@ class DesktopUninstallTests(unittest.TestCase):
                 modules = work / "modules/test-kernel/updates/nvidia-rs"
                 modules.mkdir(parents=True)
                 owned = [modules / (name + ".ko") for name in (
-                    "nvidia_rs", "nvidia_rs_modeset", "nvidia_rs_drm", "nvidia_rs_peermem",
-                    "nvidia_rs_modeset_bridge",
+                    "nvidia_rs", "nvidia_rs_dma_retention", "nvidia_rs_modeset", "nvidia_rs_drm",
+                    "nvidia_rs_peermem", "nvidia_rs_modeset_bridge",
                 )]
                 for module in owned:
                     module.touch()
@@ -45,7 +45,7 @@ class DesktopUninstallTests(unittest.TestCase):
                      "--bind", tmp, "/work", "--bind", str(work / "modules"), "/usr/lib/modules",
                      "--ro-bind", str(work / "grub.cfg"), "/boot/grub/grub.cfg", "--clearenv",
                      "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
-                     "/bin/bash", "/work/tools/uninstall_desktop_boot.sh"], capture_output=True, text=True, timeout=5,
+                     "/bin/bash", "/work/tools/uninstall_desktop_boot.sh"], check=False, capture_output=True, text=True, timeout=5,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertFalse(any(module.exists() for module in owned))
@@ -84,7 +84,7 @@ class DesktopUninstallTests(unittest.TestCase):
                  "--bind", tmp, "/work", "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--ro-bind", str(work / "grub.cfg"), "/boot/grub/grub.cfg", "--clearenv",
                  "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
-                 "/bin/bash", "/work/tools/uninstall_desktop_boot.sh"], capture_output=True, text=True, timeout=5,
+                 "/bin/bash", "/work/tools/uninstall_desktop_boot.sh"], check=False, capture_output=True, text=True, timeout=5,
             )
             self.assertNotEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("regenerating the GRUB menu failed", proc.stderr)

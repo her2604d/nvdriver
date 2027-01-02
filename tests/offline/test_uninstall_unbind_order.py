@@ -13,7 +13,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 CORE = 'nvidia_rs'
 MODULES = ['nvidia_rs_drm', 'nvidia_rs_modeset', 'nvidia_rs_peermem',
-           'nvidia_rs_modeset_bridge', 'nvidia_rs_uvm_bridge', CORE]
+           'nvidia_rs_modeset_bridge', 'nvidia_rs_uvm_bridge', CORE,
+           'nvidia_rs_dma_retention']
 HOOKS = r'''
 lsmod() {
     if [ "$FAIL_INITIAL_LSMOD" = 1 ] && [ ! -e /work/lsmod-seen ]; then
@@ -120,7 +121,7 @@ def sandbox_works():
     probe = subprocess.run([bwrap, '--unshare-all', '--ro-bind', '/usr', '/usr',
                             '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
                             '--symlink', 'usr/lib64', '/lib64', '/usr/bin/true'],
-                           capture_output=True)
+                           check=False, capture_output=True)
     return probe.returncode == 0
 
 # An installed nvdriver lives under these paths; empty them so the script finds nothing to remove.
@@ -346,7 +347,7 @@ class UninstallUnbindOrder(unittest.TestCase):
             if fuser_same_rdev:
                 setup += '[ ! /dev/nvidia0-backup -ef /dev/nvidia-rs-rmapi-gpu0 ] || exit 90; '
             command += ['/bin/bash', '-c', setup + 'exec /bin/bash ' + entrypoint]
-            proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
+            proc = subprocess.run(command, check=False, capture_output=True, text=True, timeout=15)
             events = (work / 'events').read_text().splitlines()
             self.assertEqual(proc.returncode, expected_rc, proc.stderr)
             self.assertFalse([e for e in events if e.startswith('unexpected:')], events)
@@ -381,6 +382,8 @@ class UninstallUnbindOrder(unittest.TestCase):
                                           fuser_busy='1', expected_rc=1)
                 self.assertIn('manual alias cleanup incomplete', stderr)
                 self.assertNotIn('has open clients', stderr)
+                if alias_case == 'owned-busy':
+                    self.assertIn('fuser -v /dev/nvidia*', stderr)
 
     def test_remaining_lower_mount_blocks_device_handoff(self):
         _, stderr = self.exercise(modules=[CORE], alias_case='owned-stack',
@@ -424,8 +427,9 @@ class UninstallUnbindOrder(unittest.TestCase):
 
     def test_every_bound_gpu_is_unbound_before_core_removal(self):
         ops, _ = self.exercise()
-        self.assertEqual(ops, [f'rmmod:{m}' for m in MODULES[:-1]] +
-                         ['unbind:0000:01:00.0', 'unbind:0000:02:00.0', 'rmmod:nvidia_rs'])
+        self.assertEqual(ops, [f'rmmod:{m}' for m in MODULES[:-2]] +
+                         ['unbind:0000:01:00.0', 'unbind:0000:02:00.0', 'rmmod:nvidia_rs',
+                          'rmmod:nvidia_rs_dma_retention'])
 
     def test_no_bound_gpu_still_removes_core(self):
         ops, _ = self.exercise(modules=[CORE], devices=())

@@ -366,15 +366,13 @@ fn extra(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Extra, i32>
     unsafe {
         device_software::with(lease, guard, |view| {
             let mut extra = view.parent.with_image(|image| {
-                let dword = |at: usize| {
-                    u32::from_le_bytes([image[at], image[at + 1], image[at + 2], image[at + 3]])
-                };
+                let dword = |at: usize| nv_rs_core::le::idx::u32(image, at);
                 Extra {
                     // The GPU+2430 object is not constructed in this graph.
                     check: inputs::GpuCheck {
                         byte_915: image[0x915] != 0,
                         byte_917: image[0x917] != 0,
-                        word_918: u16::from_le_bytes([image[0x918], image[0x919]]),
+                        word_918: nv_rs_core::le::idx::u16(image, 0x918),
                         byte_926: image[0x926] != 0,
                         word_908: dword(0x908),
                         word_69e4: dword(0x69e4),
@@ -388,7 +386,7 @@ fn extra(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Extra, i32>
                     gpu_91d: image[0x91d] != 0,
                     gpu_97c: image[0x97c] != 0,
                     gpu_997: image[0x997] != 0,
-                    gpu_e00: u16::from_le_bytes([image[0xe00], image[0xe01]]),
+                    gpu_e00: nv_rs_core::le::idx::u16(image, 0xe00),
                     gpu_252c: dword(0x252c),
                     location_override: Err(NvStatus::NOT_SUPPORTED),
                 }
@@ -713,6 +711,8 @@ impl acr_load_bar2::Io for AcrIo<'_> {
         Ok(true)
     }
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and takes no pointers.
         unsafe { nv_rs_os_busy_us(microseconds) };
         Ok(())
     }
@@ -815,6 +815,8 @@ impl clock_gating::Services for AcrIo<'_> {
 impl flcn::Io for AcrIo<'_> {
     type Timeout = u64;
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and takes no pointers.
         unsafe { nv_rs_os_busy_us(microseconds) };
         Ok(())
     }
@@ -931,8 +933,9 @@ impl acr_load::Services for AcrIo<'_> {
         let (Some((backing, _)), Some(dma)) = (self.image, self.dma.as_mut()) else {
             return Err(NvStatus::INVALID_ARGUMENT);
         };
-        // The PMU is held in reset or halted until the launch reads this
-        // memory, and nothing else was given its address.
+        // SAFETY: `backing` is a live DMA allocation owned by `self.image` from `dma`,
+        // `write_backing` validates `[offset, offset + bytes.len())` against `backing.bytes`,
+        // and the PMU is held in reset or halted until launch reads this memory.
         unsafe { dma.write_backing(&backing, offset, bytes) }.map_err(|_| NvStatus(0xffff))
     }
     fn copy_from(
@@ -1206,6 +1209,8 @@ impl Buffers {
 /// `storage` holds at least `bytes` bytes and nothing else refers to them
 /// while the slice lives.
 unsafe fn slice<'a>(storage: &'a Storage, bytes: usize) -> &'a mut [u8] {
+    // SAFETY: Caller's `# Safety` contract guarantees `storage` owns at least `bytes`
+    // initialized bytes and no other reference to them is live for `'a`.
     unsafe { core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(), bytes) }
 }
 
@@ -1315,10 +1320,9 @@ fn run_load(
     scratch: &mut [u8],
     copy: &mut [u8],
 ) -> Result<NvStatus, acr_load::Error> {
-    // The lowest BAR2 offset the bus's mapping allocator has free: the two
-    // pages below hold the mappings level 4 left (flush page and test page).
-    // The storage is large enough, aligned (checked by the caller) and
-    // exclusively owned; the services have no destructor.
+    // SAFETY: `Buffers::allocate` sized and aligned `services` for `Bar2Services`, this call
+    // has exclusive access to `services`, `place.write` initializes it in place before `&mut`
+    // is formed, and `Bar2Services` has no destructor to drop on return.
     let services = unsafe {
         let place = services
             .pointer
@@ -1443,15 +1447,24 @@ pub(crate) struct Prepared<'a> {
 impl<'a> Prepared<'a> {
     /// The composed region image.
     pub(crate) fn region_image(&self) -> &'a [u8] {
-        // Written by `compose` before any level above is called; nothing
-        // writes it afterwards.
-        unsafe { &*slice(&self.buffers.composed, REGION_BYTES) }
+        // SAFETY: `Buffers::allocate` allocated `REGION_BYTES` initialized bytes for `composed`,
+        // `compose` finished writing it before any level above is called, and no mutable reference
+        // to `composed` exists afterwards.
+        unsafe {
+            core::slice::from_raw_parts(
+                self.buffers.composed.pointer.cast::<u8>().as_ptr(),
+                REGION_BYTES,
+            )
+        }
     }
     /// The unpacking workspace of the level.
     /// # Safety
     /// No other reference to the workspace is alive: the caller is a level
     /// above, called between the steps of this one.
     pub(crate) unsafe fn workspace(&self) -> &'a mut Workspace {
+        // SAFETY: `Buffers::allocate` sized and aligned `workspace` for `Workspace` (whose
+        // all-zero representation is valid), and caller's `# Safety` contract guarantees
+        // exclusive access for `'a`.
         unsafe { &mut *self.buffers.workspace.pointer.cast::<Workspace>().as_ptr() }
     }
 }
@@ -1622,9 +1635,10 @@ fn compose<'a>(
     used.pmu_hwcfg = guard.read(acr_load::PMU_BASE + FALCON_HWCFG)?;
     used.sec2_hwcfg = guard.read(acr_load::SEC2_BASE + FALCON_HWCFG)?;
     let buffers = prepared.buffers;
-    // Every allocation is exclusively owned until the level ends; zeroed
-    // storage is a valid workspace (see its definition). The description is
-    // written field by field: a value of its size must not be moved.
+    // SAFETY: `Buffers::allocate` sized and aligned each distinct `Storage` field (`workspace`,
+    // `composed`, `compose_scratch`, `description`) and this call has exclusive access to them.
+    // All-zero bytes are a valid `Workspace`, and every field of `wpr_blob::Composed` is
+    // initialized via raw field pointers before `&mut *composed` is formed.
     let (workspace, image, scratch, composed) = unsafe {
         let composed = buffers
             .description
@@ -1725,10 +1739,9 @@ fn run_inputs(prepared: &Prepared<'_>) -> acr_load::RunInputs {
 /// Returns whether SEC2 is neither halted nor confirmed stopped.
 #[inline(never)]
 fn stop_running_sec2(io: &mut AcrIo<'_>, prepared: &Prepared<'_>) -> bool {
-    let quiet = |value: u32| value & flcn::CPUCTL_HALTED != 0 || value >> 20 == 0xbad;
     if io
         .register_read(SEC2_CPUCTL)
-        .is_ok_and(|value| value & flcn::CPUCTL_HALTED != 0)
+        .is_ok_and(flcn::cpuctl_is_halted)
     {
         return false;
     }
@@ -1741,7 +1754,11 @@ fn stop_running_sec2(io: &mut AcrIo<'_>, prepared: &Prepared<'_>) -> bool {
     }
     let changed = matches!((before, after), (Ok(before), Ok(after)) if before != after);
     // A disabled engine answers its registers with the PRI error word.
-    let silent = io.register_read(SEC2_CPUCTL).is_ok_and(quiet);
+    let silent = io
+        .register_read(SEC2_CPUCTL)
+        .is_ok_and(|value| {
+            flcn::cpuctl_is_halted(value) || nv_rs_core::gpu::bar0_poll::is_pri_error_word(value)
+        });
     io.notes.note(
         NOTE_SEC2_STOP,
         u32::from(stopped) | u32::from(changed) << 1 | u32::from(silent) << 2,
@@ -1785,11 +1802,12 @@ fn load_step(
     used: &wpr_blob::Gv100Inputs,
 ) -> Result<NvStatus, acr_load::Error> {
     let (software, buffers) = (prepared.software, prepared.buffers);
-    // Exclusively owned storage, as in `compose`.
-    let (workspace, image, scratch, copy) = unsafe {
+    let image = prepared.region_image();
+    // SAFETY: `Buffers::allocate` sized and aligned each distinct `Storage` field (`workspace`,
+    // `load_scratch`, `copy`) and no other step holds mutable references into them.
+    let (workspace, scratch, copy) = unsafe {
         (
             &mut *buffers.workspace.pointer.cast::<Workspace>().as_ptr(),
-            &*slice(&buffers.composed, REGION_BYTES),
             slice(&buffers.load_scratch, prepared.sizes.1),
             slice(&buffers.copy, REGION_BYTES),
         )
@@ -2014,6 +2032,8 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool, preos:
     }
     let found_on = command & PCI_BUS_MASTER != 0 || preos == Preos::Unconfirmed;
     let mastering_off = !found_on
+        // SAFETY: `pci` is the live driver-owned PCI token from `io.registers`
+        // (`LockedGpuRegisters`) and caller holds the GPU operation mutex.
         && unsafe { nv_rs_pci_bus_master(pci, false) } == 0
         && io
             .register_read(PCI_COMMAND)
@@ -2027,7 +2047,7 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool, preos:
             || preos == Preos::Off
                 && io
                     .register_read(PMU_CPUCTL)
-                    .is_ok_and(|value| value & flcn::CPUCTL_HALTED != 0),
+                    .is_ok_and(flcn::cpuctl_is_halted),
         // No Falcon mapping of the flush page exists.
         unmapped: true,
     };
@@ -2047,8 +2067,9 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool, preos:
         if dma.close_in_place().is_ok() {
             done |= 4;
         } else if mastering_off && !pmu_mappings_retained && !image_kept {
-            // Allocations are still held, none of them by the PMU. With bus
-            // mastering off the device cannot reach them.
+            // SAFETY: Bus mastering is confirmed disabled (`mastering_off`), no PMU mappings
+            // were retained (`!pmu_mappings_retained`), and the unload image was not kept
+            // (`!image_kept`), so the device cannot DMA into any remaining allocations.
             match unsafe { dma.force_close() } {
                 Ok(freed) => io.notes.note(NOTE_FORCED_CLOSE, freed),
                 Err(_) => leaked |= 4,
@@ -2109,7 +2130,10 @@ fn execute(
 
     // System memory and bus mastering for the unload, before anything is
     // started: the load must not run when the unload could not.
+    // SAFETY: `pci` is the live driver-owned PCI token from `guard` (`LockedGpuRegisters`)
+    // under the GPU operation mutex.
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, DMA_BITS) }.ok();
+    // SAFETY: `pci` is the live driver-owned PCI token from `guard` under the GPU operation mutex.
     let mastering = dma.is_some() && unsafe { nv_rs_pci_bus_master(pci, true) } == 0;
     if let Ok(command) = guard.read(PCI_COMMAND) {
         notes.note(NOTE_PCI_MASTER, command);
@@ -2120,6 +2144,8 @@ fn execute(
         // goes back to what it was in case the call changed it and failed.
         if let Some(mut unused) = dma.take() {
             if prepared.command & PCI_BUS_MASTER == 0 {
+                // SAFETY: `pci` is the live driver-owned PCI token from `guard`; restoring
+                // bus-master disable when it was originally off.
                 let _ = unsafe { nv_rs_pci_bus_master(pci, false) };
             }
             if unused.close_in_place().is_err() {
@@ -2134,7 +2160,8 @@ fn execute(
     };
     let mut unload = core::mem::MaybeUninit::uninit();
     unload_inputs(prepared, &mut unload);
-    // Written completely by `unload_inputs`.
+    // SAFETY: `unload_inputs` unconditionally writes a complete `acr_unload::Inputs` via
+    // `unload.write(...)`.
     let unload = unsafe { unload.assume_init_ref() };
 
     let mut io = AcrIo {

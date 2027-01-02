@@ -2,7 +2,7 @@
 //! The caller owns the framebuffer range and serializes the complete operation
 //! against other window users. This protocol grants no allocation/readiness.
 use nv_rs_abi::NvStatus;
-const WINDOW: u32 = 0x1700;
+pub(crate) const WINDOW: u32 = 0x1700;
 const PRAMIN: u32 = 0x700000;
 const CAPACITY: u64 = 0x100000;
 pub trait Registers {
@@ -130,7 +130,7 @@ impl Window {
             {
                 io.write32(
                     PRAMIN + offset as u32 + (index as u32) * 4,
-                    u32::from_le_bytes(*word),
+                    crate::le::idx::u32(word, 0),
                 )
                 .map_err(Error::Register)?;
             }
@@ -179,10 +179,10 @@ impl Window {
                 .iter_mut()
                 .enumerate()
             {
-                *word = io
+                let value = io
                     .read32(PRAMIN + offset as u32 + (index as u32) * 4)
-                    .map_err(Error::Register)?
-                    .to_le_bytes();
+                    .map_err(Error::Register)?;
+                crate::le::idx::put_u32(word, 0, value);
             }
             copied += count;
         }

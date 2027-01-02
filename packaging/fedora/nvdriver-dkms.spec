@@ -2,11 +2,11 @@
 
 Name:           nvdriver-dkms
 # Bump Version and dkms.conf's PACKAGE_VERSION for any change to the DKMS build inputs.
-Version:        0.4.0
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Open-source Rust Linux kernel driver for NVIDIA GPUs (DKMS)
 
-License:        MIT
+License:        LicenseRef-MITNC-1.1
 URL:            https://github.com/nvdriver/nvdriver
 Source0:        nvdriver-%{version}.tar.gz
 Source1:        nvdriver.conf
@@ -59,7 +59,7 @@ install -m 0755 tools/check_kernel_module.py tools/check_uvm_symbol_conformance.
 install -m 0644 tools/bridge_modversions.py tools/stock_abi.py "$SRC_DEST/tools/"
 awk -v ver="%{version}" 'BEGIN { count = 0 } /^PACKAGE_VERSION=/ { if ($0 != "PACKAGE_VERSION=\"" ver "\"") exit 1; count++; print; next } { print } END { if (count != 1) exit 1 }' dkms.conf > "$SRC_DEST/dkms.conf"
 chmod 0644 "$SRC_DEST/dkms.conf"
-awk 'BEGIN { in_block = 0; blocks = 0; lines = 0; opener = "/etc/udev/rules\\.d/70-nvdriver\\.rules.*<<" sprintf("%%c", 39) "EOF" sprintf("%%c", 39) "$" } !in_block && /\/etc\/udev\/rules\.d\/70-nvdriver\.rules.*<</ && $0 !~ opener { exit 1 } $0 ~ opener { if (in_block) exit 1; in_block = 1; blocks++; next } in_block && /^EOF$/ { in_block = 0; next } in_block { if (/^# Managed by nvdriver/) { print "# Managed by nvdriver-dkms (generated from install.sh 70-nvdriver.rules)"; next } print; if (!/^[[:space:]]*(#|$)/) lines++ } END { if (in_block || blocks != 1 || lines == 0) exit 1 }' install.sh > 70-nvdriver.rules.tmp
+bash tools/generate_package_udev_rules.sh > 70-nvdriver.rules.tmp
 install -D -m 0644 70-nvdriver.rules.tmp "%{buildroot}%{_udevrulesdir}/70-nvdriver.rules"
 rm -f 70-nvdriver.rules.tmp
 install -D -m 0644 "%{SOURCE1}" "%{buildroot}%{_sysconfdir}/modprobe.d/nvdriver.conf"
@@ -566,5 +566,8 @@ fi
 %config(noreplace) %{_sysconfdir}/modprobe.d/nvdriver.conf
 
 %changelog
+* Mon Dec 28 2026 nvdriver maintainers <eric@quixi.ai> - 0.5.0-1
+- Update DKMS sources to nvdriver 0.5.0.
+
 * Thu Dec 24 2026 nvdriver maintainers <eric@quixi.ai> - 0.4.0-1
 - Initial Fedora/RHEL DKMS RPM packaging matching safe AUTOLOAD=0 defaults.

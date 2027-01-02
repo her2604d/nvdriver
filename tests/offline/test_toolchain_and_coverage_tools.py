@@ -26,7 +26,7 @@ class TestPortableToolchainTools(unittest.TestCase):
     def test_timer_state_load_script_syntax_and_executable(self) -> None:
         script = ROOT / "tools/timer-state-load-test.sh"
         self.assertTrue(os.access(script, os.X_OK))
-        res = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
+        res = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True, check=False, timeout=60)
         self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_owned_clock_templates_rm_object_and_rustfmt_resolution(self) -> None:
@@ -115,6 +115,24 @@ class TestPortableToolchainTools(unittest.TestCase):
             self.assertEqual(str(got), "/toolchains/pinned/bin/rustfmt")
             self.assertEqual(run_mock.call_args.kwargs.get("cwd"), str(ROOT))
             self.assertEqual(run_mock.call_args.args[0][0], os.path.abspath("bin/rustup"))
+
+    def test_pinned_clock_rustfmt_uses_rustup_home_without_a_user_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "fixture"\n')
+            rustup = root / "rustup home"
+            expected = rustup / "toolchains/fixture-x86_64-unknown-linux-gnu/bin/rustfmt"
+            expected.parent.mkdir(parents=True)
+            expected.touch(mode=0o700)
+            with (
+                mock.patch.dict(os.environ, {"RUSTUP_HOME": str(rustup)}, clear=True),
+                mock.patch("shutil.which", return_value=None),
+                mock.patch.object(Path, "home", side_effect=RuntimeError("Could not determine home directory.")),
+            ):
+                for name, result in (("clock_cache_data", str(expected)), ("owned_clock_templates", expected)):
+                    with self.subTest(generator=name):
+                        mod = load_module(name, f"tools/gpu_generate_{name}.py")
+                        self.assertEqual(mod.find_rustfmt(root), result)
 
     def test_level_program_absolutizes_rustup_before_cwd(self) -> None:
         text = (ROOT / "tools/gpu_generate_clock_level_program.py").read_text()

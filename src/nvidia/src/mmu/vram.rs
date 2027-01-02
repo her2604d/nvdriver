@@ -517,16 +517,20 @@ pub const fn gv100_vram_window_with_reserve(vram_usable: u64, reserve_mb: u32) -
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// Maximum number of retired 4 KiB pages tracked per GPU in the runtime window: up to two
+/// distinct PFNs (ECC-on and ECC-off) per InfoROM PBL entry (stock divergence SD-237).
+pub const RETIRED_PAGES_MAX: usize = INFOROM_PBL_MAX_ENTRIES * 2;
+
 /// The retired 4 KiB pages of one GPU, which the runtime window goes around (stock divergence SD-125).
 pub struct RetiredPages {
     count: usize,
-    pages: [u64; INFOROM_PBL_MAX_ENTRIES],
+    pages: [u64; RETIRED_PAGES_MAX],
 }
 
 impl RetiredPages {
     pub const EMPTY: Self = Self {
         count: 0,
-        pages: [0; INFOROM_PBL_MAX_ENTRIES],
+        pages: [0; RETIRED_PAGES_MAX],
     };
 
     /// Takes the pages of `gpu` from the `(gpu, address)` list of the client heap
@@ -559,6 +563,18 @@ impl RetiredPages {
         }
     }
 }
+
+/// Top-of-VRAM reservation stock 580.178.04 takes on a 24 GiB ECC-enabled GP102 Tesla P40
+/// (`10de:1b38`, `LOCAL_MEMORY_RANGE` usable size 23,040 MiB = `0x5_a000_0000` B): stock CUDA
+/// `cuDeviceTotalMem` is 24,018,616,320 B = 23,040 MiB - `0x0861_0000` (23,455,680 KiB,
+/// reported as 22,906 MiB free / 135 MiB reserved) [O].
+pub const STOCK_GP102_23040M_RESERVED_BYTES: u64 = 0x0861_0000;
+
+/// Top-of-VRAM reservation stock 580.178.04 takes on an 11 GiB GP102 GeForce GTX 1080 Ti
+/// (`10de:1b06`, `LOCAL_MEMORY_RANGE` usable size 11,264 MiB = `0x2_c000_0000` B): stock CUDA
+/// `cuDeviceTotalMem` is 11,707,809,792 B = 11 GiB - `0x0629_0000` (11,433,408 KiB,
+/// reported as 11,166 MiB free / 99 MiB reserved on two bare-metal cards) [O].
+pub const STOCK_GP102_11G_RESERVED_BYTES: u64 = 0x0629_0000;
 
 /// Top-of-VRAM reservation stock 580.178.04 takes on an 8 GiB ECC-enabled GP104 Tesla P4
 /// (`10de:1bb3`, `LOCAL_MEMORY_RANGE` usable size 7,680 MiB = `0x1_e000_0000` B): stock CUDA
@@ -599,12 +615,13 @@ pub const LEGACY_INTERNAL_WINDOW_MIN_BYTES: u64 = 48 * 1024 * 1024;
 /// Top-of-VRAM internal reserve for [`legacy_vram_window`] on boards at or above 512 MiB.
 ///
 /// Uses the stock figure where one was measured, so `total_mem` matches stock instead of losing the
-/// 512 MiB heuristic cap: a 7,680 MiB ECC-enabled GP104 ([`STOCK_GP104_7680M_RESERVED_BYTES`]), a
-/// 6 GiB framebuffer ([`STOCK_GP106_6G_RESERVED_BYTES`]), and a GM107 with 8, 4 or 2 GiB
-/// ([`STOCK_GM107_8G_RESERVED_BYTES`], [`STOCK_GM107_4G_RESERVED_BYTES`],
-/// [`STOCK_GM107_2G_RESERVED_BYTES`]). The rest keep `min(total / 8, 512 MiB)` until stock
-/// measurements exist for them. Stock's figure follows the chip as well as the size, so a size
-/// measured on one chip says nothing about another.
+/// 512 MiB heuristic cap. [`legacy_board_vram_window`] handles board-specific GP102 measurements.
+/// The chip and size lookup covers a 7,680 MiB ECC-enabled GP104
+/// ([`STOCK_GP104_7680M_RESERVED_BYTES`]), a 6 GiB framebuffer ([`STOCK_GP106_6G_RESERVED_BYTES`]),
+/// and a GM107 with 8, 4 or 2 GiB ([`STOCK_GM107_8G_RESERVED_BYTES`],
+/// [`STOCK_GM107_4G_RESERVED_BYTES`], [`STOCK_GM107_2G_RESERVED_BYTES`]). The rest keep
+/// `min(total / 8, 512 MiB)` until stock measurements exist for them. Stock's figure follows the
+/// chip as well as the size, so a size measured on one chip says nothing about another.
 #[inline]
 pub const fn legacy_internal_reserve_bytes(chip: ChipId, vram_bytes: u64) -> u64 {
     const MIB: u64 = 1 << 20;
@@ -640,6 +657,16 @@ pub const fn legacy_internal_reserve_bytes(chip: ChipId, vram_bytes: u64) -> u64
 ///   so `video_last < vram_floor <= vram_cursor <= vram_bytes` always holds.
 #[inline]
 pub const fn legacy_vram_window(chip: ChipId, vram_bytes: u64) -> (u64, u64, u64) {
+    legacy_board_vram_window(chip, 0, None, vram_bytes)
+}
+
+/// GP102 measurements require the matching PCI device and an unclamped usable size.
+pub const fn legacy_board_vram_window(
+    chip: ChipId,
+    pci_device: u16,
+    measured: Option<u64>,
+    vram_bytes: u64,
+) -> (u64, u64, u64) {
     if vram_bytes == 0 {
         let top = 16 * 1024 * 1024 * 1024u64;
         let floor = top - 512 * 1024 * 1024;
@@ -647,7 +674,17 @@ pub const fn legacy_vram_window(chip: ChipId, vram_bytes: u64) -> (u64, u64, u64
         return (cursor, floor, floor - 1);
     }
     if vram_bytes >= 512 * 1024 * 1024 {
-        let reserved = legacy_internal_reserve_bytes(chip, vram_bytes);
+        let reserved = match (chip, pci_device, measured) {
+            (ChipId::Gp102, TESLA_P40_PCI_DEVICE, Some(bytes))
+                if bytes == vram_bytes && bytes == 23_040 << 20 =>
+            {
+                STOCK_GP102_23040M_RESERVED_BYTES
+            }
+            (ChipId::Gp102, 0x1b06, Some(bytes)) if bytes == vram_bytes && bytes == 11 << 30 => {
+                STOCK_GP102_11G_RESERVED_BYTES
+            }
+            _ => legacy_internal_reserve_bytes(chip, vram_bytes),
+        };
         let floor = vram_bytes.saturating_sub(reserved);
         let mut guard = reserved.saturating_sub(LEGACY_INTERNAL_WINDOW_MIN_BYTES);
         if guard > LEGACY_TOP_GUARD_BYTES {
@@ -662,6 +699,29 @@ pub const fn legacy_vram_window(chip: ChipId, vram_bytes: u64) -> (u64, u64, u64
     let top_guard = (reserved / 4) & !0xfff;
     let cursor = top.saturating_sub(top_guard);
     (cursor, floor, floor.saturating_sub(1))
+}
+
+/// GK104 VRAM below this belongs to the display; the client heap starts here.
+pub const KEPLER_DISPLAY_VRAM_END: u64 = 64 << 20;
+/// Where the GK104 display keeps its instance block, push buffer and scanout,
+/// as `(start, length)`.
+pub const KEPLER_DISPLAY_VRAM: (u64, u64) = (16 << 20, KEPLER_DISPLAY_VRAM_END - (16 << 20));
+
+/// First byte of the client video heap on a pre-GSP GPU.
+#[must_use]
+pub const fn legacy_video_base(chip: ChipId) -> u64 {
+    match chip {
+        ChipId::Gk104 => KEPLER_DISPLAY_VRAM_END,
+        _ => 0,
+    }
+}
+
+#[test]
+fn only_gk104_reserves_display_vram_below_the_heap() {
+    assert_eq!(legacy_video_base(ChipId::Gk104), 64 << 20);
+    assert_eq!(legacy_video_base(ChipId::Gp100), 0);
+    let (start, bytes) = KEPLER_DISPLAY_VRAM;
+    assert_eq!(start + bytes, legacy_video_base(ChipId::Gk104));
 }
 
 #[test]
@@ -734,21 +794,29 @@ pub fn legacy_runtime_capacity(
 }
 
 /// NUL-terminated `dev_err` text for a board that [`legacy_runtime_capacity`] refuses.
-/// `cold_post_option` is the state of `pascal_cold_post_unverified`: the text names the option
-/// only where it can help.
+/// `cold_post_option` is the state of the option that starts a cold `chip`: `gp100_cold_post` on
+/// GP100, `pascal_cold_post_unverified` on the others. The text names an option only where it can
+/// help.
 pub const fn no_vram_size_log(
     chip: crate::gpu::legacy_hal::chip::ChipId,
     pci_device: u16,
     cold_post_option: bool,
 ) -> &'static [u8] {
-    use crate::gpu::legacy_hal::chip::ChipId;
-    if matches!(
-        chip,
-        ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108
-    ) && !cold_post_option
-        && !crate::gpu::vbios_devinit::is_gtx_1080(pci_device)
-    {
+    use crate::gpu::vbios_devinit::{self, PascalDevinitChip};
+    let opt_in_would_admit = match PascalDevinitChip::from_chip_id(chip) {
+        Some(devinit_chip) => {
+            !vbios_devinit::cold_post_admitted(pci_device, devinit_chip, false)
+                && vbios_devinit::cold_post_admitted(pci_device, devinit_chip, true)
+        }
+        None => false,
+    };
+    if opt_in_would_admit && !cold_post_option {
         b"GPU not started: its memory size cannot be measured; if the system firmware did not initialize this card, see pascal_cold_post_unverified in docs/MODULE_PARAMETERS.md\0"
+    } else if matches!(chip, ChipId::Gp100)
+        && !cold_post_option
+        && pci_device == (crate::gpu::gp100_cold_post::P100_PCI_ID >> 16) as u16
+    {
+        b"GPU not started: its memory size cannot be measured; if the system firmware did not initialize this card, see gp100_cold_post in docs/MODULE_PARAMETERS.md\0"
     } else {
         b"GPU not started: its memory size cannot be measured; the system firmware may not have initialized this card\0"
     }
@@ -826,9 +894,11 @@ fn a_refused_start_restores_the_retained_memory_settings() {
     };
     let refusal = part("vram::legacy_runtime_capacity(", "return Err(errno);");
     assert!(refusal
-        .contains("            restore_retained_memory_baselines(lease, pci, &mut guard);\n"));
+        .contains("            restore_retained_refusal_baselines(lease, pci, &mut guard);\n"));
+    let refusal_restore = part("\nfn restore_retained_refusal_baselines(", "\n}\n");
+    assert!(refusal_restore.contains("restore_retained_memory_baselines("));
     let restore = part("\nfn restore_retained_memory_baselines(", "\n}\n");
-    for kind in ["gp100_hbm_baseline()", "load_retained_gddr5x_baseline(pci)"] {
+    for kind in ["gp100_hbm_baseline()", "lookup_retained_gddr5x_baseline("] {
         assert!(restore.contains(kind), "{kind}");
     }
 }
@@ -836,18 +906,32 @@ fn a_refused_start_restores_the_retained_memory_settings() {
 #[test]
 fn the_refusal_names_the_cold_post_option_only_where_it_can_help() {
     use crate::gpu::legacy_hal::chip::ChipId::*;
-    let names = |chip, device, option| {
-        let text = no_vram_size_log(chip, device, option);
+    let has = |chip, device, on, option: &str| {
+        let text = no_vram_size_log(chip, device, on);
         assert_eq!(text.iter().position(|&b| b == 0), Some(text.len() - 1));
-        let option = b"pascal_cold_post_unverified";
-        text.windows(option.len()).any(|part| part == option)
+        text.windows(option.len())
+            .any(|part| part == option.as_bytes())
     };
+    let names = |chip, device, on| has(chip, device, on, "pascal_cold_post_unverified");
     assert!(names(Gp107, 0x1c81, false));
     assert!(names(Gp106, 0x1c20, false));
+    assert!(names(Gp102, 0x1b07, false)); // P102-100: unverified GP102 opt-in
+    assert!(!names(Gp102, 0x1b07, true)); // already on
     assert!(!names(Gp107, 0x1c81, true)); // already on
     assert!(!names(Gp104, 0x1b80, false)); // GTX 1080: refused with the option too
-    assert!(!names(Gp102, 0x1b06, false));
+    assert!(!names(Gp102, 0x1b06, false)); // GTX 1080 Ti: verified by default
+    assert!(!names(Gp102, 0x1b38, false)); // Tesla P40: verified by default
+    assert!(!names(Gp104, 0x1b81, false)); // GTX 1070: verified by default
+    assert!(!names(Gp104, 0x1b06, false)); // mismatched verified device: refused with opt-in too
+    assert!(!names(Gp104, 0x1b38, false)); // mismatched verified device: refused with opt-in too
+    assert!(!names(Gp102, 0x1b81, false)); // mismatched verified device: refused with opt-in too
     assert!(!names(Gp100, 0x15f8, false));
+    let p100 = |chip, device, on| has(chip, device, on, "gp100_cold_post");
+    assert!(p100(Gp100, 0x15f8, false));
+    assert!(!p100(Gp100, 0x15f8, true)); // already on
+    assert!(!p100(Gp100, 0x15f7, false)); // 12 GB and SXM2: refused with the option too
+    assert!(!p100(Gp100, 0x15f9, false));
+    assert!(!p100(Gp106, 0x1c20, false));
     assert!(!names(Gm204, 0x13c2, false));
 }
 
@@ -1167,6 +1251,26 @@ mod tests {
                 assert_eq!(block, expected.map(at), "{cursor:#x} {bytes} {align}");
             }
         }
+    }
+
+    #[test]
+    fn retired_pages_tracks_128_union_entries_in_runtime_window() {
+        let mut retired = RetiredPages::EMPTY;
+        let at = |page: u64| page << 12;
+        let mut pages = std::vec::Vec::new();
+        for i in 0..128u64 {
+            pages.push((7u32, at(0x100 + i)));
+        }
+        retired.load(7, &pages);
+        // Entry 65 (0x140) and entry 128 (0x17f) must both be avoided, not silently dropped.
+        assert_eq!(
+            retired.block_below(at(0x141), at(1), at(1), at(0)),
+            Some(at(0xff))
+        );
+        assert_eq!(
+            retired.block_below(at(0x180), at(1), at(1), at(0)),
+            Some(at(0xff))
+        );
     }
 
     #[test]
@@ -1667,6 +1771,111 @@ mod tests {
             legacy_internal_reserve_bytes(ChipId::Gm107, (8 << 30) - 0x1000),
             512 << 20
         );
+    }
+
+    #[test]
+    fn legacy_window_matches_stock_gp102_p40_and_1080_ti_total_mem() {
+        let p40_usable = 23_040u64 << 20;
+        let ti_usable = 11u64 << 30;
+        // (board, usable, stock cuDeviceTotalMem, video_last, heap_kib, reserve, internal_window)
+        for (board, usable, expected_floor, expected_last, heap_kib, reserve, window) in [
+            (
+                "Tesla P40 (23,040 MiB ECC)",
+                p40_usable,
+                24_018_616_320u64,
+                0x5_979e_ffffu64,
+                23_455_680u64,
+                STOCK_GP102_23040M_RESERVED_BYTES,
+                0x0561_0000u64,
+            ),
+            (
+                "GTX 1080 Ti (11 GiB)",
+                ti_usable,
+                11_707_809_792u64,
+                0x2_b9d6_ffffu64,
+                11_433_408u64,
+                STOCK_GP102_11G_RESERVED_BYTES,
+                0x0329_0000u64,
+            ),
+        ] {
+            let device = if usable == p40_usable {
+                TESLA_P40_PCI_DEVICE
+            } else {
+                0x1b06
+            };
+            let (cursor, floor, video_last) =
+                legacy_board_vram_window(ChipId::Gp102, device, Some(usable), usable);
+            assert_eq!(floor, expected_floor, "{board}");
+            assert_eq!(video_last, expected_last, "{board}");
+            assert_eq!(video_last + 1, floor, "{board}");
+            assert!(
+                video_last < floor && floor < cursor && cursor < usable,
+                "{board}"
+            );
+            assert_eq!(floor >> 10, heap_kib, "{board}");
+            assert_eq!(usable - floor, reserve, "{board}");
+            assert_eq!(usable - cursor, LEGACY_TOP_GUARD_BYTES, "{board}");
+            assert_eq!(cursor - floor, window, "{board}");
+            assert!(
+                cursor - floor >= LEGACY_INTERNAL_WINDOW_MIN_BYTES,
+                "{board}"
+            );
+        }
+
+        let raw = 24u64 << 30;
+        for (pci_device, usable, other_device) in [
+            (TESLA_P40_PCI_DEVICE, p40_usable, 0x1b06),
+            (0x1b06, ti_usable, TESLA_P40_PCI_DEVICE),
+        ] {
+            let capped = clamp_vram_bytes(raw, (usable >> 20) as u32);
+            assert_eq!(capped, usable);
+            let (_, floor, _) =
+                legacy_board_vram_window(ChipId::Gp102, pci_device, Some(raw), capped);
+            assert_eq!(capped - floor, 512 << 20);
+
+            // Crossed PCI device IDs and unknown GP102 IDs keep the 512 MiB heuristic.
+            for mismatch_dev in [other_device, 0x1b00] {
+                let (_, floor, _) =
+                    legacy_board_vram_window(ChipId::Gp102, mismatch_dev, Some(usable), usable);
+                assert_eq!(usable - floor, 512 << 20);
+            }
+        }
+
+        // Measured on GP102 only: other chips keep the 512 MiB heuristic at both sizes.
+        for chip in [
+            ChipId::Gm107,
+            ChipId::Gm200,
+            ChipId::Gm204,
+            ChipId::Gp100,
+            ChipId::Gp104,
+            ChipId::Gp106,
+            ChipId::Gp107,
+        ] {
+            for bytes in [p40_usable, ti_usable] {
+                assert_eq!(
+                    legacy_internal_reserve_bytes(chip, bytes),
+                    512 << 20,
+                    "{chip:?} {bytes:#x}"
+                );
+            }
+        }
+        // Unmeasured GP102 sizes (including non-ECC 24 GiB and clamped neighbours) keep
+        // the heuristic until stock measurements exist for them.
+        for (bytes, expected) in [
+            (512u64 << 20, 64 << 20),
+            (ti_usable - (1 << 20), 512 << 20),
+            (ti_usable + (1 << 20), 512 << 20),
+            (12u64 << 30, 512 << 20),
+            (p40_usable - (1 << 20), 512 << 20),
+            (p40_usable + (1 << 20), 512 << 20),
+            (24u64 << 30, 512 << 20),
+        ] {
+            assert_eq!(
+                legacy_internal_reserve_bytes(ChipId::Gp102, bytes),
+                expected,
+                "{bytes:#x}"
+            );
+        }
     }
 
     #[test]

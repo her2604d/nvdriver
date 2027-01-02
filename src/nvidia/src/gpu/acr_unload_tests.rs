@@ -232,6 +232,21 @@ fn empty_firmware_pack() -> Vec<u8> {
     firmware_pack(&[(1, &[])])
 }
 
+#[test]
+fn prepare_fails_closed_on_pri_fault_in_debug_fuse_read() {
+    let firmware = firmware_pack(&[(LOADER_CODE, &[0; 16])]);
+    let pack = Pack::parse(&firmware).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; 0x2_0000];
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = model("fail=", &format!("{:x}={bad:x}", flcn::REG_10AC08), "", &[]);
+        assert_eq!(
+            prepare(&mut io, &pack, &mut workspace, &mut scratch).err(),
+            Some(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+    }
+}
+
 fn gv100_preos_model() -> Model {
     let mut io = gp104_cold_pmu();
     io.inputs.insert("vreal".into(), "1".into());
@@ -588,6 +603,33 @@ fn acr_stop_requires_usable_halt_after_confirmed_reset() {
 }
 
 #[test]
+fn gp104_scrub_rechecks_only_timeout_after_an_all_ones_read() {
+    // Words returned by the MMIO layer, after _nv031155rm. _nv059506rm
+    // calls _nv055400rm once more on 0x65, never on another error.
+    for (check, last, expected, polls) in [
+        (0, 0, ResetStep::Confirmed, "tc:56:0 r:10a10c:0"),
+        (0x65, 0, ResetStep::Confirmed, "tc:56:65 r:10a10c:0"),
+        (
+            0x65,
+            u32::MAX,
+            ResetStep::Failed(flcn::TIMEOUT),
+            "tc:56:65 r:10a10c:ffffffff",
+        ),
+        (0x40, 0, ResetStep::Failed(NvStatus(0x40)), "tc:56:40"),
+    ] {
+        let mut io = gp104_cold_pmu();
+        let gpu = inputs_of(&io).gpu;
+        io.reads.insert(0x10a10c, vec![u32::MAX, last]);
+        io.checks.push(check);
+        assert_eq!(scrub_wait(&mut io, &pmu(), gpu), Ok(expected));
+        assert_eq!(
+            io.trace.join(" "),
+            format!("gs:1 r:10a040:300 w:10a040:300 ts:0:0 r:10a10c:ffffffff {polls} gs:0")
+        );
+    }
+}
+
+#[test]
 fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
     use crate::gpu::level_guard::{dma_release, Reach, Release};
 
@@ -602,6 +644,7 @@ fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
         ("false stall ack", NvStatus::OK, false),
         ("false already held", NvStatus::OK, false),
         ("false scrub done", NvStatus::OK, false),
+        ("invalid final scrub read", NvStatus::OK, false),
         ("scrub done at timeout", NvStatus::OK, true),
         ("scrub timeout", flcn::TIMEOUT, false),
         ("false idle", NvStatus::OK, false),
@@ -633,6 +676,11 @@ fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
             }
             "false scrub done" => {
                 io.reads.insert(0x10a10c, vec![0xbad0_0000]);
+            }
+            "invalid final scrub read" => {
+                // The mask passes, but a PRI fault cannot confirm DMA is safe.
+                io.reads.insert(0x10a10c, vec![u32::MAX, 0xbad0_0000]);
+                io.checks.push(flcn::TIMEOUT.0);
             }
             "scrub done at timeout" | "scrub timeout" => {
                 let final_word = if case == "scrub timeout" { 6 } else { 0 };
@@ -672,6 +720,86 @@ fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
             Release::Leak
         };
         assert_eq!(dma_release(reach), expected, "{case}");
+    }
+}
+
+#[test]
+fn prepare_and_preos_fail_closed_on_pri_faults_and_bus_loss() {
+    let header = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0];
+    let fw = firmware_pack(&[(LOADER_HEADER, &header), (LOADER_CODE, &[0x5a; 0x100])]);
+    let pack = Pack::parse(&fw).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; loader_scratch_bytes(&pack).unwrap() + 0x1000];
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = model("fail=", &format!("{:x}={bad:x}", flcn::REG_10AC08), "", &[]);
+        assert_eq!(
+            prepare(&mut io, &pack, &mut workspace, &mut scratch).err(),
+            Some(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+    }
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(0x10_a040, vec![0x300]);
+        io.reads.insert(REG_137650, vec![bad]);
+        let inputs = inputs_of(&io);
+        let mut falcon = PmuFalcon {
+            byte_3a7: true,
+            byte_3b6: true,
+            ..PmuFalcon::default()
+        };
+        let mut pmu = PmuState {
+            saved_mailbox: Some(0x55),
+            stop_confirmed: true,
+            ..PmuState::default()
+        };
+        assert_eq!(
+            gv100_start_preos(
+                &mut io,
+                &pack,
+                &mut workspace,
+                &mut scratch,
+                &mut falcon,
+                &mut pmu,
+                &inputs,
+                &[0x11; 0x54],
+            ),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(io.trace.iter().all(|entry| !entry.starts_with("w:137650:")));
+    }
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(REG_10AE24, vec![bad]);
+        let inputs = inputs_of(&io);
+        let mut falcon = PmuFalcon {
+            byte_3a7: true,
+            byte_3aa: true,
+            byte_3b6: true,
+            ..PmuFalcon::default()
+        };
+        let mut pmu = PmuState {
+            saved_mailbox: Some(0x55),
+            stop_confirmed: true,
+            ..PmuState::default()
+        };
+        assert_eq!(
+            launch(
+                &mut io,
+                &pack,
+                &mut workspace,
+                &mut scratch,
+                &mut falcon,
+                &mut pmu,
+                &inputs,
+                &[0x11; 0x54],
+                vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
+                true,
+            ),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(!pmu.dma_addresses_published);
+        assert!(!pmu.descriptor_written);
+        assert!(io.trace.iter().all(|entry| !entry.starts_with("w:10ae24:")));
     }
 }
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline checks for GA10x parity verdicts and cleanup with fake CUDA, NVML and guest files."""
 import ctypes, importlib.util, os
+from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location(
     "ga10x", os.path.join(os.path.dirname(__file__), "..", "..", "tools", "vm", "ga10x_core_parity.py"))
@@ -78,19 +79,18 @@ def binding_cases():
 def hwmon_cases():
     import tempfile
     # hwmon: two nvdriver nodes, the one bound to the tested BDF must be chosen; unknown BDF finds nothing
-    tmp = tempfile.TemporaryDirectory()
-    root = tmp.name
-    for i, bdf in enumerate(("0000:01:00.0", "0000:b3:00.0")):
-        hw = os.path.join(root, f"hwmon{i}")
-        os.makedirs(os.path.join(root, "pci", bdf))
-        os.mkdir(hw)
-        open(os.path.join(hw, "name"), "w").write("nvdriver\n")
-        os.symlink(os.path.join(root, "pci", bdf), os.path.join(hw, "device"))
-    must(m.find_hwmon("00000000:B3:00.0", root) == os.path.join(root, "hwmon1"), "wrong hwmon for b3")
-    must(m.find_hwmon("0000:01:00.0", root) == os.path.join(root, "hwmon0"), "wrong hwmon for 01")
-    must(m.find_hwmon("0000:99:00.0", root) is None, "hwmon found for an absent device")
-    must(m.find_hwmon("", root) == os.path.join(root, "hwmon0"), "unbound lookup")
-    tmp.cleanup()
+    with tempfile.TemporaryDirectory() as root:
+        for i, bdf in enumerate(("0000:01:00.0", "0000:b3:00.0")):
+            hw = os.path.join(root, f"hwmon{i}")
+            os.makedirs(os.path.join(root, "pci", bdf))
+            os.mkdir(hw)
+            with open(os.path.join(hw, "name"), "w") as handle:
+                handle.write("nvdriver\n")
+            os.symlink(os.path.join(root, "pci", bdf), os.path.join(hw, "device"))
+        must(m.find_hwmon("00000000:B3:00.0", root) == os.path.join(root, "hwmon1"), "wrong hwmon for b3")
+        must(m.find_hwmon("0000:01:00.0", root) == os.path.join(root, "hwmon0"), "wrong hwmon for 01")
+        must(m.find_hwmon("0000:99:00.0", root) is None, "hwmon found for an absent device")
+        must(m.find_hwmon("", root) == os.path.join(root, "hwmon0"), "unbound lookup")
 
 
 def nvml_cases():
@@ -111,33 +111,38 @@ def nvml_cases():
     must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 100 * MiB, 32768 * MiB), "used below reserved, sum too big accepted")
     # CUmemAllocationProp is 32 bytes (allocFlags is 8)
     must(ctypes.sizeof(m.CuMemAllocationProp) == 32 and ctypes.sizeof(m.CuMemAllocFlags) == 8, "alloc prop layout")
-    # ProcView: `mount` missing -> RuntimeError and no leaked directory
+    # ProcView: `mount` timeout -> RuntimeError and no leaked directory
     made, o_isfile, o_run, o_mk = [], m.os.path.isfile, m.subprocess.run, m.tempfile.mkdtemp
     m.os.path.isfile = lambda p: False
     m.tempfile.mkdtemp = lambda **k: made.append(o_mk(**k)) or made[-1]
-    def nomount(*a, **k):
-        raise FileNotFoundError("mount")
+    def nomount(argv, *, timeout, **kwargs):
+        must(timeout == 30, timeout)
+        raise m.subprocess.TimeoutExpired(argv, timeout)
     m.subprocess.run = nomount
     try:
         try:
             m.ProcView().__enter__()
         except RuntimeError as e:
-            must("fresh proc mount failed" in str(e), e)
+            must("fresh proc mount failed" in str(e) and "timed out" in str(e), e)
         else:
             raise AssertionError("ProcView entered without mount")
         must(len(made) == 1 and not os.path.exists(made[0]), made)
     finally:
         m.os.path.isfile, m.subprocess.run, m.tempfile.mkdtemp = o_isfile, o_run, o_mk
-    # An unlaunchable umount must not hide a body error or remove a live mount.
+    # An umount timeout must not hide a body error or remove a live mount.
     import contextlib
     import io
     from unittest.mock import patch
+    def timeout_umount(argv, *, timeout, **kwargs):
+        must(timeout == 30, timeout)
+        raise m.subprocess.TimeoutExpired(argv, timeout)
+
     for body_fails in (False, True):
         pv = m.ProcView()
         pv.mnt = "/fake/procview"
         original = ValueError("body failed")
         stderr = io.StringIO()
-        with patch.object(m.subprocess, "run", side_effect=FileNotFoundError("umount")), \
+        with patch.object(m.subprocess, "run", side_effect=timeout_umount), \
              patch.object(m.os, "rmdir") as remove, contextlib.redirect_stderr(stderr):
             if body_fails:
                 try:
@@ -329,9 +334,13 @@ def vm_guard_cases():
     import subprocess, sys, tempfile
     with tempfile.TemporaryDirectory() as t:
         vm, host, none = (os.path.join(t, n) for n in ("vm", "host", "none"))
-        open(vm, "w").write("processor : 0\nflags\t\t: fpu vme hypervisor lahf_lm\n")
-        open(host, "w").write("processor : 0\nflags\t\t: fpu vme lahf_lm\nmodel name : hypervisor-like name\n")
-        open(none, "w").write("")
+        for path, content in (
+            (vm, "processor : 0\nflags\t\t: fpu vme hypervisor lahf_lm\n"),
+            (host, "processor : 0\nflags\t\t: fpu vme lahf_lm\nmodel name : hypervisor-like name\n"),
+            (none, ""),
+        ):
+            with open(path, "w") as handle:
+                handle.write(content)
         must(m.in_vm(vm), "guest not detected")
         must(not m.in_vm(host), "host taken for a guest (flag text elsewhere in the file)")
         must(not m.in_vm(none) and not m.in_vm(os.path.join(t, "absent")), "unreadable cpuinfo taken for a guest")
@@ -404,7 +413,8 @@ def unsupported_rows_cases():
                           (m.check_nvml_memory, ("nvmlDeviceGetBAR1MemoryInfo",), "bar1"),
                           (m.check_nvml_memory, ("nvmlDeviceGetMemoryInfo_v2",), "memory_v2"),
                           (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetMaxClockInfo",), "max_graphics_clock"),
-                          (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetPerformanceState",), "pstate")):
+                          (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetPerformanceState",), "pstate"),
+                          (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetUtilizationRates",), "utilization")):
         nv = Nv(off)
         try:
             fn(nv, {})
@@ -680,24 +690,47 @@ def child_result_cases():
 
 
 def hwmon_value_cases():
+    import errno
     import tempfile
+    from unittest.mock import patch
+
     base = {"temp1_input": 40000, "temp1_max": 90000, "temp1_crit": 95000, "power1_average": 1, "power1_cap": 2,
             "in0_input": 1, "gpc_clock_mhz": 1, "mem_clock_mhz": 1, "gpu_util_pct": 1, "mem_util_pct": 1, "pstate": "P8"}
     orig_find = m.find_hwmon
     with tempfile.TemporaryDirectory() as t:
         m.find_hwmon = lambda bdf="": t
         try:
-            def run(**over):
+            def run(nv=SimpleNamespace(uint=lambda *args: 40), **over):
                 for k, v in {**base, **over}.items():
-                    open(os.path.join(t, k), "w").write(f"{v}\n")
-                return m.check_hwmon(None, {})
-            must("pstate=P8" in run(), "valid node rejected")
+                    path = os.path.join(t, k)
+                    if v is None:
+                        if os.path.exists(path):
+                            os.unlink(path)
+                        continue
+                    with open(path, "w") as handle:
+                        handle.write(f"{v}\n")
+                return m.check_hwmon(nv, {})
+            legacy = run()
+            must("pstate=P8" in legacy and "power1_average=1 power_source=legacy_unqualified" in legacy, legacy)
+            try:
+                run(nv=None)
+            except m.Skip as e:
+                must("NVML temperature" in str(e), e)
+            else:
+                raise AssertionError("hwmon comparison passed without the NVML temperature")
+            try:
+                run(nv=SimpleNamespace(uint=lambda *args: 56))
+            except RuntimeError as e:
+                must("disagrees with NVML" in str(e), e)
+            else:
+                raise AssertionError("hwmon comparison passed with a mismatched NVML temperature")
             # Idle GPUs legitimately report 0% utilization while clocks, voltage and power stay positive.
             must("gpu_util_pct=0 mem_util_pct=0" in run(gpu_util_pct=0, mem_util_pct=0), "idle zero util rejected")
             for over, text in (({"pstate": "P32"}, "pstate"), ({"pstate": ""}, "pstate"),
                                ({"gpc_clock_mhz": -1}, "not positive"), ({"gpc_clock_mhz": 0}, "not positive"),
                                ({"mem_clock_mhz": 0}, "not positive"), ({"power1_average": 0}, "not positive"),
                                ({"power1_average": 2_000_000_001}, "implausible"),
+                               ({"power1_cap": 0}, "power1_cap=0 not positive"),
                                ({"in0_input": -5}, "not positive"), ({"in0_input": 0}, "not positive"),
                                ({"gpu_util_pct": 101}, "out of range")):
                 try:
@@ -706,6 +739,28 @@ def hwmon_value_cases():
                     must(text in str(e), (over, e))
                 else:
                     raise AssertionError(f"hwmon {over} accepted")
+
+            for average in (None, 166000000, "invalid"):
+                note = run(power1_input=211300000, power1_average=average, power1_cap=190000000)
+                must("power1_input=211300000 power_source=instantaneous" in note, note)
+                must("power1_average=" not in note and "power1_cap_kind=reported" in note, note)
+            for value, failure in (("bad", "is not an integer"), ("123 W", "is not an integer"),
+                                   (0, "not positive"), (-1, "not positive"), (2_000_000_001, "uW implausible")):
+                expect(lambda v: run(power1_input=v), value, f"power1_input={value!r} {failure}")
+
+            run(power1_input=211300000)  # Valid input before the synthetic expiry.
+            real_open = open
+            for file in ("power1_input", "power1_cap"):
+                target = os.path.join(t, file)
+
+                def expired(path, *args, unavailable=target, **kwargs):
+                    if path == unavailable:
+                        raise OSError(errno.ENODATA, "expired")
+                    return real_open(path, *args, **kwargs)
+
+                with patch("builtins.open", expired):
+                    expect(lambda _: m.check_hwmon(SimpleNamespace(uint=lambda *args: 40), {}),
+                           None, f"{file}: [Errno {errno.ENODATA}]")
             # no hwmon class at all (CONFIG_HWMON off): Skip; a missing node on a kernel that has the class is a FAIL
             m.find_hwmon = lambda bdf="": None
             orig_isdir = m.os.path.isdir

@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use nvdriver_tune::calibrate::{
     calibrate_gpus, reconcile_and_apply, reset_profiles, run_watch_loop, LinuxBackend, TuneBackend,
 };
-use nvdriver_tune::gpu::normalize_bdf;
+use nvdriver_tune::gpu::{normalize_bdf, BoardPower};
 use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH};
 
 const DEFAULT_POLICY_PATH: &str = "/etc/default/nvdriver-tune";
@@ -106,8 +106,13 @@ fn cmd_status(state_path: &Path) -> ExitCode {
         let hbm_ndiv = prof.map_or(0, |p| p.hbm_ndiv);
         let gpc_ndiv = prof.map_or(0, |p| p.gpc_ndiv);
         let demotions = prof.map_or(0, |p| p.demotions);
+        let (power_mw, power_source) = match hw.power {
+            Some(BoardPower::Instantaneous(mw)) => (mw.to_string(), "instantaneous"),
+            Some(BoardPower::LegacyUnqualified(mw)) => (mw.to_string(), "legacy_unqualified"),
+            None => ("-".into(), "unavailable"),
+        };
         println!(
-            "{} id={} family={} dev=0x{:04x} status={} busy={} hbm_ndiv={} gpc_ndiv={} demotions={} gpc_mhz={} mem_mhz={} temp_c={}",
+            "{} id={} family={} dev=0x{:04x} status={} busy={} hbm_ndiv={} gpc_ndiv={} demotions={} gpc_mhz={} mem_mhz={} temp_c={} power_mw={power_mw} power_source={power_source}",
             gpu.bdf,
             gpu.id,
             gpu.family.as_str(),
@@ -125,24 +130,41 @@ fn cmd_status(state_path: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode {
-    let _lock = if dry_run {
+fn default_state_path_from(env_val: Option<&str>) -> PathBuf {
+    match env_val.filter(|s| !s.trim().is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(DEFAULT_STATE_PATH),
+    }
+}
+
+fn acquire_and_load_store(
+    state_path: &Path,
+    dry_run: bool,
+) -> Option<(Option<StateLock>, ProfileStore)> {
+    let lock = if dry_run {
         None
     } else {
         match StateLock::acquire(state_path) {
             Ok(l) => Some(l),
             Err(e) => {
                 eprintln!("nvdriver-tune: lock failed: {e}");
-                return ExitCode::FAILURE;
+                return None;
             }
         }
     };
-    let mut store = match ProfileStore::load(state_path) {
+    let store = match ProfileStore::load(state_path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("nvdriver-tune: load failed: {e}");
-            return ExitCode::FAILURE;
+            return None;
         }
+    };
+    Some((lock, store))
+}
+
+fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode {
+    let Some((_lock, mut store)) = acquire_and_load_store(state_path, dry_run) else {
+        return ExitCode::FAILURE;
     };
     let mut backend = LinuxBackend::new(dry_run);
     let persist_path = (!dry_run).then_some(state_path);
@@ -180,9 +202,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let mut state_path = env::var("NVDRIVER_TUNE_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_STATE_PATH));
+    let env_state = env::var("NVDRIVER_TUNE_STATE").ok();
+    let mut state_path = default_state_path_from(env_state.as_deref());
     let mut filter_gpu: Option<String> = None;
     let mut force = false;
     let mut dry_run = false;
@@ -190,7 +211,7 @@ fn main() -> ExitCode {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--state-file" => {
-                let Some(p) = args.next() else {
+                let Some(p) = args.next().filter(|s| !s.trim().is_empty()) else {
                     eprintln!("nvdriver-tune: --state-file requires a path");
                     return ExitCode::from(2);
                 };
@@ -226,23 +247,8 @@ fn main() -> ExitCode {
         "status" => cmd_status(&state_path),
         "reset" => cmd_reset(&state_path, filter_gpu.as_deref(), dry_run),
         "apply" => {
-            let _lock = if dry_run {
-                None
-            } else {
-                match StateLock::acquire(&state_path) {
-                    Ok(l) => Some(l),
-                    Err(e) => {
-                        eprintln!("nvdriver-tune: lock failed: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            };
-            let mut store = match ProfileStore::load(&state_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("nvdriver-tune: load failed: {e}");
-                    return ExitCode::FAILURE;
-                }
+            let Some((_lock, mut store)) = acquire_and_load_store(&state_path, dry_run) else {
+                return ExitCode::FAILURE;
             };
             let mut backend = LinuxBackend::new(dry_run);
             let persist_path = (!dry_run).then_some(state_path.as_path());
@@ -261,23 +267,8 @@ fn main() -> ExitCode {
             }
         }
         "calibrate" => {
-            let _lock = if dry_run {
-                None
-            } else {
-                match StateLock::acquire(&state_path) {
-                    Ok(l) => Some(l),
-                    Err(e) => {
-                        eprintln!("nvdriver-tune: lock failed: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            };
-            let mut store = match ProfileStore::load(&state_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("nvdriver-tune: load failed: {e}");
-                    return ExitCode::FAILURE;
-                }
+            let Some((_lock, mut store)) = acquire_and_load_store(&state_path, dry_run) else {
+                return ExitCode::FAILURE;
             };
             let mut backend = LinuxBackend::new(dry_run);
             let persist_path = (!dry_run).then_some(state_path.as_path());
@@ -339,5 +330,17 @@ mod tests {
         assert!(auto_tune_disabled_with(Some("false"), &policy));
 
         let _ = fs::remove_file(&policy);
+    }
+
+    #[test]
+    fn empty_or_whitespace_state_env_falls_back_to_default() {
+        let default = PathBuf::from(DEFAULT_STATE_PATH);
+        assert_eq!(default_state_path_from(None), default);
+        assert_eq!(default_state_path_from(Some("")), default);
+        assert_eq!(default_state_path_from(Some("   \t ")), default);
+        assert_eq!(
+            default_state_path_from(Some("/tmp/custom-tune.state")),
+            PathBuf::from("/tmp/custom-tune.state")
+        );
     }
 }

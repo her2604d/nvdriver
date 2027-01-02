@@ -10,12 +10,24 @@ use nv_rs_core::gpu::{
 use nv_rs_core::mmu::{engine_discovery::EngineRecord, placement};
 use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::NonNull};
 
+#[derive(Debug, PartialEq, Eq)]
+enum Sec2Access {
+    ReadCpuCtl(Option<u32>),
+    WritePmcEnable(u32),
+}
+
 #[derive(Default)]
 struct Host {
     registers: HashMap<u32, u32>,
     /// CPUCTL once the PMU was started, and the register whose read fails.
     after_start: u32,
+    sec2_after_read: Option<u32>,
+    sec2_accesses: Vec<Sec2Access>,
+    force_power: bool,
+    capture_fails: bool, authority: Option<((u32, u32), bool)>,
     fail_read: u32,
+    fail_read_skip: u8,
+    fail_read_count: Option<u8>,
     /// MAILBOX0 and scratch 6 as the PreOS image leaves them, once the ACR unload is done.
     preos: Option<(u32, u32)>,
     rom_error: i32,
@@ -39,8 +51,36 @@ impl LockedGpuRegisters {
 impl RegisterIo for LockedGpuRegisters {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = host(|host| host.registers.get(&offset).copied().unwrap_or(0));
+        let failed = host(|host| {
+            if offset != host.fail_read {
+                return false;
+            }
+            if host.fail_read_skip > 0 {
+                host.fail_read_skip -= 1;
+                return false;
+            }
+            match host.fail_read_count {
+                Some(0) => false,
+                Some(n) => {
+                    host.fail_read_count = Some(n - 1);
+                    true
+                }
+                None => true,
+            }
+        });
+        if offset == SEC2_CPUCTL {
+            host(|host| {
+                host.sec2_accesses
+                    .push(Sec2Access::ReadCpuCtl((!failed).then_some(value)));
+                if let Some(next) = host.sec2_after_read.take() {
+                    host.registers.insert(offset, next);
+                }
+            });
+        }
+        if failed {
+            return Err(NvStatus(0xffff));
+        }
         match offset {
-            _ if offset == host(|host| host.fail_read) => Err(NvStatus(0xffff)),
             // DMEMC is read back after each word. With DMEMD to fail: after the image address.
             0x10_a1c0 if host(|h| (h.fail_read, h.registers[&0x10_a1c4]) == (0x10_a1c4, IMAGE_BUS)) => Err(NvStatus(0xffff)),
             PCI_COMMAND => Ok(u32::from(host(|host| host.mastering)) << 2),
@@ -61,7 +101,12 @@ impl RegisterIo for LockedGpuRegisters {
             0x10_a0a4 => 0x200,
             _ => value,
         };
-        host(|host| host.registers.insert(offset, value));
+        host(|host| {
+            if offset == PMC_ENABLE {
+                host.sec2_accesses.push(Sec2Access::WritePmcEnable(value));
+            }
+            host.registers.insert(offset, value);
+        });
         Ok(())
     }
 }
@@ -131,12 +176,37 @@ mod devinit_bringup {
     impl Drop for StagedPreos { fn drop(&mut self) { crate::host(|host| host.events.push("keep image")) } }
 }
 struct Placed;
-struct Software { gpu_4de4: u16 }
-struct Extra { gpu_90e: bool }
+#[derive(Default)]
+struct Software { gpu_4de4: u16, gpu_de0: u32, flags: flcn::GpuFlags }
+#[derive(Default)]
+struct Extra { gpu_90e: bool, gpu_91c: bool, gpu_997: bool }
 struct Storage { pointer: NonNull<c_void> }
 struct Buffers { workspace: Storage, unload_scratch: Storage }
 struct Prepared<'a> {
     pack: &'a Pack<'a>, buffers: &'a Buffers, sizes: (usize, usize, usize), software: Software, extra: Extra,
+}
+
+struct PmuVbios(u32);
+impl PmuVbios { fn tables(&self) -> Option<()> { Some(()) } }
+mod gv100_pmu_tables { pub fn vbios_volt_authority(_: &()) -> Option<((u32, u32), bool)> { crate::host(|host| host.authority) } }
+
+struct PmuIo<'a, 'b> {
+    registers: &'a mut LockedGpuRegisters,
+    pmu_vbios: &'b mut Option<PmuVbios>,
+    vbios_volt_bounds: &'b mut Option<(u32, u32)>,
+    vbios_standard_pwm: &'b mut bool,
+}
+
+macro_rules! field {
+    ($io:expr, $name:ident) => { &mut *$io.$name };
+}
+
+unsafe fn nv_rs_v100_pmu_power() -> bool { host(|host| host.force_power) }
+unsafe fn nv_rs_pci_gpu_id(_: *mut c_void) -> u32 { 0 }
+unsafe fn nv_rs_pmu_power_log(_: u32, stage: u32, error: u32, _: u32, _: u32) { assert_eq!((stage, error), (1, 4)); }
+
+fn pmu_vbios_capture(_: &mut PmuIo<'_, '_>) -> Result<PmuVbios, u32> {
+    if host(|host| host.capture_fails) { Err(4) } else { Ok(PmuVbios(42)) }
 }
 
 /* PRODUCTION */
@@ -169,7 +239,7 @@ const NONE: u32 = u32::MAX;
 /// Runs `unload_step` on a running PMU that accepts the halt request and
 /// the reset, then `then`. `held`: the DMA context also holds a buffer of a PMU level.
 fn unloaded<T>(
-    host: Host, held: bool, byte_3aa: bool,
+    host: Host, held: bool, byte_3aa: bool, records: &[EngineRecord],
     then: impl FnOnce(&mut AcrIo<'_>, &mut Prepared<'_>, &mut acr_unload::Inputs, &mut acr_unload::PmuFalcon,
                       Result<NvStatus, acr_load::Error>, bool) -> T,
 ) -> T {
@@ -191,11 +261,11 @@ fn unloaded<T>(
     };
     let mut prepared = Prepared {
         pack: &pack, buffers: &buffers, sizes: (0, 0, size),
-        software: Software { gpu_4de4: 0 }, extra: Extra { gpu_90e: false },
+        software: Software::default(), extra: Extra::default(),
     };
     let mut io = AcrIo {
         registers: &mut LockedGpuRegisters, notes: Notes, default_us: 1, deadline_ns: 0,
-        gpu_cac: 0x20, records: &[], words, record: Default::default(), gpu_e00: 1,
+        gpu_cac: 0x20, records, words, record: Default::default(), gpu_e00: 1,
         check: inputs::GpuCheck { byte_915: true, word_69e4: 1, ..Default::default() }, service: 0,
         heap: placement::InternalHeap::empty(), placed: Placed, granted: Default::default(), flush_saved: None,
         dma: Some(LinuxDma { live: false, pmu: held, open: true }), image: None, flush: None, flush_address: None,
@@ -228,7 +298,7 @@ fn image_is_freed_only_unpublished_or_after_a_confirmed_stop() {
         ] {
             let mailbox = u32::from(case == "halted with an error");
             let before = Host { registers: [(0x8_7040, mailbox)].into(), after_start, fail_read, ..Host::default() };
-            let done = unloaded(before, held, true, |io, _, _, _, result, stopped| {
+            let done = unloaded(before, held, true, &[], |io, _, _, _, result, stopped| {
                 assert_eq!(result.as_ref().ok().map(|status| status.0), status, "{case}: {result:?}");
                 assert_eq!(stopped, case == "confirmed stop", "{case}");
                 cleanup(io, command, retained, Preos::Off)
@@ -282,7 +352,7 @@ fn preos_image_runs_the_fan_after_a_confirmed_stop_and_keeps_what_it_may_read() 
         // The PMU as the ACR level leaves it alone, and as the unload of a PMU level leaves it.
         for (command, byte_3aa) in [(0, true), (0, false), (PCI_BUS_MASTER, true), (PCI_BUS_MASTER, false)] {
             let was = Host { registers: [(0x10_0c10, 7)].into(), after_start: 0x10, fail_read: NONE, ..<_>::default() };
-            let done = unloaded(was, false, byte_3aa, |io, prepared, unload, falcon, _, stopped| {
+            let done = unloaded(was, false, byte_3aa, &[], |io, prepared, unload, falcon, _, stopped| {
                 assert!(stopped, "{case}");
                 if case != "no flush page" { setup_flush_page(io) }
                 unload.gpu.byte_915 = case != "GPU+915";
@@ -315,5 +385,122 @@ fn preos_image_runs_the_fan_after_a_confirmed_stop_and_keeps_what_it_may_read() 
                 }
             });
         }
+    }
+}
+
+
+#[test]
+fn cleanup_keeps_the_flush_page_without_valid_stop_evidence() {
+    for (word, fail, free) in [
+        (0x10, NONE, true),
+        (0x20, NONE, false),
+        (0x10, PMU_CPUCTL, false),
+        (u32::MAX, NONE, false),
+        (0xbad0_0010, NONE, false),
+    ] {
+        let before = Host { after_start: 0x10, fail_read: NONE, ..Host::default() };
+        unloaded(before, false, true, &[], |io, _, _, _, _, stopped| {
+            assert!(stopped);
+            setup_flush_page(io);
+            host(|h| {
+                h.registers.insert(PMU_CPUCTL, word);
+                h.fail_read = fail;
+                h.events.clear();
+            });
+            cleanup(io, PCI_BUS_MASTER, true, Preos::Off);
+            assert_eq!(host(|h| h.events.contains(&"free")), free, "{word:#x} {fail:#x}");
+        });
+    }
+}
+
+#[test]
+fn sec2_checks_fault_words_before_and_after_disable() {
+    // Synthetic FIFO record: descriptor in column 0, reset bit in 6 and MC index in 8.
+    // This MC index uses the reset bit from the record instead of a hardcoded mask.
+    const SEC2_RESET_BIT: u32 = 14;
+    const SEC2_ENABLE: u32 = 1 << SEC2_RESET_BIT;
+    const OTHER_ENABLE: u32 = 0x100;
+    let mut record = [0u8; 100];
+    record[..4].copy_from_slice(&acr_load::SEC2_ENGINE.to_le_bytes());
+    record[24..28].copy_from_slice(&SEC2_RESET_BIT.to_le_bytes());
+    record[32..36].copy_from_slice(&0x26u32.to_le_bytes());
+    let records = [EngineRecord::from_bytes(&record).unwrap()];
+
+    for (before, after, fail_pmc, disabled, unconfirmed, note) in [
+        (Some(0x10), Some(u32::MAX), false, false, false, None),
+        (Some(0x20), Some(0x10), false, true, false, Some(7)),
+        (Some(0x20), Some(0xbad0_0000), false, true, false, Some(7)),
+        (Some(0xbad0_0010), Some(0xbad0_0000), false, true, false, Some(7)),
+        (Some(u32::MAX), Some(0xbad0_0000), false, true, false, Some(7)),
+        (Some(0x20), Some(u32::MAX), false, true, true, Some(3)),
+        (Some(0x20), Some(u32::MAX), true, false, true, Some(0)),
+        // Unreadable initial CPUCTL still disables SEC2; the final read decides confirmation.
+        (None, Some(0x20), false, true, true, Some(3)),
+        (None, Some(0x10), false, true, false, Some(7)),
+        // Unreadable final CPUCTL leaves the stop unconfirmed.
+        (Some(0x20), None, false, true, true, Some(3)),
+        (None, None, false, true, true, Some(3)),
+    ] {
+        let h = Host { after_start: 0x10, fail_read: NONE, ..Host::default() };
+        unloaded(h, false, true, &records, |io, prepared, _, _, _, _| {
+            host(|h| {
+                h.registers.extend([
+                    (SEC2_CPUCTL, before.unwrap_or(0)),
+                    (PMC_ENABLE, OTHER_ENABLE | SEC2_ENABLE),
+                ]);
+                h.sec2_after_read = after;
+                h.sec2_accesses.clear();
+                if fail_pmc {
+                    h.fail_read = PMC_ENABLE;
+                } else if before.is_none() || after.is_none() {
+                    h.fail_read = SEC2_CPUCTL;
+                    h.fail_read_skip = u8::from(before.is_some());
+                    h.fail_read_count = Some(u8::from(before.is_none()) + u8::from(after.is_none()));
+                }
+            });
+            let stopped = stop_running_sec2(io, prepared);
+            let mut accesses = vec![Sec2Access::ReadCpuCtl(before)];
+            if disabled {
+                accesses.push(Sec2Access::WritePmcEnable(OTHER_ENABLE));
+            }
+            if note.is_some() {
+                accesses.push(Sec2Access::ReadCpuCtl(after));
+            }
+            host(|h| {
+                assert_eq!(h.sec2_accesses, accesses, "SEC2 access order: {before:?} {after:?}");
+                assert_eq!(h.registers[&PMC_ENABLE], OTHER_ENABLE | if disabled { 0 } else { SEC2_ENABLE });
+                assert_eq!(h.notes.get(&NOTE_SEC2_STOP).copied(), note, "{before:?}");
+            });
+            assert_eq!(stopped, unconfirmed, "{before:?} {after:?}");
+        });
+    }
+}
+
+#[test]
+fn prom_capture_needs_a_readable_stopped_pmu() {
+    for (word, fail, force_power, want) in [
+        (0, NONE, false, Some(42)),
+        (0x10, NONE, false, Some(42)),
+        (0x20, NONE, false, None),
+        (0x10, PMU_CPUCTL, false, None),
+        (u32::MAX, NONE, false, None),
+        (0xbad0_0010, NONE, false, None),
+        (0x10, NONE, true, Some(42)),
+        (0x20, NONE, true, None),
+        (0x10, PMU_CPUCTL, true, None),
+    ] {
+        HOST.set(Host { registers: [(PMU_CPUCTL, word)].into(), fail_read: fail, force_power, ..Host::default() });
+        let (mut pmu_vbios, mut bounds, mut standard) = (None, None, false);
+        capture_pmu_vbios_if_stopped(&mut PmuIo {
+            registers: &mut LockedGpuRegisters, pmu_vbios: &mut pmu_vbios, vbios_volt_bounds: &mut bounds, vbios_standard_pwm: &mut standard,
+        });
+        assert_eq!((pmu_vbios.map(|image| image.0), bounds, standard), (want, None, false), "{word:#x} {fail:#x}");
+    }
+    for (capture_fails, authority) in [(true, None), (false, Some(((1, 2), false))), (false, Some(((1, 2), true)))] {
+        HOST.set(Host { registers: [(PMU_CPUCTL, 0x10)].into(), capture_fails, authority, ..Host::default() });
+        let (mut pmu_vbios, mut bounds, mut standard) = (None, None, capture_fails);
+        capture_pmu_vbios_if_stopped(&mut PmuIo { registers: &mut LockedGpuRegisters, pmu_vbios: &mut pmu_vbios, vbios_volt_bounds: &mut bounds, vbios_standard_pwm: &mut standard });
+        assert_eq!((pmu_vbios.is_none(), bounds.map(|bounds| (bounds, standard))), (capture_fails, authority));
+        assert!(!standard || authority.is_some());
     }
 }

@@ -8,11 +8,10 @@
 //! - `0x0000_d00c + port * 0x20`: `NV_PMGR_I2C_DATA`
 //! - `0x0000_d010 + port * 0x20`: `NV_PMGR_I2C_POLL`
 //! - `0x0000_d014 + port * 0x20`: `NV_PMGR_I2C_OVERRIDE`
-use crate::gpu::bar0_poll::{is_pri_fault_word as is_bad_read, poll_until_checked};
+use crate::gpu::ada_tensor_unlock::PLM_WRITE_LEVEL0_ENABLE;
+use crate::gpu::bar0_poll::{checked, is_pri_fault_word as is_bad_read, Wait, WaitError};
 use crate::gpu::registers::RegisterIo;
-use crate::gpu::stage::GPU_IS_LOST;
 use crate::le;
-use crate::rmapi::status::TIMEOUT;
 
 /// Standard DDC2B 7-bit I2C address for monitor EDID EEPROM.
 pub const DDC_EDID_ADDR: u8 = 0x50;
@@ -75,6 +74,12 @@ pub const OVERRIDE_SCL_IN: u32 = 1 << 4;
 pub const OVERRIDE_SDA_IN: u32 = 1 << 5;
 pub const OVERRIDE_IDLE_HIGH: u32 = OVERRIDE_SCL_IN | OVERRIDE_SDA_IN;
 
+/// Access mask of I2C port 0 on Pascal, one word per port. NVIDIA's driver reads each word before
+/// it takes the port over and leaves a port alone whose word does not let the CPU write
+/// (recorded on a P100, and on a P40 and a P106-090 in #1760).
+const PASCAL_PORT_MASK_BASE: u32 = 0x0000_d7a0;
+const PLM_READ_LEVEL0_ENABLE: u32 = 1 << 0;
+
 const POLL_LIMIT: u32 = 2_000;
 
 #[inline]
@@ -84,6 +89,20 @@ pub const fn port_reg(port: u32, off: u32) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// The access mask of a Pascal port when it says that the CPU may read the port but not write it.
+///
+/// Such a port drops every bit-bang write without an error. The lines stay high, so a transfer
+/// ends in [`I2cError::NoAck`] although nothing reached the bus. `None` when the CPU may write,
+/// or when the word cannot be read: then it is not known.
+pub fn pascal_port_locked<R: RegisterIo>(regs: &mut R, port: u32) -> Option<u32> {
+    if port >= PMGR_I2C_MAX_PORTS {
+        return None;
+    }
+    let mask = regs.read32(PASCAL_PORT_MASK_BASE + 4 * port).ok()?;
+    let cpu = mask & (PLM_READ_LEVEL0_ENABLE | PLM_WRITE_LEVEL0_ENABLE);
+    (!is_bad_read(mask) && cpu == PLM_READ_LEVEL0_ENABLE).then_some(mask)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,27 +139,21 @@ fn poll_reg_until<R: RegisterIo, P: FnMut(u32) -> bool, D: FnMut(u32)>(
     ready: P,
     delay_us: &mut D,
 ) -> Result<u32, I2cError> {
-    poll_until_checked(
-        max_iters,
-        delay_step_us,
-        || {
-            let v = regs.read32(reg).map_err(|_| GPU_IS_LOST)?;
-            if is_bad_read(v) {
-                Err(GPU_IS_LOST)
-            } else {
-                Ok(v)
-            }
-        },
-        ready,
-        delay_us,
-    )
-    .map_err(|st| {
-        if st == TIMEOUT {
-            I2cError::Timeout
-        } else {
-            I2cError::BusError
-        }
-    })
+    let limit = Wait {
+        tries: max_iters,
+        step_us: delay_step_us,
+    };
+    limit
+        .until(
+            regs,
+            |regs| checked(regs.read32(reg)?),
+            |_, us| delay_us(us),
+            ready,
+        )
+        .map_err(|error| match error {
+            WaitError::TimeOver(_) => I2cError::Timeout,
+            _ => I2cError::BusError,
+        })
 }
 
 pub fn snapshot_port<R: RegisterIo>(regs: &mut R, port: u32) -> Result<I2cPortSnapshot, I2cError> {
@@ -258,6 +271,9 @@ pub struct Ina3221Reading {
     pub mfg_id: u16,
     pub die_id: u16,
     pub ch_mw: [u32; 3],
+    /// Current in mA and bus voltage in mV of each channel: the two values that make `ch_mw`.
+    pub ch_ma: [u32; 3],
+    pub ch_mv: [u32; 3],
     pub total_mw: u32,
 }
 
@@ -597,10 +613,12 @@ where
             mfg_id,
             die_id,
             ch_mw: [0; 3],
+            ch_ma: [0; 3],
+            ch_mv: [0; 3],
             total_mw: 0,
         });
     }
-    let mut ch_mw = [0u32; 3];
+    let (mut ch_mw, mut ch_ma, mut ch_mv) = ([0u32; 3], [0u32; 3], [0u32; 3]);
     let mut total_mw = 0u32;
     let regs_pair = [
         (INA3221_REG_CH1_SHUNT, INA3221_REG_CH1_BUS),
@@ -619,14 +637,16 @@ where
         if bus == 0xffff {
             return Err(I2cError::InvalidSample);
         }
-        let mw = ina3221_channel_mw_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
-        ch_mw[i] = mw;
+        let (mw, ma, mv) = ina3221_channel_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
+        (ch_mw[i], ch_ma[i], ch_mv[i]) = (mw, ma, mv);
         total_mw = total_mw.saturating_add(mw);
     }
     Ok(Ina3221Reading {
         mfg_id,
         die_id,
         ch_mw,
+        ch_ma,
+        ch_mv,
         total_mw,
     })
 }
@@ -658,24 +678,37 @@ pub const fn ina3221_channel_mw(shunt_raw: u16, bus_raw: u16, shunt_mohm: u32) -
 /// Converts INA3221 raw shunt/bus registers to channel power in milliwatts for a shunt
 /// resistance encoded in UFXP8.8 milliohms (`1/256 mOhm`).
 pub const fn ina3221_channel_mw_fxp8_8(shunt_raw: u16, bus_raw: u16, shunt_fxp8_8: u32) -> u32 {
+    ina3221_channel_fxp8_8(shunt_raw, bus_raw, shunt_fxp8_8).0
+}
+
+/// The power in mW of [`ina3221_channel_mw_fxp8_8`], with the current in mA and the bus voltage in
+/// mV that make it. All are 0 for a channel without a shunt.
+const fn ina3221_channel_fxp8_8(
+    shunt_raw: u16,
+    bus_raw: u16,
+    shunt_fxp8_8: u32,
+) -> (u32, u32, u32) {
     if shunt_fxp8_8 == 0 {
-        return 0;
+        return (0, 0, 0);
     }
+    let bus_mv = ((bus_raw >> 3) as u64) * 8;
     let shunt_signed = (shunt_raw as i16) >> 3;
     if shunt_signed <= 0 {
-        return 0;
+        return (0, 0, bus_mv as u32);
     }
     let shunt_uv = (shunt_signed as u64) * 40;
-    let bus_mv = ((bus_raw >> 3) as u64) * 8;
     // I (mA) = V_shunt (uV) / (R_shunt_fxp8_8 / 256 mOhm) = (V_shunt * 256) / R_shunt_fxp8_8.
     let current_ma = (shunt_uv * 256) / (shunt_fxp8_8 as u64);
-    ((bus_mv * current_ma) / 1_000) as u32
+    // Rounded to nearest, as in the PMU firmware of stock 580.178.04 (`0x139e5`).
+    let mw = (bus_mv * current_ma + 500) / 1_000;
+    (mw as u32, current_ma as u32, bus_mv as u32)
 }
 
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
+    use crate::gpu::stage::GPU_IS_LOST;
     use crate::gpu::test_mmio::MockBar0;
     use nv_rs_abi::NvStatus;
 
@@ -806,6 +839,50 @@ mod tests {
             i2c_read_reg16_be(&mut regs, 2, 0x40, 0x01, |_| {}),
             Err(I2cError::BusError)
         );
+    }
+
+    #[test]
+    fn a_locked_pascal_port_is_seen_without_touching_it() {
+        const MASK_PORT_2: u32 = 0x0000_d7a8;
+        let ovr_reg = port_reg(2, OFF_OVERRIDE).unwrap();
+        // Port 2 of a P100: the mask is 0xcf and the line register keeps 0x33.
+        let mut bar0 = MockBar0::new();
+        bar0.set(MASK_PORT_2, 0xcf)
+            .set(ovr_reg, 0x33)
+            .set_read_only(ovr_reg);
+        // The transfer alone cannot tell a locked port from a missing sensor.
+        assert_eq!(
+            ina3221_read_board_power_fxp8_8(&mut bar0, 2, 0x40, [0x0200; 3], |_| {}),
+            Err(I2cError::NoAck)
+        );
+        bar0.clear_logs();
+        assert_eq!(pascal_port_locked(&mut bar0, 2), Some(0xcf));
+        assert_eq!(bar0.reads, [MASK_PORT_2]);
+        assert!(bar0.writes.is_empty());
+    }
+
+    #[test]
+    fn a_pascal_port_is_only_locked_when_its_mask_says_so() {
+        for port in 0..PMGR_I2C_MAX_PORTS {
+            let mut bar0 = MockBar0::new().with_default(0xff);
+            assert_eq!(pascal_port_locked(&mut bar0, port), None);
+            assert_eq!(bar0.reads, [0x0000_d7a0 + 4 * port]);
+        }
+        // No answer, a bus-fault word and an empty word say nothing about the port.
+        for word in [
+            Err(GPU_IS_LOST),
+            Ok(u32::MAX),
+            Ok(0xbadf_5040),
+            Ok(0xbad0_0101),
+            Ok(0),
+        ] {
+            let mut bar0 = MockBar0::new();
+            bar0.push_read(0x0000_d7a8, word);
+            assert_eq!(pascal_port_locked(&mut bar0, 2), None, "{word:?}");
+        }
+        let mut bar0 = MockBar0::new().with_default(0xcf);
+        assert_eq!(pascal_port_locked(&mut bar0, PMGR_I2C_MAX_PORTS), None);
+        assert!(bar0.reads.is_empty());
     }
 
     #[test]

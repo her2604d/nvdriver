@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Whether CONSUMER loads against PROVIDER: every `nv_rs_*` symbol CONSUMER imports is exported by PROVIDER, and where
-both carry a CONFIG_MODVERSIONS CRC for it, the two are equal. More providers can follow: a symbol then counts as
-exported by the first of them that exports it (the Stage 2 nvidia_rs_drm.ko imports from nvidia_rs.ko and from
-nvidia_rs_modeset.ko).
+"""Whether CONSUMER loads against PROVIDER: every symbol of the nvidia_rs modules (`nv_rs_*`, and `nvdriver_pci_*` of
+nvidia_rs_dma_retention.ko) CONSUMER imports is exported by PROVIDER, and where both carry a CONFIG_MODVERSIONS CRC
+for it, the two are equal. More providers can follow: a symbol then counts as exported by the first of them that
+exports it (the Stage 2 nvidia_rs_drm.ko imports from nvidia_rs.ko and from nvidia_rs_modeset.ko). Consumers and
+providers may be uncompressed or end in .ko.gz, .ko.xz or .ko.zst.
 
 The kernel refuses a module that imports a symbol nothing exports ("Unknown symbol") or whose recorded CRC differs
 from the exporter's ("disagrees about version of symbol"). It accepts a CRC missing on either side (the module is
-tainted instead), so that is not a refusal here either. Only the `nv_rs_` names are checked: they come from the
-nvidia_rs modules, the rest from the kernel or other modules.
+tainted instead), so that is not a refusal here either. Only these names are checked: the rest come from the kernel
+or other modules.
 
 PROVIDER's exports are its `__ksymtab_<symbol>` entries; the CRC of each is `__crc_<symbol>`, an absolute value on
 older kernels and a 32-bit word in the CRC table section on newer ones.
@@ -25,8 +26,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_modversions import read_extended_modversions, read_section_bytes  # noqa: E402
-from check_modeset_symbol_conformance import parse_elf_symbols, parse_versions_section, run  # noqa: E402
+from bridge_modversions import parse_elf_symbols, read_elf_modversions, run, uncompressed_ko  # noqa: E402
 
 # Wide readelf rows: index, name, type, address, offset, size.
 _SECTION_ROW = re.compile(r"^\s*\[\s*(\d+)\]\s+(\S+)\s+\S+\s+\S+\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)")
@@ -61,7 +61,10 @@ def provider_exports(path: Path) -> dict[str, int | None]:
                 at = int(value, 16)
                 if at + 4 > size:
                     raise ValueError(f"{path}: {name} lies outside its section")
-                crc = int.from_bytes(data[offset + at : offset + at + 4], "little")
+                word = data[offset + at : offset + at + 4]
+                if len(word) != 4:
+                    raise ValueError(f"{path}: truncated CRC for {name}")
+                crc = int.from_bytes(word, "little")
             crcs[name[len(_CRC):]] = crc
     return {symbol: crcs.get(symbol) for symbol in exports}
 
@@ -69,22 +72,21 @@ def provider_exports(path: Path) -> dict[str, int | None]:
 def consumer_versions(path: Path) -> dict[str, str]:
     """The CRCs CONSUMER recorded for its imports (none without CONFIG_MODVERSIONS), read from the ELF sections
     themselves: `modprobe --dump-modversions` rejects the compact records newer kernels write."""
-    extended = read_extended_modversions(path)
-    if extended is not None:
-        return extended
-    section = read_section_bytes(path, "__versions")
-    return parse_versions_section(section) if section else {}
+    return read_elf_modversions(path)
 
 
-def pair_problems(consumer: Path, provider: Path | list[Path], prefix: str = "nv_rs_") -> list[str]:
+def pair_problems(consumer: Path, provider: Path | list[Path],
+                  prefix: str | tuple[str, ...] = ("nv_rs_", "nvdriver_pci_")) -> list[str]:
     providers = [provider] if isinstance(provider, Path) else list(provider)
-    _, undefined = parse_elf_symbols(consumer)
+    with uncompressed_ko(consumer) as ko:
+        _, undefined = parse_elf_symbols(ko)
+        versions = consumer_versions(ko)
     imports = sorted(symbol for symbol in undefined if symbol.startswith(prefix))
-    versions = consumer_versions(consumer)
     exports: dict[str, int | None] = {}
     for path in providers:
-        for symbol, crc in provider_exports(path).items():
-            exports.setdefault(symbol, crc)
+        with uncompressed_ko(path) as ko:
+            for symbol, crc in provider_exports(ko).items():
+                exports.setdefault(symbol, crc)
     problems = []
     for symbol in imports:
         if symbol not in exports:
@@ -103,7 +105,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         problems = pair_problems(args.consumer, args.provider)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         print(f"error: cannot read the modules: {error}", file=sys.stderr)
         return 2
     for problem in problems:

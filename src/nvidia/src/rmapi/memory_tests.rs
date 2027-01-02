@@ -19,7 +19,7 @@ use super::client::UserWrites;
 use super::escape;
 use super::gpu::GpuFacts;
 use super::memory::{
-    os_desc_prepin, Backing, MappingContext, OsDescPin, OsMemory, OsToken, VideoRegion,
+    os_desc_prepin_ioctl, Backing, MappingContext, OsDescPin, OsMemory, OsToken, VideoRegion,
 };
 use super::node::{Call, ControlNode, Step};
 use super::providers::class_db::DisplayFuse;
@@ -45,7 +45,7 @@ impl<const C: usize, const R: usize> ControlNode<C, R> {
         nested: &mut [u8],
         writes: &mut UserWrites,
     ) -> i32 {
-        let mut slot = os_desc_prepin(call.escape, top).map(|request| {
+        let mut slot = os_desc_prepin_ioctl(call.escape, top, call.control_node).map(|request| {
             let (token, status) =
                 match os.lock_user_pages(request.address, request.pages, request.writable) {
                     Ok(token) => (token, 0),
@@ -277,8 +277,9 @@ impl OsMemory for Recorder {
         // The oracle's fixture has no page-level pools: the original answers this.
         status::INSUFFICIENT_RESOURCES
     }
-    fn flush_gpu_cache(&mut self, _: u32) {
+    fn flush_gpu_cache(&mut self, _: u32) -> Result<(), NvStatus> {
         self.flushes += 1;
+        Ok(())
     }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NO_MEMORY)
@@ -808,6 +809,15 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
     );
 }
 
+/// The sysmem cache type comes from the allocation's coherency bits (`attr[31:29]`),
+/// not from the NVOS33 mmap flags: 0 uncached, 1 cached, 2 write-combined map to
+/// `NV_MEMORY_UNCACHED` (1), `CACHED` (0), `WRITECOMBINED` (2).
+#[test]
+fn sysmem_cache_type_is_fixed_at_allocation_coherency() {
+    assert_eq!(super::memory::sysmem_cache(0), 1); // uncached -> UNCACHED
+    assert_eq!(super::memory::sysmem_cache(1), 0); // cached -> CACHED
+    assert_eq!(super::memory::sysmem_cache(2), 2); // write-combined -> WRITECOMBINED
+}
 /// RUSD (`rmapi::rusd`): every `0xde` object of a GPU with a buffer maps that one buffer (no pages of its own),
 /// `sizeof(NV00DE_SHARED_DATA)` long and read-only whatever the caller asked; freeing the objects keeps it, the
 /// GPU's release frees it. A GPU without a buffer keeps the per-object zeroed pages.

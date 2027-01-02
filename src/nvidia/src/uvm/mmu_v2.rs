@@ -275,6 +275,16 @@ pub const fn channel_resource_pte(id: u32, phys: u64, is_video: bool) -> u64 {
     make_pte_4k_kind(phys, is_video, prot, true, PTE_KIND_PITCH) | PTE_PRIVILEGE_TRUE
 }
 
+/// Returns `PTE_PRIVILEGE_TRUE` when `privileged` is true, or `0` otherwise.
+#[inline]
+pub const fn pte_privilege_flag(privileged: bool) -> u64 {
+    if privileged {
+        PTE_PRIVILEGE_TRUE
+    } else {
+        0
+    }
+}
+
 /// Exact `make_pte_pascal` (`uvm_pascal_mmu.c:244`) with `NV_MMU_PTE_KIND_PITCH`.
 #[inline]
 pub const fn make_pte_4k(phys: u64, is_video: bool, prot: Protection, cached: bool) -> u64 {
@@ -918,8 +928,13 @@ mod tests {
         let set: std::string::String = body(node, "    fn set_page_directory(&mut self")
             .split_whitespace()
             .collect();
-        assert!(set.contains("set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),512,!tree.root_vid(),)")
-            || set.contains("set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),512,!tree.root_vid())"));
+        assert!(
+            set.contains(
+                "set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),tree.root_entries(),!tree.root_vid(),)"
+            ) || set.contains(
+                "set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),tree.root_entries(),!tree.root_vid())"
+            )
+        );
         assert!(body(node, "    fn write64(").contains("if page.vid"));
         let ioctl = body(node, "pub unsafe extern \"C\" fn nv_rs_uvm_file_ioctl(");
         let faults = body(
@@ -992,11 +1007,18 @@ mod tests {
                 lost < end.find("s.gpu.swap(").unwrap() && lost < end.find(teardown).unwrap(),
                 "{f}"
             );
+            // HMM reaches the ending GPU from before its slot leaves ACTIVE (ga10x::get_hmm); a slot that was not
+            // ACTIVE clears the mark after the ending branch
+            let begins = end.find("hmm_end_begins(gpu_id);").unwrap();
+            let cas = end.find(".compare_exchange(ACTIVE, ENDING,").unwrap();
+            let abandoned = end.find("hmm_end_abandoned();").unwrap();
+            assert!(begins < cas && cas < lost && lost < abandoned, "{f}");
         }
-        // the wrapper both teardowns call: HMM keeps the ending GPU only for its duration (ga10x::get_hmm)
+        // the wrapper both teardowns call: HMM keeps the ending GPU until its mappings are retired
+        let begins = body(ga10x, "fn hmm_end_begins(");
+        assert!(begins.contains("HMM_AREA_ENDING.store((1 << 32)"));
         let ending = body(ga10x, "fn vid_area_ending(");
         let hook = ending.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
-        assert!(ending.find("HMM_AREA_ENDING.store((1 << 32)").unwrap() < hook);
         assert!(hook < ending.find("HMM_AREA_ENDING.store(0,").unwrap());
 
         let route = include_str!("../../kernel/gsp_route.rs");

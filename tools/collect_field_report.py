@@ -23,10 +23,15 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import install_preflight as preflight  # noqa: E402
+import nvdriver_status as telemetry
 
 SCHEMA_VERSION = 1
 MAX_PARAM_BYTES = 1024
 DEFAULT_DMESG_LINES = 80
+DEFAULT_USR_SRC_ROOT = Path("/usr/src")
+MAX_DKMS_ENTRIES = 64
+_INSTALL_SH_UNIT_NAMES = ("nvdriver-devnodes.service", "nvdriver-tune.service")
+_DKMS_SBIN_CANDIDATES = (Path("/usr/sbin/dkms"), Path("/sbin/dkms"))
 DEFAULT_LIB_DIRS = (
     Path("/usr/lib/x86_64-linux-gnu"),
     Path("/usr/lib/aarch64-linux-gnu"),
@@ -56,6 +61,8 @@ _DMESG_FILTER_RE = re.compile(r"nvidia_rs|nv_rs|NVRM|\bXid\b|vfio-pci", re.IGNOR
 # The boot command line names disks by serial, volume groups by host (fedora_<host>) and network settings.
 _DMESG_DROP_RE = re.compile(r"command line", re.IGNORECASE)
 _LIBCUDA_VER_RE = re.compile(r"^libcuda\.so\.(\d+(?:\.\d+)+)$")
+# Matches DKMS 3.x ("nvdriver/0.4.0, ...") and 2.x ("nvdriver, 0.4.0, ...") status records.
+_DKMS_RECORD_RE = re.compile(r"^nvdriver(?:/|,\s*)[^,:\s]+(?:,\s*[^,:\s]+)*:\s*\S")
 _UUID_RE = re.compile(
     r"\b(?:(GPU|MIG)-)?(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32})\b"
 )
@@ -77,7 +84,13 @@ _PRESERVED_KEYS = frozenset({
     "redacted",
     "status",
     "visibility",
+    "usr_src_visibility",
     "parameters_visibility",
+    "truncated",
+    "source_trees_truncated",
+    "install_sh_units",
+    "install_sh_units_visibility",
+    "mixed_install_warning",
     "host_architecture",
     "id",
     "version_id",
@@ -95,6 +108,15 @@ _PRESERVED_KEYS = frozenset({
     "scope",
 })
 _DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
+_TELEMETRY_LABELS = {
+    "current_link_speed": "PCIe link speed",
+    "current_link_width": "PCIe link width",
+    "vram_client_used": "Client VRAM used",
+    "vram_usable": "Usable VRAM",
+    "vram_reserved": "Reserved VRAM",
+    "vram_largest_free": "Largest free VRAM extent",
+    "hbm2": "HBM2 temperature",
+}
 
 
 def _isolated_git_env(
@@ -327,6 +349,159 @@ def collect_dmesg_excerpt(
     return {"status": "ok", "lines": matched[-max_lines:]}
 
 
+def collect_dkms_status(
+    *,
+    usr_src_root: Path = DEFAULT_USR_SRC_ROOT,
+    etc_root: Path = Path("/etc"),
+    which: Callable[[str], str | None] = preflight.shutil.which,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    timeout_s: float = 5.0,
+    max_entries: int = MAX_DKMS_ENTRIES,
+    dkms_sbin_candidates: tuple[Path, ...] | None = None,
+) -> dict[str, Any]:
+    """Read-only DKMS status and /usr/src/nvdriver-* discovery; never uses sudo."""
+    limit = max(0, max_entries)
+    src_entries, usr_src_vis = preflight.directory_entries(usr_src_root)
+    all_source_trees: list[str] = []
+    src_inaccessible = False
+    src_unavailable = False
+    if usr_src_vis == "visible":
+        for entry in src_entries:
+            if not entry.name.startswith("nvdriver-"):
+                continue
+            try:
+                mode = entry.lstat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except PermissionError:
+                src_inaccessible = True
+                continue
+            except OSError:
+                src_unavailable = True
+                continue
+            if stat.S_ISDIR(mode):
+                all_source_trees.append(entry.name)
+        if src_unavailable:
+            usr_src_vis = "unavailable"
+        elif src_inaccessible:
+            usr_src_vis = "inaccessible"
+    source_trees = all_source_trees[:limit]
+    source_trees_truncated = len(all_source_trees) > limit
+
+    # install.sh writes non-empty regular unit files; ignore directories, FIFOs,
+    # 0-byte masks, and symlinks (including /dev/null masks) without following them.
+    install_sh_units: list[str] = []
+    units_dir = etc_root / "systemd/system"
+    unit_states: list[str] = []
+    for name in _INSTALL_SH_UNIT_NAMES:
+        try:
+            st = (units_dir / name).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            unit_states.append("missing")
+        except PermissionError:
+            unit_states.append("inaccessible")
+        except OSError:
+            unit_states.append("unavailable")
+        else:
+            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                unit_states.append("visible")
+                install_sh_units.append(name)
+            else:
+                unit_states.append("missing")
+    if "unavailable" in unit_states:
+        install_sh_units_vis = "unavailable"
+    elif "inaccessible" in unit_states:
+        install_sh_units_vis = "inaccessible"
+    elif "visible" in unit_states:
+        install_sh_units_vis = "visible"
+    else:
+        install_sh_units_vis = "missing"
+
+    status = "not_installed"
+    entries: list[str] = []
+    truncated = False
+    dkms_bin = which("dkms")
+    if not dkms_bin and (dkms_sbin_candidates is not None or which is preflight.shutil.which):
+        candidates = _DKMS_SBIN_CANDIDATES if dkms_sbin_candidates is None else dkms_sbin_candidates
+        fallback_perm_denied = False
+        fallback_unavailable = False
+        for cand in candidates:
+            try:
+                mode = cand.stat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except PermissionError:
+                fallback_perm_denied = True
+                continue
+            except OSError:
+                fallback_unavailable = True
+                continue
+            if not stat.S_ISREG(mode):
+                continue
+            if os.access(cand, os.X_OK):
+                dkms_bin = str(cand)
+                break
+            fallback_perm_denied = True
+        if not dkms_bin:
+            if fallback_perm_denied:
+                status = "permission_denied"
+            elif fallback_unavailable:
+                status = "unavailable"
+    if dkms_bin:
+        try:
+            proc = run_cmd(
+                [dkms_bin, "status", "-m", "nvdriver"],
+                env={**os.environ, "LC_ALL": "C"},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=timeout_s,
+                check=False,
+            )
+        except FileNotFoundError:
+            status = "not_installed"
+        except PermissionError:
+            status = "permission_denied"
+        except subprocess.TimeoutExpired:
+            status = "timeout"
+        except OSError:
+            status = "unavailable"
+        else:
+            if proc.returncode != 0:
+                status = "error"
+            else:
+                all_entries = [
+                    stripped
+                    for line in (proc.stdout or "").splitlines()
+                    if (stripped := line.strip()) and _DKMS_RECORD_RE.match(stripped)
+                ]
+                if not all_entries:
+                    status = "empty"
+                else:
+                    status = "ok"
+                    entries = all_entries[:limit]
+                    truncated = len(all_entries) > limit
+
+    has_dkms = bool(status == "ok" or all_source_trees)
+    mixed_install_warning = (
+        "DKMS artifacts and install.sh systemd units are both present; check for a mixed DKMS and install.sh install."
+        if has_dkms and install_sh_units
+        else None
+    )
+    return {
+        "status": status,
+        "entries": entries,
+        "truncated": truncated,
+        "source_trees": source_trees,
+        "source_trees_truncated": source_trees_truncated,
+        "usr_src_visibility": usr_src_vis,
+        "install_sh_units": install_sh_units,
+        "install_sh_units_visibility": install_sh_units_vis,
+        "mixed_install_warning": mixed_install_warning,
+    }
+
+
 def _hostname_tokens(hostname: str | tuple[str, ...] | None) -> tuple[str, ...]:
     if not hostname:
         return ()
@@ -554,6 +729,7 @@ def collect_report(
     sys_root: Path = Path("/sys"),
     firmware_root: Path = Path("/lib/firmware"),
     etc_root: Path = Path("/etc"),
+    usr_src_root: Path = DEFAULT_USR_SRC_ROOT,
     policy_roots: Any = None,
     lib_dirs: tuple[Path, ...] = DEFAULT_LIB_DIRS,
     which: Callable[[str], str | None] = preflight.shutil.which,
@@ -562,6 +738,7 @@ def collect_report(
     redact: bool = True,
     hostname: str | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    telemetry_bdfs: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     uname = platform.uname()
     release = kernel_release if kernel_release is not None else os.environ.get("KERNEL_UNAME", uname.release)
@@ -586,6 +763,12 @@ def collect_report(
         "git": collect_git_info(repo_root, run_cmd=run_cmd),
         "userspace": collect_userspace_versions(lib_dirs),
         "loaded_modules": collect_loaded_modules(sys_root),
+        "dkms": collect_dkms_status(
+            usr_src_root=usr_src_root,
+            etc_root=etc_root,
+            which=which,
+            run_cmd=run_cmd,
+        ),
         "preflight": preflight_data,
         "dmesg": (
             collect_dmesg_excerpt(max_lines=dmesg_lines, run_cmd=run_cmd)
@@ -597,12 +780,34 @@ def collect_report(
     if redact:
         report = _redact_obj(report, hostname=host_tokens, users=_user_names())
         report["redacted"] = True
+    if telemetry_bdfs:
+        # The reader supplies validated BDFs, numbers and fixed sample metadata.
+        # Preserve identifiers such as source and unit even if they match a host name.
+        report["telemetry"] = [
+            {"bdf": bdf, "samples": {
+                **telemetry.observe_vram(bdf, sys_root),
+                "hbm2": telemetry.observe_hbm2(bdf, sys_root),
+                **telemetry.observe_pcie_link(bdf, sys_root),
+            }}
+            for bdf in dict.fromkeys(telemetry_bdfs)
+        ]
     return report
 
 
+def _longest_backtick_run(text: str) -> int:
+    return max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+
+
 def _markdown_fence(text: str) -> str:
-    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
-    return "`" * max(3, longest + 1)
+    return "`" * max(3, _longest_backtick_run(text) + 1)
+
+
+def _markdown_code_span(text: str) -> str:
+    text = re.sub(r"[\r\n]+", " ", text)
+    delim = "`" * (_longest_backtick_run(text) + 1)
+    if text.startswith("`") or text.endswith("`") or (text.startswith(" ") and text.endswith(" ")):
+        return f"{delim} {text} {delim}"
+    return f"{delim}{text}{delim}"
 
 
 def format_markdown(report: dict[str, Any]) -> str:
@@ -624,7 +829,9 @@ def format_markdown(report: dict[str, Any]) -> str:
         "### GPU model & PCI ID",
         "",
     ]
-    funcs = pf["pci"]["nvidia_functions"]
+    pci = pf["pci"]
+    funcs = pci["nvidia_functions"]
+    identification_complete = pci.get("identification_complete", False)
     if funcs:
         for dev in funcs:
             iommu = dev.get("iommu", {})
@@ -634,8 +841,10 @@ def format_markdown(report: dict[str, Any]) -> str:
                 f"- `{dev.get('bdf', '?')}` device=`{dev.get('device') or '?'}` "
                 f"driver=`{dev.get('driver') or 'unbound'}` ({grp_str})"
             )
-    else:
+    elif identification_complete:
         lines.append("- None detected")
+    if not identification_complete:
+        lines.append("- PCI identification incomplete; additional NVIDIA functions may be present.")
 
     distro = os_info.get("pretty_name") or os_info.get("id") or "unknown"
     running_kernel = pf.get("running_kernel", "unknown")
@@ -675,6 +884,45 @@ def format_markdown(report: dict[str, Any]) -> str:
                 f"- `nvidia_rs` state unknown (`/sys/module` visibility: `{mod_vis or 'unknown'}`)"
             )
 
+    dkms = report.get("dkms")
+    if isinstance(dkms, dict):
+        lines.extend(["", "### DKMS status", ""])
+        dkms_status = dkms.get("status", "unknown")
+        dkms_entries = dkms.get("entries") or []
+        if dkms_status == "not_installed":
+            lines.append("- `dkms`: not installed")
+        elif dkms_status == "empty":
+            lines.append("- `dkms`: no `nvdriver` entries registered")
+        elif dkms_status == "ok" and dkms_entries:
+            dkms_body = "\n".join(dkms_entries)
+            dkms_fence = _markdown_fence(dkms_body)
+            lines.append(f"{dkms_fence}text")
+            lines.append(dkms_body)
+            lines.append(dkms_fence)
+        else:
+            lines.append(f"- `dkms`: status `{dkms_status}`")
+        if dkms.get("truncated"):
+            lines.append("- _(output truncated)_")
+        source_trees = dkms.get("source_trees") or []
+        usr_src_vis = dkms.get("usr_src_visibility", "unknown")
+        if source_trees:
+            formatted_trees = ", ".join(_markdown_code_span(name) for name in source_trees)
+            suffix = " _(truncated)_" if dkms.get("source_trees_truncated") else ""
+            if usr_src_vis != "visible":
+                suffix += f" _(visibility `{usr_src_vis}`)_"
+            lines.append(f"- `/usr/src`: {formatted_trees}{suffix}")
+        elif dkms.get("source_trees_truncated"):
+            suffix = f" _(visibility `{usr_src_vis}`)_" if usr_src_vis != "visible" else ""
+            lines.append(f"- `/usr/src`: _(truncated)_{suffix}")
+        elif usr_src_vis != "visible":
+            lines.append(f"- `/usr/src`: visibility `{usr_src_vis}`")
+        warning = dkms.get("mixed_install_warning")
+        if warning:
+            lines.append(f"- **Warning:** {warning}")
+        install_sh_units_vis = dkms.get("install_sh_units_visibility")
+        if install_sh_units_vis and install_sh_units_vis not in ("visible", "missing"):
+            lines.append(f"- `install.sh` units: visibility `{install_sh_units_vis}`")
+
     summary_text = preflight.format_summary(pf)
     summary_fence = _markdown_fence(summary_text)
     lines.extend([
@@ -685,6 +933,17 @@ def format_markdown(report: dict[str, Any]) -> str:
         summary_text,
         summary_fence,
     ])
+
+    if "telemetry" in report:
+        lines.extend([
+            "", "### Telemetry", "",
+            "| PCI device | Reading | Value | State |",
+            "| --- | --- | --- | --- |",
+        ])
+        for device in report["telemetry"]:
+            for name, sample in device["samples"].items():
+                value = "—" if sample["value"] is None else f"{sample['value']} {sample['unit']}"
+                lines.append(f"| `{device['bdf']}` | {_TELEMETRY_LABELS[name]} | {value} | {sample['state']} |")
 
     dmesg = report["dmesg"]
     if dmesg["status"] not in ("skipped", "disabled"):
@@ -728,8 +987,12 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Maximum filtered dmesg lines to include (default: {DEFAULT_DMESG_LINES})",
     )
     parser.add_argument("--no-redact", action="store_true", help="Disable default privacy redaction")
+    parser.add_argument("--telemetry", metavar="BDF", action="append", default=[],
+                        help="include one read of PCIe GV100 telemetry for this BDF (repeatable)")
     parser.add_argument("--json", action="store_true", help="Emit JSON instead of Markdown")
     args = parser.parse_args(argv)
+    if any(not telemetry.BDF.fullmatch(bdf) for bdf in args.telemetry):
+        parser.error("--telemetry requires a full lowercase PCI BDF")
 
     report = collect_report(
         repo_root=args.repo_root,
@@ -738,6 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
         include_dmesg=args.include_dmesg,
         dmesg_lines=args.dmesg_lines,
         redact=not args.no_redact,
+        telemetry_bdfs=tuple(args.telemetry),
     )
     if args.json:
         print(json.dumps(report, indent=2))

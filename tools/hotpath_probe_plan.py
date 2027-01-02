@@ -57,11 +57,19 @@ def resolve(nm_output):
             ambiguous[name] = matches
     # Keep hold pairing separate from inclusive function durations. All four
     # wrappers must be resolved uniquely; direct mutex callers are invisible.
-    lock_group = {key: symbol for key, symbol in LOCK_WRAPPERS.items()
-                  if symbols.count(symbol) == 1}
+    lock_group, lock_missing, lock_ambiguous = {}, [], {}
+    for key, symbol in LOCK_WRAPPERS.items():
+        matches = [s for s in symbols if s == symbol]
+        if len(matches) == 1:
+            lock_group[key] = symbol
+        elif not matches:
+            lock_missing.append(key)
+        else:
+            lock_ambiguous[key] = matches
     return {'targets': targets, 'missing': missing, 'ambiguous': ambiguous,
             'lock_hold_available': len(lock_group) == len(LOCK_WRAPPERS),
-            'lock_hold_targets': lock_group}
+            'lock_hold_targets': lock_group, 'lock_hold_missing': lock_missing,
+            'lock_hold_ambiguous': lock_ambiguous}
 
 
 def lock_hold_program(plan):
@@ -158,7 +166,7 @@ def module_snapshot(module):
         snapshot = Path(tmp) / 'nvidia_rs.ko'
         shutil.copyfile(module, snapshot)
         digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
-        raw = subprocess.check_output(['nm', '--defined-only', str(snapshot)], text=True)
+        raw = subprocess.check_output(['nm', '--defined-only', str(snapshot)], text=True, timeout=60)
         return raw, digest
 
 

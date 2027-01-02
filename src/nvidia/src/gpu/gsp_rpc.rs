@@ -336,14 +336,14 @@ impl RpcHeader {
         if out.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0..4].copy_from_slice(&self.header_version.to_le_bytes());
-        out[4..8].copy_from_slice(&self.signature.to_le_bytes());
-        out[8..12].copy_from_slice(&self.length.to_le_bytes());
-        out[12..16].copy_from_slice(&self.function.to_le_bytes());
-        out[16..20].copy_from_slice(&self.rpc_result.to_le_bytes());
-        out[20..24].copy_from_slice(&self.rpc_result_private.to_le_bytes());
-        out[24..28].copy_from_slice(&self.sequence.to_le_bytes());
-        out[28..32].copy_from_slice(&self.cpu_rm_gfid.to_le_bytes());
+        idx::put_u32(out, 0, self.header_version);
+        idx::put_u32(out, 4, self.signature);
+        idx::put_u32(out, 8, self.length);
+        idx::put_u32(out, 12, self.function);
+        idx::put_u32(out, 16, self.rpc_result);
+        idx::put_u32(out, 20, self.rpc_result_private);
+        idx::put_u32(out, 24, self.sequence);
+        idx::put_u32(out, 28, self.cpu_rm_gfid);
         Ok(())
     }
 
@@ -388,10 +388,12 @@ impl RpcHeader {
 /// Computes the 32-bit folded 64-bit XOR checksum used by `GSP_MSG_QUEUE_ELEMENT`.
 pub fn message_checksum(bytes: &[u8]) -> u32 {
     let mut acc = 0u64;
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        acc ^= u64::from_le_bytes(*chunk);
+    let mut off = 0usize;
+    while off + 8 <= bytes.len() {
+        acc ^= idx::u64(bytes, off);
+        off += 8;
     }
+    let rem = &bytes[off..];
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {
@@ -426,8 +428,8 @@ pub fn pack_message(
     idx::zero(&mut frame[..MSG_ELEM_HEADER_BYTES]);
     let elem_count = total.div_ceil(MSG_PAGE_BYTES) as u32;
     // Offset +0x24 = seq_num, +0x28 = elem_count; +0x20 = checksum (filled after RPC+payload).
-    frame[0x24..0x28].copy_from_slice(&seq_num.to_le_bytes());
-    frame[0x28..0x2c].copy_from_slice(&elem_count.to_le_bytes());
+    idx::put_u32(frame, 0x24, seq_num);
+    idx::put_u32(frame, 0x28, elem_count);
     rpc.encode(&mut frame[MSG_ELEM_HEADER_BYTES..MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES])?;
     idx::copy(
         &mut frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total],
@@ -439,7 +441,7 @@ pub fn pack_message(
         idx::zero(&mut frame[total..aligned_total]);
     }
     let csum = message_checksum(&frame[0..total]);
-    frame[0x20..0x24].copy_from_slice(&csum.to_le_bytes());
+    idx::put_u32(frame, 0x20, csum);
     Ok((total, elem_count))
 }
 
@@ -465,7 +467,7 @@ pub fn unpack_message(frame: &[u8]) -> Result<(u32, RpcHeader, &[u8]), Error> {
     if message_checksum(&frame[0..total]) != 0 {
         return Err(Error::BadChecksum);
     }
-    let seq_num = u32::from_le_bytes([frame[0x24], frame[0x25], frame[0x26], frame[0x27]]);
+    let seq_num = idx::u32(frame, 0x24);
     Ok((
         seq_num,
         rpc,
@@ -515,13 +517,11 @@ impl GmcApiHeader {
         if out.len() < GMCAPI_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.command.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.size.to_le_bytes());
-        out[0x08..0x10].copy_from_slice(&self.sequence.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.param.to_le_bytes());
-        for b in &mut out[0x14..GMCAPI_HEADER_BYTES] {
-            *b = core::hint::black_box(0);
-        }
+        idx::put_u32(out, 0x00, self.command);
+        idx::put_u32(out, 0x04, self.size);
+        idx::put_u64(out, 0x08, self.sequence);
+        idx::put_u32(out, 0x10, self.param);
+        idx::zero(&mut out[0x14..GMCAPI_HEADER_BYTES]);
         Ok(())
     }
 
@@ -530,13 +530,10 @@ impl GmcApiHeader {
             return Err(Error::BufferTooSmall);
         }
         Ok(Self {
-            command: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            size: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            sequence: u64::from_le_bytes([
-                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
-                bytes[15],
-            ]),
-            param: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            command: idx::u32(bytes, 0x00),
+            size: idx::u32(bytes, 0x04),
+            sequence: idx::u64(bytes, 0x08),
+            param: idx::u32(bytes, 0x10),
         })
     }
 }
@@ -579,19 +576,19 @@ pub fn pack_message_620(
         return Err(Error::BufferTooSmall);
     }
     idx::zero(&mut frame[..hdr_bytes]);
-    frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
-    frame[0x04..0x08].copy_from_slice(&(mctp_payload_size as u32).to_le_bytes());
-    frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
-    frame[0x0c..0x10].copy_from_slice(&mctp_create_nvdm_header(nvdm_type).to_le_bytes());
+    idx::put_u32(frame, 0x00, MCTP_MAGIC);
+    idx::put_u32(frame, 0x04, mctp_payload_size as u32);
+    idx::put_u32(frame, 0x08, mctp_create_transport_header(1, 1, 0, 0, 0));
+    idx::put_u32(frame, 0x0c, mctp_create_nvdm_header(nvdm_type));
     if encrypted {
         if let Some(tag) = auth_tag {
             idx::copy(&mut frame[0x10..0x20], tag);
         }
-        frame[0x20..0x24].copy_from_slice(&(rpc_len as u32).to_le_bytes());
-        frame[0x24..0x28].copy_from_slice(&0u32.to_le_bytes());
+        idx::put_u32(frame, 0x20, rpc_len as u32);
+        idx::put_u32(frame, 0x24, 0);
     } else {
-        frame[0x10..0x14].copy_from_slice(&(rpc_len as u32).to_le_bytes());
-        frame[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        idx::put_u32(frame, 0x10, rpc_len as u32);
+        idx::put_u32(frame, 0x14, 0);
     }
     rpc.encode(&mut frame[hdr_bytes..hdr_bytes + RPC_HEADER_BYTES])?;
     idx::copy(&mut frame[hdr_bytes + RPC_HEADER_BYTES..total], payload);
@@ -609,16 +606,16 @@ pub fn unpack_message_620(frame: &[u8], encrypted: bool) -> Result<(u8, RpcHeade
     if frame.len() < hdr_bytes + RPC_HEADER_BYTES {
         return Err(Error::BufferTooSmall);
     }
-    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    let magic = idx::u32(frame, 0x00);
     if magic == MCTP_MAGIC_SEEN {
         return Err(Error::StaleMessage);
     }
     if magic != MCTP_MAGIC {
         return Err(Error::BadSignature);
     }
-    let mctp_payload_size = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
-    let mctp_hdr = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
-    let nvdm_hdr = u32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
+    let mctp_payload_size = idx::u32(frame, 0x04) as usize;
+    let mctp_hdr = idx::u32(frame, 0x08);
+    let nvdm_hdr = idx::u32(frame, 0x0c);
     if mctp_header_version(mctp_hdr) != MCTP_HEADER_VERSION_1 as u8 {
         return Err(Error::BadVersion);
     }
@@ -629,12 +626,7 @@ pub fn unpack_message_620(frame: &[u8], encrypted: bool) -> Result<(u8, RpcHeade
         return Err(Error::BadLength);
     }
     let nvdm_size_off = if encrypted { 0x20 } else { 0x10 };
-    let nvdm_size = u32::from_le_bytes([
-        frame[nvdm_size_off],
-        frame[nvdm_size_off + 1],
-        frame[nvdm_size_off + 2],
-        frame[nvdm_size_off + 3],
-    ]) as usize;
+    let nvdm_size = idx::u32(frame, nvdm_size_off) as usize;
     let rpc = RpcHeader::decode(&frame[hdr_bytes..])?;
     let rpc_len = rpc.length as usize;
     let rpc_max = if encrypted {
@@ -745,8 +737,7 @@ fn decode_header<'a, const N: usize>(
         return Err(Error::BufferTooSmall);
     }
     for (i, field) in fields.iter_mut().enumerate() {
-        let o = i * 4;
-        *field = u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        *field = idx::u32(bytes, i * 4);
     }
     let total = header_bytes
         .checked_add(fields[N - 1] as usize)
@@ -858,10 +849,10 @@ impl FreePayload {
         if out.len() < FREE_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.status.to_le_bytes());
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.parent);
+        idx::put_u32(out, 0x08, self.object);
+        idx::put_u32(out, 0x0c, self.status);
         Ok(FREE_PAYLOAD_BYTES)
     }
 }
@@ -883,13 +874,13 @@ impl DupObjectPayload {
         if out.len() < DUP_OBJECT_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.client_src.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.object_src.to_le_bytes());
-        out[0x14..0x18].copy_from_slice(&self.flags.to_le_bytes());
-        out[0x18..0x1c].copy_from_slice(&self.status.to_le_bytes());
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.parent);
+        idx::put_u32(out, 0x08, self.object);
+        idx::put_u32(out, 0x0c, self.client_src);
+        idx::put_u32(out, 0x10, self.object_src);
+        idx::put_u32(out, 0x14, self.flags);
+        idx::put_u32(out, 0x18, self.status);
         Ok(DUP_OBJECT_PAYLOAD_BYTES)
     }
 
@@ -897,16 +888,14 @@ impl DupObjectPayload {
         if bytes.len() < DUP_OBJECT_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         Ok(Self {
-            client: rd(0x00),
-            parent: rd(0x04),
-            object: rd(0x08),
-            client_src: rd(0x0c),
-            object_src: rd(0x10),
-            flags: rd(0x14),
-            status: rd(0x18),
+            client: idx::u32(bytes, 0x00),
+            parent: idx::u32(bytes, 0x04),
+            object: idx::u32(bytes, 0x08),
+            client_src: idx::u32(bytes, 0x0c),
+            object_src: idx::u32(bytes, 0x10),
+            flags: idx::u32(bytes, 0x14),
+            status: idx::u32(bytes, 0x18),
         })
     }
 }
@@ -1034,9 +1023,7 @@ impl AllocMemoryHeader {
             0x30
         };
         // PTE descriptor: idr=0 (& 0xfc), numPtes at +2 (u16).
-        let num_ptes = (page_addrs.len() as u16).to_le_bytes();
-        out[pte_desc + 2] = num_ptes[0];
-        out[pte_desc + 3] = num_ptes[1];
+        idx::put_u16(out, pte_desc + 2, page_addrs.len() as u16);
         for (i, &pa) in page_addrs.iter().enumerate() {
             idx::put_u64(out, hdr_bytes + i * 8, pa >> 12);
         }
@@ -1061,7 +1048,7 @@ impl AllocMemoryHeader {
             page_count: idx::u32(bytes, 0x28),
         };
         let pte_desc = if v30 { 0x38 } else { 0x30 };
-        let num_ptes = u16::from_le_bytes([bytes[pte_desc + 2], bytes[pte_desc + 3]]) as usize;
+        let num_ptes = idx::u16(bytes, pte_desc + 2) as usize;
         let total = hdr_bytes
             .checked_add(num_ptes.checked_mul(8).ok_or(Error::BadLength)?)
             .ok_or(Error::BadLength)?;
@@ -1086,6 +1073,17 @@ pub struct MapMemoryDmaPayload {
 }
 
 impl MapMemoryDmaPayload {
+    /// `NVOS46_PARAMETERS_v2C_05.kindOverride`: RPC versions from 0x2C05 (620's GSP-RM) use the v03_00 padding at
+    /// +0x24 for it (`rpcMapMemoryDma_v2C_05`); R580 (`_nv054844rm`, v03_00) has no such field.
+    pub const KIND_OVERRIDE: usize = 0x24;
+
+    /// The v2C_05 payload: the v03_00 one with `kind_override` in its padding.
+    pub fn encode_v2c05(&self, kind_override: u32, out: &mut [u8]) -> Result<usize, Error> {
+        let len = self.encode(out)?;
+        idx::put_u32(out, Self::KIND_OVERRIDE, kind_override);
+        Ok(len)
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
         if out.len() < MAP_MEMORY_DMA_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
@@ -1116,6 +1114,90 @@ impl MapMemoryDmaPayload {
             flags: idx::u32(bytes, 0x20),
             dma_offset: idx::u64(bytes, 0x28),
         })
+    }
+}
+
+/// Bytes of the VF's `MAP_MEMORY_DMA` escape block (`0x57`).
+pub const VF_MAP_MEMORY_DMA_BYTES: usize = 0x40;
+
+/// The VF's `MAP_MEMORY_DMA` escape block (`0x57`), the one layout its producer (the VF mediator backend) and its
+/// consumer (the PF) share: `NVOS46_PARAMETERS` with hClient +0x00, hDevice +0x04, hDma +0x08, hMemory +0x0c,
+/// offset +0x10, length +0x18, flags +0x20, flags2 +0x24, kindOverride +0x28, dmaOffset +0x30 (in/out) and
+/// status +0x38. The PF forwards it as [`MapMemoryDmaPayload`], which carries no kindOverride (`_nv054844rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfMapMemoryDma {
+    pub map: MapMemoryDmaPayload,
+    pub flags2: u32,
+    pub kind_override: u32,
+}
+
+impl VfMapMemoryDma {
+    const DMA_OFFSET: usize = 0x30;
+
+    pub fn encode(&self, out: &mut [u8]) -> Result<(), Error> {
+        let out = out
+            .get_mut(..VF_MAP_MEMORY_DMA_BYTES)
+            .ok_or(Error::BufferTooSmall)?;
+        idx::zero(out);
+        idx::put_u32(out, 0x00, self.map.client);
+        idx::put_u32(out, 0x04, self.map.device);
+        idx::put_u32(out, 0x08, self.map.dma);
+        idx::put_u32(out, 0x0c, self.map.memory);
+        idx::put_u64(out, 0x10, self.map.offset);
+        idx::put_u64(out, 0x18, self.map.length);
+        idx::put_u32(out, 0x20, self.map.flags);
+        idx::put_u32(out, 0x24, self.flags2);
+        idx::put_u32(out, 0x28, self.kind_override);
+        idx::put_u64(out, Self::DMA_OFFSET, self.map.dma_offset);
+        Ok(())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let bytes = bytes
+            .get(..VF_MAP_MEMORY_DMA_BYTES)
+            .ok_or(Error::BufferTooSmall)?;
+        Ok(Self {
+            map: MapMemoryDmaPayload {
+                client: idx::u32(bytes, 0x00),
+                device: idx::u32(bytes, 0x04),
+                dma: idx::u32(bytes, 0x08),
+                memory: idx::u32(bytes, 0x0c),
+                offset: idx::u64(bytes, 0x10),
+                length: idx::u64(bytes, 0x18),
+                flags: idx::u32(bytes, 0x20),
+                dma_offset: idx::u64(bytes, Self::DMA_OFFSET),
+            },
+            flags2: idx::u32(bytes, 0x24),
+            kind_override: idx::u32(bytes, 0x28),
+        })
+    }
+
+    pub fn dma_offset(bytes: &[u8]) -> Result<u64, Error> {
+        Self::decode(bytes).map(|block| block.map.dma_offset)
+    }
+
+    pub fn set_dma_offset(out: &mut [u8], dma_offset: u64) -> Result<(), Error> {
+        let out = out
+            .get_mut(..VF_MAP_MEMORY_DMA_BYTES)
+            .ok_or(Error::BufferTooSmall)?;
+        idx::put_u64(out, Self::DMA_OFFSET, dma_offset);
+        Ok(())
+    }
+
+    /// Sends this block through `forward` (the VF's escape to the PF) and, once the PF answered, reads back the
+    /// offset it chose into `dma_offset`. `None` is a request the PF did not complete.
+    pub fn exchange<S>(
+        &self,
+        dma_offset: &mut u64,
+        forward: impl FnOnce(&mut [u8]) -> Option<S>,
+    ) -> Result<Option<S>, Error> {
+        let mut top = [0u8; VF_MAP_MEMORY_DMA_BYTES];
+        self.encode(&mut top)?;
+        let Some(status) = forward(&mut top) else {
+            return Ok(None);
+        };
+        *dma_offset = Self::dma_offset(&top)?;
+        Ok(Some(status))
     }
 }
 
@@ -1209,9 +1291,7 @@ impl GspSetSystemInfo {
         out[0x68] = self.oor_arch;
         idx::put_u64(out, 0x70, self.cl_pdb_properties);
         idx::put_u32(out, 0x344, self.hypervisor_type);
-        let vcb = self.virtual_config_bits.to_le_bytes();
-        out[0x348] = vcb[0];
-        out[0x349] = vcb[1];
+        idx::put_u16(out, 0x348, self.virtual_config_bits);
         out[0x34a] = u8::from(self.is_passthru);
         idx::put_u64(out, 0x350, self.sys_timer_offset_ns);
         out[0x380] = u8::from(self.is_primary);
@@ -1243,7 +1323,7 @@ impl GspSetSystemInfo {
             oor_arch: bytes[0x68],
             cl_pdb_properties: idx::u64(bytes, 0x70),
             hypervisor_type: idx::u32(bytes, 0x344),
-            virtual_config_bits: u16::from_le_bytes([bytes[0x348], bytes[0x349]]),
+            virtual_config_bits: idx::u16(bytes, 0x348),
             is_passthru: bytes[0x34a] != 0,
             sys_timer_offset_ns: idx::u64(bytes, 0x350),
             is_primary: bytes[0x380] != 0,
@@ -1352,7 +1432,10 @@ pub fn encode_packed_registry(
 /// - `EnableResizableBar = 1`
 /// - `RMDynBar1P2PEnable = 1` (dynamic BAR1 P2P even when VRAM > BAR1 aperture)
 /// - `RMDisableFeatureDisablement = 1`
-/// - `RMForceP2PType = 2` (BAR1 P2P)
+/// - `RMForceP2PType = 2`: `NV_REG_STR_RM_FORCE_P2P_TYPE_NVLINK`, not a BAR1 type (`nvrm_registry.h:1063-1068`
+///   (580.178.04): 0 default, 1 PCIe P2P, 2 NVLink, 3 C2C). Stock reads the key on CPU-RM only
+///   (`kernel_bif.c:770`), where 2 keeps NVLink P2P (`p2p_caps.c:138/190`) and refuses C2C and PCIe P2P
+///   (`:285/:720`); what GSP-RM does with it is not known.
 /// - `RMRestrictProfilingToAdminUsers = 0` (unprivileged CUPTI / `ncu` / `nsys`)
 /// - `RMEnableEcc = 0` (when `disable_ecc = true`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2224,5 +2307,136 @@ mod tests {
         assert_eq!(dec, hdr);
         assert_eq!(num_ptes, 1);
         crate::profile::set_thread_override(None);
+    }
+
+    #[test]
+    fn map_memory_dma_v2c05_kind_override_and_short_buffer() {
+        let payload = MapMemoryDmaPayload {
+            client: 0xc1e0_0001,
+            device: 0x0000_0080,
+            dma: 0xdead_0002,
+            memory: 0xbeef_0003,
+            offset: 0x0000_0010_0000_1000,
+            length: 0x0000_0000_0020_0000,
+            flags: 0x0000_4001,
+            dma_offset: 0x0000_007f_8000_0000,
+        };
+        let mut v0300 = [0x55u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];
+        assert_eq!(payload.encode(&mut v0300), Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES));
+        assert_eq!(idx::u32(&v0300, MapMemoryDmaPayload::KIND_OVERRIDE), 0);
+        assert_eq!(MapMemoryDmaPayload::decode(&v0300), Ok(payload));
+
+        let mut v2c05 = [0x55u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];
+        let kind_override = 0x1234_5678;
+        assert_eq!(
+            payload.encode_v2c05(kind_override, &mut v2c05),
+            Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES)
+        );
+        assert_eq!(MapMemoryDmaPayload::KIND_OVERRIDE, 0x24);
+        assert_eq!(idx::u32(&v2c05, 0x24), kind_override);
+        assert_eq!(idx::u64(&v2c05, 0x28), payload.dma_offset);
+        assert_eq!(&v2c05[..0x24], &v0300[..0x24]);
+        assert_eq!(&v2c05[0x28..], &v0300[0x28..]);
+        assert_eq!(MapMemoryDmaPayload::decode(&v2c05), Ok(payload));
+
+        let mut short = [0xa5u8; MAP_MEMORY_DMA_PAYLOAD_BYTES - 1];
+        assert_eq!(
+            payload.encode_v2c05(kind_override, &mut short),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(short, [0xa5u8; MAP_MEMORY_DMA_PAYLOAD_BYTES - 1]);
+        assert_eq!(payload.encode(&mut short), Err(Error::BufferTooSmall));
+        assert_eq!(short, [0xa5u8; MAP_MEMORY_DMA_PAYLOAD_BYTES - 1]);
+    }
+
+    #[test]
+    fn vf_map_memory_dma_round_trip_offsets_and_short_buffers() {
+        let vf = VfMapMemoryDma {
+            map: MapMemoryDmaPayload {
+                client: 0xc1e0_000a,
+                device: 0xcaf0_0001,
+                dma: 0xcaf0_0002,
+                memory: 0xcaf0_0003,
+                offset: 0x0000_0001_2345_6000,
+                length: 0x0000_0000_0040_0000,
+                flags: 0x0001_0002,
+                dma_offset: 0x0000_0088_99aa_0000,
+            },
+            flags2: 0x1357_2468,
+            kind_override: 0x9abc_def0,
+        };
+        let mut buf = [0x55u8; VF_MAP_MEMORY_DMA_BYTES];
+        assert_eq!(vf.encode(&mut buf), Ok(()));
+        assert_eq!(idx::u32(&buf, 0x00), vf.map.client);
+        assert_eq!(idx::u32(&buf, 0x04), vf.map.device);
+        assert_eq!(idx::u32(&buf, 0x08), vf.map.dma);
+        assert_eq!(idx::u32(&buf, 0x0c), vf.map.memory);
+        assert_eq!(idx::u64(&buf, 0x10), vf.map.offset);
+        assert_eq!(idx::u64(&buf, 0x18), vf.map.length);
+        assert_eq!(idx::u32(&buf, 0x20), vf.map.flags);
+        assert_eq!(idx::u32(&buf, 0x24), vf.flags2);
+        assert_eq!(idx::u32(&buf, 0x28), vf.kind_override);
+        assert_eq!(idx::u32(&buf, 0x2c), 0);
+        assert_eq!(idx::u64(&buf, 0x30), vf.map.dma_offset);
+        assert_eq!(idx::u64(&buf, 0x38), 0);
+        assert_eq!(VfMapMemoryDma::decode(&buf), Ok(vf));
+        assert_eq!(VfMapMemoryDma::dma_offset(&buf), Ok(vf.map.dma_offset));
+
+        // set_dma_offset must update only +0x30..+0x38 and preserve surrounding bytes.
+        idx::put_u64(&mut buf, 0x38, 0xfeed_face_cafe_babe);
+        let before = buf;
+        let new_dma_offset = 0x0000_00ab_cdef_0000;
+        assert_eq!(
+            VfMapMemoryDma::set_dma_offset(&mut buf, new_dma_offset),
+            Ok(())
+        );
+        assert_eq!(&buf[..0x30], &before[..0x30]);
+        assert_eq!(&buf[0x38..], &before[0x38..]);
+        assert_eq!(VfMapMemoryDma::dma_offset(&buf), Ok(new_dma_offset));
+        let mut expected = vf;
+        expected.map.dma_offset = new_dma_offset;
+        assert_eq!(VfMapMemoryDma::decode(&buf), Ok(expected));
+
+        let mut short = [0x5au8; VF_MAP_MEMORY_DMA_BYTES - 1];
+        assert_eq!(vf.encode(&mut short), Err(Error::BufferTooSmall));
+        assert_eq!(short, [0x5au8; VF_MAP_MEMORY_DMA_BYTES - 1]);
+        assert_eq!(VfMapMemoryDma::decode(&short), Err(Error::BufferTooSmall));
+        assert_eq!(
+            VfMapMemoryDma::dma_offset(&short),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(
+            VfMapMemoryDma::set_dma_offset(&mut short, new_dma_offset),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(short, [0x5au8; VF_MAP_MEMORY_DMA_BYTES - 1]);
+    }
+
+    #[test]
+    fn a_vf_map_memory_dma_exchange_reaches_the_pf_in_the_layout_it_decodes() {
+        let map = MapMemoryDmaPayload {
+            client: 1,
+            device: 2,
+            dma: 3,
+            memory: 4,
+            offset: 0x1000,
+            length: 0x2000,
+            flags: 0x55,
+            dma_offset: 0x7f_0000_0000,
+        };
+        let block = VfMapMemoryDma {
+            map,
+            flags2: 0x1357_2468,
+            kind_override: 6,
+        };
+        let mut dma_offset = map.dma_offset;
+        let reply = block.exchange(&mut dma_offset, |top| {
+            assert_eq!(VfMapMemoryDma::decode(top), Ok(block));
+            VfMapMemoryDma::set_dma_offset(top, 0x40_0000).unwrap();
+            Some(0u32)
+        });
+        assert_eq!((reply, dma_offset), (Ok(Some(0)), 0x40_0000));
+        assert_eq!(block.exchange(&mut dma_offset, |_| None::<u32>), Ok(None));
+        assert_eq!(dma_offset, 0x40_0000);
     }
 }

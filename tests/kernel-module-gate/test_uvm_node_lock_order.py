@@ -8,19 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
-def run_c_harness(name: str, source: str, extra_cflags: tuple[str, ...] = ()) -> None:
-    cc = os.environ.get("CC", "cc")
-    with tempfile.TemporaryDirectory() as tmp:
-        src = Path(tmp) / f"{name}.c"
-        exe = Path(tmp) / name
-        src.write_text(source, encoding="utf-8")
-        subprocess.run(
-            [cc, "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src), "-o", str(exe)],
-            check=True,
-        )
-        subprocess.run([str(exe)], check=True)
-
+from c_fixture import run_c_harness
 
 ROOT = Path(os.environ.get("NV_RS_TEST_ROOT", Path(__file__).resolve().parents[2])).resolve()
 SOURCE = ROOT / "src/nvidia/kernel/uvm_interface_ffi.rs"
@@ -32,12 +20,11 @@ NODE_MUTEX = re.compile(
     r"\b(?:mutex_lock_interruptible\s*\(\s*&nv_rs_rmapi_lock\s*\)"
     r"|nv_rs_rmapi_lock_acquire_interruptible\s*\(\s*\))"
 )
-NODE_UNLOCK = re.compile(r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)")
 CALLER_HOLDS_NODE = ("uvm_bind_channel_resources", "uvm_hw_set_page_directory")
 NATIVE_CALL = re.compile(
     r"\b(?:uvm_hw_(?!set_page_directory\b)\w+|(?:setup|teardown)_p2p_mailbox_pair)\s*\("
 )
-NODE_UNLOCK = re.compile(r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)\s*;")
+NODE_UNLOCK = re.compile(r"\bnv_rs_rmapi_node_unlock\s*\(\s*\)\s*;")
 UNPIN_TOKEN = r"\bnv_rs_rmapi_os_unlock_user_pages\s*\(\s*pp\s*\.\s*token\s*\)\s*;"
 SIGNATURE = re.compile(
     r'\bpub\s+unsafe\s+extern\s+"C"\s+fn\s+nv_rs_uvm_iface_(\w+)\s*'
@@ -117,9 +104,19 @@ def without_comments(source, *, nested_block_comments=True):
     return "".join(out)
 
 
+_BRACE_RE = re.compile(r"[{}]")
+
+
+def _blank_literal(m):
+    s = m.group(0)
+    if "\n" not in s:
+        return " " * len(s)
+    return "\n".join(" " * len(part) for part in s.split("\n"))
+
+
 def strip_string_literals(code):
     """Offset-preserving Rust/C literal scrubber sharing `_LITERAL_TOKEN` with `block_body`."""
-    return _LITERAL_TOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), code)
+    return _LITERAL_TOKEN.sub(_blank_literal, code)
 
 
 def block_body(source, start):
@@ -129,6 +126,19 @@ def block_body(source, start):
         if token[0] == "{":
             depth += 1
         elif token[0] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:token.start()]
+    raise AssertionError("Unclosed block")
+
+
+def block_body_clean(source, start):
+    """Read a brace-delimited block from text already scrubbed by `strip_string_literals`."""
+    depth = 1
+    for token in _BRACE_RE.finditer(source, start):
+        if token[0] == "{":
+            depth += 1
+        else:
             depth -= 1
             if depth == 0:
                 return source[start:token.start()]
@@ -930,6 +940,263 @@ class TestNodeLockOrder(unittest.TestCase):
             pending.extend(call for call in re.findall(r"\b(\w+)\s*\(", body) if call in functions)
         self.assertIn("dispatch_modeset_pending", reached)
 
+    def _analyze_rearm_vblank_intr_irqsafe(self, raw_sources):
+        impl_header = re.compile(
+            r"\bimpl(?:\s*<[^>{}]+>)?\s+(?:(?:\w+\s*::\s*)*(\w+)\s+for\s+)?(\w+)(?:\s*<[^>{}]+>)?(?:\s+where\s+[^{}]+)?\s*\{"
+        )
+        self_fn_sig = re.compile(
+            r"\bfn\s+(\w+)\s*(?:<[^;{}]*?>\s*)?\(\s*(?:mut\s+|&\s*(?:mut\s+)?)?self\b"
+        )
+        sleeping_lock_or_sleep = re.compile(
+            r"\b(?:LockGuard::acquire|RmapiNodeLockGuard::acquire|NodeLockGuard::acquire"
+            r"|VersionLockGuard::acquire|nv_rs_rm_api_lock|nv_rs_rmapi_lock"
+            r"|nv_rs_rmapi_node_lock|nv_rs_rmapi_lock_acquire"
+            r"|nv_rs_rmapi_lock_acquire_interruptible|mutex_lock|mutex_lock_interruptible"
+            r"|down_read|down_write|spin_then_sleep_pause|sleep_us)\s*\("
+        )
+        crate_mod_fn_call = re.compile(r"\bcrate::(\w+)::(\w+)\s*\(")
+        crate_type_fn_call = re.compile(r"\bcrate::(\w+)::(\w+)::(\w+)\s*\(")
+        crate_type_ctor = re.compile(r"\bcrate::(\w+)::([A-Z]\w*)\s*[({]")
+        type_fn_call = re.compile(r"(?<!::)\b([A-Z]\w*)::(\w+)\s*\(")
+        type_ctor = re.compile(r"(?<!::)\b([A-Z]\w*)\s*[({]")
+        method_call = re.compile(r"\.\s*(\w+)\s*\(")
+        unqualified_call = re.compile(r"(?<!::)(?<!\.)\b(\w+)\s*\(")
+
+        mods = ("ga10x", "ga10x_events", "modeset_ffi")
+        by_mod = {}
+        impl_fns = {}
+        self_methods = {}
+        for mod in mods:
+            src = strip_string_literals(raw_sources[mod])
+            mod_fns = {}
+            mod_self = {}
+            for match in re.finditer(RUST_FN_SIGNATURE, src):
+                name = match[1]
+                body = block_body_clean(src, match.end())
+                mod_fns.setdefault(name, []).append(body)
+                if self_fn_sig.match(match.group(0)):
+                    mod_self.setdefault(name, []).append(body)
+            by_mod[mod] = mod_fns
+            self_methods[mod] = mod_self
+
+            for im in impl_header.finditer(src):
+                ty = im.group(2)
+                ibody = block_body_clean(src, im.end())
+                tfns = impl_fns.setdefault((mod, ty), {})
+                for fm in re.finditer(RUST_FN_SIGNATURE, ibody):
+                    tfns.setdefault(fm[1], []).append(block_body_clean(ibody, fm.end()))
+
+        reached = set()
+        violations = []
+        pending = [
+            ("modeset_ffi", "nv_rs_modeset_rearm_vblank_intr"),
+            ("ga10x", "rearm_vblank_intr_irqsafe"),
+            ("ga10x_events", "rearm_vblank_intr_irqsafe"),
+        ]
+        while pending:
+            key = pending.pop()
+            if key in reached:
+                continue
+            reached.add(key)
+            node_mod, name = key
+            if "::" in node_mod:
+                base_mod, kind = node_mod.split("::", 1)
+                bodies = self_methods[base_mod][name] if kind == "self" else impl_fns[(base_mod, kind)][name]
+            else:
+                base_mod = node_mod
+                bodies = by_mod[base_mod][name]
+            for body in bodies:
+                blocking = sleeping_lock_or_sleep.search(body)
+                if blocking:
+                    violations.append((key, blocking.group(0)))
+                for q_mod, q_fn in crate_mod_fn_call.findall(body):
+                    if q_mod in by_mod and q_fn in by_mod[q_mod]:
+                        pending.append((q_mod, q_fn))
+                for q_mod, q_ty, q_fn in crate_type_fn_call.findall(body):
+                    if (q_mod, q_ty) in impl_fns and q_fn in impl_fns[(q_mod, q_ty)]:
+                        pending.append((f"{q_mod}::{q_ty}", q_fn))
+                        if "drop" in impl_fns[(q_mod, q_ty)]:
+                            pending.append((f"{q_mod}::{q_ty}", "drop"))
+                for q_ty, q_fn in type_fn_call.findall(body):
+                    if (base_mod, q_ty) in impl_fns and q_fn in impl_fns[(base_mod, q_ty)]:
+                        pending.append((f"{base_mod}::{q_ty}", q_fn))
+                        if "drop" in impl_fns[(base_mod, q_ty)]:
+                            pending.append((f"{base_mod}::{q_ty}", "drop"))
+                for q_mod, q_ty in crate_type_ctor.findall(body):
+                    if "drop" in impl_fns.get((q_mod, q_ty), {}):
+                        pending.append((f"{q_mod}::{q_ty}", "drop"))
+                for q_ty in type_ctor.findall(body):
+                    if "drop" in impl_fns.get((base_mod, q_ty), {}):
+                        pending.append((f"{base_mod}::{q_ty}", "drop"))
+                for m_name in method_call.findall(body):
+                    for s_mod in mods:
+                        if m_name in self_methods[s_mod]:
+                            pending.append((f"{s_mod}::self", m_name))
+                for u_match in unqualified_call.finditer(body):
+                    prefix = body[:u_match.start()]
+                    if re.search(r"(?:\bfn\s+|\.\s*)$", prefix):
+                        continue
+                    u_fn = u_match.group(1)
+                    if u_fn in by_mod[base_mod]:
+                        pending.append((base_mod, u_fn))
+
+        return by_mod, impl_fns, self_methods, reached, violations
+
+    def test_rearm_vblank_intr_irqsafe_takes_no_sleeping_locks(self):
+        kernel = ROOT / "src/nvidia/kernel"
+        raw_sources = {
+            mod: without_comments((kernel / f"{mod}.rs").read_text(encoding="utf-8"))
+            for mod in ("ga10x", "ga10x_events", "modeset_ffi")
+        }
+        by_mod, impl_fns, self_methods, reached, violations = self._analyze_rearm_vblank_intr_irqsafe(raw_sources)
+
+        self.assertIn("nv_rs_modeset_rearm_vblank_intr", by_mod["modeset_ffi"], "missing nv_rs_modeset_rearm_vblank_intr in modeset_ffi.rs")
+        self.assertIn("rearm_vblank_intr_irqsafe", by_mod["ga10x"], "missing rearm_vblank_intr_irqsafe in ga10x.rs")
+        self.assertIn("rearm_vblank_intr_irqsafe", by_mod["ga10x_events"], "missing rearm_vblank_intr_irqsafe in ga10x_events.rs")
+
+        disp_guard_fns = impl_fns.get(("ga10x_events", "DispIrqGuard"), {})
+        self.assertIn("acquire", disp_guard_fns, "missing DispIrqGuard::acquire")
+        self.assertIn("drop", disp_guard_fns, "missing DispIrqGuard::drop")
+        self.assertRegex(disp_guard_fns["acquire"][0], r"\bnv_rs_pci_disp_irq_lock\s*\(")
+        self.assertRegex(disp_guard_fns["drop"][0], r"\bnv_rs_pci_disp_irq_unlock\s*\(")
+
+        ga10x_events_src = raw_sources["ga10x_events"]
+        top_bus_impl = re.search(
+            r"\bimpl(?:\s*<[^>]+>)?\s+(?:\w+\s*::\s*)*Ga10xTopBus\s+for\s+EventsTopBus(?:\s*<[^>]+>)?\s*\{",
+            ga10x_events_src,
+        )
+        self.assertIsNotNone(top_bus_impl, "missing impl Ga10xTopBus for EventsTopBus")
+        top_bus_fns = dict(rust_functions(block_body(ga10x_events_src, top_bus_impl.end())))
+        self.assertIn("ack_disp", top_bus_fns, "missing EventsTopBus::ack_disp")
+
+        for fn_name, body in (
+            ("EventsTopBus::ack_disp", top_bus_fns["ack_disp"]),
+            ("rearm_vblank_intr_with", by_mod["ga10x_events"]["rearm_vblank_intr_with"][0]),
+            ("set_vblank_intr", by_mod["ga10x_events"]["set_vblank_intr"][0]),
+            ("ga10x_unmask", by_mod["ga10x_events"]["ga10x_unmask"][0]),
+        ):
+            self.assertRegex(
+                body,
+                r"\bDispIrqGuard::acquire\s*\(",
+                f"{fn_name} must serialize display interrupt state with DispIrqGuard::acquire(",
+            )
+
+        self.assertEqual(
+            violations,
+            [],
+            f"IRQ-safe vblank rearm must not acquire sleeping lock or sleep: {violations}",
+        )
+        self.assertIn(("ga10x", "with_active_events_irq"), reached)
+        self.assertIn(("ga10x_events", "rearm_vblank_intr_with"), reached)
+        self.assertIn(("ga10x_events::DispIrqGuard", "acquire"), reached)
+        self.assertIn(("ga10x_events::DispIrqGuard", "drop"), reached)
+        self.assertIn(("ga10x::IrqReaderGuard", "drop"), reached)
+        self.assertNotIn("get", self_methods["ga10x"], "free fn ga10x::get must not be treated as a receiver method")
+
+    def test_rearm_vblank_intr_irqsafe_mutations_are_detected(self):
+        kernel = ROOT / "src/nvidia/kernel"
+        base_sources = {
+            mod: without_comments((kernel / f"{mod}.rs").read_text(encoding="utf-8"))
+            for mod in ("ga10x", "ga10x_events", "modeset_ffi")
+        }
+        anchor_rearm = (
+            "let _disp_guard = DispIrqGuard::acquire(e.pci);\n"
+            "    let en_reg = e.msi_policy.vblank_intr_en_reg(head);"
+        )
+        self.assertEqual(base_sources["ga10x_events"].count(anchor_rearm), 1)
+        anchor_drop = "nv_rs_pci_disp_irq_unlock(self.pci, self.flags)"
+        self.assertIn(anchor_drop, base_sources["ga10x_events"])
+        anchor_ga10x = "pub(crate) fn rearm_vblank_intr_irqsafe(gpu_id: u32, head: u32) -> i32 {"
+        self.assertIn(anchor_ga10x, base_sources["ga10x"])
+
+        # 1. Direct mutex_lock( in rearm_vblank_intr_with
+        mut = dict(base_sources)
+        mut["ga10x_events"] = mut["ga10x_events"].replace(
+            anchor_rearm, f"{anchor_rearm}\n    mutex_lock(core::ptr::null_mut());", 1
+        )
+        _, _, _, _, violations = self._analyze_rearm_vblank_intr_irqsafe(mut)
+        self.assertTrue(
+            any(k == ("ga10x_events", "rearm_vblank_intr_with") and "mutex_lock" in call for k, call in violations),
+            f"Expected mutex_lock( violation, got {violations}",
+        )
+
+        # 2. nv_rs_rmapi_lock_acquire_interruptible( in rearm_vblank_intr_with
+        mut = dict(base_sources)
+        mut["ga10x_events"] = mut["ga10x_events"].replace(
+            anchor_rearm, f"{anchor_rearm}\n    let _ = nv_rs_rmapi_lock_acquire_interruptible();", 1
+        )
+        _, _, _, _, violations = self._analyze_rearm_vblank_intr_irqsafe(mut)
+        self.assertTrue(
+            any(
+                k == ("ga10x_events", "rearm_vblank_intr_with") and "nv_rs_rmapi_lock_acquire_interruptible" in call
+                for k, call in violations
+            ),
+            f"Expected nv_rs_rmapi_lock_acquire_interruptible( violation, got {violations}",
+        )
+
+        # 3. Associated Type::f( and implicit Drop::drop along the call graph
+        mut = dict(base_sources)
+        mut["ga10x_events"] = mut["ga10x_events"].replace(
+            anchor_rearm, f"{anchor_rearm}\n    SyntheticGuard::enter();", 1
+        ) + (
+            "\nstruct SyntheticGuard;\n"
+            "impl SyntheticGuard { fn enter() {} }\n"
+            "impl Drop for SyntheticGuard { fn drop(&mut self) { nv_rs_rmapi_lock_acquire_interruptible(); } }\n"
+        )
+        _, _, _, reached, violations = self._analyze_rearm_vblank_intr_irqsafe(mut)
+        self.assertIn(("ga10x_events::SyntheticGuard", "enter"), reached)
+        self.assertIn(("ga10x_events::SyntheticGuard", "drop"), reached)
+        self.assertTrue(
+            any(k == ("ga10x_events::SyntheticGuard", "drop") for k, _ in violations),
+            f"Expected SyntheticGuard::drop violation via Type::f(, got {violations}",
+        )
+
+        mut_disp_drop = dict(base_sources)
+        mut_disp_drop["ga10x_events"] = mut_disp_drop["ga10x_events"].replace(
+            anchor_drop, f"{anchor_drop}; mutex_lock(core::ptr::null_mut())", 1
+        )
+        _, _, _, _, violations = self._analyze_rearm_vblank_intr_irqsafe(mut_disp_drop)
+        self.assertTrue(
+            any(k == ("ga10x_events::DispIrqGuard", "drop") and "mutex_lock" in call for k, call in violations),
+            f"Expected DispIrqGuard::drop violation, got {violations}",
+        )
+
+        # 3b. Tuple-struct constructor IrqReaderGuard(s) reaches IrqReaderGuard::drop and catches down_read(.
+        anchor_irq_reader_drop = "impl Drop for IrqReaderGuard {"
+        self.assertIn(anchor_irq_reader_drop, base_sources["ga10x"])
+        mut_irq_reader = dict(base_sources)
+        idx_ig = base_sources["ga10x"].index(anchor_irq_reader_drop)
+        idx_fn = base_sources["ga10x"].index("fn drop(&mut self) {", idx_ig)
+        mut_irq_reader["ga10x"] = (
+            base_sources["ga10x"][:idx_fn]
+            + "fn drop(&mut self) { down_read(core::ptr::null_mut());"
+            + base_sources["ga10x"][idx_fn + len("fn drop(&mut self) {"):]
+        )
+        _, _, _, reached, violations = self._analyze_rearm_vblank_intr_irqsafe(mut_irq_reader)
+        self.assertIn(("ga10x::IrqReaderGuard", "drop"), reached)
+        self.assertTrue(
+            any(k == ("ga10x::IrqReaderGuard", "drop") and "down_read" in call for k, call in violations),
+            f"Expected IrqReaderGuard::drop down_read( violation, got {violations}",
+        )
+
+        # 4. Cross-module .method( receiver call from ga10x_events into ga10x
+        mut = dict(base_sources)
+        mut["ga10x_events"] = mut["ga10x_events"].replace(
+            anchor_rearm, f"{anchor_rearm}\n    e.cross_mod_blocking_probe();", 1
+        )
+        mut["ga10x"] = mut["ga10x"].replace(
+            anchor_ga10x,
+            "impl Ga10xGpu { fn cross_mod_blocking_probe(&self) { mutex_lock(core::ptr::null_mut()); } }\n"
+            + anchor_ga10x,
+            1,
+        )
+        _, _, _, reached, violations = self._analyze_rearm_vblank_intr_irqsafe(mut)
+        self.assertIn(("ga10x::self", "cross_mod_blocking_probe"), reached)
+        self.assertTrue(
+            any(k == ("ga10x::self", "cross_mod_blocking_probe") and "mutex_lock" in call for k, call in violations),
+            f"Expected cross-module .method( violation, got {violations}",
+        )
+
     def test_modeset_stop_clears_pending_masks_after_irq_close(self):
         path = ROOT / "src/nvidia/kernel/ga10x_events.rs"
         source = without_comments(path.read_text(encoding="utf-8"))
@@ -1000,15 +1267,73 @@ class TestNodeLockOrder(unittest.TestCase):
     def test_release_holds_node_mutex(self):
         body = c_body(self.rmapi, "nv_rs_rmapi_release")
         events = re.findall(
-            r"\b(?:(mutex_lock|mutex_unlock)\s*\(\s*&nv_rs_rmapi_lock\s*\)"
-            r"|nv_rs_rmapi_lock_(acquire)\s*\(\s*\))"
-            r"|\bnv_rs_rmapi_(close|gpu_release)\s*\(",
+            r"\bnv_rs_rmapi_(lock_acquire|close|gpu_release|node_unlock)\s*\(", body
+        )
+        self.assertEqual(events, ["lock_acquire", "close", "gpu_release", "node_unlock"])
+
+    def test_node_unlock_publishes_committed_vram_before_releasing_mutex(self):
+        body = c_body(self.rmapi, "nv_rs_rmapi_node_unlock")
+        raw = r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)"
+        unlock = re.search(raw, body)
+        commit = re.search(r"\bnv_rs_rmapi_commit_client_vram\s*\(\s*\)", body)
+        self.assertIsNotNone(unlock)
+        self.assertIsNotNone(commit)
+        self.assertLess(commit.start(), unlock.start())
+        # A caller that is held out gives the lock back at once: it has changed nothing.
+        held_out = r"if \(!nv_rs_rmapi_is_held_out\(\)\)\s*return[ 0]*;\s*" + raw
+        for name in ("nv_rs_rmapi_lock_acquire", "nv_rs_rmapi_lock_acquire_interruptible"):
+            self.assertEqual(len(re.findall(held_out, c_body(self.rmapi, name))), 1, name)
+        self.assertEqual(len(re.findall(raw, self.rmapi)), 3)
+
+    def test_procfs_client_vram_uses_only_the_snapshot_read_path(self):
+        show = c_body(self.rmapi, "nv_rs_proc_gpu_client_vram_show")
+        events = re.findall(
+            r"\b(spin_lock_irqsave|nv_rs_gpu_owner_read_client_vram|"
+            r"spin_unlock_irqrestore|nv_rs_proc_gpu_memory_emit)\s*\(", show
+        )
+        self.assertEqual(events, [
+            "spin_lock_irqsave", "nv_rs_gpu_owner_read_client_vram",
+            "spin_unlock_irqrestore", "nv_rs_proc_gpu_memory_emit",
+        ])
+        owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
+        read = c_body(owner, "nv_rs_gpu_owner_read_client_vram")
+        rust = (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8")
+        ffi = dict(rust_functions(rust))["nv_rs_rmapi_read_client_vram"]
+        self.assertIn("nv_rs_rmapi_read_client_vram(", read)
+        self.assertIn("client_vram::read(", ffi)
+        forbidden = (
+            r"\b(?:mutex_(?:try)?lock\w*|\w*rmapi_(?:node_)?lock\w*|"
+            r"\w*NodeLockGuard|\w*bar1\w*(?:retry|unmap)\w*|"
+            r"\w*retry\w*bar1\w*|nv_rs_rmapi_memory_report)\b"
+        )
+        for body in (show, c_body(self.rmapi, "nv_rs_proc_gpu_memory_emit"), read,
+                     c_body(owner, "nv_rs_gpu_owner_saved_runtime_ready"),
+                     c_body(owner, "nv_rs_gpu_owner_finish_read"), ffi):
+            self.assertNotRegex(without_comments(body), forbidden)
+
+    def test_hwmon_removal_leaves_registration_lock_before_draining(self):
+        source = (ROOT / "kernel-open/nvidia/hwmon_adapter.c").read_text(encoding="utf-8")
+        body = c_body(without_comments(source, nested_block_comments=False), "nv_rs_hwmon_unregister_dev")
+        events = re.findall(
+            r"WRITE_ONCE\(slot->removing, true\)"
+            r"|mutex_(?:lock|unlock)\(&(?:nv_rs_hwmon_lock|slot->poll_lock)\)"
+            r"|hwmon_device_unregister\(hwmon\)|cancel_delayed_work_sync\(&slot->observe_work\)"
+            r"|nv_rs_hwmon_release_slot\(slot, false\)",
             body,
         )
-        self.assertEqual(
-            [("mutex_lock" if acq else lock) or call for lock, acq, call in events],
-            ["mutex_lock", "close", "gpu_release", "mutex_unlock"],
-        )
+        self.assertEqual(events, [
+            "mutex_lock(&nv_rs_hwmon_lock)",
+            "WRITE_ONCE(slot->removing, true)",
+            "mutex_unlock(&nv_rs_hwmon_lock)",
+            "hwmon_device_unregister(hwmon)",
+            "cancel_delayed_work_sync(&slot->observe_work)",
+            "mutex_lock(&slot->poll_lock)",
+            "mutex_unlock(&slot->poll_lock)",
+            "mutex_lock(&nv_rs_hwmon_lock)",
+            "nv_rs_hwmon_release_slot(slot, false)",
+            "mutex_unlock(&nv_rs_hwmon_lock)",
+            "mutex_unlock(&nv_rs_hwmon_lock)",
+        ])
 
     def test_every_wait_for_the_node_mutex_is_counted(self):
         # nv_rs_rmapi_lock_is_contended() ends the spin for a GSP-RM reply after 50 us; it sees only the waits of
@@ -1754,6 +2079,7 @@ typedef struct { unsigned long pgprot; } pgprot_t;
 #define ESRCH 3
 #define EFAULT 14
 #define EBUSY 16
+#define EINTR 4
 #define ERESTARTSYS 512
 #define VM_READ       0x0001UL
 #define VM_WRITE      0x0002UL
@@ -1870,6 +2196,10 @@ static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file);
 static int g_gate_depth;
 static void nv_rs_gate_enter_release(void) { assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock); g_gate_depth++; }
 static void nv_rs_gate_exit(void) { assert(g_gate_depth > 0); g_gate_depth--; }
+/* may wait for the GPU, whose wake-up takes these locks */
+static u32 nv_rs_idle_get_all(void) { assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock); return 1; }
+static void nv_rs_idle_put_all(u32 taken) { assert(taken == 1); }
+static int nv_rs_idle_enter(u32 *taken) { *taken = nv_rs_idle_get_all(); return 0; }
 static void mmdrop(struct mm_struct *mm) {
     assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock && mm->mm_count > 0);
     mm->mm_count--;
@@ -2092,7 +2422,16 @@ static size_t nv_rs_uvm_file_size(void) { return sizeof(g_uvm_file_template); }
 static size_t nv_rs_uvm_file_align(void) { return 8; }
 static const void *nv_rs_uvm_file_template(void) { assert(!g_rmapi_lock); return g_uvm_file_template; }
 static int g_file_init_rc;
-static int nv_rs_uvm_file_init(void *state) { assert(g_rmapi_lock && state); return g_file_init_rc; }
+static int nv_rs_uvm_file_init(void *state, const char *caller_version, size_t len) {
+    (void)caller_version; (void)len;
+    assert(g_rmapi_lock && state);
+    return g_file_init_rc;
+}
+static bool nv_rs_uvm_file_open_module(const void *state) { (void)state; return false; }
+static size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap) {
+    (void)out; (void)out_cap;
+    return 0;
+}
 static void nv_rs_uvm_file_release(void *state) {
     assert(g_rmapi_lock && nv_rs_uvm_lock.locked && state);
     for (int i = 0; i < 32; ++i)
@@ -2273,6 +2612,7 @@ static void spin_lock_init(spinlock_t *l) { l->locked = 0; }
 static void spin_lock(spinlock_t *l) { assert(!l->locked); l->locked = 1; }
 static void spin_unlock(spinlock_t *l) { assert(l->locked); l->locked = 0; }
 static void init_waitqueue_head(wait_queue_head_t *q) { (void)q; }
+static void mutex_init(struct mutex *m) { m->locked = 0; }
 #define wait_event(wq, cond) do { (void)(wq); assert(cond); } while (0)
 static void wake_up(wait_queue_head_t *q) { (void)q; }
 #define WARN_ON(c) ((c) ? (fprintf(stderr, "WARN_ON\n"), 1) : 0)
@@ -2282,12 +2622,17 @@ static void wake_up(wait_queue_head_t *q) { (void)q; }
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define pr_err_ratelimited(...) do { } while (0)
+#define pr_info_ratelimited(...) do { } while (0)
+#define pr_debug(...) do { } while (0)
 static void *kvzalloc(unsigned long size, int gfp) { (void)gfp; return calloc(1, size); }
 static void mmap_read_lock(struct mm_struct *mm) { (void)mm; }
 static int mmap_read_trylock(struct mm_struct *mm) { (void)mm; return 1; }
 static void mmap_read_unlock(struct mm_struct *mm) { (void)mm; }
 static void cond_resched(void) { }
 static void msleep(unsigned int ms) { (void)ms; }
+static unsigned long jiffies;
+#define msecs_to_jiffies(m) ((unsigned long)(m))
+#define time_after(a, b) ((long)((b) - (a)) < 0)
 static void nv_rs_hmm_lock(void) { }
 static void nv_rs_hmm_unlock(void) { }
 static u64 nv_rs_hmm_dma_map(u32 gpu, u64 pfn, void **dev) { (void)gpu; (void)pfn; (void)dev; return 0; }
@@ -2315,10 +2660,28 @@ static int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *start, u64 *
 }
 static int nv_rs_rmapi_node_trylock(void) { if (g_rmapi_lock) return 0; g_rmapi_lock = 1; return 1; }
 bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot, u32 gpu_id) { (void)slot; (void)gpu_id; return false; }
+void nv_rs_uvm_hmm_unmapped(u32 gpu_id, u64 va_space, u64 address, u64 size) {
+    (void)gpu_id; (void)va_space; (void)address; (void)size;
+}
+void nv_rs_uvm_hmm_mapping_gone(u32 gpu_id, u64 va_space, u64 start, u64 end) {
+    (void)gpu_id; (void)va_space; (void)start; (void)end;
+}
 bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id) { (void)gpu_id; return false; }
 bool nv_rs_uvm_hmm_gpu_ending(u32 gpu_id) { (void)gpu_id; return false; }
+bool nv_rs_uvm_hmm_gpu_flushable(u32 gpu_id) { (void)gpu_id; return false; }
 void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address) {
     (void)gpu_id; (void)va_space; (void)address;
+}
+void nv_rs_uvm_hmm_migrated_prepare(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address) {
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address;
+}
+u32 nv_rs_uvm_hmm_migrated_map(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address, u64 vid,
+                               bool writable, struct nv_rs_hmm_pte_slot *slot) {
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address; (void)vid; (void)writable; (void)slot;
+    return 0;
+}
+u32 nv_rs_uvm_hmm_migrated_check(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address) {
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address; return 2;
 }
 void nv_rs_uvm_file_refuse_pageable(void *file) { (void)file; }
 bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write,
@@ -2326,22 +2689,34 @@ bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, 
     (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; (void)migrations; return false;
 }
 u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma, bool video,
-                           bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot) {
+                           bool writable, bool requeue, bool page_ok, struct nv_rs_hmm_pte_slot *slot) {
     (void)gpu_id; (void)va_space; (void)address; (void)write; (void)dma; (void)video;
-    (void)writable; (void)requeue; (void)slot; return 0;
+    (void)writable; (void)requeue; (void)page_ok; (void)slot; return 0;
 }
+bool nv_rs_uvm_hmm_next_denied(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write,
+                               bool *pageable) {
+    (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; (void)pageable; return false;
+}
+bool nv_rs_uvm_hmm_recheck(u32 gpu_id, u64 va_space, u64 address, bool page_ok) {
+    (void)gpu_id; (void)va_space; (void)address; (void)page_ok; return false;
+}
+void nv_rs_uvm_hmm_cancel_denied(u32 gpu_id) { (void)gpu_id; }
 /* HMM H4 (migration to video memory): off in the harness (uvm_hmm_migration defaults to false), so no device memory
  * is ever set up; the stubs only let the slice compile */
 #define DEFINE_MUTEX(name) struct mutex name
 #define module_param_named(name, var, type, perm)
 #define MODULE_PARM_DESC(name, desc)
 #define pr_warn(...) do { } while (0)
+#define pr_err(...) do { } while (0)
 static bool list_empty(const struct list_head *head) { return head->next == head; }
 #define NV_RS_HMM_MIGRATE_NONE 0
 #define NV_RS_HMM_MIGRATE_COPY 1
 #define NV_RS_HMM_MIGRATE_SAME 2
 #ifndef ENODEV
 #define ENODEV 19
+#endif
+#ifndef EIO
+#define EIO 5
 #endif
 #ifndef ETIMEDOUT
 #define ETIMEDOUT 110
@@ -2394,6 +2769,7 @@ static void nv_rs_hmm_migrate_finalize(struct nv_rs_hmm_migration *m) { (void)m;
 static u64 nv_rs_hmm_migrate_same_offset(const struct nv_rs_hmm_migration *m, const struct nv_rs_hmm_devmem *devmem) {
     (void)m; (void)devmem; return 0;
 }
+static void nv_rs_hmm_notifier_settle(struct nv_rs_hmm_notifier *notifier) { (void)notifier; }
 static u64 nv_rs_hmm_devmem_hmm_pfn(const struct nv_rs_hmm_devmem *devmem, u64 offset) {
     (void)devmem; (void)offset; return 0;
 }
@@ -3198,6 +3574,7 @@ int main(void) {
         ioctl_body = c_body(raw_uvm_c, "nv_rs_uvm_ioctl")
         release_body = c_body(raw_uvm_c, "nv_rs_uvm_release")
         unretained_body = c_body(raw_uvm_c, "nv_rs_uvm_mm_unretained")
+        ensure_body = c_body(raw_uvm_c, "nv_rs_uvm_mm_notifier_ensure")
         handle_struct = re.search(r"^struct nv_rs_uvm_handle \{.*?^\};", raw_uvm_c, flags=re.M | re.S).group(0)
         fn_cls = c_body(uvm_c, "nv_rs_uvm_cmd_needs_rm_lock")
         macro_defs = "\n".join(
@@ -3217,6 +3594,9 @@ int main(void) {
 #include <stdlib.h>
 #include <string.h>
 
+/* Opt-in: the mm reference counts this harness checks exist only with the GPL mm helpers. */
+#define NV_RS_GPL_MM_REF
+
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef int32_t s32;
@@ -3228,8 +3608,11 @@ typedef uint64_t u64;
 #define ENOMEM 12
 #define EFAULT 14
 #define ERESTARTSYS 512
+#define EINTR 4
+#define EBUSY 16
 #define pr_info_ratelimited(...) ((void)0)
 #define pr_warn_ratelimited(...) ((void)0)
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, value) ((x) = (value))
 {macro_defs}
 
@@ -3452,8 +3835,14 @@ static int nv_rs_uvm_file_tools_copy(void *st, u32 cmd, u8 *buf, size_t sz) {{
     (void)st; (void)cmd; (void)buf; (void)sz; return 0;
 }}
 /* only for a pageable UVM_MIGRATE, which the mock ioctl never defers */
-static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz, bool to_gpu, u64 serial) {{
-    (void)h; (void)buf; (void)sz; (void)to_gpu; (void)serial;
+static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz, bool to_gpu, bool target,
+                                     u32 gpu_id, u64 va_space, u64 tree_gen, u64 serial) {{
+    (void)h; (void)buf; (void)sz; (void)to_gpu; (void)target; (void)gpu_id; (void)va_space; (void)tree_gen;
+    (void)serial;
+    abort();
+}}
+static bool nv_rs_uvm_hmm_migrate_target(void *st, u32 *gpu_id, u64 *va_space, u64 *tree_gen) {{
+    (void)st; (void)gpu_id; (void)va_space; (void)tree_gen;
     abort();
 }}
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *h, const u8 *buf, size_t sz) {{
@@ -3515,6 +3904,11 @@ static int nv_rs_hmm_register_mm(struct mm_struct *mm) {{
     hmm_registers++;
     return hmm_register_result;
 }}
+static int nv_rs_hmm_register_mm_try(struct mm_struct *mm) {{
+    (void)mm;
+    assert(false); /* the ioctl waits for the mmap_lock */
+    return -EBUSY;
+}}
 static bool nv_rs_uvm_proc_tree_exists(void) {{
     no_lock_held(); /* the path lookup can block */
     proc_lookups++;
@@ -3530,6 +3924,8 @@ static void nv_rs_uvm_refuse_pageable(struct nv_rs_uvm_handle *va) {{
     assert(!va->mm_notifier);
     hmm_refusals++;
 }}
+static int nv_rs_uvm_mm_notifier_ensure(struct nv_rs_uvm_handle *va, struct mm_struct *mm, bool try)
+{{{ensure_body}}}
 static int nv_rs_uvm_file_ioctl(void *st, u32 cmd, u8 *buf, size_t sz,
                                 bool mm_same, void *mm_other, bool mm_live,
                                 struct nv_rs_external_map_diagnostic *diag,
@@ -3830,6 +4226,30 @@ int main(void) {{
 }}
 """
         run_c_harness("ioctl_fi", fi_harness)
+        # The default build (KBUILD_MODNAME, no NV_RS_GPL_MM_REF) takes and drops no mm reference and publishes none.
+        default_mm_check = """static void default_mm_references(void) {
+    for (int escalate = 0; escalate < 2; escalate++) {
+        open_files(escalate);
+        initialize_va_space();
+        assert(rm_lock_calls == escalate);
+        assert(!handle_of(&mock_target_file)->mm && !handle_of(&mock_target_file)->mm_alive);
+        assert(mock_mm.grabs == 1 && mm_gets == 0);
+        bind_mm_file();
+        assert(!handle_of(&mock_target_file)->mm_alive && mm_gets == 0);
+        close_file(&mm_file);
+        close_file(&second_mm_file);
+        close_file(&mock_target_file);
+        assert(mm_gets == 0 && mock_mm.grabs == 1);
+    }
+}
+
+"""
+        default_harness = (
+            fi_harness.replace("#define NV_RS_GPL_MM_REF\n", '#define KBUILD_MODNAME "nvidia_rs"\n', 1)
+            .replace("static void mm_references(void) {", default_mm_check + "static void mm_references(void) {", 1)
+            .replace("int main(void) {\n", "int main(void) {\n    default_mm_references();\n    return 0;\n", 1)
+        )
+        run_c_harness("ioctl_fi_default", default_harness, extra_cflags=("-Wno-unused-function",))
 
     def test_uvm_cmd_needs_rm_lock_guards_rm_and_two_phase_opcodes(self):
         uvm_c_raw = (ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8")
@@ -4867,16 +5287,23 @@ int main(void) {{
                         cur.append(ch)
             return stmts
 
-        def version_guard_may_cover(code, call, guard_names=None, guard_acq_matches=None):
+        def version_guard_may_cover(
+            code, call, guard_names=None, guard_acq_matches=None, guard_bindings=None
+        ):
             """Fail-closed probe check: tracks direct, optional/wrapped, and destructured
             `VersionLockGuard` (and aliased guard) bindings; borrowing (`&_g`), shadowing
             (`let _g = ...; drop(_g);`), or capturing inside a closure (`|| drop(g)`) does
             not release the lock — only an executed standalone top-level `drop(g);` statement
             on a single-identifier binding before any enclosing-scope shadowing binding of `g`
             ends coverage before `call`."""
-            for var_name, guard_end, scope_end in find_version_guard_bindings(
-                code, guard_names, guard_acq_matches=guard_acq_matches
-            ):
+            bindings = (
+                guard_bindings
+                if guard_bindings is not None
+                else find_version_guard_bindings(
+                    code, guard_names, guard_acq_matches=guard_acq_matches
+                )
+            )
+            for var_name, guard_end, scope_end in bindings:
                 if guard_end > call.start() or call.end() > scope_end:
                     continue
                 if var_name is None:
@@ -5445,6 +5872,34 @@ int main(void) {{
         )
         # Also verify no function holds VersionLockGuard across direct, transitive,
         # module-scoped `use ... as` aliased, or function-pointer firmware-probing callees
+        rmapi_parse_cache = {}
+        mod_decl_pat = re.compile(r"\bmod\s+([A-Za-z_]\w*)\s*\{")
+        rust_fn_sig_pat = re.compile(RUST_FN_SIGNATURE)
+        local_type_def_pat = re.compile(
+            r"\b(?:struct|enum|union|trait)\s+((?:r#)?[A-Za-z_]\w*)\b"
+        )
+        fn_token_pat = re.compile(r"\b([A-Za-z_]\w*)\b")
+        direct_delim_pat = re.compile(r"[{}()\[\];]")
+        direct_type_brace_pat = re.compile(
+            r"^(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?"
+            r"(?:unsafe\s+)?(?:struct|enum|union|trait)\b"
+        )
+        direct_keep_brace_pat = re.compile(
+            r"^(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?"
+            r"(?:use|const|static)\b"
+        )
+        hoist_use_pat = re.compile(
+            r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);$",
+            flags=re.S,
+        )
+        stmt_keep_brace_pat = re.compile(
+            r"^(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?"
+            r"(?:let|const|static|use)\b"
+        )
+        call_site_pat = re.compile(r"\b([A-Za-z_]\w*)(?:\s*\[[^\]]*\]|\s*\))*\s*\(")
+        impl_kw_pat = re.compile(r"\bimpl\b")
+        version_lock_call_pat = re.compile(r"\bnv_rs_version_lock\s*\(")
+
         # (retaining duplicate cfg bodies, respecting module scope and local shadowing, and
         # treating borrowed guards as still held).
         def probe_under_lock_errors(src):
@@ -5504,22 +5959,38 @@ int main(void) {{
                     if tok not in kw_skip and not tok[0].isupper()
                 ]
 
+            def mask_spans(text, spans):
+                """Replace each `(lo, hi)` slice in `text` with spaces, preserving offsets."""
+                if not spans:
+                    return text
+                spans.sort()
+                out = []
+                pos = 0
+                for lo, hi in spans:
+                    if hi <= pos:
+                        continue
+                    if lo > pos:
+                        out.append(text[pos:lo])
+                    elif lo < pos:
+                        lo = pos
+                    out.append(" " * (hi - lo))
+                    pos = hi
+                if pos < len(text):
+                    out.append(text[pos:])
+                return "".join(out)
+
+            let_header_pat = re.compile(
+                r"\blet\s+([^;{}]+?)\s*(?<![=!<>])=(?!=)",
+                flags=re.S,
+            )
+
             def mask_non_value_spans(clean_text):
                 """Replace `use ...;` items and `let <lhs> [: <ty>] =` declaration headers
                 with spaces (preserving character offsets) so bare-reference scans check
                 only value expressions and never flag declaration LHS names."""
-                chars = list(clean_text)
-                for um in use_stmt_pat.finditer(clean_text):
-                    for k_u in range(um.start(), um.end()):
-                        chars[k_u] = " "
-                for lm in re.finditer(
-                    r"\blet\s+([^;{}]+?)\s*(?<![=!<>])=(?!=)",
-                    clean_text,
-                    flags=re.S,
-                ):
-                    for k_l in range(lm.start(), lm.end()):
-                        chars[k_l] = " "
-                return "".join(chars)
+                spans = [(um.start(), um.end()) for um in use_stmt_pat.finditer(clean_text)]
+                spans.extend((lm.start(), lm.end()) for lm in let_header_pat.finditer(clean_text))
+                return mask_spans(clean_text, spans)
 
             def cfg_requires_test(expr):
                 """True only when a `#[cfg(...)]` predicate unconditionally requires `test`."""
@@ -5596,95 +6067,18 @@ int main(void) {{
                         return True
                 return False
 
-            clean_src = strip_string_literals(src)
-            # Build module tree `(id, name, start, end, parent, children, cfg_test_only)` so
-            # `use ... as` aliases, plain `use` imports, `const`/`static`/`type` bindings,
-            # `#[cfg(test)]` guards, and `fn` definitions resolve against their exact module path.
-            modules = [{
-                "id": 0, "name": None, "start": 0, "end": len(clean_src),
-                "parent": None, "children": {}, "cfg_test_only": False,
-            }]
-            for mm in re.finditer(r"\bmod\s+([A-Za-z_]\w*)\s*\{", clean_src):
-                mb = block_body(clean_src, mm.end())
-                m_start = mm.end()
-                m_end = mm.end() + len(mb)
-                modules.append({
-                    "id": len(modules),
-                    "name": mm[1],
-                    "start": m_start,
-                    "end": m_end,
-                    "parent": 0,
-                    "children": {},
-                    "cfg_test_only": mod_has_cfg_test_only(clean_src, mm.start()),
-                })
-            # Assign exact innermost parent module and populate direct children map.
-            for m in modules[1:]:
-                best_p = 0
-                best_span = len(clean_src) + 1
-                for cand in modules:
-                    if cand["id"] == m["id"]:
-                        continue
-                    if cand["start"] <= m["start"] and m["end"] <= cand["end"]:
-                        span = cand["end"] - cand["start"]
-                        if span < best_span:
-                            best_span = span
-                            best_p = cand["id"]
-                m["parent"] = best_p
-                modules[best_p]["children"].setdefault(m["name"], set()).add(m["id"])
+            def build_brace_end(text, offset=0, out=None):
+                if out is None:
+                    out = {}
+                stack = []
+                for bm in _BRACE_RE.finditer(text):
+                    if bm[0] == "{":
+                        stack.append(bm.start() + offset)
+                    elif stack:
+                        out[stack.pop()] = bm.start() + offset
+                return out
 
-            def mod_of(pos):
-                best_id = 0
-                best_span = len(clean_src) + 1
-                for m in modules:
-                    if m["start"] <= pos <= m["end"]:
-                        span = m["end"] - m["start"]
-                        if span < best_span:
-                            best_span = span
-                            best_id = m["id"]
-                return best_id
-
-            def parse_fn_params(sig_text):
-                p_open = sig_text.find("(")
-                p_close = sig_text.rfind(")")
-                if p_open == -1 or p_close <= p_open:
-                    return set()
-                params = set()
-                for part in split_top_level_commas(sig_text[p_open + 1:p_close]):
-                    for ident in lhs_binding_idents(part):
-                        params.add(ident)
-                return params
-
-            # Collect all functions with their exact module IDs, parameter names, spans, and return types.
-            fn_records = []
-            fn_spans = []
-            for fn_m in re.finditer(RUST_FN_SIGNATURE, clean_src):
-                fn_name = fn_m[1]
-                fn_body = block_body(clean_src, fn_m.end())
-                fn_mod = mod_of(fn_m.start())
-                fn_params = parse_fn_params(fn_m[0])
-                fn_ret = fn_m[0].split("->", 1)[1] if "->" in fn_m[0] else ""
-                fn_records.append((fn_name, fn_mod, fn_body, fn_params, fn_m.start(), fn_ret))
-                fn_spans.append((fn_m.end(), fn_m.end() + len(fn_body)))
-
-            # For each module, extract its own direct item text (excluding child modules
-            # and function bodies) to read module-scoped `use` imports, `type` aliases,
-            # local type definitions, and `const`/`static`.
-            local_type_def_pat = re.compile(
-                r"\b(?:struct|enum|union|trait)\s+((?:r#)?[A-Za-z_]\w*)\b"
-            )
-            mod_direct_items = {}
-            for m in modules:
-                m_chars = list(clean_src[m["start"]:m["end"]])
-                m_off = m["start"]
-                for child in modules:
-                    if child["parent"] == m["id"]:
-                        for k_c in range(max(0, child["start"] - m_off), min(len(m_chars), child["end"] - m_off)):
-                            m_chars[k_c] = " "
-                for fs, fe in fn_spans:
-                    if m["start"] <= fs and fe <= m["end"]:
-                        for k_f in range(fs - m_off, fe - m_off):
-                            m_chars[k_f] = " "
-                direct_txt = "".join(m_chars)
+            def parse_direct_items(direct_txt):
                 local_defs = {
                     (dm[1][2:] if dm[1].startswith("r#") else dm[1])
                     for dm in local_type_def_pat.finditer(direct_txt)
@@ -5693,7 +6087,7 @@ int main(void) {{
                     )
                 }
                 local_defs.discard("VersionLockGuard")
-                mod_direct_items[m["id"]] = {
+                return {
                     "use_entries": parse_use_stmts(direct_txt),
                     "type_entries": [
                         (
@@ -5707,6 +6101,193 @@ int main(void) {{
                         (cm[1], cm[2])
                         for cm in const_bind_pat.finditer(direct_txt)
                     ],
+                }
+
+            def parse_fn_params(sig_text):
+                p_open = sig_text.find("(")
+                p_close = sig_text.rfind(")")
+                if p_open == -1 or p_close <= p_open:
+                    return set()
+                params = set()
+                for part in split_top_level_commas(sig_text[p_open + 1:p_close]):
+                    for ident in lhs_binding_idents(part):
+                        params.add(ident)
+                return params
+
+            def assign_mod_parents(mods_slice, all_mods, total_len):
+                for m in mods_slice:
+                    best_p = 0
+                    best_span = total_len + 1
+                    for cand in all_mods:
+                        if cand["id"] == m["id"]:
+                            continue
+                        if cand["start"] <= m["start"] and m["end"] <= cand["end"]:
+                            span = cand["end"] - cand["start"]
+                            if span < best_span:
+                                best_span = span
+                                best_p = cand["id"]
+                    m["parent"] = best_p
+                    all_mods[best_p]["children"].setdefault(m["name"], set()).add(m["id"])
+
+            def make_mod_of(all_mods, total_len):
+                def _mod_of(pos):
+                    best_id = 0
+                    best_span = total_len + 1
+                    for m in all_mods:
+                        if m["start"] <= pos <= m["end"]:
+                            span = m["end"] - m["start"]
+                            if span < best_span:
+                                best_span = span
+                                best_id = m["id"]
+                    return best_id
+                return _mod_of
+
+            def collect_mods_and_fns(full_clean, scan_text, offset, braces, all_mods, fn_recs, fn_sp, fn_toks):
+                start_mod_idx = len(all_mods)
+                for mm in mod_decl_pat.finditer(scan_text):
+                    m_start = offset + mm.end()
+                    m_end = braces[m_start - 1]
+                    all_mods.append({
+                        "id": len(all_mods),
+                        "name": mm[1],
+                        "start": m_start,
+                        "end": m_end,
+                        "parent": 0,
+                        "children": {},
+                        "cfg_test_only": mod_has_cfg_test_only(full_clean, offset + mm.start()),
+                    })
+                assign_mod_parents(all_mods[start_mod_idx:], all_mods, len(full_clean))
+                lookup_mod = make_mod_of(all_mods, len(full_clean))
+                new_fn_spans = []
+                for fn_m in rust_fn_sig_pat.finditer(scan_text):
+                    fn_name = fn_m[1]
+                    fs = offset + fn_m.end()
+                    fe = braces[fs - 1]
+                    fn_body = full_clean[fs:fe]
+                    fn_mod = lookup_mod(offset + fn_m.start())
+                    fn_params = parse_fn_params(fn_m[0])
+                    fn_ret = fn_m[0].split("->", 1)[1] if "->" in fn_m[0] else ""
+                    fn_recs.append((fn_name, fn_mod, fn_body, fn_params, offset + fn_m.start(), fn_ret))
+                    fn_sp.append((fs, fe))
+                    new_fn_spans.append((fs, fe))
+                    fn_toks.append(set(fn_token_pat.findall(fn_body)))
+                return start_mod_idx, new_fn_spans, lookup_mod
+
+            def direct_items_for_mod(full_clean, m, child_pool, span_pool):
+                m_off = m["start"]
+                m_len = m["end"] - m_off
+                spans = []
+                for child in child_pool:
+                    if child["parent"] == m["id"]:
+                        lo = max(0, child["start"] - m_off)
+                        hi = min(m_len, child["end"] - m_off)
+                        if lo < hi:
+                            spans.append((lo, hi))
+                for fs, fe in span_pool:
+                    if m["start"] <= fs and fe <= m["end"]:
+                        lo = fs - m_off
+                        hi = fe - m_off
+                        if lo < hi:
+                            spans.append((lo, hi))
+                return parse_direct_items(mask_spans(full_clean[m["start"]:m["end"]], spans))
+
+            # Pure lexical/structural parse of `rmapi` itself never changes when mutations
+            # append synthetic Rust items at EOF (`rmapi + extra_src`), so cache that prefix
+            # once and parse only the appended tail while preserving exact offsets/results.
+            use_rmapi_prefix = src.startswith(rmapi) and (
+                len(src) == len(rmapi) or rmapi.endswith("\n")
+            )
+            if use_rmapi_prefix and "clean" not in rmapi_parse_cache:
+                base_clean = strip_string_literals(rmapi)
+                base_braces = build_brace_end(base_clean)
+                base_mods = [{
+                    "id": 0, "name": None, "start": 0, "end": len(base_clean),
+                    "parent": None, "children": {}, "cfg_test_only": False,
+                }]
+                base_fn_records, base_fn_spans, base_fn_tokens = [], [], []
+                collect_mods_and_fns(
+                    base_clean, base_clean, 0, base_braces,
+                    base_mods, base_fn_records, base_fn_spans, base_fn_tokens,
+                )
+                base_direct_items = {
+                    m["id"]: direct_items_for_mod(base_clean, m, base_mods, base_fn_spans)
+                    for m in base_mods
+                }
+                rmapi_parse_cache.update({
+                    "clean": base_clean,
+                    "braces": base_braces,
+                    "modules": base_mods,
+                    "fn_records": base_fn_records,
+                    "fn_spans": base_fn_spans,
+                    "fn_tokens": base_fn_tokens,
+                    "direct_items": base_direct_items,
+                })
+
+            if use_rmapi_prefix:
+                base_clean = rmapi_parse_cache["clean"]
+                base_len = len(base_clean)
+                tail_src = src[base_len:]
+                tail_clean = strip_string_literals(tail_src) if tail_src else ""
+                clean_src = base_clean + tail_clean if tail_clean else base_clean
+                brace_end = dict(rmapi_parse_cache["braces"])
+                if tail_clean:
+                    build_brace_end(tail_clean, base_len, brace_end)
+                modules = [
+                    {
+                        "id": m["id"],
+                        "name": m["name"],
+                        "start": m["start"],
+                        "end": len(clean_src) if m["id"] == 0 else m["end"],
+                        "parent": m["parent"],
+                        "children": {k: set(v) for k, v in m["children"].items()},
+                        "cfg_test_only": m["cfg_test_only"],
+                    }
+                    for m in rmapi_parse_cache["modules"]
+                ]
+                fn_records = list(rmapi_parse_cache["fn_records"])
+                fn_spans = list(rmapi_parse_cache["fn_spans"])
+                fn_tokens = list(rmapi_parse_cache["fn_tokens"])
+                mod_direct_items = dict(rmapi_parse_cache["direct_items"])
+                if tail_clean:
+                    base_mod_count, tail_fn_spans, mod_of = collect_mods_and_fns(
+                        clean_src, tail_clean, base_len, brace_end,
+                        modules, fn_records, fn_spans, fn_tokens,
+                    )
+                    tail_mods = modules[base_mod_count:]
+                    tail_root_info = direct_items_for_mod(
+                        clean_src,
+                        {"id": 0, "start": base_len, "end": len(clean_src)},
+                        tail_mods,
+                        tail_fn_spans,
+                    )
+                    base_root_info = rmapi_parse_cache["direct_items"][0]
+                    mod_direct_items[0] = {
+                        "use_entries": base_root_info["use_entries"] + tail_root_info["use_entries"],
+                        "type_entries": base_root_info["type_entries"] + tail_root_info["type_entries"],
+                        "local_type_defs": base_root_info["local_type_defs"] | tail_root_info["local_type_defs"],
+                        "const_binds": base_root_info["const_binds"] + tail_root_info["const_binds"],
+                    }
+                    for m in tail_mods:
+                        mod_direct_items[m["id"]] = direct_items_for_mod(
+                            clean_src, m, tail_mods, tail_fn_spans
+                        )
+                else:
+                    mod_of = make_mod_of(modules, len(clean_src))
+            else:
+                clean_src = strip_string_literals(src)
+                brace_end = build_brace_end(clean_src)
+                modules = [{
+                    "id": 0, "name": None, "start": 0, "end": len(clean_src),
+                    "parent": None, "children": {}, "cfg_test_only": False,
+                }]
+                fn_records, fn_spans, fn_tokens = [], [], []
+                _, _, mod_of = collect_mods_and_fns(
+                    clean_src, clean_src, 0, brace_end,
+                    modules, fn_records, fn_spans, fn_tokens,
+                )
+                mod_direct_items = {
+                    m["id"]: direct_items_for_mod(clean_src, m, modules, fn_spans)
+                    for m in modules
                 }
 
             seed_probers = {"nv_rs_firmware_installed", "auto_default_version_for_abi"}
@@ -5772,11 +6353,25 @@ int main(void) {{
                     idx_s += 1
                 return cur_mods
 
+            qual_prefix_pat = re.compile(r"((?:[A-Za-z_]\w*\s*::\s*)+)$")
+            ident_pat = re.compile(r"\b([A-Za-z_]\w*)\b")
+            seg_ident_pat = re.compile(r"[A-Za-z_]\w*")
+            rhs_colons_ident_pat = re.compile(r"\s*::\s*[A-Za-z_]")
+            rhs_call_pat = re.compile(r"\s*(?:::\s*<[^>]*>\s*)?\(")
+
             def is_qualified_prober_ref(text, match_start, sym, cur_mod, local_mod_imp, all_fn_names):
-                pm = re.search(r"((?:[A-Za-z_]\w*\s*::\s*)+)$", text[:match_start])
+                # Only whitespace, `:`, and identifier chars can belong to `((?:[A-Za-z_]\w*\s*::\s*)+)$`.
+                scan_lo = match_start
+                while scan_lo > 0:
+                    ch = text[scan_lo - 1]
+                    if ch.isalnum() or ch in "_:" or ch.isspace():
+                        scan_lo -= 1
+                    else:
+                        break
+                pm = qual_prefix_pat.search(text[scan_lo:match_start])
                 if pm is None:
                     return False
-                segments = re.findall(r"[A-Za-z_]\w*", pm[1])
+                segments = seg_ident_pat.findall(pm[1])
                 target_mods = resolve_mod_path(segments, cur_mod, local_mod_imp)
                 if target_mods:
                     return any(sym in mod_probers[tm] for tm in target_mods)
@@ -5786,17 +6381,18 @@ int main(void) {{
 
             def rhs_has_prober_callable(rhs, syms, cur_mod, local_mod_imp, all_fn_names):
                 has_closure = "|" in rhs
-                for m in re.finditer(r"\b([A-Za-z_]\w*)\b", rhs):
+                for m in ident_pat.finditer(rhs):
                     sym = m[1]
                     if sym in kw_skip:
                         continue
-                    prefix = rhs[:m.start()]
-                    suffix = rhs[m.end():]
-                    if re.match(r"\s*::\s*[A-Za-z_]", suffix):
+                    if rhs_colons_ident_pat.match(rhs, m.end()):
                         continue
-                    if re.search(r"(?<!\.)\.\s*$", prefix):
+                    p_end = m.start()
+                    while p_end > 0 and rhs[p_end - 1].isspace():
+                        p_end -= 1
+                    if p_end >= 1 and rhs[p_end - 1] == "." and not (p_end >= 2 and rhs[p_end - 2] == "."):
                         is_prober = sym in all_fn_names
-                    elif re.search(r"::\s*$", prefix):
+                    elif p_end >= 2 and rhs[p_end - 2:p_end] == "::":
                         is_prober = is_qualified_prober_ref(
                             rhs, m.start(), sym, cur_mod, local_mod_imp, all_fn_names
                         )
@@ -5804,7 +6400,7 @@ int main(void) {{
                         is_prober = sym in syms
                     if not is_prober:
                         continue
-                    if has_closure or not re.match(r"\s*(?:::\s*<[^>]*>\s*)?\(", suffix):
+                    if has_closure or not rhs_call_pat.match(rhs, m.end()):
                         return True
                 return False
 
@@ -5876,29 +6472,33 @@ int main(void) {{
                             progressed = True
                 return progressed
 
+            direct_items_cache = {}
+
             def direct_block_items(blk_text):
                 """Extract direct top-level `;`-terminated items in `blk_text` (excluding
                 nested `{ ... }` bodies) so block-scoped `use`/`const`/`static` items are
                 hoisted across the entire block as Rust specifies."""
+                cached = direct_items_cache.get(blk_text)
+                if cached is not None:
+                    return cached
                 items = []
                 cur = []
                 bd = pd = kd = 0
                 keep_brace = False
                 type_brace = False
-                for ch_b in blk_text:
+                seg_start = 0
+                for dm in direct_delim_pat.finditer(blk_text):
+                    pos = dm.start()
+                    ch_b = dm[0]
+                    if bd == 0 or keep_brace:
+                        if pos > seg_start:
+                            cur.append(blk_text[seg_start:pos])
+                    seg_start = pos + 1
                     if ch_b == "{":
                         if bd == 0:
                             head_b = "".join(cur).lstrip()
-                            type_brace = re.match(
-                                r"^(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?"
-                                r"(?:unsafe\s+)?(?:struct|enum|union|trait)\b",
-                                head_b,
-                            ) is not None
-                            keep_brace = type_brace or re.match(
-                                r"^(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?"
-                                r"(?:use|const|static)\b",
-                                head_b,
-                            ) is not None
+                            type_brace = direct_type_brace_pat.match(head_b) is not None
+                            keep_brace = type_brace or direct_keep_brace_pat.match(head_b) is not None
                             if keep_brace:
                                 cur.append(ch_b)
                         elif keep_brace:
@@ -5929,10 +6529,18 @@ int main(void) {{
                                 items.append(s_item)
                             cur = []
                         else:
-                            _, pd, kd = step_delim_depth(ch_b, 0, pd, kd)
+                            if ch_b == "(":
+                                pd += 1
+                            elif ch_b == ")" and pd > 0:
+                                pd -= 1
+                            elif ch_b == "[":
+                                kd += 1
+                            elif ch_b == "]" and kd > 0:
+                                kd -= 1
                             cur.append(ch_b)
                     elif keep_brace:
                         cur.append(ch_b)
+                direct_items_cache[blk_text] = items
                 return items
 
             def merge_effective_mod_imp(outer_mod_imp, local_mod_imp, uncond_mod_aliases):
@@ -5945,22 +6553,31 @@ int main(void) {{
                     eff.setdefault(k, set()).update(v)
                 return eff
 
+            closed_block_cache = {}
+
             def eval_block_state(blk_text, stop_pos, cur_mod, active, outer_mod_imp, all_fn_names, is_enclosing):
                 """Evaluate block-hoisted items (`use`/`const`/`static`) and sequential
                 statements (`let` shadows, assignments, nested blocks) up to `stop_pos`.
                 Returns `(final_active, final_mod_imp, outer_mutated_probers)` where
                 `outer_mutated_probers` carries prober assignments made to bindings declared
                 outside `blk_text` so closed inner blocks preserve mutations to outer vars."""
+                cache_key = None
+                if not is_enclosing and stop_pos >= len(blk_text):
+                    cache_key = (
+                        blk_text,
+                        cur_mod,
+                        frozenset(active),
+                        tuple(sorted((k, frozenset(v)) for k, v in outer_mod_imp.items())),
+                    )
+                    cached_sub = closed_block_cache.get(cache_key)
+                    if cached_sub is not None:
+                        return None, None, cached_sub
                 active = set(active)
                 # 1. Hoist direct `use` / `const` / `static` items across the full block.
                 hoisted_uses = []
                 hoisted_consts = []
                 for item in direct_block_items(blk_text):
-                    um = re.match(
-                        r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);$",
-                        item,
-                        flags=re.S,
-                    )
+                    um = hoist_use_pat.match(item)
                     if um:
                         is_cfg = has_removing_cfg_attr(um[1])
                         for path_segs, orig, alias in parse_use_tree([], um[2]):
@@ -6024,13 +6641,19 @@ int main(void) {{
                 i_b = 0
                 limit = min(stop_pos, len(blk_text))
                 while i_b < limit:
-                    ch_b = blk_text[i_b]
+                    dm = direct_delim_pat.search(blk_text, i_b, limit)
+                    if dm is None:
+                        break
+                    pos_d = dm.start()
+                    ch_b = dm[0]
+                    if pos_d > i_b:
+                        cur.append(blk_text[i_b:pos_d])
                     if ch_b == "{":
-                        inner = block_body(blk_text, i_b + 1)
-                        close_b = i_b + 1 + len(inner)
-                        if i_b < stop_pos <= close_b and is_enclosing:
+                        inner = block_body_clean(blk_text, pos_d + 1)
+                        close_b = pos_d + 1 + len(inner)
+                        if pos_d < stop_pos <= close_b and is_enclosing:
                             return eval_block_state(
-                                inner, stop_pos - (i_b + 1), cur_mod, active,
+                                inner, stop_pos - (pos_d + 1), cur_mod, active,
                                 local_mod_imp, all_fn_names, True
                             )
                         # Closed inner block before `stop_pos`: keep inner `let` shadows
@@ -6044,12 +6667,8 @@ int main(void) {{
                             if sym_m not in local_lets:
                                 outer_mutated.add(sym_m)
                         head_cur = "".join(cur).lstrip()
-                        if pd > 0 or kd > 0 or re.match(
-                            r"^(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?"
-                            r"(?:let|const|static|use)\b",
-                            head_cur,
-                        ):
-                            cur.append(blk_text[i_b:close_b + 1])
+                        if pd > 0 or kd > 0 or stmt_keep_brace_pat.match(head_cur):
+                            cur.append(blk_text[pos_d:close_b + 1])
                         else:
                             cur = []
                         i_b = close_b + 1
@@ -6085,17 +6704,28 @@ int main(void) {{
                                 elif is_enclosing and not is_cfg:
                                     active.discard(am[2])
                     else:
-                        _, pd, kd = step_delim_depth(ch_b, 0, pd, kd)
+                        if ch_b == "(":
+                            pd += 1
+                        elif ch_b == ")" and pd > 0:
+                            pd -= 1
+                        elif ch_b == "[":
+                            kd += 1
+                        elif ch_b == "]" and kd > 0:
+                            kd -= 1
                         cur.append(ch_b)
-                    i_b += 1
+                    i_b = pos_d + 1
+                if cache_key is not None:
+                    closed_block_cache[cache_key] = frozenset(outer_mutated)
                 return active, local_mod_imp, outer_mutated
 
             def is_prober_sym_at(val_src, pos, sym, cur_mod, base_vis, clean, all_fn_names):
-                prefix = val_src[:pos]
-                if re.search(r"(?<!\.)\.\s*$", prefix):
+                p_end = pos
+                while p_end > 0 and val_src[p_end - 1].isspace():
+                    p_end -= 1
+                if p_end >= 1 and val_src[p_end - 1] == "." and not (p_end >= 2 and val_src[p_end - 2] == "."):
                     # Method receiver: fail closed against known prober function names.
                     return sym in all_fn_names
-                if re.match(r"\s*::\s*[A-Za-z_]", val_src[pos + len(sym):]):
+                if rhs_colons_ident_pat.match(val_src, pos + len(sym)):
                     return False
                 base_mod_imp = {}
                 for mname, mids in modules[cur_mod]["children"].items():
@@ -6105,15 +6735,12 @@ int main(void) {{
                 active, local_mod_imp, _ = eval_block_state(
                     clean, pos, cur_mod, base_vis, base_mod_imp, all_fn_names, True
                 )
-                if re.search(r"::\s*$", prefix):
+                if p_end >= 2 and val_src[p_end - 2:p_end] == "::":
                     return is_qualified_prober_ref(
                         val_src, pos, sym, cur_mod, local_mod_imp, all_fn_names
                     )
                 return sym in active
 
-            # Pre-tokenize each function body once so functions that mention no known
-            # prober (or no VersionLockGuard/alias) are skipped in O(1) without rescanning.
-            fn_tokens = [set(re.findall(r"\b([A-Za-z_]\w*)\b", b)) for _, _, b, _, _, _ in fn_records]
             fn_val_srcs = [None] * len(fn_records)
 
             def get_val_src(idx_f):
@@ -6202,6 +6829,7 @@ int main(void) {{
             changed = True
             while changed:
                 changed = sync_mod_probers()
+                closed_block_cache.clear()
                 all_fn_names = {fn_n for _, fn_n in fn_probers}
                 all_known = set(all_fn_names)
                 for vis_s in mod_probers.values():
@@ -6500,15 +7128,18 @@ int main(void) {{
             # `impl Drop for VersionLockGuard` (using each `impl`'s own module/block scope) so
             # `in_guard_impl(pos)` inspects the innermost enclosing `impl` and resolves `Self`
             # accurately even with nested `impl`s.
+            impl_kw_tail_pat = re.compile(r"\b(?:unsafe|default)$")
+
             def is_impl_item_start(src, pos):
                 j = pos
                 for _ in range(2):
                     while j > 0 and src[j - 1].isspace():
                         j -= 1
-                    m_kw = re.search(r"\b(?:unsafe|default)$", src[:j])
+                    win_start = max(0, j - 16)
+                    m_kw = impl_kw_tail_pat.search(src[win_start:j])
                     if not m_kw:
                         break
-                    j = m_kw.start()
+                    j = win_start + m_kw.start()
                 while j > 0 and src[j - 1].isspace():
                     j -= 1
                 return j == 0 or src[j - 1] in "{};]"
@@ -6641,7 +7272,7 @@ int main(void) {{
                 return t_name == "Drop"
 
             all_impl_spans = []
-            for im in re.finditer(r"\bimpl\b", clean_src):
+            for im in impl_kw_pat.finditer(clean_src):
                 if not is_impl_item_start(clean_src, im.start()):
                     continue
                 hdr, body_open = scan_impl_header(clean_src, im.end())
@@ -6677,9 +7308,8 @@ int main(void) {{
                     and trait_hdr is not None
                     and is_drop_trait_hdr(trait_hdr, im_mod, im_drop_traits, im_mod_imp)
                 )
-                ib = block_body(clean_src, body_open)
                 all_impl_spans.append(
-                    (body_open, body_open + len(ib), is_guard_target, is_guard_drop_impl)
+                    (body_open, brace_end[body_open - 1], is_guard_target, is_guard_drop_impl)
                 )
 
             def enclosing_impl_flags(pos):
@@ -6699,6 +7329,7 @@ int main(void) {{
             def in_guard_drop_impl(pos):
                 return enclosing_impl_flags(pos)[1]
 
+            closed_block_cache.clear()
             all_fn_names = {fn_n for _, fn_n in fn_probers}
             all_known = set(all_fn_names)
             for vis_s in mod_probers.values():
@@ -6747,7 +7378,7 @@ int main(void) {{
                                 has_bare_guard_acq = True
                                 break
                 if not is_guard_ctor:
-                    if re.search(r"\bnv_rs_version_lock\s*\(", clean):
+                    if version_lock_call_pat.search(clean):
                         errs.append(
                             f"{name} uses unsupported VersionLockGuard acquisition form (direct nv_rs_version_lock)"
                         )
@@ -6789,36 +7420,61 @@ int main(void) {{
                 ):
                     continue
                 base_vis = mod_probers[fn_mod] - fn_params
+                guard_bindings = (
+                    None
+                    if is_guard_drop
+                    else find_version_guard_bindings(
+                        clean, guard_acq_matches=scoped_guard_acqs
+                    )
+                )
+                if not is_guard_drop and not guard_bindings:
+                    continue
                 val_src = get_val_src(idx_f)
+                if is_guard_drop:
+                    scan_lo, scan_hi = 0, len(val_src)
+                    min_g, max_g = 0, len(val_src)
+                else:
+                    min_g = min(ge for _, ge, _ in guard_bindings)
+                    max_g = max(se for _, _, se in guard_bindings)
+                    scan_lo = max(0, min_g - 64)
+                    scan_hi = min(len(val_src), max_g + 64)
                 reported_starts = set()
-                for call_m in re.finditer(
-                    r"\b([A-Za-z_]\w*)(?:\s*\[[^\]]*\]|\s*\))*\s*\(", val_src
-                ):
+                for call_m in call_site_pat.finditer(val_src, scan_lo, scan_hi):
+                    c_start = call_m.start()
+                    c_end = call_m.end()
                     callee = call_m[1]
+                    if callee in kw_skip or c_start < min_g or c_end > max_g:
+                        continue
                     if not is_guard_drop and not version_guard_may_cover(
-                        clean, call_m, guard_acq_matches=scoped_guard_acqs
+                        clean, call_m, guard_bindings=guard_bindings
                     ):
                         continue
                     if is_prober_sym_at(
-                        val_src, call_m.start(), callee, fn_mod, base_vis, clean, all_fn_names
+                        val_src, c_start, callee, fn_mod, base_vis, clean, all_fn_names
                     ):
-                        reported_starts.add(call_m.start())
+                        reported_starts.add(c_start)
                         errs.append(
                             f"{name} calls {callee} (reaches firmware probe) while holding VersionLockGuard"
                         )
                 # Also reject direct value/fn-pointer references to any active prober (e.g.
                 # `invoke(auto_default_version_for_abi, abi)` or `let f = prober;` under lock).
-                for ref_m in re.finditer(r"\b([A-Za-z_]\w*)\b", val_src):
+                for ref_m in ident_pat.finditer(val_src, scan_lo, scan_hi):
+                    r_start = ref_m.start()
+                    r_end = ref_m.end()
                     sym = ref_m[1]
-                    if ref_m.start() in reported_starts or (
-                        not is_guard_drop
-                        and not version_guard_may_cover(
-                            clean, ref_m, guard_acq_matches=scoped_guard_acqs
-                        )
+                    if (
+                        sym in kw_skip
+                        or r_start in reported_starts
+                        or r_start < min_g
+                        or r_end > max_g
+                    ):
+                        continue
+                    if not is_guard_drop and not version_guard_may_cover(
+                        clean, ref_m, guard_bindings=guard_bindings
                     ):
                         continue
                     if is_prober_sym_at(
-                        val_src, ref_m.start(), sym, fn_mod, base_vis, clean, all_fn_names
+                        val_src, r_start, sym, fn_mod, base_vis, clean, all_fn_names
                     ):
                         errs.append(
                             f"{name} references {sym} (reaches firmware probe) while holding VersionLockGuard"
@@ -8439,6 +9095,30 @@ int main(void) {{
             probe_under_lock_errors(unrelated_drop_alias_ctrl),
             [],
             "aliased `GuardDrop` on unrelated types, braced local shadowing structs, or nested unrelated `use` rebinds must not false-positive",
+        )
+        # Regression: closed-block cache must be invalidated between fixed-point passes
+        # so a late-discovered nested prober assigned inside an inner `{ ... }` block is
+        # still tracked as active in later passes and the final lock-held scan.
+        late_closed_block_prober_src = (
+            rmapi
+            + "\nfn closed_block_late_prober_caller(abi: GspAbiVersion) {\n"
+            + "    let mut f = dummy_noop;\n"
+            + "    { f = nested_late_cache::late_cache_probe; }\n"
+            + "    let _g = VersionLockGuard::acquire();\n"
+            + "    let _ = f(abi);\n"
+            + "}\n"
+            + "mod nested_late_cache {\n"
+            + "    pub fn late_cache_probe(abi: super::GspAbiVersion) -> bool {\n"
+            + "        super::late_cache_leaf(abi)\n"
+            + "    }\n"
+            + "}\n"
+            + "fn late_cache_leaf(abi: GspAbiVersion) -> bool {\n"
+            + "    auto_default_version_for_abi(abi).is_some()\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            probe_under_lock_errors(late_closed_block_prober_src),
+            "late-discovered nested prober assigned inside a closed block must not be hidden by stale closed_block_cache entries",
         )
 
 

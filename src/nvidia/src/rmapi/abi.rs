@@ -128,8 +128,80 @@ pub fn resource(class: u32) -> Option<&'static ResourceDescriptor> {
     resource_in(current(), class)
 }
 
+/// Kepler (`GK104`) engine classes absent from the R580 `resources.rs` table.
+static KEPLER_RESOURCES: [ResourceDescriptor; 4] = [
+    ResourceDescriptor {
+        class: 0xa0b5,
+        internal_class: 0x2d0ee9,
+        parameter_size: 8,
+        required: false,
+        multi_instance: true,
+        any_parent: false,
+        flags: 0xa173,
+        free_priority: 0,
+        required_rights_count: 0,
+        parents: &[0x5d8d70],
+        class_info_symbol: "_nv002997rm",
+    },
+    ResourceDescriptor {
+        class: 0xa097,
+        internal_class: 0x97648,
+        parameter_size: 16,
+        required: false,
+        multi_instance: true,
+        any_parent: false,
+        flags: 0x8173,
+        free_priority: 0,
+        required_rights_count: 0,
+        parents: &[0x5d8d70],
+        class_info_symbol: "_nv003013rm",
+    },
+    ResourceDescriptor {
+        class: 0xa0c0,
+        internal_class: 0x97648,
+        parameter_size: 16,
+        required: false,
+        multi_instance: true,
+        any_parent: false,
+        flags: 0x8173,
+        free_priority: 0,
+        required_rights_count: 0,
+        parents: &[0x5d8d70],
+        class_info_symbol: "_nv003013rm",
+    },
+    ResourceDescriptor {
+        class: 0xa040,
+        internal_class: 0x97648,
+        parameter_size: 16,
+        required: false,
+        multi_instance: true,
+        any_parent: false,
+        flags: 0x8173,
+        free_priority: 0,
+        required_rights_count: 0,
+        parents: &[0x5d8d70],
+        class_info_symbol: "_nv003013rm",
+    },
+];
+
+/// Whether the Kepler classes are admitted on the R580 interface. Off: a Kepler device is refused at admission
+/// (`-EOPNOTSUPP` under `experimental_kepler=0`, #5543), so its classes stay unknown as on stock 580.
+const KEPLER_ADMITTED: bool = false;
+
+/// The Kepler descriptor for `class` when `admitted`; `None` otherwise.
+fn kepler_resource(admitted: bool, class: u32) -> Option<&'static ResourceDescriptor> {
+    if !admitted {
+        return None;
+    }
+    KEPLER_RESOURCES.iter().find(|r| r.class == class)
+}
+
 pub fn resource_in(abi: Abi, class: u32) -> Option<&'static ResourceDescriptor> {
-    tables(abi).resources.iter().find(|r| r.class == class)
+    match abi {
+        Abi::R580 => crate::rmapi::resource_lookup::first_by_class(class)
+            .or_else(|| kepler_resource(KEPLER_ADMITTED, class)),
+        Abi::Gmc => tables(abi).resources.iter().find(|r| r.class == class),
+    }
 }
 
 /// `NV2080_CTRL_GR_INFO_MAX_SIZE` (= `NV0080_CTRL_GR_INFO_MAX_SIZE`): the longest GR_GET_INFO list the
@@ -173,6 +245,22 @@ pub const fn embedded_entries_refused(count: u32, list: u64, entry_bytes: u32) -
     (count == 0) != (list == 0) || count > 0x10_0000 / entry_bytes
 }
 
+/// Check the embedded list before either the server or a direct GSP route answers the control.
+pub const fn control_list_refused(
+    count: u32,
+    list: u64,
+    entry_bytes: u32,
+    skip_copy: bool,
+) -> bool {
+    if skip_copy {
+        // stock divergence SD-124: Node::nested_plan does not map a longer word list.
+        // The list of encoder sessions is never mapped.
+        entry_bytes == 4 && list != 0 && count > EMBEDDED_WORDS_MAX
+    } else {
+        embedded_entries_refused(count, list, entry_bytes)
+    }
+}
+
 /// Parameter-block size of `NV0073_CTRL_CMD_DP_GET_CAPS` (`0x0073_1369`) under `abi`:
 /// `60` B on R580 (`580.178.04` `ctrl0073dp.h:1725-1744`), `64` B on GMCAPI/R620+
 /// (`620.73.04` `ctrl0073dp.h:1725-1745`, which inserted `bPollingEnabledForDpMstDetection`
@@ -203,23 +291,37 @@ pub fn parameter_size(class: u32, pointer_nonnull: bool) -> Result<u32, nv_rs_ab
     parameter_size_in(current(), class, pointer_nonnull)
 }
 
+/// The allocation size of `desc`: a required block is INVALID_ARGUMENT without a pointer, an optional one is
+/// 0 bytes without it.
+fn desc_parameter_size(
+    desc: &ResourceDescriptor,
+    pointer_nonnull: bool,
+) -> Result<u32, nv_rs_abi::NvStatus> {
+    if desc.required && !pointer_nonnull {
+        return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(if desc.required || pointer_nonnull {
+        desc.parameter_size
+    } else {
+        0
+    })
+}
+
 pub fn parameter_size_in(
     abi: Abi,
     class: u32,
     pointer_nonnull: bool,
 ) -> Result<u32, nv_rs_abi::NvStatus> {
     match abi {
-        Abi::R580 => resources::parameter_size(class, pointer_nonnull),
+        Abi::R580 => resources::parameter_size(class, pointer_nonnull).or_else(|err| {
+            match kepler_resource(KEPLER_ADMITTED, class) {
+                Some(desc) => desc_parameter_size(desc, pointer_nonnull),
+                None => Err(err),
+            }
+        }),
         Abi::Gmc => {
             let desc = resource_in(abi, class).ok_or(nv_rs_abi::NvStatus::INVALID_CLASS)?;
-            if desc.required && !pointer_nonnull {
-                return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
-            }
-            Ok(if desc.required || pointer_nonnull {
-                desc.parameter_size
-            } else {
-                0
-            })
+            desc_parameter_size(desc, pointer_nonnull)
         }
     }
 }
@@ -301,11 +403,16 @@ pub fn native_body_applies(abi: Abi, cmd: u32, size: u32) -> bool {
         // a GSS-legacy command is GSP-RM's alone in the 615 RM; never a 580 body.
         // `0x2080_01a3` (`GET_GPU_FABRIC_PROBE_INFO`, flags 0x118, CPU-RM local) grew from 56 to
         // 320 bytes in 615/620/621, keeping `NvU8 state` at offset 0 where `0` is `UNSUPPORTED`
-        // (`subdevice_ctrl_gpu_kernel.c:3291-3295`), so nvdriver's zero-and-OK body matches both.
+        // (`subdevice_ctrl_gpu_kernel.c:3291-3295`), so nvdriver's body (`gpu::fabric_probe_info`: `state` only)
+        // matches both.
+        // `0x0041_0103` (`GET_SURFACE_PHYS_ATTR`, CPU-RM local) is not in 580's table; nvdriver's body is the
+        // 620.85.02 one (`gpu::surface_phys_attr`).
         Abi::Gmc => {
             !gss_legacy(abi, cmd)
                 && if cmd == crate::rmapi::gpu::CMD_GPU_GET_FABRIC_PROBE_STATE {
                     size == crate::rmapi::r620_translate::SIZE_620_GPU_FABRIC_PROBE_INFO as u32
+                } else if cmd == crate::rmapi::memory::CMD_MEM_SURFACE_PHYS_ATTR {
+                    size == crate::rmapi::memory::SURFACE_PHYS_ATTR_PARAMS
                 } else {
                     crate::rmapi::server::control_info_in(Abi::R580, cmd)
                         .is_some_and(|m| m.param_size == size)

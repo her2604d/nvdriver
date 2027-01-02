@@ -1426,6 +1426,32 @@ fn gp100_pack_of_an_older_extractor_is_named() {
 }
 
 #[test]
+fn gp100_stored_records_can_be_checked_without_making_the_image() {
+    let check = |rows: &[Gp100Row]| {
+        let bytes = gp100_pack(rows);
+        check_gp100_stored_records(&Pack::parse(&bytes).unwrap())
+    };
+    assert_eq!(check(&gp100_rows()), Ok(()));
+    let Records {
+        fecs, gpccs, pmu, ..
+    } = &GP100_RECORDS;
+    for descriptor in [
+        fecs.layout,
+        gpccs.layout,
+        fecs.signature,
+        gpccs.signature,
+        pmu.signature,
+    ] {
+        let refused = Err(Error::RecordSize(descriptor));
+        assert_eq!(check(&gp100_with(descriptor, vec![0; 28])), refused);
+    }
+    // Every record has the right size here, but two Falcons have each other's signature.
+    let swapped = synthetic_signature(FALCON_GPCCS, Some(2)).to_vec();
+    let refused = Err(Error::RecordSize(fecs.signature));
+    assert_eq!(check(&gp100_with(fecs.signature, swapped)), refused);
+}
+
+#[test]
 fn gp100_pmu_layout_must_fit_the_image_and_the_falcon() {
     const IMAGE: u32 = 0x800;
     let imem = imem_bytes(GP100_HWCFG);
@@ -1569,4 +1595,33 @@ fn gp100_image_from_the_extracted_records() {
     }
     let used = &output[..composed.total_bytes as usize];
     std::println!("{:#x} bytes, sha256 {}", used.len(), sha256(used));
+}
+
+#[test]
+fn gp104_gr_record_predicates_distinguish_none_partial_and_complete() {
+    let check = |descs: &[u32], any: bool, all: bool| {
+        let rows: Vec<_> = descs
+            .iter()
+            .map(|&d| (d, 0, 0, 4u32, 0u32, &[0u8; 4][..]))
+            .collect();
+        let bytes = crate::gpu::firmware_pack::tests::build(&rows);
+        let p = Pack::parse(&bytes).unwrap();
+        assert_eq!(
+            (has_any_gp104_gr_record(&p), has_all_gp104_gr_records(&p)),
+            (any, all)
+        );
+    };
+    check(&[crate::gpu::gp106_wpr::PMU_IMAGE], false, false);
+    for &desc in &GP104_GR_RECORDS {
+        check(&[desc], true, false);
+    }
+    for skip in 0..GP104_GR_RECORDS.len() {
+        let sub: Vec<u32> = GP104_GR_RECORDS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| (i != skip).then_some(d))
+            .collect();
+        check(&sub, true, false);
+    }
+    check(&GP104_GR_RECORDS, true, true);
 }

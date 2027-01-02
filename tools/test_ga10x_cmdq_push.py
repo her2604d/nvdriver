@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from test_ga10x_firmware_request import extract_item
+from test_ga10x_firmware_request import extract_item, extract_le_get
 
 
 FIXTURE = r'''
@@ -21,6 +21,7 @@ const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const EOPNOTSUPP: i32 = -95;
 const ETIMEDOUT: i32 = -110;
+const NS_PER_S: u64 = 1_000_000_000;
 #[derive(Clone, Copy)]
 enum Abi { R580 }
 const RPC_ABI: Abi = Abi::R580;
@@ -236,18 +237,18 @@ def main():
     args = parser.parse_args()
     kernel = args.kernel.read_text(encoding="utf-8")
     core = args.core.read_text(encoding="utf-8")
+    le = args.core.parent.parent.joinpath("le.rs").read_text(encoding="utf-8")
     helpers = [extract_item(core, rf"^pub fn {name}\(")
                for name in ("rd32", "rd64", "wr8", "wr32", "wr64", "frame_element")]
     helpers.append(extract_item(core, r"^pub const fn align_up\("))
     harness = FIXTURE
     for marker, item in {
         "@HELPERS@": "\n".join(helpers),
-        "@LE_GET@": extract_item(args.core.parent.parent.joinpath("le.rs").read_text(encoding="utf-8"),
-                                 r"^pub\(crate\) mod get\b"),
+        "@LE_GET@": extract_le_get(le),
         "@QUEUES@": extract_item(core, r"^pub struct Queues\b"),
         "@IMPL_QUEUES@": extract_item(core, r"^impl Queues\b"),
         "@FW_ERRNO@": extract_item(kernel, r"^fn fw_errno\("),
-        "@PUSH@": "\n".join(extract_item(kernel, rf"^[ \t]*fn {name}\(") for name in ("push", "push_with")),
+        "@PUSH@": "\n".join(extract_item(kernel, rf"^[ \t]*fn {name}\(") for name in ("push", "push_with", "cmdq_room")),
     }.items():
         harness = harness.replace(marker, item)
     if args.emit_only:

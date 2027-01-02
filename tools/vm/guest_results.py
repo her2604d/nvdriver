@@ -7,6 +7,8 @@ import re
 # Assertions of tests/vm/rmapi_user_test.c.
 RMAPI_USER_CHECKS = (460, 476)  # No heap (MSI), then GTT spill, mmap grants and VMA lifetime (INTx).
 RMAPI_BATCH_EXTRA_CHECKS = 2
+# Assertions of tests/vm/gp100_profile.c.
+GP100_CHECKS = 89
 
 
 def _exact_int(record, field, expected):
@@ -122,9 +124,32 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"missing clean unload for IRQ mode {mode}")
     if "NV_RS_VM_FAIL" in serial or "Kernel panic" in serial:
         errors.append("guest reported a failure")
-    # "rmapi memory:" is the node's report of system memory records left at its exit.
-    for bad in ("refcount_t: underflow", "BUG: scheduling while atomic", "use-after-free",
-                "rmapi memory:", "Bad page state", "BUG: Bad page"):
+    # "rmapi memory:" is the node's report of system memory records left at its exit. The rest are the
+    # kernel's own reports, those of KASAN, KCSAN, UBSAN, lockdep, kmemleak and debugobjects included.
+    for bad in ("refcount_t: underflow", "use-after-free", "rmapi memory:", "Bad page state",
+                "KASAN:", "KCSAN:", "UBSAN:", "possible circular locking", "possible recursive locking",
+                "inconsistent lock state", "suspicious RCU usage", "lock held when returning to user space",
+                "trying to register non-static key", "bad unlock balance", "held lock freed",
+                "suspected memory leaks"):
         if bad in serial:
             errors.append("guest reported a lifetime/context violation: " + bad)
+    # "BUG:" as a word of its own, and any debugobjects line but its selftest's success.
+    for bad, pattern in (("BUG:", r"(?<![A-Za-z])BUG:"), ("ODEBUG:", r"ODEBUG: (?!selftest passed)")):
+        if re.search(pattern, serial):
+            errors.append("guest reported a lifetime/context violation: " + bad)
+    return errors
+
+
+def validate_gp100_result(serial, iommu):
+    """The last module load of a boot, which runs the GP100 profile and nothing else."""
+    errors = []
+    if "NV_RS_VM_GP100_LOAD_OR_UNLOAD_FAIL" in serial:
+        errors.append("guest reported a GP100 load or unload failure")
+    domain = "true" if iommu else "false"
+    expected = f'{{"checks":{GP100_CHECKS},"iommu_dma_domain":{domain},"gpu_parity":false}}'
+    found = re.findall(r"NV_RS_VM_GP100_PASS ([^\r\n]*)", serial)
+    if found != [expected]:
+        errors.append(f"expected one GP100 result {expected}, found {found}")
+    if serial.count("NV_RS_VM_GP100_CLEAN_UNLOAD") != 1:
+        errors.append("missing clean unload after the GP100 profile")
     return errors

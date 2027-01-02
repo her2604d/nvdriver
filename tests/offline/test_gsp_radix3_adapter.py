@@ -205,6 +205,8 @@ static void save_area(size_t len) {
     for (size_t i = 0; i < r->num_data * (PAGE_SIZE / 4096); ++i)
         assert(nv_rs_gsp_radix3_page(r, i) == r->data_dmas[i*4096/PAGE_SIZE] + i*4096%PAGE_SIZE);
     assert(nv_rs_gsp_radix3_page(r, r->num_data * (PAGE_SIZE / 4096)) == 0);
+    assert(nv_rs_gsp_radix3_page(r, (size_t)1 << (sizeof(size_t) * 8 - 12)) == 0);
+    assert(nv_rs_gsp_radix3_page(r, SIZE_MAX) == 0);
     nv_rs_gsp_radix3_free(r);
     assert(leases == 0 && allocations == 0 && mappings == 0);
 }
@@ -253,8 +255,8 @@ class Radix3AdapterTests(unittest.TestCase):
                 with self.subTest(host_page_shift=shift):
                     subprocess.run([os.environ.get("CC", "cc"), "-std=c11",
                                     "-O2", f"-DPAGE_SHIFT={shift}", str(p / "fixture.c"),
-                                    "-o", str(p / "fixture")], check=True)
-                    subprocess.run([str(p / "fixture"), mode], check=True)
+                                    "-o", str(p / "fixture")], check=True, timeout=60)
+                    subprocess.run([str(p / "fixture"), mode], check=True, timeout=30)
 
     def test_page_layout_copy_and_all_partial_failures(self):
         self.run_fixture("semantics")

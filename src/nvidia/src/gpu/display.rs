@@ -396,8 +396,8 @@ impl DisplayProfile {
 
     /// Returns true if `rm_class` has a complete local display-allocation path.
     ///
-    /// The Kepler `0x9170`/`0x9171` and `0x9270`/`0x9271` object classes are
-    /// metadata only.  They stay out of this classifier until Kepler admission,
+    /// The Kepler `0x9170`/`0x9171`, `0x917c`/`0x917d` and `0x9270`/`0x9271` object
+    /// classes are metadata only.  They stay out of this classifier until Kepler admission,
     /// display qualification, and the complete local allocation path exist; a
     /// class table by itself is not runtime support.
     pub const fn is_display_rm_class(rm_class: u32) -> bool {
@@ -433,6 +433,10 @@ impl DisplayProfile {
                 | 0xcb73
         ) {
             return true;
+        }
+        // Kepler EVO Base/Core are recognized for numbering only, not admitted here.
+        if matches!(rm_class, 0x917c | 0x917d) {
+            return false;
         }
         display_channels::DispChannelClass::from_rm_class(rm_class).is_ok()
     }
@@ -1003,6 +1007,16 @@ impl ModesetRegistry {
         None
     }
 
+    /// The registration of `gpu_id` if it is bound: registered and its removal has not begun.
+    pub fn bound_gpu_info(&self, gpu_id: u32) -> Option<NvGpuInfo> {
+        let i = self.index_of(gpu_id)?;
+        if self.removing[i] {
+            None
+        } else {
+            Some(self.gpus[i])
+        }
+    }
+
     pub fn validate_version(version: &str) -> bool {
         version == NV_MODESET_VERSION_STRING
     }
@@ -1132,6 +1146,10 @@ mod tests {
         assert!(!DisplayProfile::is_display_rm_class(0x9171));
         assert!(!DisplayProfile::is_display_rm_class(0x9270));
         assert!(!DisplayProfile::is_display_rm_class(0x9271));
+        assert!(!DisplayProfile::is_display_rm_class(0x917c));
+        assert!(!DisplayProfile::is_display_rm_class(0x917d));
+        assert!(!gk208b.supports_rm_class(0x917c));
+        assert!(!gk208b.supports_rm_class(0x917d));
     }
 
     #[test]
@@ -1278,6 +1296,7 @@ mod tests {
             ..NvGpuInfo::zeroed()
         };
         assert!(reg.register_gpu(gpu));
+        assert!(reg.bound_gpu_info(0x0000_b300).is_some());
         // an open holds the registration before the RM API node is opened; a failed node open gives it back
         assert_eq!(reg.open_gpu(0x0000_b300), Ok(1));
         reg.cancel_open(0x0000_b300);
@@ -1287,6 +1306,9 @@ mod tests {
         // the removal refuses new opens and waits for the two held ones
         assert!(reg.begin_remove(0x0000_b300));
         assert!(!reg.begin_remove(0x0000_b400));
+        // the registration is still listed, but is no longer bound
+        assert!(reg.gpu_info(0x0000_b300).is_some());
+        assert!(reg.bound_gpu_info(0x0000_b300).is_none());
         assert_eq!(reg.open_gpu(0x0000_b300), Err(-19));
         assert!(reg.in_use(0x0000_b300));
         assert_eq!(reg.close_gpu(0x0000_b300), Ok(1));
@@ -1302,6 +1324,7 @@ mod tests {
         // a reprobe at the same address starts clean and takes opens again
         assert!(reg.register_gpu(gpu));
         assert!(!reg.in_use(0x0000_b300));
+        assert!(reg.bound_gpu_info(0x0000_b300).is_some());
         assert_eq!(reg.open_gpu(0x0000_b300), Ok(1));
     }
 

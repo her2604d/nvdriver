@@ -318,11 +318,6 @@ def _parse_modprobe_logical_lines(data):
     return lines, ambiguous_eof
 
 
-def _iter_modprobe_logical_lines(data):
-    lines, _ = _parse_modprobe_logical_lines(data)
-    yield from lines
-
-
 def _match_kmod_install_pattern(pattern, target="nvidia"):
     """Match an install-directive pattern against `target` using kmod/libc fnmatch semantics.
 
@@ -553,10 +548,6 @@ def _finalize_target_agg(agg):
         and confirmed[2] == "blocking"
     )
     return has_blocking, has_unverified, nvdriver_has_confirmed_blocking
-
-
-def _parse_modprobe_file(path):
-    return _parse_modprobe_file_with_first_install(path)[0]
 
 
 def _parse_modules_load_file(path):
@@ -839,8 +830,11 @@ def select_kernel_output(release, explicit=None, environ=None):
 
 
 def collect(release, output, sys_root=Path("/sys"),
-            firmware_root=Path("/lib/firmware"), which=shutil.which,
+            firmware_root=Path("/lib/firmware"), which=None,
             etc_root=Path("/etc"), policy_roots=None):
+    use_default_which = which is None
+    if use_default_which:
+        which = shutil.which
     files = {name: (file_state(output / name) if output is not None else "unverified") for name in (
         "Makefile", ".config", "include/config/auto.conf",
         "include/generated/autoconf.h", "include/config/kernel.release", "Module.symvers",
@@ -851,7 +845,7 @@ def collect(release, output, sys_root=Path("/sys"),
     # Match the project's build/inspection fallbacks without executing tools.
     fallback_tools = {
         "rustc": rust_fallback_available(),
-        "modinfo": bool(shutil.which("modinfo", path="/usr/sbin:/sbin")),
+        "modinfo": bool(shutil.which("modinfo", path="/usr/sbin:/sbin")) if (use_default_which or which is shutil.which) else False,
     }
     rust_state = rust_override_state()
     overrides = {"rustc": rust_state == "present"}

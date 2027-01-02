@@ -108,6 +108,8 @@ struct Model {
     polls: u32,
     /// MAILBOX0 polls until DEVINIT completes; `None` never completes.
     done_after: Option<u32>,
+    /// Word returned instead of MAILBOX0 on one poll (1 = the first) while DEVINIT runs.
+    poll_word: Option<(u32, u32)>,
     /// Values the DEVINIT "run" leaves (POST, CSTATUS, one FBPA amount).
     after_post: u32,
     after_cstatus: u32,
@@ -149,6 +151,7 @@ impl Model {
             pmu: Pmu::Halted,
             polls: 0,
             done_after: Some(3),
+            poll_word: None,
             after_post: 2,
             after_cstatus: 0x209,
             after_amount15: 0x400,
@@ -247,6 +250,11 @@ impl Io for Model {
             }
             pio::MAILBOX0 if self.pmu == Pmu::Devinit => {
                 self.polls += 1;
+                if let Some((poll, word)) = self.poll_word {
+                    if poll == self.polls {
+                        return Ok(word);
+                    }
+                }
                 if self.done_after.is_some_and(|n| self.polls >= n)
                     && self.regs[&pio::MAILBOX0] & seq::DEVINIT_DONE == 0
                 {
@@ -340,7 +348,7 @@ impl Latch for FakeLatch {
     }
 }
 
-fn run(m: &mut Model, latch: &mut FakeLatch) -> Result<Outcome, Refusal> {
+fn run<L: Latch>(m: &mut Model, latch: &mut L) -> Result<Outcome, Refusal> {
     let mut buffer = std::vec![0u8; ROM_LEN];
     post_if_cold(m, Some(&mut buffer), latch)
 }
@@ -602,6 +610,111 @@ fn success_then_reopen_is_warm() {
     assert!(m.writes.is_empty());
 }
 
+/// The driver's own latch. Every test uses another device: the slots live as long as the process.
+#[test]
+fn a_started_card_that_lost_its_power_in_a_system_sleep_is_started_again() {
+    let mut latch = DeviceLatch::new(0x100);
+    let other = DeviceLatch::new(0x101);
+    let posted = |r: Result<Outcome, Refusal>| matches!(r, Ok(Outcome::Posted { .. }));
+    other.system_resume();
+    assert!(posted(run(&mut Model::cold(), &mut latch)));
+
+    // Cold again although the machine did not sleep, or only another card's turn: refused.
+    other.system_resume();
+    let mut m = Model::cold();
+    let r = run(&mut m, &mut latch).unwrap_err();
+    assert_eq!((r.class, r.reason), (Class::Spent, why(reason::SPENT, 2)));
+    assert!(m.writes.is_empty());
+
+    // Each sleep allows one start, and the next sleep one more.
+    for _ in 0..2 {
+        latch.system_resume();
+        assert!(posted(run(&mut Model::cold(), &mut latch)));
+        let r = run(&mut Model::cold(), &mut latch).unwrap_err();
+        assert_eq!(r.reason, why(reason::SPENT, 2));
+    }
+}
+
+#[test]
+fn a_card_that_kept_its_power_uses_up_what_the_sleep_allowed() {
+    let mut latch = DeviceLatch::new(0x102);
+    let mut m = Model::cold();
+    run(&mut m, &mut latch).unwrap();
+    latch.system_resume();
+    m.writes.clear();
+    assert_eq!(run(&mut m, &mut latch), Ok(Outcome::Warm));
+    assert!(m.writes.is_empty());
+    let r = run(&mut Model::cold(), &mut latch).unwrap_err();
+    assert_eq!(r.reason, why(reason::SPENT, 2));
+}
+
+/// The driver reads a card that slept only while an unused permission is there.
+#[test]
+fn an_unused_permission_ends_when_the_card_reads_as_started() {
+    let mut latch = DeviceLatch::new(0x107);
+    let reads = |latch: &DeviceLatch, m: &mut Model| {
+        let mut count = 0;
+        latch.retire_if_started(|register| {
+            count += 1;
+            m.read32(register)
+        });
+        count
+    };
+    let mut warm = Model::warm();
+    assert_eq!(reads(&latch, &mut warm), 0);
+    run(&mut Model::cold(), &mut latch).unwrap();
+    assert_eq!(reads(&latch, &mut warm), 0);
+
+    latch.system_resume();
+    latch.retire_if_started(|_| Err(-19));
+    assert_eq!(reads(&latch, &mut Model::cold()), 1);
+    assert_eq!(latch.attempted(), None);
+    assert_eq!(reads(&latch, &mut warm), 2);
+    let r = run(&mut Model::cold(), &mut latch).unwrap_err();
+    assert_eq!(r.reason, why(reason::SPENT, 2));
+}
+
+#[test]
+fn a_sleep_does_not_waive_the_power_on_check() {
+    let mut latch = DeviceLatch::new(0x103);
+    run(&mut Model::cold(), &mut latch).unwrap();
+    latch.system_resume();
+    let mut m = Model::cold();
+    m.regs.insert(pio::MAILBOX0, 0x2300);
+    let r = run(&mut m, &mut latch).unwrap_err();
+    assert_eq!(r.reason, why(reason::NOT_POWER_ON, pio::MAILBOX0));
+    assert!(m.writes.is_empty());
+}
+
+#[test]
+fn a_failed_or_unfinished_attempt_stays_spent_after_a_sleep() {
+    let mut failed = DeviceLatch::new(0x104);
+    let mut m = Model::cold();
+    m.done_after = None;
+    assert_eq!(
+        run(&mut m, &mut failed).unwrap_err().code(),
+        reason::TIMEOUT
+    );
+    let mut running = DeviceLatch::new(0x105);
+    assert!(running.claim());
+    // The first attempt after a sleep fails: spent like any other.
+    let mut second = DeviceLatch::new(0x106);
+    run(&mut Model::cold(), &mut second).unwrap();
+    second.system_resume();
+    let mut m = Model::cold();
+    m.done_after = None;
+    run(&mut m, &mut second).unwrap_err();
+
+    for latch in [&mut failed, &mut running, &mut second] {
+        latch.system_resume();
+        assert!(!latch.claim());
+        let mut m = Model::cold();
+        let r = run(&mut m, latch).unwrap_err();
+        assert_eq!((r.class, r.reason), (Class::Spent, why(reason::SPENT, 1)));
+        assert!(m.writes.is_empty());
+    }
+}
+
 #[test]
 fn timeout_does_not_reset_or_retry() {
     let mut m = Model::cold();
@@ -622,6 +735,29 @@ fn timeout_does_not_reset_or_retry() {
     let r = run(&mut m, &mut latch).unwrap_err();
     assert_eq!(r.class, Class::Spent);
     assert!(m.writes.is_empty());
+}
+
+/// A bus-fault word with bit 13 set must not pass for "DEVINIT done": the next step would reset
+/// the PMU while the memory training still runs.
+#[test]
+fn a_bus_fault_word_on_a_poll_is_not_devinit_done() {
+    for word in [0xbad0_2000, 0xbad0_fbb0, 0xbadf_3000, u32::MAX] {
+        assert_ne!(word & seq::DEVINIT_DONE, 0, "{word:#x}");
+        let mut m = Model::cold();
+        m.done_after = None;
+        m.poll_word = Some((2, word));
+        let mut latch = FakeLatch::default();
+        let r = run(&mut m, &mut latch).unwrap_err();
+        assert_eq!(r.reason, why(reason::RUNNING, pio::MAILBOX0), "{word:#x}");
+        assert!(r.wrote_pmu);
+        assert_eq!(latch.finished, Some(false));
+        assert_eq!(m.noted(note::PHASE), Some(Phase::DevinitWait as u32));
+        // One reset, before DEVINIT; the last write is its start. PRE_OS is never loaded.
+        let pmu = m.pmu_writes();
+        assert_eq!(pmu.iter().filter(|x| x.0 == RESET).count(), 1, "{word:#x}");
+        assert_eq!(*pmu.last().unwrap(), (pio::CPUCTL, 2));
+        assert_eq!(m.pmu, Pmu::Devinit);
+    }
 }
 
 #[test]
@@ -645,6 +781,34 @@ fn post_check_requires_cstatus_and_fbpa_agreement() {
     let mut latch = FakeLatch::default();
     let r = run(&mut m, &mut latch).unwrap_err();
     assert_eq!(r.code(), reason::POST_CLEAR);
+}
+
+/// Each refused open names its reason in the kernel log, and only a start that wrote to the PMU
+/// asks for a power cut.
+#[test]
+fn a_refused_open_says_whether_the_power_must_be_cut() {
+    let says = |refusal: Refusal, part: &str| {
+        let text = refusal.log();
+        assert_eq!(text.iter().position(|&b| b == 0), Some(text.len() - 1));
+        let text = core::str::from_utf8(&text[..text.len() - 1]).unwrap();
+        assert!(text.contains("4c470351") && text.contains("gp100_cold_post"));
+        text.contains(part)
+    };
+    let mut m = Model::cold();
+    m.regs.insert(POST, 2);
+    let refused = run(&mut m, &mut FakeLatch::default()).unwrap_err();
+    assert!(says(refused, "refused before anything was started"));
+    assert!(!says(refused, "cut the power"));
+    let mut m = Model::cold();
+    m.done_after = None;
+    let mut latch = FakeLatch::default();
+    let failed = run(&mut m, &mut latch).unwrap_err();
+    assert!(says(failed, "cut the power before another attempt"));
+    let spent = run(&mut m, &mut latch).unwrap_err();
+    assert!(says(
+        spent,
+        "not repeated: this card already had its attempt"
+    ));
 }
 
 #[test]

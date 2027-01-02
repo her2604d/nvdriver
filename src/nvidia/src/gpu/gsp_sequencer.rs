@@ -5,6 +5,7 @@
 //! `GSP_SEQ_BUF_OPCODE_*` commands for the CPU host to execute privileged BAR0
 //! register writes, read-modify-writes, polls, delays, and Falcon/RISC-V core
 //! reset/start/halt/resume operations.
+use crate::gpu::bar0_poll::read32_checked;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -82,8 +83,7 @@ impl Command {
         if bytes.len() < 4 {
             return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let rd = |o: usize| crate::le::idx::u32(bytes, o);
         let op = rd(0);
         let payload = Self::payload_bytes(op).ok_or(NvStatus::INVALID_ARGUMENT)?;
         let total = 4 + payload;
@@ -135,7 +135,8 @@ fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), Nv
         Command::RegWrite { addr, val } => host.write32(addr, val)?,
         Command::RegModify { addr, mask, val } => {
             // Exact `_nv041260rm` semantics: `(~mask & cur) | val` (val is not masked).
-            let cur = host.read32(addr)?;
+            // Fail closed on PRI faults / bus loss so corrupted words are never written back.
+            let cur = read32_checked(host, addr)?;
             host.write32(addr, (cur & !mask) | val)?;
         }
         Command::RegPoll {
@@ -155,7 +156,7 @@ fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), Nv
             let mut elapsed_us = 0u32;
             let mut matched = false;
             loop {
-                if (host.read32(addr)? & mask) == val {
+                if (read32_checked(host, addr)? & mask) == val {
                     matched = true;
                     break;
                 }
@@ -177,6 +178,7 @@ fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), Nv
             if index as usize >= REG_SAVE_AREA_LEN {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
+            // Keep raw read for `regSaveArea`: saved BAR0 words may legitimately equal any 32-bit pattern.
             let v = host.read32(addr)?;
             host.store_reg(index, v)?;
         }
@@ -220,8 +222,7 @@ pub fn execute_rpc_sequencer(
     if payload.len() < SEQUENCER_HEADER_BYTES {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
     }
-    let rd =
-        |o: usize| u32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
+    let rd = |o: usize| crate::le::idx::u32(payload, o);
     let buffer_size_dword = rd(0);
     if buffer_size_dword == 0 {
         return Err(NvStatus(0x40)); // NV_ERR_INVALID_STATE
@@ -399,5 +400,100 @@ mod tests {
             execute_stream(&mut host, &bad_store, 1),
             Err(NvStatus::INVALID_ARGUMENT)
         );
+    }
+
+    #[test]
+    fn reg_modify_and_reg_poll_fail_closed_on_pri_fault_and_bus_loss() {
+        struct CountingHost {
+            read_val: u32,
+            writes: Vec<(u32, u32)>,
+            stored: BTreeMap<u32, u32>,
+            reads: u32,
+            delays: u32,
+        }
+
+        impl RegisterIo for CountingHost {
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                self.reads += 1;
+                Ok(self.read_val)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset, value));
+                Ok(())
+            }
+        }
+
+        impl SequencerHost for CountingHost {
+            fn delay_us(&mut self, us: u32) {
+                self.delays += us;
+            }
+            fn store_reg(&mut self, index: u32, value: u32) -> Result<(), NvStatus> {
+                self.stored.insert(index, value);
+                Ok(())
+            }
+            fn core_op(&mut self, _op: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+
+        let push = |v: &mut Vec<u8>, w: u32| v.extend_from_slice(&w.to_le_bytes());
+
+        for bad in [u32::MAX, 0xbad0_0000, 0xbadf_5040] {
+            // 1. REG_MODIFY must return INVALID_STATE and issue zero BAR0 writes.
+            let mut modify_buf = Vec::new();
+            for w in [opcode::REG_MODIFY, 0x110040, 0x0000_00ff, 0x0000_005a] {
+                push(&mut modify_buf, w);
+            }
+            let mut host = CountingHost {
+                read_val: bad,
+                writes: Vec::new(),
+                stored: BTreeMap::new(),
+                reads: 0,
+                delays: 0,
+            };
+            assert_eq!(
+                execute_stream(&mut host, &modify_buf, 1),
+                Err(crate::rmapi::status::INVALID_STATE)
+            );
+            assert_eq!(host.reads, 1);
+            assert!(host.writes.is_empty());
+
+            // 2. REG_POLL must fail immediately with INVALID_STATE and zero delay even when
+            // `(bad & mask) == val` (would falsely succeed) or when it differs (would spin until timeout).
+            for (mask, val) in [(0x0000_00ff, bad & 0x0000_00ff), (0x0000_00ff, 0x0000_005a)] {
+                let mut poll_buf = Vec::new();
+                for w in [opcode::REG_POLL, 0x110040, mask, val, 10_000, 0x65] {
+                    push(&mut poll_buf, w);
+                }
+                let mut host = CountingHost {
+                    read_val: bad,
+                    writes: Vec::new(),
+                    stored: BTreeMap::new(),
+                    reads: 0,
+                    delays: 0,
+                };
+                assert_eq!(
+                    execute_stream(&mut host, &poll_buf, 1),
+                    Err(crate::rmapi::status::INVALID_STATE)
+                );
+                assert_eq!(host.reads, 1);
+                assert_eq!(host.delays, 0);
+            }
+
+            // 3. REG_STORE preserves raw values verbatim into regSaveArea.
+            let mut store_buf = Vec::new();
+            for w in [opcode::REG_STORE, 0x110040, 3] {
+                push(&mut store_buf, w);
+            }
+            let mut host = CountingHost {
+                read_val: bad,
+                writes: Vec::new(),
+                stored: BTreeMap::new(),
+                reads: 0,
+                delays: 0,
+            };
+            assert_eq!(execute_stream(&mut host, &store_buf, 1), Ok(1));
+            assert_eq!(host.stored.get(&3), Some(&bad));
+        }
     }
 }

@@ -67,11 +67,15 @@ def _cuda_diagnostics(log: str) -> list[str]:
         if re.search(r"\bCUDA\d+\b", ln)
         or any(k in ln for k in ("Tesla V100", "ggml_cuda_init", "offloaded", "graphs reused"))
     ]
+    return _limit_diagnostics(lines, r"CUDA\d+")
+
+
+def _limit_diagnostics(lines: list[str], device_pattern: str) -> list[str]:
     if len(lines) <= 10:
         return lines
     # Verbose layer placement can fill the report before the offload evidence.
     layers = next((ln for ln in lines if _OFFLOADED.search(ln)), None)
-    buffer = next((ln for ln in lines if _has_model_buffer(ln, r"CUDA\d+")), None)
+    buffer = next((ln for ln in lines if _has_model_buffer(ln, device_pattern)), None)
     evidence = [ln for ln in (layers, buffer) if ln is not None]
     return list(dict.fromkeys(evidence + lines))[:10]
 
@@ -116,7 +120,7 @@ def main() -> int:
     if vulkan_device is not None:
         cmd.extend(["--device", vulkan_device])
     try:
-        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+        proc = subprocess.run(cmd, check=False, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
     except subprocess.TimeoutExpired as exc:
         print(json.dumps({"passed": False, "error": f"llama-completion timed out after {exc.timeout}s"}))
         return 1
@@ -139,10 +143,12 @@ def main() -> int:
         result["cuda_devices"] = _cuda_diagnostics(proc.stderr)
     else:
         result["vulkan_device"] = vulkan_device
-        result["vulkan_log"] = [
+        device_pattern = re.escape(vulkan_device)
+        lines = [
             ln.strip() for ln in proc.stderr.splitlines()
-            if re.search(rf"\b{re.escape(vulkan_device)}\b", ln)
-        ][:10]
+            if re.search(rf"\b{device_pattern}\b", ln) or (offloaded and _OFFLOADED.search(ln))
+        ]
+        result["vulkan_log"] = _limit_diagnostics(lines, device_pattern)
     if not passed:
         result["stderr_tail"] = proc.stderr[-1000:]
     print(json.dumps(result))

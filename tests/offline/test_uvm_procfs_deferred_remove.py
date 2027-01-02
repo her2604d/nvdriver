@@ -67,6 +67,7 @@ static void atomic64_set(atomic64_t *v, s64 value) { v->counter = value; }
 #define BIT(n) (1UL << (n))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define EINTR 4
 #define EINVAL 22
 #define ENOMEM 12
 #define ERESTARTSYS 512
@@ -213,9 +214,14 @@ static void flush_work(struct work_struct *work)
     pthread_mutex_unlock(&work_lock);
 }
 static void cancel_work_sync(struct work_struct *work) { assert(!work->queued && !work->running); }
+/* The delayed forms run at once: the fixture has no timers. */
+static bool queue_delayed_work(int wq, struct work_struct *work, unsigned long delay)
+{ (void)delay; return queue_work(wq, work); }
+static void flush_delayed_work(struct work_struct *work) { flush_work(work); }
+static void cancel_delayed_work_sync(struct work_struct *work) { cancel_work_sync(work); }
 static struct device the_device = { .node = 1 };
 static struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id) { (void)gpu_id; return &the_device; }
-static void put_device(struct device *dev) { (void)dev; }
+static void nv_rs_uvm_put_device(struct device *dev) { (void)dev; }
 static int dev_to_node(struct device *dev) { return dev->node; }
 static bool dev_is_pci(struct device *dev) { (void)dev; return true; }
 static int numa_mem_id(void) { return 0; }
@@ -264,7 +270,10 @@ static void sysfs_remove_link(struct kobject *dir, const char *name) { (void)dir
 static void nv_rs_uvm_fault_poll_shutdown(void) {}
 struct miscdevice { int unused; };
 static struct miscdevice nv_rs_uvm_device;
-static void misc_deregister(struct miscdevice *dev) { assert(dev == &nv_rs_uvm_device); }
+static struct device *nv_rs_uvm_chardev;
+static unsigned misc_gone, chardev_gone;
+static void misc_deregister(struct miscdevice *dev) { assert(dev == &nv_rs_uvm_device); misc_gone++; }
+static void nv_rs_uvm_chardev_destroy(void) { nv_rs_uvm_chardev = NULL; chardev_gone++; }
 static struct work_struct nv_rs_uvm_drain_work;
 static void nv_rs_uvm_drain_cpu_dma_ht(void) {}
 static void nv_rs_uvm_hmm_orphans_free(void) { }
@@ -457,8 +466,14 @@ int main(void)
     nv_rs_uvm_proc_module_nb_registered = true;
     exit_release_slot = 10;
     gone = removed;
+    nv_rs_uvm_chardev = &the_device;
     nv_rs_uvm_node_exit();
     assert(unregistered == 1 && !nv_rs_uvm_proc_module_nb_registered && removed == gone + 4);
+    /* The node goes in the form it was registered in, never both. */
+    assert(chardev_gone == 1 && misc_gone == 0);
+    exit_release_slot = NV_RS_UVM_PROCFS_SLOTS;
+    nv_rs_uvm_node_exit();
+    assert(chardev_gone == 1 && misc_gone == 1);
     return 0;
 }
 """
@@ -483,8 +498,11 @@ static bool nv_rs_uvm_file_mm_enabled(const void *file) { (void)file; return fal
 /* only a UVM_INITIALIZE that binds an mm gets here */
 #define pr_warn_ratelimited(...) ((void)0)
 static bool nv_rs_uvm_file_pageable_access(const void *file) { (void)file; abort(); }
-static int nv_rs_hmm_register_mm(struct mm_struct *mm) { (void)mm; abort(); }
-static void nv_rs_uvm_refuse_pageable(struct nv_rs_uvm_handle *handle) { (void)handle; abort(); }
+static int nv_rs_uvm_mm_notifier_ensure(struct nv_rs_uvm_handle *handle, struct mm_struct *mm, bool try)
+{
+    (void)handle; (void)mm; (void)try;
+    abort();
+}
 static struct file *fget(int fd) { (void)fd; return NULL; }
 static void fput(struct file *file) { (void)file; }
 static void *kvmalloc(size_t size, int flags) { (void)flags; return malloc(size); }
@@ -526,14 +544,20 @@ static int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t 
 }
 /* only for a pageable UVM_MIGRATE, which this fixture's ioctl never defers */
 static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size, bool to_gpu,
-                                     u64 serial)
+                                     bool have_target, u32 gpu_id, u64 va_space, u64 tree_gen, u64 serial)
 {
-    (void)handle; (void)buf; (void)size; (void)to_gpu; (void)serial;
+    (void)handle; (void)buf; (void)size; (void)to_gpu; (void)have_target; (void)gpu_id; (void)va_space;
+    (void)tree_gen; (void)serial;
     abort();
 }
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *handle, const u8 *buf, size_t size)
 {
     (void)handle; (void)buf; (void)size;
+    abort();
+}
+static bool nv_rs_uvm_hmm_migrate_target(void *file, u32 *gpu_id, u64 *va_space, u64 *tree_gen)
+{
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen;
     abort();
 }
 /* REGISTER_GPU's retain_gpu -> retain_parent_slot: the pending GPUs first, then the new one. */
@@ -677,7 +701,7 @@ def build_and_run(pieces, name):
         src.write_text("\n".join(pieces))
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=c11", "-pthread", "-Wall", "-Wextra", "-Werror",
-             "-Wno-unused-parameter", "-Wno-unused-function", src, "-o", binary],
+             "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-unused-variable", src, "-o", binary],
             check=True,
         )
         subprocess.run([binary], check=True, timeout=10)
@@ -687,6 +711,13 @@ class DeferredRemoveTest(unittest.TestCase):
     def test_proc_remove_runs_without_driver_locks(self):
         source = SOURCE.read_text(encoding="utf-8")
         build_and_run(procfs_program(source) + (CHECKS,), "uvm-procfs-deferred-remove")
+
+    def test_every_device_release_goes_through_the_helper(self):
+        # The stub above replaces nv_rs_uvm_put_device, so it cannot see a bare put_device call. Only the helper
+        # itself may call put_device (AGENTS.md §4); every other release uses nv_rs_uvm_put_device.
+        source = SOURCE.read_text(encoding="utf-8")
+        self.assertRegex(source, r"static inline void nv_rs_uvm_put_device\(struct device \*dev\)")
+        self.assertEqual(len(re.findall(r"\bput_device\s*\(", source)), 1)
 
     def test_register_gpu_ioctl_does_not_wait_for_a_held_removal(self):
         source = SOURCE.read_text(encoding="utf-8")

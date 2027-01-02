@@ -2,18 +2,22 @@
 
 import importlib.util
 import os
-from pathlib import Path
 import platform
-import shlex
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
+
+try:
+    from ._compiler import cc_cmd as _c_compiler
+except ImportError:
+    from _compiler import cc_cmd as _c_compiler
 
 ROOT = Path(__file__).resolve().parents[2]
 C_HARNESS = Path(__file__).with_suffix(".c")
 RS_HARNESS = Path(__file__).with_suffix(".rs")
 KERNEL = ROOT / "src/nvidia/kernel"
-EXPECTED_SCHEDULES = 21
+EXPECTED_SCHEDULES = 23
 
 
 def _load_resolve_rustc():
@@ -39,28 +43,42 @@ def section(source: str, start: str, end: str = "\n}\n") -> str:
     return source[first : source.index(end, first) + len(end)]
 
 
-def _c_compiler() -> list[str]:
-    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
-
-
 def _extract_worker() -> str:
     owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
-    return "\n".join(
+    waits = [section(owner, f"#define NV_RS_RUNTIME_{name}_MS", "\n") for name in ("TICK", "FAST_TICK")]
+    waits.append(section(owner, "#define NV_RS_RUNTIME_IDLE_POLL_NS", "\n"))
+    return "\n".join(waits + [
         section(owner, signature)
         for signature in (
+            "bool nv_rs_gpu_owner_aer_recovering(",
+            "static bool nv_rs_runtime_hwmon_allowed(",
+            "static void nv_rs_runtime_prepare_hwmon_cb(",
             "static int runtime_kthread_fn(",
             "static struct nv_rs_gpu_owner *find_runtime_owner(",
             "static void nv_rs_runtime_publish_ready_cb(",
-            "int nv_rs_runtime_park_wait(",
+            "static bool nv_rs_runtime_hshub_claim(",
             "void nv_rs_runtime_gr_reset_complete(",
             "void nv_rs_runtime_hshub_get_args(",
             "void nv_rs_runtime_hshub_complete(",
+            "static void nv_rs_runtime_refuse_requests(",
+            "int nv_rs_runtime_park_wait(",
+            "void nv_rs_runtime_set_short_wait(",
+            "void nv_rs_runtime_wait_stop(",
+            "int nv_rs_runtime_request_hshub_update(",
+            "int nv_rs_runtime_request_gr_reset(",
+            "static void nv_rs_gpu_owner_runtime_retired_locked(",
             "static bool nv_rs_gpu_owner_runtime_reclaim_locked(",
+            (
+                "static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,\n"
+                "                                               unsigned int timeout_ms, bool wait_forever,\n"
+                "                                               unsigned long deadline, bool *out_retired)\n{\n"
+            ),
             "static bool nv_rs_gpu_owner_runtime_stop_impl(",
             "static bool nv_rs_runtime_stop_pending(",
+            "static int nv_rs_open_admission(",
             "static int open_gpu_locked(",
         )
-    )
+    ])
 
 
 def _render_rust() -> str:
@@ -81,7 +99,7 @@ def _render_rust() -> str:
         section(
             bar,
             "#[derive(Clone, Copy)]\npub(crate) enum RuntimeHoldError",
-            "pub(crate) slot: usize,\n}",
+            "pub(crate) engine_retired: bool,\n}",
         ),
         section(bar, "fn compose_runtime_hold_result("),
         section(pmu, "const STEPS_ALL:", ";"),
@@ -97,7 +115,7 @@ def _extract_sources() -> tuple[str, str]:
 
 class RuntimeOwnerTraceTests(unittest.TestCase):
     def _run(self, args, cwd, timeout, label):
-        run = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        run = subprocess.run(args, check=False, cwd=cwd, capture_output=True, text=True, timeout=timeout)
         self.assertEqual(run.returncode, 0, f"{label} failed:\n{run.stdout}{run.stderr}")
         return run
 
@@ -106,6 +124,10 @@ class RuntimeOwnerTraceTests(unittest.TestCase):
         rustc = resolve_rustc(None)
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
+            owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
+            (out / "worker_state.inc").write_text(
+                section(owner, "enum nv_rs_worker_state {", "\n};\n"), encoding="utf-8"
+            )
             (out / "worker.inc").write_text(worker, encoding="utf-8")
             (out / "trace.rs").write_text(rust, encoding="utf-8")
             obj = out / "owner.o"

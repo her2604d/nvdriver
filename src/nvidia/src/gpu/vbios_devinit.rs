@@ -27,7 +27,7 @@ impl PascalDevinitChip {
     /// Map the supported Pascal PMC_BOOT_0 architecture field, refusing bus faults.
     pub const fn from_boot0(boot0: Option<u32>) -> Option<Self> {
         let value = match boot0 {
-            Some(value) if value != u32::MAX && value >> 20 != 0xbad => value,
+            Some(value) if !super::bar0_poll::is_pri_fault_word(value) => value,
             _ => return None,
         };
         match (value >> 20) & 0x1ff {
@@ -40,14 +40,45 @@ impl PascalDevinitChip {
         }
     }
 
+    /// Map a legacy [`ChipId`](crate::gpu::legacy_hal::chip::ChipId) that uses the Pascal PMU
+    /// Devinit cold-POST path (`GP102`–`GP108`).
+    pub const fn from_chip_id(chip: crate::gpu::legacy_hal::chip::ChipId) -> Option<Self> {
+        use crate::gpu::legacy_hal::chip::ChipId;
+        match chip {
+            ChipId::Gp102 => Some(Self::Gp102),
+            ChipId::Gp104 => Some(Self::Gp104),
+            ChipId::Gp106 => Some(Self::Gp106),
+            ChipId::Gp107 => Some(Self::Gp107),
+            ChipId::Gp108 => Some(Self::Gp108),
+            _ => None,
+        }
+    }
+
     pub const fn uses_gp107_sequence(self) -> bool {
         matches!(self, Self::Gp107 | Self::Gp108)
     }
 
+    /// Single mapping from bare-metal-verified PCI device IDs to their expected Pascal
+    /// `PMC_BOOT_0` architecture for default PMU cold POST:
+    /// GTX 1080 Ti (`0x1b06`, GP102), Tesla P40 (`0x1b38`, GP102), GTX 1070 (`0x1b81`, GP104),
+    /// Tesla P4 (`0x1bb3`, GP104), and Quadro P400 (`0x1cb3`, GP107).
+    pub const fn verified_chip_for_device(device: u16) -> Option<Self> {
+        match device {
+            0x1b06 | 0x1b38 => Some(Self::Gp102),
+            0x1b81 | 0x1bb3 => Some(Self::Gp104),
+            0x1cb3 => Some(Self::Gp107),
+            _ => None,
+        }
+    }
+
+    pub const fn is_verified_device(device: u16) -> bool {
+        Self::verified_chip_for_device(device).is_some()
+    }
+
     pub const fn matches_verified_device(self, device: u16) -> bool {
         matches!(
-            (device, self),
-            (0x1b81 | 0x1bb3, Self::Gp104) | (0x1cb3, Self::Gp107)
+            Self::verified_chip_for_device(device),
+            Some(expected) if expected as u8 == self as u8
         )
     }
 }
@@ -56,16 +87,22 @@ impl PascalDevinitChip {
 /// index in stock's device-name table). #545 reports a cold GTX 1080 failing on the legacy path.
 pub const GTX_1080_DEVICES: [u16; 3] = [0x1b80, 0x1ba0, 0x1be0];
 
-/// Whether the selected unverified Pascal cold-POST path admits this device and identity.
+/// Whether the Pascal PMU cold-POST path admits this device and live `PMC_BOOT_0` identity.
+/// Verified boards run by default; unverified GP102/GP104/GP106/GP107/GP108 boards (such as
+/// P102-100 `0x1b07`) require `pascal_cold_post_unverified=1`; GTX 1080 stays refused.
 pub const fn cold_post_admitted(
     device: u16,
     chip: PascalDevinitChip,
     allow_unverified: bool,
 ) -> bool {
-    if is_gtx_1080(device) || matches!(chip, PascalDevinitChip::Gp102) {
+    if is_gtx_1080(device) {
         return false;
     }
-    chip.matches_verified_device(device) || allow_unverified
+    if PascalDevinitChip::is_verified_device(device) {
+        chip.matches_verified_device(device)
+    } else {
+        allow_unverified
+    }
 }
 
 pub const fn is_gtx_1080(device: u16) -> bool {
@@ -139,7 +176,7 @@ pub struct PackedDevinit {
 /// Decodes `REG_DEVINIT_COMPLETED` (`0x2240c`), rejecting PRI/bus-error words
 /// (`0xffff_ffff` or `0xbadxxxxx`) that would otherwise look like a completed POST.
 pub const fn decode_devinit_posted_word(word: u32) -> Option<bool> {
-    if word == u32::MAX || word >> 20 == 0xbad {
+    if super::bar0_poll::is_pri_fault_word(word) {
         None
     } else {
         Some(word & DEVINIT_COMPLETED_BIT != 0)
@@ -334,7 +371,7 @@ fn find_pmu_ucode(
 ) -> Result<Option<(usize, usize, usize)>, Error> {
     let bit_pos = rom
         .windows(6)
-        .position(|w| w == b"\xff\xb8BIT\x00")
+        .position(|w| crate::le::idx::eq(w, b"\xff\xb8BIT\x00"))
         .ok_or(Error::NoBitHeader)?;
     let hdr_sz = *rom.get(bit_pos + 8).ok_or(Error::Truncated)? as usize;
     let tok_sz = *rom.get(bit_pos + 9).ok_or(Error::Truncated)? as usize;
@@ -750,7 +787,7 @@ pub fn pack_devinit_buffers(
     if let Some(bs_off) = img.boot_status_dmem_off {
         if let Some(z) = (bs_off as usize).checked_add(8) {
             if z.checked_add(4).is_some_and(|e| e <= layout.data_sz) {
-                copy_bytes(&mut data_buf[z..z + 4], &0u32.to_le_bytes());
+                crate::le::idx::put_u32(data_buf, z, 0);
             }
         }
     }
@@ -776,15 +813,15 @@ pub fn pack_devinit_buffers(
 /// Exact `_nv000286rm` 0x54-byte `RM_FLCN_BL_DMEM_DESC` for PMU HS Devinit.
 pub fn build_pmu_bl_desc(packed: &PackedDevinit, code_dma: u64, data_dma: u64) -> [u8; 0x54] {
     let mut desc = [0u8; 0x54];
-    desc[0x20..0x24].copy_from_slice(&4u32.to_le_bytes());
-    desc[0x24..0x2c].copy_from_slice(&code_dma.to_le_bytes());
-    desc[0x2c..0x30].copy_from_slice(&packed.non_sec_code_off.to_le_bytes());
-    desc[0x30..0x34].copy_from_slice(&packed.non_sec_code_size.to_le_bytes());
-    desc[0x34..0x38].copy_from_slice(&packed.sec_code_off.to_le_bytes());
-    desc[0x38..0x3c].copy_from_slice(&packed.sec_code_size.to_le_bytes());
-    desc[0x3c..0x40].copy_from_slice(&0u32.to_le_bytes());
-    desc[0x40..0x48].copy_from_slice(&data_dma.to_le_bytes());
-    desc[0x48..0x4c].copy_from_slice(&packed.data_buf_size.to_le_bytes());
+    crate::le::idx::put_u32(&mut desc, 0x20, 4);
+    crate::le::idx::put_u64(&mut desc, 0x24, code_dma);
+    crate::le::idx::put_u32(&mut desc, 0x2c, packed.non_sec_code_off);
+    crate::le::idx::put_u32(&mut desc, 0x30, packed.non_sec_code_size);
+    crate::le::idx::put_u32(&mut desc, 0x34, packed.sec_code_off);
+    crate::le::idx::put_u32(&mut desc, 0x38, packed.sec_code_size);
+    crate::le::idx::put_u32(&mut desc, 0x3c, 0);
+    crate::le::idx::put_u64(&mut desc, 0x40, data_dma);
+    crate::le::idx::put_u32(&mut desc, 0x48, packed.data_buf_size);
     desc
 }
 
@@ -854,7 +891,7 @@ pub struct InfoRomOem {
     pub payload_len: u16,
 }
 
-/// Decoded InfoROM `ECC` object (v3 / v5 / v6 aggregate SBE/DBE counts).
+/// Decoded InfoROM `ECC` object (v3 / v4.1 / v5 / v6 aggregate SBE/DBE counts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InfoRomEcc {
     pub header: InfoRomObjectHeader,
@@ -953,7 +990,7 @@ pub fn inforom_validate_object_header(
     if packed.len() < 8 {
         return NvStatus(0x25);
     }
-    let actual_size = u16::from_le_bytes([packed[5], packed[6]]);
+    let actual_size = crate::le::idx::u16(packed, 5);
     if actual_size != expected_size {
         return NvStatus(0x25);
     }
@@ -1054,8 +1091,8 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                     if oi + 8 > out.len() {
                         return Err(NvStatus(0x44));
                     }
-                    out[oi..oi + 4].copy_from_slice(&u32::from(b & 0xf).to_le_bytes());
-                    out[oi + 4..oi + 8].copy_from_slice(&u32::from(b >> 4).to_le_bytes());
+                    crate::le::idx::put_u32(out, oi, u32::from(b & 0xf));
+                    crate::le::idx::put_u32(out, oi + 4, u32::from(b >> 4));
                     oi += 8;
                     rem -= 2;
                 }
@@ -1070,7 +1107,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                                 return Err(NvStatus(0x44));
                             }
                             let v = (b as i8) as i32 as u32;
-                            out[oi..oi + 4].copy_from_slice(&v.to_le_bytes());
+                            crate::le::idx::put_u32(out, oi, v);
                             oi += 4;
                         }
                         b'b' => {
@@ -1079,7 +1116,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             if oi + 4 > out.len() {
                                 return Err(NvStatus(0x44));
                             }
-                            out[oi..oi + 4].copy_from_slice(&u32::from(b).to_le_bytes());
+                            crate::le::idx::put_u32(out, oi, u32::from(b));
                             oi += 4;
                         }
                         b'w' => {
@@ -1088,8 +1125,8 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             if oi + 4 > out.len() {
                                 return Err(NvStatus(0x44));
                             }
-                            let v = u32::from(u16::from_le_bytes([s[0], s[1]]));
-                            out[oi..oi + 4].copy_from_slice(&v.to_le_bytes());
+                            let v = u32::from(crate::le::idx::u16(s, 0));
+                            crate::le::idx::put_u32(out, oi, v);
                             oi += 4;
                         }
                         b't' => {
@@ -1100,7 +1137,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             }
                             let v =
                                 u32::from(s[0]) | (u32::from(s[1]) << 8) | (u32::from(s[2]) << 16);
-                            out[oi..oi + 4].copy_from_slice(&v.to_le_bytes());
+                            crate::le::idx::put_u32(out, oi, v);
                             oi += 4;
                         }
                         b'd' => {
@@ -1109,7 +1146,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             if oi + 4 > out.len() {
                                 return Err(NvStatus(0x44));
                             }
-                            out[oi..oi + 4].copy_from_slice(s);
+                            crate::le::idx::copy(&mut out[oi..oi + 4], s);
                             oi += 4;
                         }
                         b'q' => {
@@ -1118,7 +1155,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             if oi + 8 > out.len() {
                                 return Err(NvStatus(0x44));
                             }
-                            out[oi..oi + 8].copy_from_slice(s);
+                            crate::le::idx::copy(&mut out[oi..oi + 8], s);
                             oi += 8;
                         }
                         _ => unreachable!(),
@@ -1178,9 +1215,9 @@ pub fn parse_inforom_header(raw: &[u8]) -> Result<InfoRomObjectHeader, NvStatus>
 /// Parses an InfoROM `ROM` / `RFR` / `ROX` root directory object (`_nv013760rm`).
 pub fn parse_inforom_directory(raw: &[u8]) -> Result<InfoRomDirectory, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"ROM"
-        && &header.object_type != b"RFR"
-        && &header.object_type != b"ROX"
+    if !crate::le::idx::eq(&header.object_type, b"ROM")
+        && !crate::le::idx::eq(&header.object_type, b"RFR")
+        && !crate::le::idx::eq(&header.object_type, b"ROX")
     {
         return Err(NvStatus(0x25));
     }
@@ -1204,7 +1241,7 @@ pub fn parse_inforom_directory(raw: &[u8]) -> Result<InfoRomDirectory, NvStatus>
         if !is_zero && !is_erased {
             entries[count] = InfoRomDirEntry {
                 object_type: [b0, b1, b2],
-                offset: u16::from_le_bytes([raw[off + 3], raw[off + 4]]),
+                offset: crate::le::idx::u16(raw, off + 3),
             };
             count += 1;
         }
@@ -1225,10 +1262,10 @@ pub fn parse_inforom_img(raw: &[u8]) -> Result<InfoRomImg, NvStatus> {
     let mut version_str = [0u8; 16];
     copy_bytes(&mut version_str, &raw[8..24]);
     let flags = [
-        u16::from_le_bytes([raw[24], raw[25]]),
-        u16::from_le_bytes([raw[26], raw[27]]),
-        u16::from_le_bytes([raw[28], raw[29]]),
-        u16::from_le_bytes([raw[30], raw[31]]),
+        crate::le::idx::u16(raw, 24),
+        crate::le::idx::u16(raw, 26),
+        crate::le::idx::u16(raw, 28),
+        crate::le::idx::u16(raw, 30),
     ];
     Ok(InfoRomImg {
         header,
@@ -1240,10 +1277,10 @@ pub fn parse_inforom_img(raw: &[u8]) -> Result<InfoRomImg, NvStatus> {
 /// Parses an InfoROM `OBD` board info object (`"3s2bwbd116b"` 128B or `"3s2bwbd111b3d89b"` 224B).
 pub fn parse_inforom_obd(raw: &[u8]) -> Result<InfoRomObd, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"OBD" || header.size < 128 {
+    if !crate::le::idx::eq(&header.object_type, b"OBD") || header.size < 128 {
         return Err(NvStatus(0x25));
     }
-    let build_date = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let build_date = crate::le::idx::u32(raw, 8);
     let mut marketing_name = [0u8; 24];
     let mut serial_number = [0u8; 16];
     let mut part_number = [0u8; 20];
@@ -1274,25 +1311,40 @@ pub fn parse_inforom_oem(raw: &[u8]) -> Result<InfoRomOem, NvStatus> {
     })
 }
 
-/// Parses an InfoROM `ECC` object (v3 / v5 / v6 aggregate SBE/DBE counts).
+/// Parses an InfoROM `ECC` object (v3 / v4.1 / v5 / v6 aggregate SBE/DBE counts).
+///
+/// For `v4.1` (`_nv037406rm` `"3s2bwb2d..."`, `_nv037265rm`), each of the 16 FB
+/// partitions at packed `raw[0x10 + p*20..]` holds 4 `(u32 sbe, u8 dbe)` pairs
+/// (`ltc[0], ltc[1], subp[0], subp[1]`).
 pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"ECC" || header.size < 24 {
+    if !crate::le::idx::eq(&header.object_type, b"ECC") || header.size < 24 {
         return Err(NvStatus(0x25));
     }
     let (sbe_total, dbe_total) = match header.version {
         3 => {
-            let sbe = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as u64;
-            let dbe = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as u64;
+            let sbe = crate::le::idx::u32(raw, 8) as u64;
+            let dbe = crate::le::idx::u32(raw, 12) as u64;
+            (sbe, dbe)
+        }
+        4 if header.subversion == 1 => {
+            let mut sbe = 0u64;
+            let mut dbe = 0u64;
+            if !for_each_inforom_ecc_v41_partition(&header, raw, |_, entry| {
+                sbe = sbe
+                    .saturating_add(u64::from(entry[4]))
+                    .saturating_add(u64::from(entry[6]));
+                dbe = dbe
+                    .saturating_add(u64::from(entry[5]))
+                    .saturating_add(u64::from(entry[7]));
+            }) {
+                return Err(NvStatus(0x25));
+            }
             (sbe, dbe)
         }
         5 | 6 => {
-            let sbe = u64::from_le_bytes([
-                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-            ]);
-            let dbe = u64::from_le_bytes([
-                raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
-            ]);
+            let sbe = crate::le::idx::u64(raw, 8);
+            let dbe = crate::le::idx::u64(raw, 16);
             (sbe, dbe)
         }
         _ => return Err(NvStatus(0x56)), // NV_ERR_NOT_SUPPORTED
@@ -1304,20 +1356,85 @@ pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
     })
 }
 
+#[inline]
+fn decode_inforom_ecc_v41_partition(raw: &[u8], b: usize) -> [u32; 8] {
+    [
+        crate::le::idx::u32(raw, b),
+        u32::from(raw[b + 4]),
+        crate::le::idx::u32(raw, b + 5),
+        u32::from(raw[b + 9]),
+        crate::le::idx::u32(raw, b + 10),
+        u32::from(raw[b + 14]),
+        crate::le::idx::u32(raw, b + 15),
+        u32::from(raw[b + 19]),
+    ]
+}
+
+#[inline]
+fn for_each_inforom_ecc_v41_partition(
+    header: &InfoRomObjectHeader,
+    raw: &[u8],
+    mut visit: impl FnMut(usize, [u32; 8]),
+) -> bool {
+    const NEEDED: usize = 0x10 + 16 * 20;
+    if !crate::le::idx::eq(&header.object_type, b"ECC")
+        || header.version != 4
+        || header.subversion != 1
+        || header.size < NEEDED as u16
+        || raw.len() < NEEDED
+    {
+        return false;
+    }
+    let mut p = 0usize;
+    while p < 16 {
+        visit(p, decode_inforom_ecc_v41_partition(raw, 0x10 + p * 20));
+        p += 1;
+    }
+    true
+}
+
+/// Decodes InfoROM `ECC` v4.1 per-partition counters into `out` in place (`0` kernel stack,
+/// no `memcpy`/`memset`), matching `_nv037406rm` + `_nv037265rm`.
+/// Each `[u32; 8]` partition holds `[ltc0_sbe, ltc0_dbe, ltc1_sbe, ltc1_dbe, fb0_sbe, fb0_dbe, fb1_sbe, fb1_dbe]`.
+/// Set `verify_checksum = false` when decoding an object already verified at the JFFS block level.
+#[inline(never)]
+pub fn parse_inforom_ecc_v41_into_with_checksum(
+    raw: &[u8],
+    verify_checksum: bool,
+    out: &mut [[u32; 8]; 16],
+) -> bool {
+    let Ok(header) = parse_inforom_header_with_checksum(raw, verify_checksum) else {
+        return false;
+    };
+    for_each_inforom_ecc_v41_partition(&header, raw, |p, entry| {
+        let mut k = 0usize;
+        while k < 8 {
+            out[p][k] = entry[k];
+            k += 1;
+        }
+    })
+}
+
+/// Decodes InfoROM `ECC` v4.1 per-partition counters into `out` in place, verifying the
+/// inner object checksum (`inforom_verify_checksum`).
+pub fn parse_inforom_ecc_v41_into(raw: &[u8], out: &mut [[u32; 8]; 16]) -> bool {
+    parse_inforom_ecc_v41_into_with_checksum(raw, true, out)
+}
+
 /// Parses an InfoROM `RRL` row-remapper log object (`_nv037182rm` / `_nv037183rm`).
 pub fn parse_inforom_rrl(raw: &[u8]) -> Result<InfoRomRrl, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"RRL" || header.size < 20 {
+    if !crate::le::idx::eq(&header.object_type, b"RRL") || header.size < 20 {
         return Err(NvStatus(0x25));
     }
-    let flags = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-    let raw_max = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    let flags = crate::le::idx::u32(raw, 8);
+    let raw_max = crate::le::idx::u32(raw, 12);
     let max_entry_count = if raw_max.wrapping_sub(1) > 0x1ff {
         0x200
     } else {
         raw_max
     };
-    let valid_entries = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+    let valid_entries = crate::le::idx::u32(raw, 16);
     Ok(InfoRomRrl {
         header,
         flags,
@@ -1336,6 +1453,16 @@ pub struct PblEntries {
     /// `OK` once a list was read, also one without pages. Otherwise what stock's
     /// `FB_GET_OFFLINED_PAGES` returns for the reason that there is none.
     pub status: NvStatus,
+    /// True only when stock's VBIOS PCI Expansion ROM / `ISBN` `RI` locate contract
+    /// (`_nv060125rm` + `_nv037083rm`) positively proved this board carries no InfoROM
+    /// partition and neither flat nor block-FS scans found any InfoROM/`PBL` object.
+    /// Always `false` before scanning, on GPU-loss/PROM/checksum failures, or when an
+    /// InfoROM partition or `PBL` object is present.
+    pub confirmed_absent: bool,
+    /// `true` when this list was recovered via fallback from an older JFFS `PBL` copy after
+    /// skipping a corrupt current `PBL` block: still applied for VRAM page retirement, but not
+    /// trusted to authorize PMU I2C top-VRAM carving.
+    pub carve_unverified: bool,
     /// Number of valid entries in each array (stock's `validEntries`).
     pub count: usize,
     /// 28-bit 4 KiB page frame numbers with ECC on (reply `+0`).
@@ -1355,6 +1482,8 @@ impl PblEntries {
     pub const NOT_READ: NvStatus = NvStatus::NOT_SUPPORTED;
     pub const EMPTY: Self = Self {
         status: Self::NOT_READ,
+        confirmed_absent: false,
+        carve_unverified: false,
         count: 0,
         ecc_on: [0; INFOROM_PBL_MAX_ENTRIES],
         ecc_off: [0; INFOROM_PBL_MAX_ENTRIES],
@@ -1369,7 +1498,32 @@ impl PblEntries {
     /// Forgets the list; the arrays past `count` are never read.
     pub fn clear(&mut self) {
         self.status = Self::NOT_READ;
+        self.confirmed_absent = false;
+        self.carve_unverified = false;
         self.count = 0;
+    }
+    /// True when retired-page state is verified safe for VRAM carving: either a clean
+    /// (non-fallback) `PBL` object was parsed (`status == OK && !carve_unverified`), or stock's
+    /// VBIOS PCI Expansion ROM / `ISBN` `RI` locate contract plus both raw readers positively
+    /// confirmed no InfoROM partition exists (`confirmed_absent` with `count == 0`).
+    pub const fn is_carve_verified(&self) -> bool {
+        (!self.carve_unverified && self.status.0 == NvStatus::OK.0)
+            || (self.status.0 == Self::NOT_READ.0 && self.count == 0 && self.confirmed_absent)
+    }
+    /// True when `self` and `other` hold the exact same retired-page arrays (`count`,
+    /// `ecc_on[..count]`, and `ecc_off[..count]`), using an indexed loop to avoid `memcmp`.
+    pub fn same_retired_pages(&self, other: &Self) -> bool {
+        if self.count != other.count || self.count > INFOROM_PBL_MAX_ENTRIES {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < self.count {
+            if self.ecc_on[i] != other.ecc_on[i] || self.ecc_off[i] != other.ecc_off[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 }
 
@@ -1464,6 +1618,8 @@ pub fn parse_inforom_pbl_entries_with_checksum(
     }
     out.count = valid;
     out.status = NvStatus::OK;
+    out.confirmed_absent = false;
+    out.carve_unverified = false;
     Ok((header, valid))
 }
 
@@ -1479,16 +1635,7 @@ pub fn parse_inforom_pbl(raw: &[u8]) -> Result<InfoRomPbl, NvStatus> {
     let take = (retired_count as usize).min(avail).min(8);
     for (idx, dst) in sample_pages.iter_mut().enumerate().take(take) {
         let off = 11 + idx * 8;
-        *dst = u64::from_le_bytes([
-            raw[off],
-            raw[off + 1],
-            raw[off + 2],
-            raw[off + 3],
-            raw[off + 4],
-            raw[off + 5],
-            raw[off + 6],
-            raw[off + 7],
-        ]);
+        *dst = crate::le::idx::u64(raw, off);
     }
     Ok(InfoRomPbl {
         header,
@@ -1502,14 +1649,14 @@ pub fn parse_inforom_pbl(raw: &[u8]) -> Result<InfoRomPbl, NvStatus> {
 /// Parses an InfoROM `PWR` power/TGP limits object.
 pub fn parse_inforom_pwr(raw: &[u8]) -> Result<InfoRomPwr, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"PWR" || header.size < 20 {
+    if !crate::le::idx::eq(&header.object_type, b"PWR") || header.size < 20 {
         return Err(NvStatus(0x25));
     }
     Ok(InfoRomPwr {
         header,
-        rated_tgp_mw: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
-        max_tgp_mw: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
-        min_tgp_mw: u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
+        rated_tgp_mw: crate::le::idx::u32(raw, 8),
+        max_tgp_mw: crate::le::idx::u32(raw, 12),
+        min_tgp_mw: crate::le::idx::u32(raw, 16),
     })
 }
 
@@ -1521,9 +1668,9 @@ pub fn parse_inforom_sen(raw: &[u8]) -> Result<InfoRomSen, NvStatus> {
 /// [`parse_inforom_sen`] with the checksum check optional, as in [`parse_inforom_header_with_checksum`].
 pub fn parse_inforom_sen_with_checksum(raw: &[u8], verify: bool) -> Result<InfoRomSen, NvStatus> {
     let header = parse_inforom_header_with_checksum(raw, verify)?;
-    if (&header.object_type != b"SEN"
-        && &header.object_type != b"EEN"
-        && &header.object_type != b"DEN")
+    if (!crate::le::idx::eq(&header.object_type, b"SEN")
+        && !crate::le::idx::eq(&header.object_type, b"EEN")
+        && !crate::le::idx::eq(&header.object_type, b"DEN"))
         || header.size != 112
     {
         return Err(NvStatus(0x25));
@@ -1532,7 +1679,7 @@ pub fn parse_inforom_sen_with_checksum(raw: &[u8], verify: bool) -> Result<InfoR
     let mut first_nonzero_word = 0u32;
     for (idx, dst) in words.iter_mut().enumerate() {
         let off = 8 + idx * 4;
-        let w = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        let w = crate::le::idx::u32(raw, off);
         *dst = w;
         if first_nonzero_word == 0 && w != 0 {
             first_nonzero_word = w;
@@ -1548,7 +1695,7 @@ pub fn parse_inforom_sen_with_checksum(raw: &[u8], verify: bool) -> Result<InfoR
 /// Parses an InfoROM `GXI` GSP/InfoROM metadata object (`_nv037249rm`).
 pub fn parse_inforom_gxi(raw: &[u8]) -> Result<InfoRomGxi, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"GXI" || header.size < 16 {
+    if !crate::le::idx::eq(&header.object_type, b"GXI") || header.size < 16 {
         return Err(NvStatus(0x25));
     }
     let activation_state = raw[8];
@@ -1651,21 +1798,58 @@ mod tests {
 
     #[test]
     fn verified_pascal_devices_keep_their_architecture_cross_checks() {
+        use crate::gpu::legacy_hal::chip::ChipId;
+
+        assert_eq!(
+            PascalDevinitChip::from_chip_id(ChipId::Gp102),
+            Some(PascalDevinitChip::Gp102)
+        );
+        assert_eq!(PascalDevinitChip::from_chip_id(ChipId::Gp100), None);
+        assert_eq!(PascalDevinitChip::from_chip_id(ChipId::Gm204), None);
+
+        assert!(PascalDevinitChip::is_verified_device(0x1b06));
+        assert!(PascalDevinitChip::is_verified_device(0x1b38));
+        assert!(PascalDevinitChip::is_verified_device(0x1b81));
+        assert!(PascalDevinitChip::is_verified_device(0x1bb3));
+        assert!(PascalDevinitChip::is_verified_device(0x1cb3));
+        assert!(!PascalDevinitChip::is_verified_device(0x1b07));
+
+        assert!(PascalDevinitChip::Gp102.matches_verified_device(0x1b06));
+        assert!(PascalDevinitChip::Gp102.matches_verified_device(0x1b38));
         assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1b81));
         assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1bb3));
         assert!(PascalDevinitChip::Gp107.matches_verified_device(0x1cb3));
+        assert!(!PascalDevinitChip::Gp102.matches_verified_device(0x1b07));
         assert!(!PascalDevinitChip::Gp102.matches_verified_device(0x1b81));
+        assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1b06));
+        assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1b38));
         assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1cb3));
     }
 
     #[test]
-    fn unverified_cold_post_excludes_gp102_and_gtx_1080() {
-        for device in [0x1b06, 0x1b38, 0x1b07] {
-            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp102, true));
+    fn cold_post_admission_gates_unverified_gp102_and_refuses_gtx_1080() {
+        // Verified GTX 1080 Ti (10de:1b06) and Tesla P40 (10de:1b38) run by default on GP102.
+        for device in [0x1b06, 0x1b38] {
+            assert!(cold_post_admitted(device, PascalDevinitChip::Gp102, false));
+            assert!(cold_post_admitted(device, PascalDevinitChip::Gp102, true));
         }
+        // Unverified GP102 boards (e.g. P102-100 0x1b07, TITAN Xp 0x1b02) stay opt-in.
+        for device in [0x1b07, 0x1b02] {
+            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp102, false));
+            assert!(cold_post_admitted(device, PascalDevinitChip::Gp102, true));
+        }
+        // GTX 1080 stays refused even with pascal_cold_post_unverified=1.
         for device in GTX_1080_DEVICES {
             assert!(!cold_post_admitted(device, PascalDevinitChip::Gp104, true));
         }
+        // Verified devices with a mismatched live PMC_BOOT_0 architecture stay refused even with opt-in.
+        assert!(!cold_post_admitted(0x1b81, PascalDevinitChip::Gp102, true));
+        assert!(!cold_post_admitted(0x1b81, PascalDevinitChip::Gp102, false));
+        assert!(!cold_post_admitted(0x1b06, PascalDevinitChip::Gp104, true));
+        assert!(!cold_post_admitted(0x1b06, PascalDevinitChip::Gp104, false));
+        assert!(!cold_post_admitted(0x1b38, PascalDevinitChip::Gp104, true));
+        assert!(!cold_post_admitted(0x1b38, PascalDevinitChip::Gp104, false));
+        assert!(!cold_post_admitted(0x1cb3, PascalDevinitChip::Gp104, true));
         assert!(cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, true));
         assert!(!cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, false));
         assert!(cold_post_admitted(0x1b81, PascalDevinitChip::Gp104, false));
@@ -2358,5 +2542,27 @@ mod tests {
             assert_eq!(is_gpu_posted(&mut io), Ok(posted));
             assert_eq!(io.trace, [std::format!("r:2240c:{word:x}")]);
         }
+    }
+
+    #[test]
+    fn inforom_ecc_v41_parses_4032b_object_and_partitions() {
+        let mut ecc = std::vec![0u8; 4032];
+        // Partition 1 (`0x10 + 1*20`): ltc0=(5,1), ltc1=(0,0), fb0=(12,2), fb1=(3,0)
+        let p1 = 0x10 + 20;
+        ecc[p1..p1 + 4].copy_from_slice(&5u32.to_le_bytes());
+        ecc[p1 + 4] = 1;
+        ecc[p1 + 10..p1 + 14].copy_from_slice(&12u32.to_le_bytes());
+        ecc[p1 + 14] = 2;
+        ecc[p1 + 15..p1 + 19].copy_from_slice(&3u32.to_le_bytes());
+        finalize_inforom(&mut ecc, b"ECC", 4, 1);
+
+        let parsed = parse_inforom_ecc(&ecc).expect("v4.1 ECC object parses");
+        assert_eq!((parsed.header.version, parsed.header.subversion), (4, 1));
+        assert_eq!((parsed.sbe_total, parsed.dbe_total), (15, 2));
+
+        let mut parts = [[0u32; 8]; 16];
+        assert!(parse_inforom_ecc_v41_into(&ecc, &mut parts));
+        assert_eq!(parts[1], [5, 1, 0, 0, 12, 2, 3, 0]);
+        assert_eq!(parts[0], [0; 8]);
     }
 }

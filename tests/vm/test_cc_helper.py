@@ -16,6 +16,9 @@ else:
     from cc_helper import available_cc_cmds, cc_cmd, run_probe
 
 
+SUBPROCESS_TIMEOUT = 30
+
+
 class CcHelperTests(unittest.TestCase):
     def test_unset_empty_and_whitespace_default_to_cc(self) -> None:
         self.assertEqual(cc_cmd({}), ["cc"])
@@ -58,7 +61,7 @@ class CcHelperTests(unittest.TestCase):
                 os.chdir(prev_cwd)
             self.assertEqual(bare, [expected])
             self.assertEqual(quoted, [expected, "-std=c11"])
-            subprocess.run(bare, cwd=other_cwd, check=True)
+            subprocess.run(bare, cwd=other_cwd, check=True, timeout=SUBPROCESS_TIMEOUT)
 
     def test_preserves_symlink_parent_traversal_for_relative_compiler_paths(self) -> None:
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other_cwd:
@@ -78,7 +81,7 @@ class CcHelperTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
             self.assertEqual(resolved, [expected])
-            subprocess.run(resolved, cwd=other_cwd, check=True)
+            subprocess.run(resolved, cwd=other_cwd, check=True, timeout=SUBPROCESS_TIMEOUT)
 
     def test_reads_process_environ_when_env_is_none(self) -> None:
         with mock.patch.dict(os.environ, {"CC": "env cc -O1"}, clear=False):
@@ -98,8 +101,25 @@ class CcHelperTests(unittest.TestCase):
             gcc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             gcc.chmod(gcc.stat().st_mode | stat.S_IXUSR)
             self.assertEqual(available_cc_cmds({"PATH": td, "CC": "other-cc"}), [["gcc"], ["clang"]])
+            with mock.patch.dict(os.environ, {"PATH": td, "CC": "other-cc"}, clear=True):
+                self.assertEqual(available_cc_cmds(), [["gcc"], ["clang"]])
             with mock.patch.dict(os.environ, {"PATH": "", "CC": "env my-cc"}, clear=True):
                 self.assertEqual(available_cc_cmds(), [["env", "my-cc"]])
+
+    def test_compiler_choice_keeps_explicit_and_automatic_modes_separate(self) -> None:
+        env = {"CC": 'wrapper "/fake/custom cc" -O1'}
+        with mock.patch("shutil.which", side_effect=["/fake/gcc", None]) as which:
+            self.assertEqual(cc_cmd(env), ["wrapper", "/fake/custom cc", "-O1"])
+            which.assert_not_called()
+            self.assertEqual(available_cc_cmds(env), [["gcc"]])
+
+    def test_malformed_compiler_choice_is_rejected_when_used(self) -> None:
+        env = {"CC": '"unclosed'}
+        with mock.patch("shutil.which", return_value=None):
+            for select in (cc_cmd, available_cc_cmds):
+                with self.subTest(select=select.__name__):
+                    with self.assertRaisesRegex(ValueError, "No closing quotation"):
+                        select(env)
 
     def test_run_probe_forwards_args_and_returns_completed_process(self) -> None:
         completed = subprocess.CompletedProcess(["/tmp/probe"], 0, stdout="ok\n")

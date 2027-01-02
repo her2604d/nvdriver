@@ -17,7 +17,7 @@ Comparison of all **43 discrete GPU chip tuples** in NVIDIA **580.178.04** (`src
 | **Maxwell 2** | `0x12` | GM200, GM204, GM206 (GTX 960–980 Ti, Titan X, Tesla M40/M60) | Pre-GSP | V1 | Supported | **Partial hardware bring-up.** GTX 970 VRAM sizing was tested on GM204. Tesla M40 experimental CUDA is covered in the [open PR hardware reports](GPU_SUPPORT_MATRIX.md#hardware-results-from-open-pull-requests). [#617](https://github.com/nvdriver/nvdriver/pull/617) |
 | **Pascal** | `0x13` | GP100, GP102, GP104, GP106, GP107, GP108 (Tesla P100/P40/P4, GTX 1050–1080 Ti) | Pre-GSP | V2 | Supported | **Partial hardware coverage.** Tesla P100 has GP100 hardware reports. Pascal CUDA coverage varies by device and branch, including the Tesla P4 draft. See the [per-device matrix](GPU_SUPPORT_MATRIX.md) and [open PR hardware reports](GPU_SUPPORT_MATRIX.md#hardware-results-from-open-pull-requests). [#1](https://github.com/nvdriver/nvdriver/issues/1), [#141](https://github.com/nvdriver/nvdriver/issues/141) |
 | **Volta** | `0x14` | **GV100 (Tesla V100 PCIe / SXM2 16GB & 32GB, Quadro GV100 32GB, Titan V)** | Pre-GSP | V2 | Supported | **LIVE PHYSICAL SILICON VERIFIED (0-diff)** on 8× V100-SXM2-32GB; **live replacement-hardware verified** on 6× Quadro GV100 32GB (`10de:1dba`, VGA class `0x030000`, 256 MiB BAR1, display-aware placement, NVDEC VPR scrub, per-rail boot-voltage NAFLL cap, NVLink 2.0, `nvidia-smi`, `hwmon`, CUDA SAXPY + 27.46 GiB VRAM sweeps, sustained idle soak & clean unload/reload alongside 2× Tesla V100-PCIE-16GB) |
-| **Turing** | `0x16` | TU102, TU104, TU106, TU116, TU117 (Tesla T4, RTX 2060–2080 Ti, GTX 1650–1660 Ti) | GSP-RM (`gsp_tu10x.bin`) | V2 | Supported | **Community-reported `[O]` on RTX 2060 (TU106, [issue #436](https://github.com/nvdriver/nvdriver/issues/436))** — GSP-RM boot + `37/37` CUDA parity checks (`25/25` bit-identical digests vs stock). **CMP 50HX (TU102, [confirming run](https://github.com/nvdriver/nvdriver/issues/1958#issuecomment-7944244474), [64 MiB run](cmp50hx-bar1-64m-confirm-v1-2026-12-22-1032.md), [workloads run](cmp50hx-workloads-confirm-v1-2026-12-22-1041.md), [field report](FIELD-REPORT-cmp-50hx-tu102.md)) `[O]` on master `b2e8705d` at BAR1 16 GiB (ReBAR) and 64 MiB dynamic BAR1 (`enable_resizable_bar=0`; dynamic window active, BAR1 64 MiB; default `enable_resizable_bar=1` auto-expands 64 MiB to 16 GiB at probe)** — GSP-RM 580.178.04 boot, `nvidia-smi`, `hwmon`, temperature/power/clocks, live `nvidia-smi -pl 200->225 W`, clean reload, `37/37` CUDA parity checks with `25/25` digests equal to stock `610.43.03`, mt-stress JSON equal, `cu_bench` HtoD/DtoH/DtoD/memset equal to stock, PyTorch 2.13 CUDA parity 12/12 checks equal (10 digests + 2 booleans), llama.cpp SmolLM2-135M completion/bench parity; open on this card: Addressing Mode/`pageable_memory_access`, `total_mem`, the GPU Shutdown/Memory Max Operating Temp and Retired Pages fields (#1958), and non-CUDA workloads; 40HX/30HX not tested; see the [README GPU Support Matrix](GPU_SUPPORT_MATRIX.md) for per-model status |
+| **Turing** | `0x16` | TU102, TU104, TU106, TU116, TU117 (Tesla T4, RTX 2060–2080 Ti, GTX 1650–1660 Ti) | GSP-RM (`gsp_tu10x.bin`) | V2 | Supported | **Community-reported `[O]` on RTX 2060 (TU106, [issue #436](https://github.com/nvdriver/nvdriver/issues/436))** — GSP-RM boot + `37/37` CUDA parity checks (`25/25` bit-identical digests vs stock). **CMP 50HX (TU102, [confirming run](https://github.com/nvdriver/nvdriver/issues/1958#issuecomment-7944244474), [64 MiB run](cmp50hx-bar1-64m-confirm-v1-2026-12-22-1032.md), [workloads run](cmp50hx-workloads-confirm-v1-2026-12-22-1041.md), [field report](FIELD-REPORT-cmp-50hx-tu102.md), [27.12 `8c766ffd` run](CMP50HX_MASTER27D_HW_v1_2026-12-27_21-12.md)) `[O]` on master `b2e8705d` at BAR1 16 GiB (ReBAR) and 64 MiB dynamic BAR1 (`enable_resizable_bar=0`; dynamic window active, BAR1 64 MiB; default `enable_resizable_bar=1` auto-expands 64 MiB to 16 GiB at probe)** — GSP-RM 580.178.04 boot, `nvidia-smi`, `hwmon`, temperature/power/clocks, live `nvidia-smi -pl 200->225 W`, clean reload, `37/37` CUDA parity checks with `25/25` digests equal to stock `610.43.03`, mt-stress JSON equal, `cu_bench` HtoD/DtoH/DtoD/memset equal to stock, PyTorch 2.13 CUDA parity 12/12 checks equal (10 digests + 2 booleans), llama.cpp SmolLM2-135M completion/bench parity; on `b2e8705d`, Addressing Mode was `None` in the 64 MiB run, while `pageable_memory_access` (attr 88) was `0` vs stock `1` in the 16 GiB ReBAR run; after #3017, #3003 build `1287cba5` reported attr 88 = `1`, then CUDA context creation failed (reported in [#3202](https://github.com/nvdriver/nvdriver/pull/3202#evidence-and-limits)); post-#3017 master remeasurement on `8c766ffd` (27.12.2026): Addressing Mode `HMM`, `pageable_memory_access` = 1, `cuda-parity-suite` passed with JSON identical to the `47e7aeec` run, `hmm_probe` PASS (16.00 MiB), mt-stress JSON identical; `total_mem` (10 263 986 176 vs 10 274 209 792) and non-CUDA workloads remain open; the earlier #1958 fields (GPU Shutdown/Memory Max Operating Temp, Retired Pages) report as stock with 610.43.03 (`#2233`/`#2969`); R620 620.85.02 thermal/power fields were measured in the [`#2977` run](https://github.com/nvdriver/nvdriver/issues/1958#issuecomment-8076996516) (`[O]`, build `549765a8` based on `aafd0988`; merge commit `e7824463`): 0 `Invalid Argument`, 45.56 C / 60 C / N/A / 225.00 W, `GPU Uptime` numeric; on `8c766ffd` `Module Power Readings` all `N/A` as stock (#3118) and the clock VF offset controls `0x2080_9029` (908 B) / `0x2080_901b` (2,108 B) are accepted (#3315); the 32 MiB BAR2 window was tested on open PRs (`#2320`/`#2321`, see the [open PR hardware results](GPU_SUPPORT_MATRIX.md#hardware-results-from-open-pull-requests)); 40HX/30HX not tested; see the [README GPU Support Matrix](GPU_SUPPORT_MATRIX.md) for per-model status |
 | **Ampere** | `0x17` | GA100 (`gsp_tu10x.bin`), GA102–GA107 (`gsp_ga10x.bin`) (A100, A10/A30/A40, RTX A4500, RTX A5000, RTX 3050–3090 Ti) | GSP-RM | V2 | Supported | **Community-reported `[O]` on RTX A4500 (`GA102GL`, [field report](FIELD-REPORT-rtx-a4500-ga102gl.md) / [issue #504](https://github.com/nvdriver/nvdriver/issues/504))** — GSP-RM boot/unload, `nvidia-smi`, `hwmon`, 4 MiB CUDA HtoD/DtoH round trip verified byte-for-byte, and `llama bench` throughput parity (plus RTX 3090 / 3080 Ti / 3050M reports). **Community-reported Core/CUDA on [2× RTX A5000](#head-to-head-performance-benchmark-ga102gl-rtx-a5000) (`GA102GL`, `10de:2231`)** — both cards worked in trial mode on `nvdriver` v0.4.0. **GA100 `[O]` on one A100 PCIe 40 GB in a VFIO guest** — GSP-RM 580.178.04 boot and unload, `nvidia-smi`, and the CUDA parity suite: every check and digest equals stock, and both fail only `primary_ctx_ok`; `total_mem` (385 MiB less), `async_engine_count` (7 vs 3) and `pageable_memory_access` (0 vs 1) differ; A800 and A30 not tested; see the [README GPU Support Matrix](GPU_SUPPORT_MATRIX.md) for per-model status |
 | **Hopper** | `0x18` | GH100 (H100, H200) | GSP-RM (`gsp_ga10x.bin`) | V3 | Supported | **GSP-RM loader + MMU V3 + HALs wired & Unicorn-verified offline** *(untested on physical silicon)* |
 | **Ada Lovelace** | `0x19` | AD102–AD107 (L4, L40/L40S, RTX 4060–4090, RTX 6000 Ada) | GSP-RM (`gsp_ga10x.bin`) | V2 | Supported | **Live physical silicon verified on RTX 4060 (`AD107`, `10de:2882`, [#1026](https://github.com/nvdriver/nvdriver/pull/1026), [#1027](https://github.com/nvdriver/nvdriver/pull/1027), [logs in #1042](https://github.com/nvdriver/nvdriver/pull/1042#issuecomment-7533208463))** — auto `580.196.07` GSP-RM boot, `nvidia-smi`, `hwmon`, `77/77` CUDA parity suite + UVM + H.264/HEVC/AV1 NVENC/NVDEC (bit-identical vs stock `580.196.07`), offscreen Vulkan 1.4 3D `VkGraphicsPipeline` (`0x30de46beb4c76a0d`) & EGL/GBM OpenGL ES 3.2 (`0xc17554c0c8fdbc65`) bit-identical rendering, standalone `nvidia_rs_modeset` + `nvidia_rs_drm` HDMI-A-2 `3440×1440@50Hz` KMS/fbdev (0 `Xid 56`, HW DISP vblanks), Weston 16 DRM Wayland compositor (GL renderer `NVIDIA GeForce RTX 4060/PCIe/SSE2`, HW cursor + explicit sync), and clean 4-module unload. **Community-reported `[O]` on RTX 4090 (AD102, [issue #236](https://github.com/nvdriver/nvdriver/issues/236) / [logs](https://github.com/nvdriver/nvdriver/issues/236#issuecomment-7347513418); not maintainer-verified)** — `nvidia-smi` + `37/37` CUDA parity checks (`25/25` bit-identical digests vs stock) with `ga10x_gsp=1`, manual prerequisite: Resizable BAR / BAR1 >= 512 MiB (`install.sh` does not configure this yet), and AD102 boot ucode extracted from the 580.x `open-gpu-kernel-modules` `kernel-open/nvidia/nv-kernel.o_binary` (not the proprietary `kernel/` object) |
@@ -30,10 +30,15 @@ Comparison of all **43 discrete GPU chip tuples** in NVIDIA **580.178.04** (`src
 `nv615` branch, against the stock 615.71.09 open kernel module and its installed userspace (`HANDOFF.md`, trials
 615-2 to 615-8): GSP-RM 615 boot and unload, `nvidia-smi` / `-L` / `-q`, a CUDA round trip with the 615 `libcuda`, and
 the CUDA parity suite with every digest equal to the stock 615 reference (differences: `pageable_memory_access`,
-`total_mem` 414 MiB smaller). Known gaps: display class `0x73`, `MEMACCT_GET_IMPL`, the hwmon mirror (off in 615
-mode; the live hwmon poll now reads temperature, power, power limit, clocks and P-state from the RUSD buffer,
-offline only, not yet run on hardware). RUSD (`0xde`: one per-GPU buffer GSP-RM writes, poll mask union, `rmapi::rusd`; in 615 mode, 580 mode keeps
-the zeroed per-object `0xde` buffer) and HOST_GET_CAPS_V2 from the CPU-RM side were added after trial 615-9 and ran
+`total_mem` 414 MiB smaller; the total has since been measured equal to stock's, 24,739,904 KiB). On the RTX 4090
+(2026-12-28, a build with these changes on top of the then open 615 pull requests) these also answered as stock's
+reference: the totals and reservations of `FB_STATS_GET` (`0x2080132f`; not the use by owner, SD-177), the region of
+`0x20801320` with the end stock's CPU-RM cuts it to, and `0x90e70113` (0x56) on the InfoROM object `0x90e7` in GSP-RM.
+The BAR1 use of that card, which has a resizable BAR, follows the video memory in use as on stock (387 MiB with 388 MiB
+of video memory in use; SD-161). Known gaps: display class `0x73`, `MEMACCT_GET_IMPL`, the hwmon mirror (off in 615
+mode; the live hwmon poll now reads temperature, power, power limit, clocks and P-state from the RUSD buffer, offline
+only, not yet run on hardware). RUSD (`0xde`: one per-GPU buffer GSP-RM writes, poll mask union,
+`rmapi::rusd`; in 615 mode, 580 mode keeps the zeroed per-object `0xde` buffer) and HOST_GET_CAPS_V2 from the CPU-RM side were added after trial 615-9 and ran
 in trial 615-12 below: the RUSD buffer linked to GSP-RM and its objects and `0xde0001` control answered with status
 0 (`nvidia-smi -q` reports the power draw from it), and HOST_GET_CAPS_V2 (`0x00801402`) returned stock's reply
 (`[0, 0, 0]`). The form merged with master (`nv615-renew`:
@@ -45,6 +50,42 @@ fixes after that (615 event drain, RUSD lifetime and copies, per-GPU boot guard 
 status record length) are checked offline only; a second 615 boot after suspend/resume has not run on hardware.
 The form on master (the driver-profile framework, #692 and later, with the CodeRabbit review changes made while
 upstreaming it) has not run on hardware: every trial above used a build of the `nv615` / `nv615-renew` branches.
+
+**GSP-RM 615.71.09 on Turing (TU10x/TU11x, `ga10x_gsp_rm=615`).** The `turing-615` branch admits Turing to the
+GMCAPI path when the profile's Turing Booters match a bundled set by content (615.71.09 → the 580.178.04 images in
+`ucode/`; 620.73.04 / 620.85.02 / 621.73.03 → the 580.196.07 set, next paragraph), and adds `EXEC_GENERIC_BOOTLOADER` (`kgspLoadAndExecuteGenericBootloader_TU102`,
+register trace equal to the compiled 615 reference in 16 cases), the TU10x/TU11x CPU-RM class databases and the
+LibOS2 log set. Replacement-driver hardware run on one RTX 2080 (TU104, workstation, kernel 7.4.0-rc7, built from
+`a1aef522`, 2026-12-15), against the stock 615.71.09 userspace: GSP-RM 615 boot (GSP_INIT answered 510 ms after
+Booter Load, one EXEC_GENERIC_BOOTLOADER round trip during it), `nvidia-smi` / `-L` / `-q`, `cuda_basic` round trip,
+and all 8 steps of `tools/vm/ga10x_cuda_smoke.py` (PTX JIT kernel, atomics, pinned async copies, managed memory,
+graphs, VMM, two processes). No stock 615 reference was recorded on this card, so nothing is digest-compared. The
+first attempt failed with ENOMEM on a 2 MiB GFP_DMA32 allocation (GR global buffers, fragmented DMA32 zone) and
+unloaded cleanly (Booter Unload, WPR2 down); it booted after memory compaction and a module reload. Not checked
+against 615: the class list against a stock capture, the kernel-side channel doorbell (615 moved
+`kfifoUpdateUsermodeDoorbell` from the `_TU102` HAL to a common `_IMPL`), the reserved heap (`fb_heap_gmc`) against
+a stock total, unload/reload cycles, and the CUDA parity suite.
+
+**GSP-RM 620.73.04 on Turing (TU10x/TU11x, `ga10x_gsp_rm=620.73.04`) — live on one RTX 2080 with earlier builds;
+this form offline only.** The `turing-620` branch
+admits TU10x/TU11x when the profile's OGKM Turing Booters match a bundled set by content (`Firmware::tu_booters`:
+620.73.04 / 620.85.02 / 621.73.03 → `V580_196_07`; image, signature and fuse-descriptor fields differ from
+580.178.04/615). GMCAPI Booter lookup uses that mapped set; GSP-RM still comes from the profile's tu10x container.
+Host falcon/booter HAL bodies (`kernel_gsp_falcon_tu102.c`, `kernel_gsp_booter_tu102.c`) are unchanged vs 615.
+FWSEC/FRTS: 620.73.04 moved prepare/execute from KernelGsp (`s_prepareForFwsec_TU102` /
+`kgspExecuteFwsec_TU102`) to KernelVbios (`kvbiosPrepareFwsecCmd_TU102` / `kvbiosExecuteFwsec{Frts,Sb}Cmd_TU102`)
+with identical bodies apart from taking `pFwsecUcode` from KernelGsp instead of an argument; FRTS is prepared
+right before execution (host-memory patching only) — closed by review, no host-path port needed for the move.
+`gsp_init_args.h` gains `ctxswDumpArgs` (profile `layout.rm_args.bytes` already 200).
+Replacement-driver hardware runs on one RTX 2080 (TU104, workstation, kernel 7.4.0-rc7), against the stock 620.73.04
+userspace, with builds that preceded the form on this branch: from `62652723c` (2026-12-16; this code on a local base,
+with the OOMRPT LibOS region now passed to every R620+ GSP-RM), GSP-RM 620.73.04 boot, `nvidia-smi` / `-q`, and a
+CUDA kernel loop (400 launches, no error); from `0567550e7` (2026-12-17; the same plus RPC layout changes that are not
+part of this code), the display manager's greeter at 3840×2160. The first boot without the OOMRPT region failed
+("status queue not linked within 4 s"). The stock 620.73.04 driver was run on the same card once (2026-12-16) for a boot-input dump
+(`gsp_boot_dump`, docs/GSP_BOOT_DUMP.md), which is how the missing OOMRPT region was found; no stock workload
+transcripts or output digests were recorded, so nothing else is compared with stock. Not run on hardware: the form on this branch (later capability gates, heap formula and refactors),
+unload/reload cycles, and the CUDA parity suite. 620.85.02 / 621.73.03 Turing is offline-only / untested.
 
 ---
 
@@ -73,6 +114,7 @@ All live hardware workloads below were verified side-by-side against stock NVIDI
 
 ## Head-to-Head Performance Benchmark (GV100 Tesla V100-SXM2-32GB)
 
+Both `nvdriver` columns had XBAR, SYS and NVD fixed at 1380, 1410 and 1350 MHz. Since then they follow the GPC clock.
 Measured on the exact same physical Tesla V100-SXM2-32GB (`0000:b3:00.0`) inside identical disposable VFIO VMs using [tools/perf_bench.py](../tools/perf_bench.py):
 
 | Benchmark | Proprietary `580.178.04` (`877.5 MHz` HBM2) | `nvdriver` P0 (`877.5 MHz` HBM2, stock default) | **`nvdriver` Opt-in Tuned** (`1425 MHz` GPC + `1380 MHz` XBAR + `1410 MHz` SYS + **`1107 MHz` HBM2**, `v100_hbm_ndiv=82`) | `nvdriver` Tuned vs. Proprietary |
@@ -166,14 +208,54 @@ VRAM allocation fails. It defaults to off. `NVreg_GTTsize` limits these pages
 across GPUs and clients in MiB (0 adds no limit beyond the system-memory budget).
 Aliases and live mappings retain the charge until the backing is destroyed.
 This requires 4 KiB host pages. Fixed, display, explicitly contiguous and
-compression-required requests keep their original failure status.
+compression-required requests keep their original failure status. A grant
+that spilled is refused as a display channel's image (`docs/STOCK_DIVERGENCES.md`
+SD-4791).
 
 The host regression `gtt_spills_only_relocatable_local_memory_after_exhaustion`
 exercises RM allocation, CPU and GPU mapping dispatch and release with mock backends.
 The QEMU EDU guest uses a synthetic 64 KiB heap on the INTx pass. It checks
 `0x0040` spill, GPU-file `mmap`, and release of the 1 MiB charge after `munmap`.
-Neither test verifies NVIDIA hardware or GSP behavior. Existing VRAM allocations stay
-resident; this path does not implement eviction or promotion.
+Neither test verifies NVIDIA hardware or GSP behavior. With `gtt=1` alone,
+existing VRAM allocations stay resident.
+
+`gtt=1 gtt_evict=1` additionally enables experimental eviction on a single
+active GV100 with only the scrub copy channel tracked, and on GPUs with GSP
+firmware (Turing and later) while other channels run, through the driver's own
+copy channel (offline tests only). On VRAM exhaustion,
+RM tries one unmapped, unaliased victim across clients and retries the grant
+once after a completed copy to coherent host memory. Before the first RM map
+(`NVOS46`), each tracked displaced grant can return to its original extent if still
+free. While CUDA maps a grant, which goes through UVM, it returns only with
+`gtt_evict_mapped=1`, and not on GV100, GA100, Ada and later. Once CUDA has
+unmapped it, the next RM map can return it again, with `gtt_evict=1` alone too.
+CPU mappings, exports and aliases cancel only that grant's opportunity. Active mappings
+are not migrated. A grant that is in system memory, spilled or displaced, cannot become the USERD of a new channel: the
+channel allocation fails. On a Tesla V100 SXM2 16 GB a 32 MiB allocation moved to system memory and back before its first map
+with identical bytes ([#618](https://github.com/nvdriver/nvdriver/issues/618), branch `issue-618-tier2-ce` at `b0b500497`).
+
+`gtt_evict_mapped=1` on top of both (GPUs with GSP firmware) also moves CUDA
+memory that programs other than the requesting one have mapped: their channels
+are stopped, the memory is copied, the page table entries are written again and
+the channels continue. On GA100, Ada and later nothing moves yet: which status bit shows
+that a program works is not measured there. On GA10x it is, and moves ran on one
+RTX 3080 Ti Laptop (GA103, 580.178.04 firmware). Moved memory, also what `gtt_evict=1` moved before it was
+mapped, returns once its program works again and its old place in video memory is
+free; after a failed try it stays in system
+memory. Both ran on one RTX 2080 with 580.178.04
+firmware, and with 620.73.04 firmware in a build with #1818, there also for memory
+that moved before it was mapped (`docs/STOCK_DIVERGENCES.md` SD-243).
+
+`eviction_holds_both_endpoints_across_handle_close_until_retired` checks that
+closing a handle cannot recycle either endpoint of an outstanding transfer.
+`eviction_publishes_only_completed_copies` checks subsequent CPU and GPU map
+dispatch with simulated completion. `eviction_pending_promotion_reserves_vram_until_retirement`
+checks that a timed-out return copy keeps its destination reserved.
+
+On an RTX 2080 (TU104, `gtt=1 NVreg_GTTsize=8192`, 620.73.04 libraries, strict IOMMU) CUDA alone got
+11,672 MiB (7,606 without `gtt`), and CUDA + CUDA, CUDA + Vulkan and Vulkan + CUDA got 4,914 MiB each. All bytes
+were right. The GPU copies spilled blocks at 13 GB/s instead of 170. Programs that size themselves from the reported
+free memory still see none.
 
 On GB203 at `e451436f`, 64 × 32 MiB filled a 2048 MiB client heap. A further
 32 MiB passed CPU page probes and retained its charge until `munmap`.
@@ -203,7 +285,7 @@ Static reverse engineering of NVIDIA's closed-source **580.178.04** kernel binar
 
 | Artificial Restriction in Stock NVIDIA 580.178.04 | Exact Closed-Driver Mechanism (REA of `nv-kernel.o_binary`) | `nvidia_rs.ko` Behavior (Unlocked) |
 |---|---|---|
-| **PCIe P2P & BAR1 P2P Gating (Chipset Allowlist + Pre-Hopper / Ampere+ GeForce & Titan & Blackwell+ Fuse Block + VFIO Passthrough Block)** | `_nv058012rm` (`0x20800ab8`) scans a 50-entry table at `0x05d59820..0x05d59b3f`. **Entries 0–2** unconditionally zero P2P Read+Write (`caps = 0x00`) on **Ampere+ GeForce** (`0x10` — RTX 3090, 4090, 5090), **Ampere+ Titan** (`0x08`), and **Blackwell+ fuse-gated GPUs** (`0x40`) **before Entry 3 (`bBehindBridge`)**, blocking P2P even behind allowlisted PCIe switches (`_nv019448rm`). Entry 48 (`0x20`) allows Quadro on any chipset; Entry 49 (`0xff`) denies all non-allowlisted chipsets. `_nv058012rm` also blocks VFIO passthrough (`pGpu + 0x4de6`) when `!bIsQuadro \|\| bIsTesla`. `_nv049874rm` / `_nv057749rm` set the BAR1-P2P-disabled bit (`0x800`) on Ampere+ GeForce/Titan and Turing Titan. | **Unlocked:** `p2p_get_caps_v2` ([client.rs](../src/nvidia/src/rmapi/client.rs)) reports full PCIe & BAR1 P2P (`READ\|WRITE\|PCI\|BAR1 = 0x47`, plus configurable `force_p2p=0x211` PCIe P2P Atomics opt-in) across all GPUs, chipsets, PCIe switches, and VFIO passthrough VMs with no brand or chipset denylist. Hardware check: two RTX PRO 6000 Blackwell Server Edition cards (GB202) behind separate root ports in one VFIO guest. `torch.cuda.can_device_access_peer` is false both ways on stock 580.178.04 and true both ways on nvidia_rs. Card-to-card copies are equal on both drivers and run at the same speed (stock 42.8 and 43.5 GB/s, nvidia_rs 43.5 and 43.6 GB/s), so in this guest the difference is the reported capability, not copy speed ([#1104](https://github.com/nvdriver/nvdriver/pull/1104)). |
+| **PCIe P2P & BAR1 P2P Gating (Chipset Allowlist + Pre-Hopper / Ampere+ GeForce & Titan & Blackwell+ Fuse Block + VFIO Passthrough Block)** | `_nv058012rm` (`0x20800ab8`) scans a 50-entry table at `0x05d59820..0x05d59b3f`. **Entries 0–2** unconditionally zero P2P Read+Write (`caps = 0x00`) on **Ampere+ GeForce** (`0x10` — RTX 3090, 4090, 5090), **Ampere+ Titan** (`0x08`), and **Blackwell+ fuse-gated GPUs** (`0x40`) **before Entry 3 (`bBehindBridge`)**, blocking P2P even behind allowlisted PCIe switches (`_nv019448rm`). Entry 48 (`0x20`) allows Quadro on any chipset; Entry 49 (`0xff`) denies all non-allowlisted chipsets. `_nv058012rm` also blocks VFIO passthrough (`pGpu + 0x4de6`) when `!bIsQuadro \|\| bIsTesla`. `_nv049874rm` / `_nv057749rm` set the BAR1-P2P-disabled bit (`0x800`) on Ampere+ GeForce/Titan and Turing Titan. | **Unlocked:** `p2p_get_caps_v2` ([client.rs](../src/nvidia/src/rmapi/client.rs)) reports full PCIe & BAR1 P2P (`READ\|WRITE\|PCI\|BAR1 = 0x47`, plus configurable `force_p2p=0x211` PCIe P2P Atomics opt-in) for eligible pairs across GPU brands, PCIe switches, and VFIO passthrough VMs. The Intel root-port erratum guard (SD-5181) blocks PCIe paths through a root port on the stock device list unless both GPUs share the same known root port. Hardware check: two RTX PRO 6000 Blackwell Server Edition cards (GB202) behind separate root ports in one VFIO guest. `torch.cuda.can_device_access_peer` is false both ways on stock 580.178.04 and true both ways on nvidia_rs. Card-to-card copies are equal on both drivers and run at the same speed (stock 42.8 and 43.5 GB/s, nvidia_rs 43.5 and 43.6 GB/s), so in this guest the difference is the reported capability, not copy speed ([#1104](https://github.com/nvdriver/nvdriver/pull/1104)). |
 | **Resizable BAR1 Disabled by Default** | Stock `kernel-open/nvidia/nv-pci.c` gates `pci_resize_resource()` behind `NVreg_EnableResizableBar` (off by default on consumer cards), leaving BAR1 stuck at 256 MiB and starving P2P / CPU-direct VRAM mapping. | **Unlocked:** `nv_rs_pci_open` ([pci_adapter.c](../kernel-open/nvidia/pci_adapter.c)) automatically expands BAR1 to the largest supported PCIe ReBAR aperture via `pci_resize_resource()` by default (`enable_resizable_bar=1`), with automatic `-ENOSPC` fallback. |
 | **GPUDirect RDMA (`0x503c` `NV50_THIRD_PARTY_P2P`) Gating** | `_nv059452rm` (`0x62b9e80`) and `rm_p2p_get_pages` -> `_nv015917rm` gate `0x503c` and DMA page export on Confidential Computing/APM (`_nv030868rm` -> `0x56`), `flags == 0` rejection, vGPU SR-IOV heavy capability bits, and OS-layer flags `*(pOsGpuInfo + 0x2f7/0x2f8)` -> `0x56`. | **Unlocked:** `third_party_p2p` ([gpu.rs](../src/nvidia/src/rmapi/gpu.rs)) allocates `NV50_THIRD_PARTY_P2P` with no brand, CC/APM, or OS-flag rejection. |
 | **GSP-RM & Open-Kernel-Modules Architecture Cutoffs** | `_nv031458rm` (`0x61a8330`) hardcodes `arch <= 0x15` rejection on bare metal (excluding Maxwell `0x11/0x12`, Pascal `0x13`, Volta `0x14`), `arch <= 0x17` on vGPU hosts (also excluding Turing `0x16` & Ampere `0x17`), and a `GB20B` (`arch == 0x1b && impl == 0xb`) carve-out. `rm_is_supported_device` (`_nv031467rm`) rejects `arch > 0x17` on vGPU hosts in proprietary `nvidia.ko` with `0x56`. | **Unlocked:** Native clean-room Rust RM supports Maxwell, Pascal, and Volta directly alongside Turing–Blackwell–Rubin GSP-RM without artificial generation cutoffs. |
@@ -227,13 +309,13 @@ Measured live on an 8× Tesla V100-SXM2-32GB (256 GiB total HBM2) server running
 | **8-GPU PyTorch/NCCL `AllReduce` (FP16 256 MiB)** | **`59.71 GB/s` BusBW** (`34.12 GB/s` AlgBW) | `torch 2.5.1+cu124`, `NCCL 2.21.5`, `max_err = 0.0` across all 8 ranks |
 | **8-GPU PyTorch/NCCL `AllReduce` (FP32 64 MiB)** | **`59.31 GB/s` BusBW** (`33.89 GB/s` AlgBW) | `max_err = 0.0` across all 8 ranks |
 | **Bare-Metal NVLink 2.0 `NV2` P2P (`GPU6 → GPU7`)** | **`39.76 GB/s`** unidirectional | 25.78125 Gbps (`DLCMD_INITPLL = 0x20`), **40/40 (100%)** trained links `ACTIVE` with zero `0xc9090002` / `RX_CRC_FLIT` drops |
-| **Multi-GPU Simultaneous FP16 Tensor Core GEMM (`8192³`)** | **`775.12 TFLOPS`** aggregate (`96.9 TFLOPS`/GPU @ `1290 MHz`); **`106.8 TFLOPS`/GPU** @ `1425 MHz` | All **8/8 V100s** simultaneously at default all-bin `1290 MHz` (`v100_p0_gpc_ndiv=172`) |
+| **Multi-GPU Simultaneous FP16 Tensor Core GEMM (`8192³`)** | **`775.12 TFLOPS`** aggregate (`96.9 TFLOPS`/GPU @ `1290 MHz`); **`106.8 TFLOPS`/GPU** @ `1425 MHz` | All **8/8 V100s** simultaneously at all-bin `1290 MHz` (`v100_p0_gpc_ndiv=172`, the default at that time) |
 | **Multi-GPU Simultaneous FP32 GEMM (`8192³`)** | **`103.44 TFLOPS`** aggregate (`12.93 TFLOPS`/GPU @ `1290 MHz`); **`14.35 TFLOPS`/GPU** @ `1425 MHz` | All **8/8 V100s** simultaneously |
 | **8-GPU PyTorch DDP Transformer Training (92.4M params, FP16 AMP)** | **`497,072 tok/s`** (`970.8 samples/s`, **`275.4 TFLOPS`** eff., `131.8 ms/step`) | Global batch 128 across all **8/8 V100s**, **`weight_parity_max_diff = 0.0e+00 (PASS)`** |
 | **8-GPU Layer-Split `llama.cpp` (`-sm layer -ts 1/1/1/1/1/1/1/1`)** | **`30,169.8 tok/s` `pp512`**, **`492.28 tok/s` `tg128`** | Single-process 8-GPU split (**259,953 MiB** VRAM, VMM enabled), zero Xid/ECC errors |
 
 ### Notes & Remaining Investigation
-- **All-bin GPC default (`v100_p0_gpc_ndiv=172`, `1290 MHz`):** Two of eight V100s on `geodd03` (`GPU1`/`GPU3`) hit `SM_HWW_GLOBAL_ESR (0x419e84) = 0x1c01` at `1425 MHz` on boot voltage (`~0.83V`); defaulting to `1290 MHz` (`NDIV=172`, stock V100 base clock) makes all **8/8** silicon bins 100% stable across every 8-GPU workload, while golden-bin cards can opt into `v100_p0_gpc_ndiv=190` (`1425 MHz`).
+- **All-bin GPC default (`v100_p0_gpc_ndiv=511`, automatic, capped at `172` / `1290 MHz`):** Two of eight V100s on `geodd03` (`GPU1`/`GPU3`) hit `SM_HWW_GLOBAL_ESR (0x419e84) = 0x1c01` at `1425 MHz` on boot voltage (`~0.83V`); defaulting to `1290 MHz` (`NDIV=172`, stock V100 base clock) makes all **8/8** silicon bins 100% stable across every 8-GPU workload, while golden-bin cards can opt into `v100_p0_gpc_ndiv=190` (`1425 MHz`).
 - **Per-GPU `PGRAPH` reset on reload:** `gr_bringup::run` now checks for stale `PGRAPH_STATUS`/`PGRAPH_INTR`/`PFIFO_ENG` and performs the `_nv033468rm` `NV_PMC_ENABLE` bit 12 reset + FB flush + `0x100e60` fault clear automatically on module reload.
 - **Remaining 8/48 NVLink endpoints on `geodd03`:** 40/48 links train cleanly to `ACTIVE (3)` with zero CRC drops; the remaining 8 endpoints (`1a:L0, 1b:L0, 3e:L1, 89:L0/L1/L4, b2:L0/L4`) pass `RXCAL = 0x1f` (`5` in `HWCFG 0x59040001` with `intr=0`, `3` in `INIT 0x49000000` with `intr=0x10010000`).
 - **Multi-architecture GSP-RM offline verification:** `oracle_gsp_620.py` passes **19/19** `620.70.06` GSP-RM struct/ABI parity checks (`diffs: []`), alongside **869/869** workspace unit/oracle tests and `10/10` kernel ABI hygiene checks (`largest_stack: 1000`).

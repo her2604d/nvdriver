@@ -50,11 +50,13 @@ enum nv_rs_flip_kind {
 void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status);
 void nv_rs_trace_kms_flip(u32 kind, u32 head, u64 a, u64 b, s32 status);
 void nv_rs_trace_rm_op(u32 client, u32 escape, u32 id, u32 status);
+void nv_rs_trace_rm_alloc(u32 client, u32 object, u32 class_id, u32 status, u64 size);
 void nv_rs_trace_fail(const char *module, const char *func, s64 value, u32 budget_ms);
 #else
 #define nv_rs_trace_semsurf(...) ((void)0)
 #define nv_rs_trace_kms_flip(...) ((void)0)
 #define nv_rs_trace_rm_op(...) ((void)0)
+#define nv_rs_trace_rm_alloc(...) ((void)0)
 #endif
 
 #define NV_RS_FAIL(module, rc, fmt, ...)                                                    \
@@ -81,9 +83,11 @@ void nv_rs_trace_fail(const char *module, const char *func, s64 value, u32 budge
 	({                                                                                  \
 		bool __nv_rs_exp = (expired);                                               \
 		if (__nv_rs_exp) {                                                          \
+			u32 __nv_rs_budget = (u32)(budget_ms);                              \
 			pr_warn_ratelimited(module ": %s: no " fmt " within %u ms\n",       \
-					    __func__, ##__VA_ARGS__, (u32)(budget_ms));     \
-			nv_rs_trace_fail(module, __func__, -110, (u32)(budget_ms));         \
+					    __func__, ##__VA_ARGS__, __nv_rs_budget);       \
+			nv_rs_trace_fail(module, __func__, -110, __nv_rs_budget);           \
+			(void)__nv_rs_budget;                                               \
 		}                                                                           \
 		__nv_rs_exp;                                                                \
 	})
