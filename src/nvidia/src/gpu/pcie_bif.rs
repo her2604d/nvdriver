@@ -18,6 +18,8 @@ pub const NV_XVE_LINK_CONTROL_STATUS_2: u32 = 0x0008_80a8;
 /// `NV_XVE_PRIV_XV_0` (ASPM CYAs / L0s & L1 hardware disables).
 pub const NV_XVE_PRIV_XV_0: u32 = 0x0008_8150;
 /// `NV_XVE_PRIV_MISC_1` (Gen2/Gen3 ASPM/clock gating bits).
+/// `NV_XVE_PRIV_MISC_1` declaration latch: set bits 11/13/15, clear 12/14 (bit 15 is the
+/// Gen2 declaration latch across resets).
 pub const NV_XVE_PRIV_MISC_1: u32 = 0x0008_841c;
 /// `NV_XVE_PRIV_MISC_2` (`_nv017286rm` `0x13` on `GM107–GM108`; `_nv017287rm` `0x11b` on
 /// `GM200–GM206`/`GP100–GP106`/`GV100`; untouched `_nv017284rm` stub on `GP107–GP108`).
@@ -2258,9 +2260,6 @@ impl PcieBifState {
 /// `LnkCap2` `0x02 -> 0x06` (2.5 + 5.0 GT/s) and the 5.0 GT/s request trains `LnkSta`
 /// from 2.5 GT/s x4 to 5.0 GT/s x4.
 pub const NV_XVE_LINK_CAP_2_MIRROR: u32 = 0x0008_80A4;
-/// `NV_XVE_PRIV_MISC_1` declaration latch: set bits 11/13/15, clear 12/14 (bit 15 is the
-/// Gen2 declaration latch across resets).
-pub const NV_XVE_PRIV_MISC_1: u32 = 0x0008_841C;
 /// `NV_VSEC_HIER`: clear bit 12, set bit 0 as part of the latch.
 pub const NV_VSEC_HIER: u32 = 0x0008_8610;
 /// XP LTSSM control register: write `6` after the latch.
@@ -2343,19 +2342,19 @@ pub struct PcieGen2Retained {
 /// Returns `Ok(None)` when the endpoint already declares 5.0 GT/s (or declares no 2.5 GT/s
 /// at all), i.e. there is nothing to latch.
 pub fn read_gen2_backup<R: RegisterIo>(io: &mut R) -> Result<Option<PcieGen2Backup>, NvStatus> {
-    let cap2 = io.read32(NV_XVE_LINK_CAP_2_MIRROR)?;
+    let cap2 = read_valid_bar0(io, NV_XVE_LINK_CAP_2_MIRROR)?;
     if (cap2 & LNK_CAP2_SLSV_2_5) == 0 || (cap2 & LNK_CAP2_SLSV_5_0) != 0 {
         return Ok(None);
     }
     Ok(Some(PcieGen2Backup {
-        priv_misc1: io.read32(NV_XVE_PRIV_MISC_1)?,
-        vsec_hier: io.read32(NV_VSEC_HIER)?,
-        ltssm: io.read32(NV_XP_LTSSM_CONTROL)?,
-        link_config0: io.read32(NV_XP_LINK_CONFIG_0)?,
-        xp3g_ovr0: io.read32(NV_XP3G_OVR0)?,
-        xp3g_ovr3: io.read32(NV_XP3G_OVR3)?,
-        xp3g_val0: io.read32(NV_XP3G_VAL0)?,
-        xp3g_val3: io.read32(NV_XP3G_VAL3)?,
+        priv_misc1: read_valid_bar0(io, NV_XVE_PRIV_MISC_1)?,
+        vsec_hier: read_valid_bar0(io, NV_VSEC_HIER)?,
+        ltssm: read_valid_bar0(io, NV_XP_LTSSM_CONTROL)?,
+        link_config0: poll_xp_link_config_idle(io, &mut |_| core::hint::spin_loop())?,
+        xp3g_ovr0: read_valid_bar0(io, NV_XP3G_OVR0)?,
+        xp3g_ovr3: read_valid_bar0(io, NV_XP3G_OVR3)?,
+        xp3g_val0: read_valid_bar0(io, NV_XP3G_VAL0)?,
+        xp3g_val3: read_valid_bar0(io, NV_XP3G_VAL3)?,
     }))
 }
 
@@ -2374,7 +2373,7 @@ pub fn latch_gen2_declaration<R: RegisterIo>(
         io.write32(NV_XP3G_VAL3, XP3G_VAL3_VALUE)?;
         let want_priv = (backup.priv_misc1 | PRIV_MISC1_SET) & !PRIV_MISC1_CLEAR;
         io.write32(NV_XVE_PRIV_MISC_1, want_priv)?;
-        if io.read32(NV_XVE_PRIV_MISC_1)? & (1 << 15) == 0 {
+        if read_valid_bar0(io, NV_XVE_PRIV_MISC_1)? & (1 << 15) == 0 {
             return Err(NvStatus(0x56));
         }
         io.write32(
@@ -2382,13 +2381,16 @@ pub fn latch_gen2_declaration<R: RegisterIo>(
             (backup.vsec_hier & !VSEC_HIER_CLEAR) | VSEC_HIER_SET,
         )?;
         io.write32(NV_XP_LTSSM_CONTROL, LTSSM_DECLARATION)?;
-        let link = (backup.link_config0 & !LINK_CONFIG_SPEED_MASK)
-            | LINK_CONFIG_SPEED_5_0
-            | LINK_CONFIG_REQUEST;
-        io.write32(NV_XP_LINK_CONFIG_0, link)?;
+        write_xp_cfg0_rmw_idle(
+            io,
+            LINK_CONFIG_SPEED_MASK,
+            LINK_CONFIG_SPEED_5_0 | LINK_CONFIG_REQUEST,
+            false,
+            &mut |_| core::hint::spin_loop(),
+        )?;
         // The persistent speed field must read back as 5.0 GT/s; the request strobe in
         // bit 0 self-clears after sampling and is not required to stay set.
-        let readback = io.read32(NV_XP_LINK_CONFIG_0)?;
+        let readback = read_valid_bar0(io, NV_XP_LINK_CONFIG_0)?;
         if (readback & LINK_CONFIG_SPEED_MASK) != LINK_CONFIG_SPEED_5_0 {
             return Err(NvStatus(0x56));
         }
@@ -2428,7 +2430,7 @@ fn restore_gen2_word<R: RegisterIo>(
     mask: u32,
 ) -> Result<(), NvStatus> {
     io.write32(offset, value)?;
-    let readback = io.read32(offset)?;
+    let readback = read_valid_bar0(io, offset)?;
     if (readback & mask) != (value & mask) {
         return Err(NvStatus(0x56));
     }
@@ -2455,12 +2457,22 @@ pub fn restore_gen2_unlock<R: RegisterIo>(
     restore(NV_XVE_PRIV_MISC_1, backup.priv_misc1, u32::MAX);
     restore(NV_VSEC_HIER, backup.vsec_hier, u32::MAX);
     restore(NV_XP_LTSSM_CONTROL, backup.ltssm, u32::MAX);
-    restore(
-        NV_XP_LINK_CONFIG_0,
-        backup.link_config0,
-        !LINK_CONFIG_REQUEST,
-    );
-    result
+    let link = write_xp_cfg0_rmw_idle(
+        io,
+        u32::MAX,
+        backup.link_config0 & !0x1f,
+        false,
+        &mut |_| core::hint::spin_loop(),
+    )
+    .and_then(|_| read_valid_bar0(io, NV_XP_LINK_CONFIG_0))
+    .and_then(|value| {
+        if value == backup.link_config0 {
+            Ok(())
+        } else {
+            Err(NvStatus(0x56))
+        }
+    });
+    result.and(link)
 }
 
 /// Readback-verification for retiring a recovery record whose card was lost and
@@ -2477,7 +2489,7 @@ pub fn gen2_declaration_is_restored<R: RegisterIo>(
         return false;
     }
     let word = |io: &mut R, offset: u32, value: u32, mask: u32| -> bool {
-        matches!(io.read32(offset), Ok(read) if (read & mask) == (value & mask))
+        matches!(read_valid_bar0(io, offset), Ok(read) if (read & mask) == (value & mask))
     };
     if !word(io, NV_XP3G_OVR0, backup.xp3g_ovr0, u32::MAX)
         || !word(io, NV_XP3G_OVR3, backup.xp3g_ovr3, u32::MAX)
@@ -2496,7 +2508,7 @@ pub fn gen2_declaration_is_restored<R: RegisterIo>(
         return false;
     }
     matches!(
-        io.read32(NV_XVE_LINK_CONTROL_STATUS),
+        read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS),
         Ok(status)
             if (status & LINK_STATUS_TRAINING_BIT) == 0
                 && ((status >> 16) & 0xf) == orig_speed
@@ -8179,6 +8191,21 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn gen2_rejects_faults_and_busy_directives() {
+        let mut io = Gen2Mock::new(0, 0x2008_5802, 2);
+        assert_eq!(unlock_gen2_declaration(&mut io), Err(NvStatus(0x65)));
+        io.link_config0 &= !0x1f;
+        io.xp3g_val3 = 0xbadf_0000;
+        assert_eq!(unlock_gen2_declaration(&mut io), Err(NvStatus(0x56)));
+        assert_eq!(io.writes, 0);
+        io.xp3g_val3 = 0;
+        let backup = read_gen2_backup(&mut io).unwrap().unwrap();
+        io.link_config0 |= 2;
+        assert_eq!(restore_gen2_unlock(&mut io, &backup), Err(NvStatus(0x65)));
+        assert_eq!(io.link_config0, 0x2008_5802);
     }
 
     #[test]

@@ -105,7 +105,7 @@ int main(void)
     struct pci_dev bridge = {.bus = &bus, .pcie = true, .cfg_size = 4096};
     struct nv_rs_pci pci = {.dev = &endpoint, .bridge = &bridge};
 
-    /* Non-PCIe devices and 256-byte config space are absent without reading. */
+    /* Non-PCIe devices have no PCIe extended capabilities. */
     endpoint.pcie = false;
     bridge.pcie = false;
     reset_script();
@@ -114,11 +114,15 @@ int main(void)
     assert(read_count == 0);
     endpoint.pcie = true;
     bridge.pcie = true;
+    /* Reduced PCIe config space cannot prove DSN absence. */
     endpoint.cfg_size = PCI_CFG_SPACE_SIZE;
+    bridge.cfg_size = PCI_CFG_SPACE_SIZE;
     reset_script();
-    assert(nv_rs_pci_dsn_capable(&pci) == 0);
+    assert(nv_rs_pci_dsn_capable(&pci) == -1);
+    assert(nv_rs_pci_upstream_bridge_dsn_capable(&pci) == -1);
     assert(read_count == 0);
     endpoint.cfg_size = 4096;
+    bridge.cfg_size = 4096;
 
     /* Zero terminator at 0x100: a completed walk proves absence. */
     reset_script();

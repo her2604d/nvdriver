@@ -2982,7 +2982,8 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   LnkCtl2 at 0x880a8 for link changes and has no LTSSM write at 0x8872c in this flow.
 - **nvdriver**: With `pcie_gen2_unlock=1`, the pre-GSP Pascal path uses the community
   P106Gen2x4.cs and p104-unlock-v3 sequence to latch the declaration before retraining.
-  Recovery without an endpoint DSN lasts only for the current binding. A DSN endpoint
+  Without endpoint DSN, BAR0 recovery ends at removal. A verified bridge retains its
+  pending target and module pin until confirmed restored. A DSN endpoint
   requires a readable DSN on any upstream bridge to allow recovery across removal.
 - **Why**: Mining VBIOS can declare only 2.5 GT/s, clamping ordinary retraining to Gen1.
 - **Stock's likely reason**: A plausible explanation is that stock respects board speed limits.

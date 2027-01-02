@@ -2147,8 +2147,8 @@ impl LockedGpuRegisters {
         // SAFETY: the register guard pins the live GPU and serializes recovery state.
         unsafe { (*self.registers.gpu.raw.as_ptr()).pcie_gen2_retained.get() }
     }
-    /// Only a verified endpoint can reserve a module-pinned slot. A card without
-    /// DSN capability uses the live instance alone.
+    /// A verified endpoint reserves a pinned snapshot. Without endpoint DSN
+    /// only a verified bridge target reserves a pinned slot.
     pub(crate) fn reserve_pcie_gen2_recovery(
         &mut self,
         upstream_key: u64,
@@ -3819,14 +3819,11 @@ fn reserve_pcie_gen2_recovery_for_owner_bridge(
     if upstream_key != 0 && bridge_has_pending_gen2_recovery(upstream_key) {
         return false;
     }
-    // A replacement can share every location and model field.
-    if dsn == PciDsnState::Absent {
+    // Without endpoint identity only a verified port can outlive the binding.
+    if dsn == PciDsnState::Absent && upstream_dsn == 0 {
         return true;
     }
     let dsn = dsn.value();
-    if dsn == 0 {
-        return false;
-    }
     if !module_get() {
         return false;
     }
@@ -3890,7 +3887,14 @@ fn store_pcie_gen2_recovery_for_owner(
             if slot.upstream_key != retained.upstream_key {
                 return false;
             }
-            write_gen2_payload(slot, retained);
+            if slot.dsn == 0 {
+                slot.upstream_locator = retained.upstream_locator;
+                slot.upstream_tls = retained.upstream_tls;
+                slot.orig_speed = retained.orig_speed;
+                slot.upstream_restored = retained.upstream_restored;
+            } else {
+                write_gen2_payload(slot, retained);
+            }
             return true;
         }
     }
@@ -4004,7 +4008,8 @@ fn reserved_pcie_gen2_recovery_for_owner(owner_gen: u64) -> bool {
 }
 
 /// Keep the verified snapshot and its pin for a later probe.
-fn handoff_pcie_gen2_recovery_for_owner(owner_gen: u64, _module_put: fn()) -> bool {
+fn handoff_pcie_gen2_recovery_for_owner(owner_gen: u64, module_put: fn()) -> bool {
+    let mut put = false;
     let mut found = false;
     {
         let _guard = ClockRetentionGuard::lock();
@@ -4013,10 +4018,18 @@ fn handoff_pcie_gen2_recovery_for_owner(owner_gen: u64, _module_put: fn()) -> bo
         for slot in slots.iter_mut() {
             if slot.occupied && slot.reserved && slot.owner_gen == owner_gen {
                 found = true;
-                slot.reserved = false;
+                if slot.dsn == 0 && slot.upstream_restored {
+                    put = slot.module_pinned;
+                    *slot = EMPTY_RETAINED_GEN2_SLOT;
+                } else {
+                    slot.reserved = false;
+                }
                 break;
             }
         }
+    }
+    if put {
+        module_put();
     }
     found
 }
@@ -4495,7 +4508,7 @@ fn pending_waiting_gen2_bridge_obligation(
         {
             continue;
         }
-        if slot.dsn == 0 || (slot.upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0 {
+        if (slot.upstream_key & GEN2_BRIDGE_KEY_DSN_VERIFIED) == 0 {
             continue;
         }
         if slot.upstream_key != bridge_key {
@@ -4546,7 +4559,12 @@ fn mark_waiting_gen2_bridge_restored(
         // SAFETY: the retention spinlock is held for the whole access.
         let slots = unsafe { &mut *RETAINED_GEN2_SNAPSHOTS.0.get() };
         if let Some(slot) = slots.iter_mut().find(|s| candidate.matches_waiting_gen2(s)) {
-            slot.upstream_restored = true;
+            if slot.dsn == 0 {
+                put = slot.module_pinned;
+                *slot = EMPTY_RETAINED_GEN2_SLOT;
+            } else {
+                slot.upstream_restored = true;
+            }
             true
         } else if slots.iter().any(|slot| {
             slot.occupied
@@ -4645,7 +4663,9 @@ fn wait_gen2_link_settled_io_between<R: nv_rs_core::gpu::registers::RegisterIo>(
     }
     for _ in 0..100 {
         if let Ok(status) = io.read32(NV_XVE_LINK_CONTROL_STATUS) {
-            if gen2_link_status_settled_between(status, min_speed, max_speed) {
+            if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(status)
+                && gen2_link_status_settled_between(status, min_speed, max_speed)
+            {
                 return Some(status);
             }
         }
@@ -12027,7 +12047,7 @@ mod gen2_retention_tests {
     }
 
     #[test]
-    fn no_dsn_card_never_pins_or_hands_off_to_a_same_model_replacement() {
+    fn no_dsn_card_retains_only_verified_bridge_work() {
         let _serial = serial();
         GETS.store(0, Ordering::SeqCst);
         PUTS.store(0, Ordering::SeqCst);
@@ -12038,20 +12058,28 @@ mod gen2_retention_tests {
             assert!(reserve_pcie_gen2_recovery_for_owner(
                 owner, id_key, 0, boot0, DEVICE, bridge, dsn, hook_get, hook_put
             ));
-            assert!(!reserved_pcie_gen2_recovery_for_owner(owner));
-            assert!(!store_pcie_gen2_recovery_for_owner(owner, &sample(bridge)));
-            assert!(!handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
+            if dsn == 0 {
+                assert!(!reserved_pcie_gen2_recovery_for_owner(owner));
+                continue;
+            }
+            assert!(store_pcie_gen2_recovery_for_owner(owner, &sample(bridge)));
+            assert!(handoff_pcie_gen2_recovery_for_owner(owner, hook_put));
             assert!(matches!(
                 adopt_retained_pcie_gen2_verified(9, id_key, 0, boot0, DEVICE, bridge),
                 Gen2Adopt::None
             ));
-            assert!(matches!(
-                pending_gen2_bridge_obligations(bridge, 0, dsn).1,
-                WaitingBridgeLookup::None
-            ));
+            let WaitingBridgeLookup::Pending(port) =
+                pending_gen2_bridge_obligations(bridge, 0, dsn).1
+            else {
+                panic!("missing bridge recovery");
+            };
+            assert_eq!(port.upstream_tls, 4);
+            assert_eq!(port.backup.priv_misc1, 0);
+            assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+            assert!(mark_waiting_gen2_bridge_restored(&port, hook_put));
         }
-        assert_eq!(GETS.load(Ordering::SeqCst), 0);
-        assert_eq!(PUTS.load(Ordering::SeqCst), 0);
+        assert_eq!(GETS.load(Ordering::SeqCst), 1);
+        assert_eq!(PUTS.load(Ordering::SeqCst), 1);
     }
 
     fn retain_gen2_bridge_obligation(

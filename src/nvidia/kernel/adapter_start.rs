@@ -2435,9 +2435,9 @@ use crate::gpu::wait_gen2_link_status as wait_gen2_link_settled;
 /// The recovery snapshot (BAR0 backup, original targets/speed) is captured before the
 /// first BAR0 write and cleared only when rollback/restore is confirmed. Cards with a
 /// non-zero PCIe DSN also mirror it into the module-lifetime table under a module pin;
-/// cards without a DSN (P106-090) keep it on the live instance only, restore within the
-/// current bind, and never retain a cross-removal record (a same-model replacement in
-/// the slot is indistinguishable). A failed rollback leaves the record pending so
+/// cards without a DSN (P106-090) keep endpoint state on the live instance only.
+/// A verified bridge still reserves a pinned slot for its target. A failed rollback
+/// leaves the record pending so
 /// bring-up refuses and teardown/the next open retries it.
 /// Bring-up note `NOTE_LEGACY_PCIE_GEN2_UNLOCK` values: 1 latch/pre-read failure,
 /// 2 already declared (nothing to do), 3 target request/retrain failed, 4 settle timeout,
@@ -2528,8 +2528,8 @@ fn apply_opt_in_pcie_gen2_unlock(
         return false;
     }
     let orig_speed = match guard.read32(NV_XVE_LINK_CONTROL_STATUS) {
-        Ok(st) => (st >> 16) & 0xf,
-        Err(_) => {
+        Ok(st) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(st) => (st >> 16) & 0xf,
+        _ => {
             guard.cancel_pcie_gen2_recovery();
             return false;
         }
@@ -5126,6 +5126,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     // Cannot confirm all PMC interrupt banks are masked: fail
                                     // closed instead of entering degraded polled-only mode.
                                     restore_retained_memory_baselines(lease, pci, &mut g, false);
+                                    let _ = restore_pcie_gen2_unlock(pci, &mut g);
                                     drop(g);
                                     return Err(if mask_status == NvStatus(0xf) {
                                         -19

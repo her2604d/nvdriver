@@ -1097,7 +1097,7 @@ int nv_rs_pci_upstream_restore_target_gen(struct nv_rs_pci *pci, u32 target_gen,
  * P106-090: LnkCap2 0x02 -> 0x06, LnkSta 2.5 GT/s x4 -> 5.0 GT/s x4. */
 static unsigned int pcie_gen2_unlock = 0;
 module_param(pcie_gen2_unlock, uint, 0644);
-MODULE_PARM_DESC(pcie_gen2_unlock, "Pre-GSP Pascal opt-in: latch the PCIe Gen2 capability declaration in BAR0 (XVE/XP) and retrain to 5.0 GT/s on cards whose LnkCap2 declares 2.5 GT/s only (P106-090/P104-100/P106-100; 0=off default, 1=on, #397). A DSN endpoint requires a readable DSN on any upstream bridge. Without endpoint DSN recovery ends at removal");
+MODULE_PARM_DESC(pcie_gen2_unlock, "Pre-GSP Pascal opt-in: latch the PCIe Gen2 capability declaration in BAR0 (XVE/XP) and retrain to 5.0 GT/s on cards whose LnkCap2 declares 2.5 GT/s only (P106-090/P104-100/P106-100; 0=off default, 1=on, #397). A DSN endpoint requires a readable DSN on any upstream bridge. Without endpoint DSN only a verified bridge target can survive removal");
 u32 nv_rs_pcie_gen2_unlock(void) { return READ_ONCE(pcie_gen2_unlock); }
 
 static int nv_rs_pci_write_lnkctl2_tls(struct pci_dev *dev, u32 tls)
@@ -1306,8 +1306,10 @@ static int nv_rs_pci_ext_capability_present(struct pci_dev *dev, int cap)
     int ttl;
     int pos = PCI_CFG_SPACE_SIZE;
 
-    if (!dev || !pci_is_pcie(dev) || dev->cfg_size <= PCI_CFG_SPACE_SIZE)
+    if (!dev || !pci_is_pcie(dev))
         return 0;
+    if (dev->cfg_size <= PCI_CFG_SPACE_SIZE)
+        return -1;
     if (pci_read_config_dword(dev, pos, &header) != PCIBIOS_SUCCESSFUL)
         return -1;
     if (header == 0)
