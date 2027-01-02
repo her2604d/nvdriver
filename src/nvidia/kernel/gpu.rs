@@ -3270,7 +3270,7 @@ fn vpr_identity_cached(gpu: *mut KernelGpu) -> VprIdentity {
     unsafe {
         VprIdentity {
             silicon_uuid: (*gpu).gp104_silicon_uuid.get().unwrap_or([0u8; 16]),
-            dsn: (*gpu).pci_dsn.load(Ordering::Acquire),
+            dsn: normalize_dsn((*gpu).pci_dsn.load(Ordering::Acquire)),
             boot0: (*gpu).boot.boot0,
         }
     }
@@ -3280,14 +3280,12 @@ fn vpr_identity_live(gpu: *mut KernelGpu) -> VprIdentity {
     // SAFETY: caller holds a live lease/locked-register guard for `gpu`; the fuse
     // read is allowed only while PCI access is live.
     let _ = unsafe { read_or_cached_gp104_silicon_uuid(gpu) };
-    // SAFETY: the same live lease keeps `gpu` and its PCI token valid; `pci_dsn` is atomic.
-    unsafe {
-        if (*gpu).pci_dsn.load(Ordering::Acquire) == 0 {
-            // Retry a DSN that probe could not read; `read_pci_dsn` maps a failed read to 0.
-            (*gpu).pci_dsn.store((*gpu).read_pci_dsn(), Ordering::Release);
-        }
+    let mut id = vpr_identity_cached(gpu);
+    if id.dsn == 0 {
+        // SAFETY: the live lease keeps the PCI token valid for this retry.
+        id.dsn = unsafe { (*gpu).read_pci_dsn() };
     }
-    vpr_identity_cached(gpu)
+    id
 }
 
 fn release_owned_vpr_slot(gpu: *mut KernelGpu) {

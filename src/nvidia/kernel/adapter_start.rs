@@ -9626,7 +9626,13 @@ mod pm_verify_tests {
             // A failed DSN read (all ones) is no identity, so it cannot rule out the stop.
             super::fixture_vpr_dsn(u64::MAX);
             returning.set_probe_identity(0x1a, false);
-            assert_eq!(super::scrub_protected_video(&returning.lease(), ChipId::Gp102), Err(-95));
+            for dsn in [0, u64::MAX, 0xffff_ffff_0000_002a, 0x0000_002a_ffff_ffff] {
+                super::fixture_vpr_dsn(dsn);
+                assert_eq!(
+                    super::scrub_protected_video(&returning.lease(), ChipId::Gp102),
+                    Err(-95)
+                );
+            }
             assert_eq!(gpu::fixture_waiting_vpr_recovery_entries(), 1);
             assert_eq!(fixture_module_pins(), 1);
             // The next open reads the DSN again and adopts the stop.
